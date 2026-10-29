@@ -2,6 +2,104 @@
 
 ## [Unreleased]
 
+## [0.3.50] - 2026-10-28
+
+### Changed
+
+- Complete updates now offer to save sessions, continue without saving, or cancel before anything stops. After the installed components restart, the app offers to restore the saved sessions and view, including directories, foreground commands, layout and agent bindings.
+- An update restart checks the saved session configuration again right before it stops anything, stops only the saved sessions, and refuses to go ahead if the layout changed or a new session was started in the meantime, so no session is lost.
+- Updates reject incomplete or mixed installations instead of reporting success.
+
+### Fixed
+
+- Mouse, focus and paste reporting modes are cleared when a pane's program is replaced or exits, so a restarted shell no longer receives escape-sequence junk from mouse movement.
+- Pane titles skip characters the chrome font has no glyph for, so status symbols no longer draw as missing-glyph boxes.
+
+## [0.3.49] - 2026-10-28
+
+### Fixed
+
+- Menus, pickers and popups now size to their longest row within the available screen width, so labels are no longer cut off with an ellipsis when there is room. When space is tight, shortened rows keep version suffixes and path basenames.
+
+## [0.3.48] - 2026-10-28
+
+### Added
+
+- `pmux new` supports `--cwd DIR` to choose a session's starting directory and `--help`/`-h` to show its usage.
+
+### Changed
+
+- Font coverage is indexed once per font path, reducing repeated file reads during fallback lookup.
+
+## [0.3.47] - 2026-10-28
+
+### Added
+
+- Clicking the Dock icon restores a minimized window, including when another window remains visible.
+
+### Changed
+
+- Paste handling and render-status and attach-cache writes use worker threads by default to keep the window responsive.
+- Sidebar session labels stay stable when switching Spaces, and saved rows open the matching tab or pane.
+
+## [0.3.46] - 2026-10-27
+
+### Changed
+
+- The host render thread bounds how much pane output it drains per pass, so a busy pane no longer holds up redraws of the rest of the window.
+
+## [0.3.45] - 2026-10-27
+
+### Added
+
+- Added `pmux tab list` and `pmux tab name` commands to set, clear, and list fixed tab names.
+- Mixed-case and spaced session labels can be enabled with `allow_mixed_case_session_names`; the setting defaults off.
+
+## [0.3.44] - 2026-10-26
+
+### Added
+
+- An opt-in complete settings editor, enabled with `settings_panel = true`, edits every config key from the palette.
+
+### Changed
+
+- The transport harness reports child and reader state when a test fails.
+
+## [0.3.43] - 2026-10-26
+
+### Added
+
+- The Spaces sidebar header has an expand-all and collapse-all control.
+
+### Fixed
+
+- Clicking a pane in an inactive Space focuses that session in that Space.
+- Walkthrough "Show me" steps wait for the demonstrated action to finish before they advance.
+
+## [0.3.42] - 2026-10-25
+
+### Added
+
+- pmuxd autosaves Space window layouts and preserves the saved layout when a restore is interrupted.
+- `pmux space reset` resets a saved Space after confirmation and keeps a backup of the previous layout.
+- A pane idle event fires once when a pane with output goes quiet, and re-arms when new output arrives.
+
+### Fixed
+
+- Spaces with windowless or stale saved entries now recover instead of failing to open.
+- The Single, Split, and Grid arrangement controls now appear in the pane header in every window layout, including tabs, the top Space rail, and hidden tabs.
+
+### Security
+
+- Updated tokio and clipboard-win to clear a tokio I/O-safety advisory and a yanked clipboard-win release.
+
+## [0.3.42-rc.1] - 2026-10-25
+
+This build is a prerelease. A tag such as `v0.3.42-rc.1` is published with
+`--prerelease --latest=false`. `pmux update` and the app menu do not offer it.
+Install the assets from the release, or opt in with `pmux update --pre`.
+The binaries report the base version, `0.3.42`.
+
 ## [0.3.41] - 2026-10-22
 
 ### Changed

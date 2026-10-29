@@ -1,6 +1,9 @@
 //! Exclusive Space operations. The daemon owns live membership; the store
 //! serializes definitions and retains an interrupted transaction for recovery.
 
+#[path = "spaces/reset.rs"]
+pub(super) mod reset;
+
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -530,6 +533,8 @@ struct SessionNaming {
     id: u64,
     old: String,
     new: String,
+    #[serde(default)]
+    agent: Option<String>,
     panes: Vec<(u64, Option<u32>)>,
     files: Vec<(String, SavedSpace)>,
 }
@@ -562,6 +567,7 @@ impl Store {
             request_id,
             session_id: tx.id,
             name: tx.new.clone(),
+            agent_id: tx.agent.clone(),
         }) {
             if let Ok(after) = take_snapshot(client) {
                 if after
@@ -592,17 +598,12 @@ impl Store {
     }
 }
 
-pub(super) fn name_session(paths: &Paths, args: Vec<String>) -> Result<()> {
+pub(super) fn name_session(paths: &Paths, args: Vec<String>, allow_mixed_case: bool) -> Result<()> {
     let (name, key) = match args.as_slice() {
         [name] => (name.as_str(), None),
         [name, flag, key] if flag == "--session" => (name.as_str(), Some(key.as_str())),
         _ => bail!("usage: pmux session name NAME [--session KEY]"),
     };
-    let display = name.trim();
-    if display.is_empty() || display.len() > 64 || display.contains('\0') {
-        bail!("session name must be 1..=64 bytes and contain no NUL");
-    }
-    let display = display.to_string();
     let mut client = connect(paths)?;
     let store = Store::lock(&mut client)?;
     let snapshot = take_snapshot(&mut client)?;
@@ -617,16 +618,26 @@ pub(super) fn name_session(paths: &Paths, args: Vec<String>) -> Result<()> {
     }
     .context("session not found; use --session NAME or run inside a pmux pane")?;
     let live = snapshot.sessions.iter().find(|s| s.id == id).unwrap();
-    let agent = prismattyc_mux::session_name::unique_agent_id(
-        &prismattyc_mux::session_name::agent_id_from_label(&display),
-        |candidate| {
-            snapshot
-                .sessions
-                .iter()
-                .any(|session| session.id != id && session.agent_id.as_deref() == Some(candidate))
-        },
+    let display = prismattyc_mux::session_name::DisplayName::with_mixed_case_policy(
+        name,
+        allow_mixed_case,
+        Some(&live.name),
     )
-    .map_err(anyhow::Error::msg)?;
+    .map_err(anyhow::Error::msg)?
+    .as_str()
+    .to_string();
+    let reserved = occupied_names(&mut client)?;
+    let agent =
+        prismattyc_mux::session_name::unique_agent_id(
+            &prismattyc_mux::session_name::agent_id_from_label(&display),
+            |candidate| {
+                snapshot.sessions.iter().any(|session| {
+                    session.id != id && session.agent_id.as_deref() == Some(candidate)
+                }) || (reserved.iter().any(|used| used == candidate)
+                    && live.agent_id.as_deref() != Some(candidate))
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
     let name = display;
     let mut files = definitions()?;
     for (_, space) in &mut files {
@@ -671,6 +682,7 @@ pub(super) fn name_session(paths: &Paths, args: Vec<String>) -> Result<()> {
         id,
         old: live.name.clone(),
         new: name.clone(),
+        agent: Some(agent.clone()),
         panes: live
             .windows
             .iter()
@@ -745,11 +757,25 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Every readable Space file. An unreadable file is skipped with a warning,
+/// so one bad Space does not block operations on the others.
 fn definitions() -> Result<Vec<(String, SavedSpace)>> {
-    list_spaces(&spaces_dir())?
-        .into_iter()
-        .map(|entry| Ok((entry.name.clone(), load_space(&spaces_dir(), &entry.name)?)))
-        .collect()
+    let mut loaded = Vec::new();
+    for entry in list_spaces(&spaces_dir())? {
+        match load_space(&spaces_dir(), &entry.name) {
+            Ok(space) => loaded.push((entry.name, space)),
+            Err(error) => eprintln!("pmux: skipping space {:?}: {error:#}", entry.name),
+        }
+    }
+    Ok(loaded)
+}
+
+/// Whether a saved Space file still carries `owner`. A session whose owner
+/// has no file is stale: add and move may take it over.
+fn owner_is_saved(owner: &str, definitions: &[(String, SavedSpace)]) -> bool {
+    definitions
+        .iter()
+        .any(|(_, space)| space.id.as_deref() == Some(owner))
 }
 
 fn validate_definitions(files: &[(String, SavedSpace)]) -> Result<()> {
@@ -865,6 +891,47 @@ pub(super) fn prepare_open(store: &Store, client: &mut Client, name: &str) -> Re
     Ok(space)
 }
 
+/// Mark a Space as being rebuilt from its file. The daemon does not autosave
+/// over it until [`end_restore`], so a restore that fails part way cannot
+/// replace the saved layout with the partial one. Returns whether a marker
+/// from an earlier, unfinished restore was already there.
+pub(super) fn begin_restore(space: &SavedSpace) -> Result<bool> {
+    let Some(id) = &space.id else {
+        return Ok(false);
+    };
+    let marker = prismattyc_mux::space_autosave::restoring_marker(&spaces_dir(), id);
+    let prior = marker.exists();
+    std::fs::write(&marker, b"").with_context(|| format!("write {}", marker.display()))?;
+    Ok(prior)
+}
+
+/// Clear the marker. A retry after an unfinished restore keeps it unless the
+/// live sessions now match the file: `space open` skips a session that
+/// already exists, so a half-built one would otherwise count as restored.
+pub(super) fn end_restore(
+    space: &SavedSpace,
+    snapshot: Option<&Snapshot>,
+    prior_unfinished: bool,
+) -> Result<()> {
+    let Some(id) = &space.id else {
+        return Ok(());
+    };
+    if let Some(snapshot) = snapshot.filter(|_| prior_unfinished) {
+        if !prismattyc_mux::space_autosave::restore_matches(space, snapshot) {
+            eprintln!(
+                "pmux: an earlier open of this Space did not finish and its sessions do not match the saved layout; autosave stays off for it until it is saved"
+            );
+            return Ok(());
+        }
+    }
+    let marker = prismattyc_mux::space_autosave::restoring_marker(&spaces_dir(), id);
+    match std::fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", marker.display())),
+    }
+}
+
 pub(super) fn claim_saved_session(
     client: &mut Client,
     space: &SavedSpace,
@@ -933,10 +1000,11 @@ pub(super) fn save_owned(
             to: Some(id),
         },
     )?;
+    end_restore(space, None, false)?;
     Ok(path)
 }
 
-fn occupied_names(client: &mut Client) -> Result<Vec<String>> {
+pub(super) fn occupied_names(client: &mut Client) -> Result<Vec<String>> {
     let response = client.request(|request_id| ControlRequest::SessionNames {
         version: PROTOCOL_VERSION,
         request_id,
@@ -966,16 +1034,30 @@ fn fresh_record(
     client: &mut Client,
     space: &str,
     requested: Option<&str>,
+    allow_mixed_case: bool,
 ) -> Result<prismattyc_mux::SavedSpaceSession> {
     let name = match requested {
-        Some(name) => prismattyc_mux::mailbox::AgentId::new(name.trim().to_string())?.to_string(),
+        Some(name) => prismattyc_mux::session_name::DisplayName::with_mixed_case_policy(
+            name,
+            allow_mixed_case,
+            None,
+        )
+        .map_err(anyhow::Error::msg)?
+        .as_str()
+        .to_string(),
         None => suggest_name(client, space)?,
     };
-    if occupied_names(client)?.contains(&name) {
+    let occupied = occupied_names(client)?;
+    if occupied.contains(&name) {
         bail!("session name {name:?} is already in use");
     }
+    let agent = prismattyc_mux::session_name::unique_agent_id(
+        &prismattyc_mux::session_name::agent_id_from_label(&name),
+        |candidate| occupied.iter().any(|used| used == candidate),
+    )
+    .map_err(anyhow::Error::msg)?;
     let mut record = prismattyc_mux::stub_space_session(name.clone());
-    record.agent = Some(name.clone());
+    record.agent = Some(agent);
     record.windows[0].title = name;
     if let SavedNode::Leaf { cwd, .. } = &mut record.windows[0].root {
         *cwd = prismattyc_mux::platform::home_dir()
@@ -1084,7 +1166,7 @@ pub(super) fn reopen(paths: &Paths, args: Vec<String>) -> Result<()> {
     )
 }
 
-pub(super) fn create(paths: &Paths, args: Vec<String>) -> Result<()> {
+pub(super) fn create(paths: &Paths, args: Vec<String>, allow_mixed_case: bool) -> Result<()> {
     let mut args = args;
     let requested = if let Some(index) = args.iter().position(|arg| arg == "--session-name") {
         args.remove(index);
@@ -1117,7 +1199,7 @@ pub(super) fn create(paths: &Paths, args: Vec<String>) -> Result<()> {
     if path.exists() {
         bail!("Space {name:?} already exists");
     }
-    let record = fresh_record(&mut client, name, requested.as_deref())?;
+    let record = fresh_record(&mut client, name, requested.as_deref(), allow_mixed_case)?;
     let mut space = from_sessions(&[]);
     identify(&mut space)?;
     prismattyc_mux::space_add_session(&mut space, record.clone(), Some(&record.name))?;
@@ -1140,7 +1222,7 @@ pub(super) fn create(paths: &Paths, args: Vec<String>) -> Result<()> {
     apply_layout_args(paths, parsed)
 }
 
-pub(super) fn add(paths: &Paths, args: Vec<String>) -> Result<()> {
+pub(super) fn add(paths: &Paths, args: Vec<String>, allow_mixed_case: bool) -> Result<()> {
     let mut client = connect(paths)?;
     let store = Store::lock(&mut client)?;
     let mut args = args.into_iter();
@@ -1162,18 +1244,26 @@ pub(super) fn add(paths: &Paths, args: Vec<String>) -> Result<()> {
         bail!("use --session for an existing session or --name for a new one");
     }
     let mut space = prepare_open(&store, &mut client, &name)?;
+    let mut from = None;
     let record = if let Some(key) = session {
         let snapshot = take_snapshot(&mut client)?;
         let live = resolve_space_sessions(&snapshot, &[key])?[0];
-        if live.space_id.is_some() {
-            bail!(
-                "session {:?} already has a Space owner; use Move",
+        if let Some(owner) = live.space_id.as_deref() {
+            if owner_is_saved(owner, &definitions()?) {
+                bail!(
+                    "session {:?} already has a Space owner; use Move",
+                    live.name
+                );
+            }
+            eprintln!(
+                "pmux: session {:?} belonged to a Space with no saved file; taking it over",
                 live.name
             );
+            from = Some(owner.to_string());
         }
         from_sessions(&[live]).sessions.remove(0)
     } else {
-        fresh_record(&mut client, &name, requested.as_deref())?
+        fresh_record(&mut client, &name, requested.as_deref(), allow_mixed_case)?
     };
     let exists = take_snapshot(&mut client)?
         .sessions
@@ -1195,7 +1285,7 @@ pub(super) fn add(paths: &Paths, args: Vec<String>) -> Result<()> {
             } else {
                 vec![]
             },
-            from: None,
+            from,
             to: space.id.clone(),
         },
     )?;
@@ -1266,7 +1356,10 @@ pub(super) fn remove(paths: &Paths, args: Vec<String>) -> Result<()> {
         .iter()
         .find(|s| s.name == key || s.id.to_string() == key);
     let session = live.map_or(key.as_str(), |s| s.name.as_str());
-    if !space.sessions.iter().any(|s| s.name == session) {
+    // A windowless entry is skipped on load but still listed in the file;
+    // removing it rewrites the file without it.
+    let listed = prismattyc_mux::listed_space_sessions(&spaces_dir(), &name)?;
+    if !space.sessions.iter().any(|s| s.name == session) && !listed.iter().any(|s| s == session) {
         bail!("session {session:?} is not in Space {name:?}");
     }
     remove_record(&mut space, session);
@@ -1348,9 +1441,20 @@ pub(super) fn move_work(paths: &Paths, args: Vec<String>) -> Result<()> {
             _ => false,
         })
         .context("source session or pane is not live")?;
+    // A session whose owner has no saved file is stale and counts as unowned.
+    let stale_owner = match source.space_id.as_deref() {
+        Some(owner) if !owner_is_saved(owner, &definitions()?) => Some(owner.to_string()),
+        _ => None,
+    };
     // A newly nested session may not belong to a Space yet. Claim its whole
     // seat directly, without first changing the parent Space or restarting it.
-    if source.space_id.is_none() {
+    if source.space_id.is_none() || stale_owner.is_some() {
+        if let Some(owner) = &stale_owner {
+            eprintln!(
+                "pmux: session {:?} belonged to Space {owner} with no saved file; taking it over",
+                source.name
+            );
+        }
         let pane_count = source.windows.iter().map(|w| w.panes.len()).sum::<usize>();
         anyhow::ensure!(
             destination.is_none() && (whole_session || pane_count == 1),
@@ -1368,7 +1472,7 @@ pub(super) fn move_work(paths: &Paths, args: Vec<String>) -> Result<()> {
                 pane_move: None,
                 deleted: vec![],
                 sessions: vec![source.name.clone()],
-                from: None,
+                from: stale_owner,
                 to: to.id.clone(),
                 files: vec![(target.clone(), to)],
             },
@@ -1471,7 +1575,7 @@ fn move_pane(
         }
         session.name.clone()
     } else {
-        let mut record = fresh_record(client, &target, None)?;
+        let mut record = fresh_record(client, &target, None, false)?;
         record.agent = None; // TransferSpacePane carries the source binding.
         if !live_pane.title.is_empty() {
             record.windows[0].title = live_pane.title.clone();
@@ -1485,6 +1589,7 @@ fn move_pane(
             cols: None,
             rows: None,
             agent_id: None,
+            derive_agent_id: false,
             headless: true,
         })?;
         let ControlResponseData::Session { session_id, .. } = response else {
@@ -1747,4 +1852,34 @@ fn undo(paths: &Paths, path: &Path) -> Result<()> {
     std::fs::remove_file(path)?;
     println!("Previous Space membership restored; processes kept running");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prismattyc_mux::{SavedSpace, OWNED_SPACE_VERSION};
+
+    fn saved_space(id: &str) -> SavedSpace {
+        SavedSpace {
+            version: OWNED_SPACE_VERSION,
+            id: Some(id.to_string()),
+            created_at_unix_ms: None,
+            saved_at_unix: 1,
+            sessions: vec![],
+            tabs: vec![],
+            active_tab: 0,
+            focused_session: None,
+        }
+    }
+
+    #[test]
+    fn owner_with_a_saved_file_is_live_and_one_without_is_stale() {
+        let definitions = [("lightwell".to_string(), saved_space(&"a".repeat(32)))];
+        assert!(owner_is_saved(&"a".repeat(32), &definitions));
+        assert!(
+            !owner_is_saved(&"b".repeat(32), &definitions),
+            "an owner whose Space file is gone is stale"
+        );
+        assert!(!owner_is_saved(&"a".repeat(32), &[]));
+    }
 }

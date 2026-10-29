@@ -20,6 +20,7 @@ pub mod executable;
 mod geometry;
 pub mod host_register;
 pub mod host_render_status;
+pub mod host_tabs;
 mod ids;
 mod image_paste;
 mod inject_submit;
@@ -37,6 +38,7 @@ pub mod remote_catalog;
 mod remote_size;
 mod rich;
 pub mod session_name;
+pub mod space_autosave;
 pub mod space_team;
 pub mod space_template;
 pub mod supervisor;
@@ -80,8 +82,8 @@ pub use inject_submit::{
 pub use config::{
     load_mux_section, merge_mux_section, mux_unknown_key_warnings, prism_config_path,
     render_mux_section, resolve_attach_on_new, resolve_mux_target, resolve_remote_size,
-    resolve_space_open_runs_commands, write_config_atomic, MuxKeyKind, MuxKeySpec, MuxSection,
-    SpaceOpenRunsCommands, MUX_KEYS,
+    resolve_space_open_runs_commands, transact_config, write_config_atomic, write_file_atomic,
+    ConfigCommit, MuxKeyKind, MuxKeySpec, MuxSection, SpaceOpenRunsCommands, MUX_KEYS,
 };
 pub use domain::{ClientView, Domain, DomainError, Pane, Session, Window};
 pub use geometry::{
@@ -99,13 +101,14 @@ pub use ids::{ClientId, PaneId, SessionId, WindowId};
 pub use layout::{Axis, PaneLayout, Split};
 pub use layout_file::{
     clamp_ratio, from_sessions, from_snapshot, from_snapshot_with, layout_path, layouts_dir,
-    list_layouts, list_spaces, load_layout, load_space, new_space_id, plan, remove_layout,
-    remove_space, rename_space, reorder_spaces, save_layout, save_space, space_active_session,
-    space_add_session, space_bind_agent, space_remove_session, space_sessions_in_tab_order,
-    spaces_daemon_identity_path, spaces_dir, spaces_dir_for_socket, spaces_socket_identity,
-    stub_space_session, valid_space_id, validate_layout_name, CwdSource, LayoutListEntry, NodeRef,
-    SavedLayout, SavedNode, SavedSpace, SavedSpaceSession, SavedSpaceTab, SavedWindow,
-    SpaceListEntry, SplitOp, OWNED_SPACE_VERSION, SAVED_LAYOUT_VERSION, SAVED_SPACE_VERSION,
+    list_layouts, list_spaces, listed_space_sessions, load_layout, load_space, new_space_id, plan,
+    remove_layout, remove_space, rename_space, reorder_spaces, save_layout, save_space,
+    space_active_session, space_add_session, space_bind_agent, space_remove_session,
+    space_sessions_in_tab_order, spaces_daemon_identity_path, spaces_dir, spaces_dir_for_socket,
+    spaces_socket_identity, stub_space_session, valid_space_id, validate_layout_name, CwdSource,
+    LayoutListEntry, NodeRef, SavedLayout, SavedNode, SavedSpace, SavedSpaceSession, SavedSpaceTab,
+    SavedWindow, SpaceListEntry, SplitOp, OWNED_SPACE_VERSION, SAVED_LAYOUT_VERSION,
+    SAVED_SPACE_VERSION,
 };
 pub use live::{PMUX_SOCKET, PRISMATTYC_PANE_ID};
 pub use pane_log::PaneFramePolicy;

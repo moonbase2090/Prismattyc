@@ -349,6 +349,7 @@ pub struct FontMetrics {
     /// used by rustybuzz and fontdue so shaped glyph IDs rasterize correctly.
     primary_bytes: Vec<u8>,
     primary_index: u32,
+    primary_name: String,
     /// CBDT color-emoji font bytes (e.g. Noto Color Emoji). Kept for `ttf_parser::Face`.
     emoji_fonts: Vec<Vec<u8>>,
     /// Ghostty-style lazy system faces (CJK, etc.). Not bundled.
@@ -364,6 +365,9 @@ pub struct FontMetrics {
 }
 
 impl FontMetrics {
+    pub(crate) fn primary_name(&self) -> &str {
+        &self.primary_name
+    }
     /// Test convenience: default chain only.
     #[cfg(test)]
     pub fn load(px: f32) -> anyhow::Result<Self> {
@@ -388,6 +392,7 @@ impl FontMetrics {
             lazy_fonts: Vec::new(),
             primary_bytes: BAKED_MONO.to_vec(),
             primary_index: 0,
+            primary_name: BAKED_MONO_NAME.to_string(),
             emoji_fonts: Vec::new(),
             cover_cache: RefCell::new(HashMap::new()),
             fallback_fonts: RefCell::new(HashMap::new()),
@@ -481,11 +486,21 @@ impl FontMetrics {
         if !emoji_names.is_empty() {
             eprintln!("prismattyc-host: color emoji: {}", emoji_names.join(", "));
         }
+        let primary_name = ttf_parser::Face::parse(&primary_bytes, 0)
+            .ok()
+            .and_then(|face| {
+                face.names()
+                    .into_iter()
+                    .filter(|name| name.name_id == ttf_parser::name_id::FAMILY)
+                    .find_map(|name| name.to_string())
+            })
+            .unwrap_or_else(|| names[0].clone());
         let mut metrics = Self {
             fonts,
             lazy_fonts,
             primary_bytes,
             primary_index: 0,
+            primary_name,
             emoji_fonts,
             cover_cache: RefCell::new(HashMap::new()),
             fallback_fonts: RefCell::new(HashMap::new()),
@@ -1028,7 +1043,14 @@ fn font_chain(primary_override: Option<&Path>, extra_fallbacks: &[PathBuf]) -> V
 }
 
 fn push_font(out: &mut Vec<FontSource>, seen: &mut std::collections::HashSet<PathBuf>, p: PathBuf) {
-    if p.is_file() && seen.insert(p.clone()) {
+    if let Some(font) = p.to_str().and_then(crate::bundled_fonts::find) {
+        if seen.insert(p) {
+            out.push(FontSource::Baked {
+                name: font.name,
+                bytes: font.bytes,
+            });
+        }
+    } else if p.is_file() && seen.insert(p.clone()) {
         out.push(FontSource::Path(p));
     }
 }
@@ -3232,6 +3254,77 @@ fn text_cells(text: &str) -> usize {
         .sum()
 }
 
+fn menu_row_text(text: &str, max_cells: usize) -> String {
+    if text_cells(text) <= max_cells {
+        return text.to_owned();
+    }
+
+    let is_version = |suffix: &str| {
+        let core = suffix
+            .trim_start_matches('v')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or_default();
+        core.split('.').count() >= 2
+            && core
+                .split('.')
+                .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+    };
+    let (prefix, separator, suffix) = if let Some((prefix, suffix)) = text.rsplit_once('/') {
+        (prefix, "…/", suffix)
+    } else if let Some((prefix, suffix)) = text.rsplit_once(' ') {
+        if is_version(suffix) {
+            (prefix, " … ", suffix)
+        } else {
+            return ellipsized(text, max_cells);
+        }
+    } else {
+        return ellipsized(text, max_cells);
+    };
+
+    let preserved = text_cells(separator) + text_cells(suffix);
+    if preserved > max_cells {
+        return ellipsized(text, max_cells);
+    }
+    let head = ellipsized(prefix, max_cells - preserved);
+    let head = head.strip_suffix('…').unwrap_or(&head);
+    format!("{head}{separator}{suffix}")
+}
+
+fn palette_content_width(frame: &PaletteFrame<'_>, inset_cells: usize) -> usize {
+    let rows = frame
+        .sections
+        .iter()
+        .flat_map(|section| section.rows)
+        .map(|row| {
+            let mut cells = text_cells(&row.name);
+            if !row.full_width {
+                if !row.describe.is_empty() {
+                    cells = cells.saturating_add(2 + text_cells(&row.describe));
+                }
+                if !row.chord_label.is_empty() {
+                    cells = cells.saturating_add(2 + text_cells(&row.chord_label));
+                }
+            }
+            cells.saturating_add(inset_cells.saturating_mul(2))
+        })
+        .max()
+        .unwrap_or(0);
+    let headers = frame
+        .sections
+        .iter()
+        .map(|section| text_cells(section.header) + text_cells(section.subtitle) + 2)
+        .max()
+        .unwrap_or(0);
+    let query = frame.query.map_or(0, |query| text_cells(query) + 10);
+    let footer = text_cells(frame.footer);
+    rows.max(headers)
+        .max(query)
+        .max(footer)
+        .max(20)
+        .saturating_add(inset_cells.saturating_mul(2))
+}
+
 /// Cut `text` to `max_cells`, ending in `…` when anything was removed.
 pub fn ellipsized(text: &str, max_cells: usize) -> String {
     if text_cells(text) <= max_cells {
@@ -3316,7 +3409,11 @@ pub fn palette_layout(
         return None;
     }
     let (window_cols, window_rows) = palette_window(font, stride_px, buffer_height_px)?;
-    let geom = palette_geom(window_cols, window_rows, font.cell_h);
+    let mut geom = palette_geom(window_cols, window_rows, font.cell_h);
+    if !geom.compact {
+        let screen_width = window_cols.saturating_sub(4).max(20);
+        geom.width_cells = palette_content_width(frame, geom.inset_cells).min(screen_width);
+    }
     if geom.width_cells < 20 {
         return None;
     }
@@ -3439,7 +3536,7 @@ fn palette_filter_chips(
     let text_right = x
         .saturating_add(width)
         .saturating_sub(font.cell_w.saturating_mul(geom.inset_cells));
-    let hint_cells = text_cells("C-←/→ filter");
+    let hint_cells = text_cells("←/→ filter");
     let hint_x = text_right.saturating_sub(hint_cells.saturating_mul(font.cell_w));
     let mut chip_x = text_x.saturating_add(font.cell_w);
     for (index, label) in labels.iter().enumerate() {
@@ -3621,6 +3718,29 @@ pub fn rasterize_palette_with_hover(
     let inner_cells = geom
         .width_cells
         .saturating_sub(geom.inset_cells.saturating_mul(2));
+    let regular_rows = frame
+        .sections
+        .iter()
+        .flat_map(|section| section.rows)
+        .filter(|row| !row.full_width)
+        .collect::<Vec<_>>();
+    let regular_name_cells = regular_rows
+        .iter()
+        .map(|row| text_cells(&row.name))
+        .max()
+        .unwrap_or(geom.name_cells)
+        .min(
+            inner_cells
+                .saturating_sub(geom.name_x + geom.chord_gap_cells.saturating_mul(2) + 1)
+                .saturating_sub(
+                    regular_rows
+                        .iter()
+                        .map(|row| text_cells(&row.chord_label))
+                        .max()
+                        .unwrap_or(0),
+                )
+                .max(1),
+        );
     let (lines, _) = palette_collect_lines(frame);
     let start = layout.start;
     let shown = layout.shown;
@@ -3693,7 +3813,7 @@ pub fn rasterize_palette_with_hover(
     }
 
     if let Some((labels, selected_chip)) = frame.chips {
-        let hint = "C-←/→ filter";
+        let hint = "←/→ filter";
         let hint_cells = text_cells(hint);
         let hint_x = text_right.saturating_sub(hint_cells.saturating_mul(font.cell_w));
         for chip in &layout.filter_chips {
@@ -3815,18 +3935,20 @@ pub fn rasterize_palette_with_hover(
                 let (name_c, desc_c, desc_max, chord_c) = palette_row_columns(
                     inner_cells,
                     chord_cells,
-                    geom.name_cells,
+                    if row.full_width {
+                        0
+                    } else {
+                        regular_name_cells
+                    },
                     geom.name_x,
                     geom.chord_gap_cells,
                 );
-                let name = ellipsized(
-                    &row.name,
-                    if row.full_width {
-                        inner_cells.saturating_sub(name_c)
-                    } else {
-                        geom.name_cells
-                    },
-                );
+                let name_cells = if row.full_width {
+                    inner_cells.saturating_sub(name_c)
+                } else {
+                    regular_name_cells
+                };
+                let name = menu_row_text(&row.name, name_cells);
                 draw_theme_text(
                     buffer,
                     stride_px,
@@ -5043,15 +5165,16 @@ pub fn rasterize_tab_strip_with_theme(
             .notice
             .filter(|(tab, _, _)| *tab == i)
             .map(|(_, handle, text)| (handle, text));
-        let decided = title_row_decision(
-            title_row.mode,
-            tab.handles,
-            tab.title.as_str(),
-            tab.pane_title.as_deref(),
-            &tab.handle_titles,
+        let decided = title_row_decision(crate::title_row::TitleRowInput {
+            mode: title_row.mode,
+            handles: tab.handles,
+            tab_title: tab.title.as_str(),
+            fixed_name: tab.fixed_name.as_deref(),
+            pane_title: tab.pane_title.as_deref(),
+            handle_titles: &tab.handle_titles,
             hover_handle,
             notice,
-        );
+        });
         let label = match editing.and_then(|(idx, text, _)| (idx == i).then_some(text)) {
             Some(text) => text,
             None => zoomed_label(decided.label, tab.zoomed, tab.handles, &mut zoomed_title),
@@ -9016,6 +9139,7 @@ mod tests {
             return;
         };
         let tabs = [crate::mux::TabInfo {
+            window: None,
             title: "one".into(),
             selected: true,
             unseen: false,
@@ -9028,6 +9152,7 @@ mod tests {
             handle_active: Vec::new(),
             git_label: None,
             pane_title: None,
+            fixed_name: None,
         }];
         let width = font.cell_w * 40;
         let bar_h = font.cell_h;
@@ -9070,6 +9195,7 @@ mod tests {
             return;
         };
         let tabs = [crate::mux::TabInfo {
+            window: None,
             title: "one".into(),
             selected: false,
             unseen: false,
@@ -9082,6 +9208,7 @@ mod tests {
             handle_active: vec![false, false],
             git_label: None,
             pane_title: None,
+            fixed_name: None,
         }];
         let inset = 16;
         let width = font.cell_w * 40;
@@ -11999,9 +12126,99 @@ mod tests {
         assert_eq!(ellipsized("abcdef", 4), "abc…");
         assert_eq!(ellipsized("abcd", 4), "abcd");
         assert_eq!(ellipsized("abcd", 0), "");
+        assert_eq!(
+            menu_row_text("Installed pmux: pmux 0.3.48", 40),
+            "Installed pmux: pmux 0.3.48"
+        );
+        assert!(menu_row_text("Installed pmux: pmux 0.3.48", 23).ends_with("0.3.48"));
+        assert_eq!(
+            menu_row_text("/var/tmp/really-long-directory/config.toml", 18),
+            "/var…/config.toml"
+        );
         let wrapped = wrap_lines("one two three four five", 9, 2);
         assert_eq!(wrapped, vec!["one two", "three fo…"]);
         assert_eq!(wrap_lines("short", 9, 2), vec!["short"]);
+    }
+
+    fn assert_full_width_menu_row_fits(header: &str, label: &str) {
+        let Ok(font) = FontMetrics::load(14.0) else {
+            return;
+        };
+        let theme = default_theme();
+        let mut row = crate::palette::PaletteRow::plain(label.into(), String::new(), String::new());
+        row.full_width = true;
+        let rows = [row];
+        let sections = [PaletteSection {
+            header,
+            subtitle: "",
+            rows: &rows,
+        }];
+        let frame = PaletteFrame {
+            layout_mode: PaletteLayoutMode::ContentFit,
+            query: None,
+            query_focused: false,
+            chips: None,
+            sections: &sections,
+            selected: 0,
+            scroll: 0,
+            detail: None,
+            footer: "Enter choose · Esc close",
+        };
+        let width = 160 * font.cell_w;
+        let height = 48 * font.cell_h;
+        let layout = palette_layout(&font, &frame, width, height).expect("menu fits");
+        assert!(
+            layout.geom.width_cells < PALETTE_MAX_CELLS,
+            "{header} should fit to its content"
+        );
+        let available = layout
+            .geom
+            .width_cells
+            .saturating_sub(layout.geom.inset_cells * 2);
+        assert_eq!(menu_row_text(label, available), label, "{header}");
+        let mut buffer = vec![pack_rgb(theme.default_bg); width * height];
+        rasterize_palette(
+            &font,
+            &frame,
+            theme,
+            OverlaySurface::default(),
+            &mut buffer,
+            width,
+            height,
+            FOCUS_BORDER_PALETTE[0].1,
+        )
+        .expect("normal-width palette renders");
+        assert!(buffer
+            .iter()
+            .any(|pixel| *pixel != pack_rgb(theme.default_bg)));
+    }
+
+    #[test]
+    fn command_palette_rows_render_without_ellipses_at_normal_width() {
+        assert_full_width_menu_row_fits("MATCHES", "Installed pmux: pmux 0.3.48");
+    }
+
+    #[test]
+    fn context_menu_rows_render_without_ellipses_at_normal_width() {
+        assert_full_width_menu_row_fits("PANE ACTIONS", "Running host (PID 75480): 0.3.48");
+    }
+
+    #[test]
+    fn picker_rows_render_without_ellipses_at_normal_width() {
+        assert_full_width_menu_row_fits("OPEN SPACE", "Installed pmuxd: pmuxd 0.3.48");
+    }
+
+    #[test]
+    fn update_result_rows_render_without_ellipses_at_normal_width() {
+        assert_full_width_menu_row_fits(
+            "UPDATE AND RESTART RESULT",
+            "Running daemon: pmuxd 0.3.48",
+        );
+    }
+
+    #[test]
+    fn settings_popup_rows_render_without_ellipses_at_normal_width() {
+        assert_full_width_menu_row_fits("SPACES SETTINGS", "Running host (PID 75480): 0.3.48");
     }
 
     #[test]
@@ -13214,6 +13431,7 @@ mod tests {
         let render = |zoomed: bool| {
             let tabs = [
                 crate::mux::TabInfo {
+                    window: None,
                     title: "main".into(),
                     selected: true,
                     unseen: false,
@@ -13226,8 +13444,10 @@ mod tests {
                     handle_active: Vec::new(),
                     git_label: None,
                     pane_title: None,
+                    fixed_name: None,
                 },
                 crate::mux::TabInfo {
+                    window: None,
                     title: "tab".into(),
                     selected: false,
                     unseen: false,
@@ -13240,6 +13460,7 @@ mod tests {
                     handle_active: Vec::new(),
                     git_label: None,
                     pane_title: None,
+                    fixed_name: None,
                 },
             ];
             let mut buffer = vec![sentinel; width * bar_h];
@@ -13283,6 +13504,7 @@ mod tests {
         let focus = focus_border_rgb(DEFAULT_FOCUS_BORDER_INDEX);
         let render = |zoomed: bool| {
             let tabs = [crate::mux::TabInfo {
+                window: None,
                 title: "main".into(),
                 selected: true,
                 unseen: false,
@@ -13295,6 +13517,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: Some("build".into()),
+                fixed_name: None,
             }];
             let mut buffer = vec![sentinel; width * bar_h];
             rasterize_tab_strip(&font, &tabs, &mut buffer, width, bar_h, focus, None, 0, 0);
@@ -13323,6 +13546,7 @@ mod tests {
         let width = 40 * font.cell_w;
         let bar_h = font.cell_h * 2;
         let tabs = vec![crate::mux::TabInfo {
+            window: None,
             title: "main".into(),
             selected: true,
             unseen: false,
@@ -13335,6 +13559,7 @@ mod tests {
             handle_active: vec![false, false],
             git_label: None,
             pane_title: None,
+            fixed_name: None,
         }];
         let paint = |hover: Option<crate::mux::StripHit>| {
             let mut buffer = vec![0u32; width * bar_h];
@@ -13395,6 +13620,7 @@ mod tests {
         // A single-pane tab paints its pane title in place of the tab title.
         let paint_solo = |pane_title: Option<&str>| {
             let solo = vec![crate::mux::TabInfo {
+                window: None,
                 title: "main".into(),
                 selected: true,
                 unseen: false,
@@ -13407,6 +13633,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: pane_title.map(str::to_string),
+                fixed_name: None,
             }];
             let mut buffer = vec![0u32; width * bar_h];
             rasterize_tab_strip_with_theme(
@@ -13499,6 +13726,7 @@ mod tests {
         let bar_h = font.cell_h * 2;
         let tab = |handle_active: Vec<bool>, active: bool| {
             vec![crate::mux::TabInfo {
+                window: None,
                 title: "main".into(),
                 selected: true,
                 unseen: false,
@@ -13511,6 +13739,7 @@ mod tests {
                 handle_active,
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             }]
         };
         let paint = |tabs: &[crate::mux::TabInfo], pulse: Option<f32>| {
@@ -13600,6 +13829,7 @@ mod tests {
         let sentinel = pack_rgb(DEFAULT_BG);
         let focus = focus_border_rgb(DEFAULT_FOCUS_BORDER_INDEX);
         let tabs = [crate::mux::TabInfo {
+            window: None,
             title: "main".into(),
             selected: true,
             unseen: false,
@@ -13612,6 +13842,7 @@ mod tests {
             handle_active: Vec::new(),
             git_label: None,
             pane_title: None,
+            fixed_name: None,
         }];
         let mut buffer = vec![sentinel; width * bar_h];
         rasterize_tab_strip_with_theme(
@@ -13651,6 +13882,7 @@ mod tests {
         let bar_h = font.cell_h * 2;
         let tabs = [
             crate::mux::TabInfo {
+                window: None,
                 title: "main".into(),
                 selected: true,
                 unseen: false,
@@ -13663,8 +13895,10 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
             crate::mux::TabInfo {
+                window: None,
                 title: "other".into(),
                 selected: false,
                 unseen: false,
@@ -13677,6 +13911,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
         ];
         for theme in crate::theme::builtins() {
@@ -13739,6 +13974,7 @@ mod tests {
         let width = 40 * font.cell_w;
         let bar_h = font.cell_h * 2;
         let tabs = [crate::mux::TabInfo {
+            window: None,
             title: "main".into(),
             selected: true,
             unseen: false,
@@ -13751,6 +13987,7 @@ mod tests {
             handle_active: Vec::new(),
             git_label: None,
             pane_title: None,
+            fixed_name: None,
         }];
         let mut buffer = vec![0u32; width * bar_h];
         rasterize_tab_strip_with_theme(
@@ -13853,6 +14090,7 @@ mod tests {
         let width = 40 * font.cell_w;
         let bar_h = font.cell_h;
         let tabs = [crate::mux::TabInfo {
+            window: None,
             title: "main".into(),
             selected: true,
             unseen: false,
@@ -13865,6 +14103,7 @@ mod tests {
             handle_active: Vec::new(),
             git_label: None,
             pane_title: None,
+            fixed_name: None,
         }];
         let mut buffer = vec![0u32; width * bar_h];
         rasterize_tab_strip_with_theme(
@@ -13970,6 +14209,7 @@ mod tests {
         let bar_h = font.cell_h * 2;
         let tabs = vec![
             crate::mux::TabInfo {
+                window: None,
                 title: "a".into(),
                 selected: true,
                 unseen: false,
@@ -13982,8 +14222,10 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
             crate::mux::TabInfo {
+                window: None,
                 title: "b".into(),
                 selected: false,
                 unseen: false,
@@ -13996,6 +14238,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
         ];
         let mut buffer = vec![0u32; width * bar_h];
@@ -14062,6 +14305,7 @@ mod tests {
             let width = 40 * font.cell_w;
             let bar_h = font.cell_h * 2;
             let tabs = [crate::mux::TabInfo {
+                window: None,
                 title: title.into(),
                 selected: true,
                 unseen: false,
@@ -14074,12 +14318,14 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             }];
             let mut titled = vec![0u32; width * bar_h];
             rasterize_tab_strip_with_theme(
                 default_theme(),
                 &font,
                 &[crate::mux::TabInfo {
+                    window: None,
                     handles: 0,
                     focused_handle: None,
                     handle_titles: Vec::new(),
@@ -14150,6 +14396,7 @@ mod tests {
         rasterize_tab_strip(
             &font,
             &[crate::mux::TabInfo {
+                window: None,
                 title: "main".into(),
                 selected: true,
                 unseen: false,
@@ -14162,6 +14409,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             }],
             &mut one,
             width,
@@ -14179,6 +14427,7 @@ mod tests {
         let focus = focus_border_rgb(DEFAULT_FOCUS_BORDER_INDEX);
         let tabs = [
             crate::mux::TabInfo {
+                window: None,
                 title: "main".into(),
                 selected: true,
                 unseen: false,
@@ -14191,8 +14440,10 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
             crate::mux::TabInfo {
+                window: None,
                 title: "tab".into(),
                 selected: false,
                 unseen: true,
@@ -14205,6 +14456,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
         ];
         let mut buffer = vec![sentinel; width * bar_h];
@@ -14301,6 +14553,7 @@ mod tests {
         let focus = focus_border_rgb(DEFAULT_FOCUS_BORDER_INDEX);
         let tabs = [
             crate::mux::TabInfo {
+                window: None,
                 title: "main".into(),
                 selected: true,
                 unseen: false,
@@ -14313,8 +14566,10 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
             crate::mux::TabInfo {
+                window: None,
                 title: "tab".into(),
                 selected: false,
                 unseen: false,
@@ -14327,6 +14582,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
         ];
         for pad in [0usize, 5, 40] {
@@ -14366,6 +14622,7 @@ mod tests {
         let gap = 6;
         let tabs = [
             crate::mux::TabInfo {
+                window: None,
                 title: "main".into(),
                 selected: true,
                 unseen: false,
@@ -14378,8 +14635,10 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
             crate::mux::TabInfo {
+                window: None,
                 title: "tab".into(),
                 selected: false,
                 unseen: false,
@@ -14392,6 +14651,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
         ];
         let mut buffer = vec![0u32; width * bar_h];
@@ -14470,6 +14730,7 @@ mod tests {
         let focus = focus_border_rgb(DEFAULT_FOCUS_BORDER_INDEX);
         let tabs = [
             crate::mux::TabInfo {
+                window: None,
                 title: "one".into(),
                 selected: true,
                 unseen: false,
@@ -14482,8 +14743,10 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
             crate::mux::TabInfo {
+                window: None,
                 title: "two".into(),
                 selected: false,
                 unseen: false,
@@ -14496,8 +14759,10 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
             crate::mux::TabInfo {
+                window: None,
                 title: "three".into(),
                 selected: false,
                 unseen: false,
@@ -14510,6 +14775,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
         ];
         for pad in [0usize, 5, 40] {
@@ -14565,6 +14831,7 @@ mod tests {
         let focus = focus_border_rgb(DEFAULT_FOCUS_BORDER_INDEX);
         let tabs = [
             crate::mux::TabInfo {
+                window: None,
                 title: "main".into(),
                 selected: false,
                 unseen: false,
@@ -14577,8 +14844,10 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
             crate::mux::TabInfo {
+                window: None,
                 title: "tab".into(),
                 selected: true,
                 unseen: false,
@@ -14591,6 +14860,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
         ];
         let mut buffer = vec![0u32; width * bar_h];
@@ -14635,6 +14905,7 @@ mod tests {
         let focus = focus_border_rgb(DEFAULT_FOCUS_BORDER_INDEX);
         let tabs: Vec<_> = (0..9)
             .map(|i| crate::mux::TabInfo {
+                window: None,
                 title: if i == 0 { "main".into() } else { "tab".into() },
                 selected: i == 8,
                 unseen: i > 0 && i < 8,
@@ -14647,6 +14918,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             })
             .collect();
         let mut buffer = vec![0u32; width * bar_h];
@@ -14709,6 +14981,7 @@ mod tests {
         let focus = focus_border_rgb(DEFAULT_FOCUS_BORDER_INDEX);
         let tabs = [
             crate::mux::TabInfo {
+                window: None,
                 title: "left".into(),
                 selected: false,
                 unseen: false,
@@ -14721,8 +14994,10 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
             crate::mux::TabInfo {
+                window: None,
                 title: "right".into(),
                 selected: true,
                 unseen: false,
@@ -14735,6 +15010,7 @@ mod tests {
                 handle_active: Vec::new(),
                 git_label: None,
                 pane_title: None,
+                fixed_name: None,
             },
         ];
         for pad in [0usize, 5, 40] {
@@ -15374,6 +15650,7 @@ mod tests {
                 &font,
                 &[
                     crate::mux::TabInfo {
+                        window: None,
                         title: format!("{ch} Claude"),
                         selected: true,
                         unseen: false,
@@ -15386,8 +15663,10 @@ mod tests {
                         handle_active: Vec::new(),
                         git_label: None,
                         pane_title: None,
+                        fixed_name: None,
                     },
                     crate::mux::TabInfo {
+                        window: None,
                         title: "other".into(),
                         selected: false,
                         unseen: false,
@@ -15400,6 +15679,7 @@ mod tests {
                         handle_active: Vec::new(),
                         git_label: None,
                         pane_title: None,
+                        fixed_name: None,
                     },
                 ],
                 &mut buffer,

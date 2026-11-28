@@ -7,7 +7,8 @@ scroll state, and modal choices. It does not create one node per cell.
 Open the command palette to find an action and its configured shortcut.
 Use arrow keys to move through choices. Press Enter to activate a choice.
 Press Escape to close it. These controls include **update_restart**,
-**agent_messages**, the terminal switcher, and the Spaces picker.
+**agent_messages**, the terminal switcher, the tab overview, and the Spaces
+picker.
 Accessibility activation uses the same action path and confirmation rules.
 
 Agent Messages exposes the full pane identity and queue status in row names.
@@ -30,6 +31,11 @@ announce = true
 Both settings default to true. Disable `announce` to stop live-region
 announcements while retaining the OS tree. Disable `os_tree` to skip the
 native accessibility adapter.
+
+The tab overview is a dialog with one list row per card. Each row names the
+tab, its pane count and Space, and whether it is current, has mail, unseen
+output or needs attention. A tab with several panes also lists their names.
+The previews are pictures only; open the tab to read its text.
 
 ## Verify native accessibility
 

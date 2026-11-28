@@ -57,6 +57,7 @@ fn exercise_in_window(full_settings: bool) {
                 verify_transparency(host);
                 verify_rail(host);
                 verify_dispatch(host);
+                verify_tab_overview(host);
                 verify_space_command_completions(host);
                 verify_server_card_pointer(&mut self.app, event_loop, id);
             }
@@ -884,6 +885,93 @@ fn quiet(host: &mut HostState) {
     host.space_picker = None;
     host.session_prompt = None;
     host.terminal_targets = None;
+}
+
+/// The overview opens over the tabs without resizing a pane, lists every tab
+/// and the other Spaces, and Enter brings the chosen tab to the front.
+fn verify_tab_overview(host: &mut HostState) {
+    use keybind::Action as A;
+    quiet(host);
+    host.tab_overview = None;
+    while host.mux.tab_count() < 3 {
+        assert_eq!(dispatch(host, A::NewBlankTab), Dispatch::Handled);
+    }
+    host.space_rail.names = vec!["alpha".into(), "beta".into()];
+    host.space_rail.set_current(Some("alpha".into()));
+    let tabs = host.mux.tab_count();
+    let front = host.mux.selected_tab_index();
+    let rects: Vec<_> = host.mux.rects().collect();
+
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    let status = host
+        .tab_overview
+        .as_ref()
+        .expect("the overview opens")
+        .status();
+    let cards = status["cards"].as_array().unwrap();
+    let kinds: Vec<_> = cards
+        .iter()
+        .map(|card| card["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.iter().filter(|kind| **kind == "tab").count(), tabs);
+    let spaces: Vec<_> = cards
+        .iter()
+        .filter(|card| card["kind"] == "space")
+        .map(|card| card["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        spaces,
+        vec!["beta"],
+        "only Spaces without a live view get name cards"
+    );
+    let selected = status["selected"].as_u64().unwrap() as usize;
+    assert_eq!(selected, front, "the overview opens on the tab in front");
+    assert_eq!(cards[selected]["current"], true);
+    assert_eq!(open_modal(host), Some("tab overview"));
+    assert_eq!(
+        host.mux.rects().collect::<Vec<_>>(),
+        rects,
+        "opening resizes no pane"
+    );
+
+    let size = host.window.inner_size();
+    let (w, h) = (size.width as usize, size.height as usize);
+    let mut frame = vec![0u32; w * h];
+    tab_overview::paint(host, &mut frame, w, h);
+    assert!(frame.iter().any(|px| *px != 0), "the overview paints");
+    assert_eq!(
+        host.mux.rects().collect::<Vec<_>>(),
+        rects,
+        "painting resizes no pane"
+    );
+
+    let target = if front == 0 { 1 } else { 0 };
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
+    if target == 1 {
+        tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    }
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Enter), None);
+    assert!(host.tab_overview.is_none(), "Enter closes the overview");
+    assert_eq!(
+        host.mux.selected_tab_index(),
+        target,
+        "Enter opens the chosen tab"
+    );
+
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Escape), None);
+    assert!(host.tab_overview.is_none());
+    assert_eq!(
+        host.mux.selected_tab_index(),
+        target,
+        "Escape changes nothing"
+    );
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    assert!(host.tab_overview.is_none(), "the action toggles it closed");
+    host.space_rail.names.clear();
+    host.space_rail.set_current(None);
 }
 
 fn dispatch(host: &mut HostState, action: keybind::Action) -> Dispatch {

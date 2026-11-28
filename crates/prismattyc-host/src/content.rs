@@ -42,6 +42,31 @@ impl Cell<'_> {
         }
     }
 
+    /// Foreground, background, and whether the cell shows ink, for the
+    /// small previews that draw a cell as a block instead of a glyph.
+    pub(crate) fn preview_colors(self, theme: &crate::theme::Theme) -> ([u8; 3], [u8; 3], bool) {
+        match self {
+            Self::Classic(cell) => {
+                let (fg, bg) = crate::raster::resolve_style_colors_with_theme(theme, &cell.style);
+                let ink =
+                    cell.wide_cont || !(cell.character.is_whitespace() || cell.character == '\0');
+                (fg, bg, ink)
+            }
+            #[cfg(native_transport)]
+            Self::Native(cell) => {
+                let (fg, bg) = crate::raster::native_raster::cell_colors(theme, cell.cell);
+                let ink = match cell.text {
+                    crate::native::grid::Text::Scalar(character) => {
+                        !(character.is_whitespace() || character == '\0')
+                    }
+                    crate::native::grid::Text::Cluster(_)
+                    | crate::native::grid::Text::Continuation => true,
+                };
+                (fg, bg, ink)
+            }
+        }
+    }
+
     pub(crate) fn width(self) -> usize {
         match self {
             Self::Classic(cell) => cell.display_width(),

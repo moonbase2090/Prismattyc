@@ -244,7 +244,7 @@ fn incoming(host: &HostState, owner: &Option<String>) -> Result<Parked> {
         observed: Default::default(),
     })
 }
-fn owner_name(owner: &Option<String>) -> Result<Option<String>> {
+pub(super) fn owner_name(owner: &Option<String>) -> Result<Option<String>> {
     if owner.is_none() {
         return Ok(None);
     }

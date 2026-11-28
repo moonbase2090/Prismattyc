@@ -462,6 +462,10 @@ impl App {
             };
             status["server_card"] = host.server_card_shown.into();
             status["restore_prompt"] = crate::restore_prompt::status(host);
+            status["tab_overview"] = host
+                .tab_overview
+                .as_ref()
+                .map_or(serde_json::Value::Null, |overview| overview.status());
             status["recent_toasts"] = host
                 .status_history
                 .newest_first()

@@ -178,7 +178,7 @@ fn color_rgb_with_theme(theme: &Theme, color: Color, is_fg: bool) -> [u8; 3] {
     }
 }
 
-fn resolve_style_colors_with_theme(theme: &Theme, style: &Style) -> ([u8; 3], [u8; 3]) {
+pub(crate) fn resolve_style_colors_with_theme(theme: &Theme, style: &Style) -> ([u8; 3], [u8; 3]) {
     let mut fg = color_rgb_with_theme(theme, style.foreground, true);
     let mut bg = color_rgb_with_theme(theme, style.background, false);
     if style.inverse {

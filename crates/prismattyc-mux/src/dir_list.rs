@@ -465,6 +465,26 @@ mod tests {
         assert!(listing.entries[1].symlink);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_with_the_hidden_attribute_is_hidden_on_windows() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+        let scratch = Scratch::new("win-hidden");
+        let appdata = scratch.dir("AppData");
+        scratch.dir("Projects");
+        let wide: Vec<u16> = appdata.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated path that outlives the call.
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+            0
+        );
+        assert_eq!(names(&list_dir(&scratch.0, false).unwrap()), ["Projects"]);
+        let all = list_dir(&scratch.0, true).unwrap();
+        assert_eq!(names(&all), ["AppData", "Projects"]);
+        assert!(all.entries[0].hidden);
+    }
+
     #[test]
     fn a_large_directory_is_cut_at_the_entry_limit() {
         let scratch = Scratch::new("large");

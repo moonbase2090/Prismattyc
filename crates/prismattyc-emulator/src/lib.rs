@@ -230,6 +230,10 @@ pub struct EmulatorStateV1 {
     #[serde(default)]
     pub cursor_keys_app: bool,
     pub cwd: Option<PathBuf>,
+    /// The host named in the OSC 7 report, when it named one. Older
+    /// snapshots omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_host: Option<String>,
     pub cell_width_px: u32,
     pub cell_height_px: u32,
     pub graphics: GraphicsStateV1,
@@ -404,6 +408,8 @@ pub struct Emulator {
     pending_replies: Vec<Vec<u8>>,
     /// Last OSC 7 working directory reported by the child (if any).
     cwd: Option<PathBuf>,
+    /// The host part of that OSC 7 report (`file://HOST/path`), if any.
+    cwd_host: Option<String>,
     /// BEL (0x07) seen since the last [`Self::take_pending_bell`].
     pending_bell: bool,
     /// Latest validated agent-attention message since the last take.
@@ -444,6 +450,7 @@ impl Emulator {
             cursor_keys_app: false,
             pending_replies: Vec::new(),
             cwd: None,
+            cwd_host: None,
             pending_bell: false,
             pending_attention: None,
             pending_title: None,
@@ -474,6 +481,7 @@ impl Emulator {
             cursor_keys_app: false,
             pending_replies: Vec::new(),
             cwd: None,
+            cwd_host: None,
             pending_bell: false,
             pending_attention: None,
             pending_title: None,
@@ -530,6 +538,7 @@ impl Emulator {
             modify_other_keys: self.modify_other_keys,
             cursor_keys_app: self.cursor_keys_app,
             cwd: self.cwd.clone(),
+            cwd_host: self.cwd_host.clone(),
             cell_width_px: self.cell_width_px,
             cell_height_px: self.cell_height_px,
             graphics,
@@ -584,6 +593,7 @@ impl Emulator {
             cursor_keys_app: state.cursor_keys_app,
             pending_replies: Vec::new(),
             cwd: state.cwd,
+            cwd_host: state.cwd_host,
             pending_bell: false,
             pending_attention: None,
             pending_title: None,
@@ -731,6 +741,14 @@ impl Emulator {
         self.cwd.as_deref()
     }
 
+    /// The host the last OSC 7 report named (`file://HOST/path`). `None` for
+    /// `file:///path`, a bare path, or no report. A host other than this
+    /// machine means [`Emulator::cwd`] is a path on that host, such as a
+    /// shell reached over SSH.
+    pub fn cwd_host(&self) -> Option<&str> {
+        self.cwd_host.as_deref()
+    }
+
     /// Take host→child reply bytes queued during the last feed(s) (DSR/CPR, DA1, …).
     pub fn take_pending_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.pending_replies)
@@ -825,6 +843,7 @@ impl Emulator {
             cursor_keys_app,
             pending_replies,
             cwd,
+            cwd_host,
             pending_bell,
             pending_attention,
             pending_title,
@@ -848,6 +867,7 @@ impl Emulator {
                 cursor_keys_app,
                 pending_replies,
                 cwd,
+                cwd_host,
                 pending_bell,
                 pending_attention,
                 pending_title,
@@ -895,6 +915,7 @@ struct ScreenPerformer<'a> {
     cursor_keys_app: &'a mut bool,
     pending_replies: &'a mut Vec<Vec<u8>>,
     cwd: &'a mut Option<PathBuf>,
+    cwd_host: &'a mut Option<String>,
     pending_bell: &'a mut bool,
     pending_attention: &'a mut Option<String>,
     pending_title: &'a mut Option<String>,
@@ -1029,8 +1050,9 @@ impl Perform for ScreenPerformer<'_> {
         // OSC 7 ; file://host/path — shell working directory (VTE / many prompts).
         if params.first().is_some_and(|p| *p == b"7") {
             if let Some(uri) = params.get(1) {
-                if let Some(path) = parse_osc7_cwd(uri) {
+                if let Some((host, path)) = parse_osc7_location(uri) {
                     *self.cwd = Some(path);
+                    *self.cwd_host = host;
                 }
             }
             return;
@@ -2153,19 +2175,25 @@ fn parse_osc_title(params: &[&[u8]]) -> Option<String> {
 /// Accepts `file://hostname/abs/path`, `file:///abs/path`, or a bare absolute
 /// path. Percent-encoding is decoded. Non-local schemes are ignored.
 pub fn parse_osc7_cwd(uri: &[u8]) -> Option<PathBuf> {
+    parse_osc7_location(uri).map(|(_, path)| path)
+}
+
+/// Like [`parse_osc7_cwd`], with the URI's host: `None` for `file:///path`
+/// or a bare path, `Some(host)` for `file://host/path`.
+pub fn parse_osc7_location(uri: &[u8]) -> Option<(Option<String>, PathBuf)> {
     let raw = std::str::from_utf8(uri).ok()?.trim();
     if raw.is_empty() {
         return None;
     }
-    let path_part = if let Some(rest) = raw.strip_prefix("file://") {
+    let (host, path_part) = if let Some(rest) = raw.strip_prefix("file://") {
         if rest.starts_with('/') {
-            rest
+            (None, rest)
         } else {
-            // file://hostname/path → skip host
-            rest.find('/').map(|i| &rest[i..])?
+            let slash = rest.find('/')?;
+            (Some(rest[..slash].to_string()), &rest[slash..])
         }
     } else if raw.starts_with('/') {
-        raw
+        (None, raw)
     } else {
         return None;
     };
@@ -2173,7 +2201,7 @@ pub fn parse_osc7_cwd(uri: &[u8]) -> Option<PathBuf> {
     if decoded.is_empty() {
         return None;
     }
-    Some(PathBuf::from(decoded))
+    Some((host, PathBuf::from(decoded)))
 }
 
 fn percent_decode_path(input: &str) -> Option<String> {
@@ -4690,6 +4718,38 @@ mod tests {
         assert_eq!(parse_osc7_cwd(b"/var/tmp"), Some(PathBuf::from("/var/tmp")));
         assert!(parse_osc7_cwd(b"http://example.com/x").is_none());
         assert!(parse_osc7_cwd(b"").is_none());
+    }
+
+    #[test]
+    fn osc7_keeps_the_host_it_names() {
+        assert_eq!(
+            parse_osc7_location(b"file://build-box/srv/app"),
+            Some((Some("build-box".into()), PathBuf::from("/srv/app")))
+        );
+        assert_eq!(
+            parse_osc7_location(b"file:///tmp/x"),
+            Some((None, PathBuf::from("/tmp/x")))
+        );
+        assert_eq!(
+            parse_osc7_location(b"/var/tmp"),
+            Some((None, PathBuf::from("/var/tmp")))
+        );
+        let mut emulator = Emulator::new(20, 4, 10);
+        let _ = emulator.feed(b"\x1b]7;file://build-box/srv/app\x07");
+        assert_eq!(emulator.cwd(), Some(Path::new("/srv/app")));
+        assert_eq!(emulator.cwd_host(), Some("build-box"));
+        let restored = Emulator::import_state(emulator.export_state().unwrap()).unwrap();
+        assert_eq!(
+            restored.cwd_host(),
+            Some("build-box"),
+            "a snapshot keeps the host"
+        );
+        let _ = emulator.feed(b"\x1b]7;file:///home/me\x07");
+        assert_eq!(
+            emulator.cwd_host(),
+            None,
+            "a later local report clears the host"
+        );
     }
 
     #[test]

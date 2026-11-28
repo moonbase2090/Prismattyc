@@ -14,7 +14,8 @@ and a shell), and a second Space named other stays closed. The drive then:
   in front did not change.
 
 Keys go to the host process (macOS) or its X11 window (Linux, under Xvfb).
-The host's own presented frames are saved for each step.
+The host's own presented frames are saved for each step, each once the
+scrim behind the overview has finished fading in.
 
 Usage: tab-overview-e2e.py --bins DIR --out DIR
 """
@@ -112,7 +113,7 @@ def main():
                XDG_DATA_HOME=str(out / 'data'), XDG_CONFIG_HOME=str(out / 'config'),
                XDG_STATE_HOME=str(out / 'state'), PRISMATTYC_CONFIG=str(config),
                PRISMATTYC_NO_AGENT_SKILLS='1', PRISMATTYC_DUMP_PRESENT=str(out / 'present.png'),
-               PRISMATTYC_E2E_WINDOW_CELLS='150x42')
+               PRISMATTYC_E2E_WINDOW_CELLS='150x42', PRISMATTYC_UI_EVENTS='1')
     result = {'status': 'FAIL', 'platform': sys.platform, 'checks': []}
     host = None
 
@@ -177,7 +178,17 @@ def main():
                 pass
         time.sleep(.3)
 
+    def ui_state():
+        # The app prints a change line after each presented frame in which the
+        # open modal or its scrim changed (PRISMATTYC_UI_EVENTS=1).
+        lines = [line for line in (out / 'host.log').read_text().splitlines() if ': ui: ' in line]
+        return json.loads(lines[-1].split(': ui: ', 1)[1])['ui'] if lines else {}
+
     def capture(name):
+        # Capture once the scrim has finished fading in (or is gone), so the
+        # saved frame is the one a person sees, not the first of the fade.
+        wait(lambda: (ui := ui_state()) is not None and (
+            ui.get('modal') is None or (ui.get('scrim') or {}).get('settled')), 'scrim settled ' + name)
         time.sleep(1.2)
         shutil.copy(out / 'present.png', frames / f'{name}.png')
         (frames / f'{name}.json').write_text(json.dumps(status().get('tab_overview'), indent=2))

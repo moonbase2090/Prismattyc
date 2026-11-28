@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "platform": "linux",
+  "checks": [
+    "open: 4 tab cards (one split) and 2 Space name cards; the current tab is selected and truly rendered; no pane was resized",
+    "Right moved the selection; the true render moved with it",
+    "typing \"lo\" left only the logs card",
+    "Enter opened the logs tab",
+    "Escape and the overview key both close it without changing the tab"
+  ]
+}

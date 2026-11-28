@@ -100,6 +100,8 @@ const UP_WAIT: Duration = Duration::from_secs(30);
 
 #[path = "pmux/activity_emit.rs"]
 mod activity_emit;
+#[path = "pmux/dir.rs"]
+mod dir;
 #[path = "pmux/lifecycle.rs"]
 mod lifecycle;
 #[path = "pmux/pane_write.rs"]
@@ -183,6 +185,9 @@ session
                                   (default: the session name).
     session-config <save|check|restore> FILE
                                   save, check or restore session configurations
+    dir list [--path DIR | --pane ID] [--hidden]
+                                  list the directories in DIR or a pane's working
+                                  directory as JSON
                                   (default: derive a unique lowercase address).
     plugin <discover|list|inspect|install|enable|disable|invoke>
                                   manage opt-in contained plug-ins
@@ -376,6 +381,7 @@ enum Verb {
     Restart,
     Versions,
     SessionConfig,
+    Dir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +444,7 @@ const VERBS: &[(&str, Verb)] = &[
     ("restart", Verb::Restart),
     ("versions", Verb::Versions),
     ("session-config", Verb::SessionConfig),
+    ("dir", Verb::Dir),
 ];
 
 const MAILBOX_LEADERS: &[&str] = &[
@@ -754,6 +761,7 @@ fn main() -> Result<()> {
         }
         Verb::Versions => lifecycle::versions(&paths),
         Verb::SessionConfig => session_config::run(&paths, rest),
+        Verb::Dir => dir::run(&paths, rest),
         Verb::Tutorial
         | Verb::Skills
         | Verb::Completions
@@ -835,7 +843,7 @@ _prismattyc_mux() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
-  local cmds="up start attach ls list whoami status-set activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config update completions config skills login"
+  local cmds="up start attach ls list whoami status-set activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login"
   case "$prev" in
     --instance) return ;;
     --session) return ;;
@@ -915,7 +923,7 @@ _arguments -C \
   '--session[Session name or id for stop]:name:' \
   '--socket[Absolute socket path]:path:_files' \
   '(-h --help)'{-h,--help}'[Help]' \
-  '1:command:(up start attach ls list whoami status-set activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config update completions config skills login)' \
+  '1:command:(up start attach ls list whoami status-set activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login)' \
   '*::arg:->args'
 case $state in
   args)
@@ -1016,6 +1024,7 @@ complete -c pmux -n '__fish_use_subcommand' -a 'sync' -d 'Fan typed input across
 complete -c pmux -n '__fish_use_subcommand' -a 'status' -d 'Socket status'
 complete -c pmux -n '__fish_use_subcommand' -a 'stop' -d 'Stop server or named session'
 complete -c pmux -n '__fish_use_subcommand' -a 'session-config' -d 'Save, check or restore session configurations'
+complete -c pmux -n '__fish_use_subcommand' -a 'dir' -d 'List directories as JSON'
 complete -c pmux -n '__fish_use_subcommand' -a 'restart' -d 'Restart safe components'
 complete -c pmux -n '__fish_use_subcommand' -a 'versions' -d 'Show installed and running versions'
 complete -c pmux -n '__fish_use_subcommand' -a 'update' -d 'Pull main and reinstall binaries'

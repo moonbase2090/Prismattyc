@@ -3,6 +3,7 @@
   "platform": "darwin",
   "checks": [
     "open: 4 tab cards (one split) and 2 Space name cards; the current tab is selected and truly rendered; no pane was resized",
+    "theme reload with the overview open: the selected card was rendered again, both ways",
     "Right moved the selection; the true render moved with it",
     "typing \"lo\" left only the logs card",
     "Enter opened the logs tab",

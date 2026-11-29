@@ -78,6 +78,10 @@ struct TrueRender {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RenderInputs {
     theme: theme::Theme,
+    /// The configured font file and fallback files: a reload can swap in
+    /// another face with the same name and metrics.
+    font_path: Option<std::path::PathBuf>,
+    font_fallback: Vec<std::path::PathBuf>,
     font: String,
     font_px: u32,
     cell: (usize, usize),
@@ -91,6 +95,8 @@ impl RenderInputs {
     pub(super) fn of(host: &HostState) -> Self {
         Self {
             theme: host.theme.clone(),
+            font_path: host.font_path.clone(),
+            font_fallback: host.font_fallback.clone(),
             font: host.font.primary_name().to_string(),
             font_px: host.font.px.to_bits(),
             cell: (host.font.cell_w, host.font.cell_h),
@@ -117,6 +123,8 @@ pub(super) struct Overview {
     first_row: usize,
     hits: Vec<(usize, Rect)>,
     true_render: Option<TrueRender>,
+    /// True renders made since the overview opened, for render status.
+    true_renders: u64,
 }
 
 impl Overview {
@@ -130,6 +138,7 @@ impl Overview {
             first_row: 0,
             hits: Vec::new(),
             true_render: None,
+            true_renders: 0,
         }
     }
 
@@ -237,6 +246,7 @@ impl Overview {
             "selected": self.position(),
             "filter": self.filter,
             "columns": self.columns,
+            "true_renders": self.true_renders,
             "reader_rows": self.reader_rows(),
         })
     }
@@ -1026,6 +1036,7 @@ fn paint_overview(
                         .as_ref()
                         .is_none_or(|cached| !cached.fits(&key, &inputs))
                     {
+                        overview.true_renders += 1;
                         overview.true_render = true_render(host, mux, *window, thumb.w, thumb.h)
                             .map(|pixels| TrueRender {
                                 key,
@@ -1323,6 +1334,8 @@ mod tests {
         let themes = crate::theme::builtins();
         let inputs = RenderInputs {
             theme: themes[0].clone(),
+            font_path: Some("fonts/a.ttf".into()),
+            font_fallback: vec!["fonts/b.ttf".into()],
             font: "mono".into(),
             font_px: 14.0f32.to_bits(),
             cell: (8, 17),
@@ -1363,6 +1376,15 @@ mod tests {
             },
             RenderInputs {
                 features: vec!["calt".into()],
+                ..inputs.clone()
+            },
+            // Another file with the same face name and metrics.
+            RenderInputs {
+                font_path: Some("fonts/a2.ttf".into()),
+                ..inputs.clone()
+            },
+            RenderInputs {
+                font_fallback: Vec::new(),
                 ..inputs.clone()
             },
         ] {

@@ -975,6 +975,42 @@ fn verify_tab_overview(host: &mut HostState) {
     );
     host.theme = prior_theme;
 
+    // A config reload that swaps the font file keeps the face name and the
+    // metrics; the selected card is still made again from the new source.
+    let renders = |host: &HostState| {
+        host.tab_overview.as_ref().unwrap().status()["true_renders"]
+            .as_u64()
+            .unwrap()
+    };
+    tab_overview::paint(host, &mut again, w, h);
+    let settled = renders(host);
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        renders(host),
+        settled,
+        "an unchanged repaint reuses the render"
+    );
+    let prior_font = host.font_path.clone();
+    host.font_path = Some(std::path::PathBuf::from(
+        "/nonexistent/same-family-other-file.ttf",
+    ));
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        renders(host),
+        settled + 1,
+        "a new font file renders the card again"
+    );
+    host.font_fallback
+        .push(std::path::PathBuf::from("/nonexistent/fallback.ttf"));
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        renders(host),
+        settled + 2,
+        "new fallback files render the card again"
+    );
+    host.font_fallback.pop();
+    host.font_path = prior_font;
+
     let target = if front == 0 { 1 } else { 0 };
     tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
     if target == 1 {

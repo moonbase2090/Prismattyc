@@ -767,5 +767,7 @@ The eventual implementation needs real packaged behavior proof:
 Runtime containment is implemented. `pmux-plugin-runtime` hosts each plug-in
 as a wasmtime component with no WASI imports: the linker provides only the
 declared plug-in interfaces. Each instance has a 64 MiB memory cap, a fuel
-budget per call and epoch interruption. The Contained plug-ins CI job tests
-these limits on macOS, Windows and Ubuntu.
+budget per call and epoch interruption. Unit tests in `pmux-plugin-runtime`
+cover these limits, and the Contained plug-ins CI job runs the packaged
+plug-ins through the real CLI, daemon and workers on macOS, Windows and
+Ubuntu.

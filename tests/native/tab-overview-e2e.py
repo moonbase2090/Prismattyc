@@ -9,6 +9,8 @@ and a shell), and a second Space named other stays closed. The drive then:
   the current tab is selected and shown as a true render, the others as
   minimaps, and the closed Space as a name card;
 - checks that opening it resized no pane (nothing under it reflows);
+- reloads the config with another theme while it is open and checks the
+  selected card is rendered again, then switches back;
 - moves with the arrows, filters by typing, and opens the match with Enter;
 - reopens it, closes it with Escape and with its own key, and checks the tab
   in front did not change.
@@ -257,7 +259,20 @@ def main():
         record(f'open: {len(tabs)} tab cards (one split) and {len(spaces)} Space name cards; the current tab is selected and truly rendered; '
                'no pane was resized')
 
-        start = view['selected']
+        # A theme reload while the overview is open renders the selected card
+        # again in the new theme instead of reusing the cached picture.
+        dark = config.read_text()
+        renders = overview()['true_renders']
+        config.write_text(dark.replace('chrome_style = "graphite"\n',
+                                       'chrome_style = "graphite"\ntheme = "prismattyc-light"\n'))
+        wait(lambda: (v := overview()) and v['true_renders'] > renders, 'card rendered in the new theme')
+        capture('2b-theme-reloaded')
+        renders = overview()['true_renders']
+        config.write_text(dark)
+        wait(lambda: (v := overview()) and v['true_renders'] > renders, 'card rendered back in the old theme')
+        record('theme reload with the overview open: the selected card was rendered again, both ways')
+
+        start = overview()['selected']
         key('Right')
         moved = wait(lambda: (v := overview()) and v['selected'] != start and v, 'selection moved')
         assert moved['cards'][moved['selected']]['preview'] == 'true', 'the true render follows the selection'

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise real pmux sessions, mail, or saved spaces with a private daemon."""
+"""Exercise real pmux sessions, mail, saved spaces or directory listings with a private daemon."""
 import argparse
 import json
 import os
@@ -15,7 +15,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bins', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--feature', choices=['sessions-mail', 'spaces'], required=True)
+    parser.add_argument('--feature', choices=['sessions-mail', 'spaces', 'dir-list'], required=True)
     args = parser.parse_args()
     if os.name != 'posix':
         parser.error('This helper requires Unix; use the Windows feature recipe on Windows.')
@@ -94,6 +94,46 @@ def main():
             assert len(letters) == 1 and letters[0]['body'] == 'literal-mail-proof'
             cli('mail', '--as', 'verifier', 'commit', letters[0]['id'])
             assert json.loads(cli('mail', '--as', 'verifier', 'claim', '--json'))['letters'] == []
+        elif args.feature == 'dir-list':
+            project = scratch / 'project'
+            for name in ('src', 'docs', '.git'):
+                (project / name).mkdir(parents=True)
+            (project / 'README').write_text('not a directory\n')
+
+            def listing(*arguments, stdin=None):
+                command = [str(bins / 'pmux'), 'dir', 'list', *map(str, arguments)]
+                process = subprocess.run(command, env=env, cwd=scratch, input=stdin,
+                                         capture_output=True, text=True, timeout=15)
+                with (out / 'commands.jsonl').open('a') as log:
+                    log.write(json.dumps({'args': ['dir', 'list', *arguments], 'stdin': stdin,
+                                          'stdout': process.stdout, 'stderr': process.stderr,
+                                          'exit': process.returncode}) + '\n')
+                process.check_returncode()
+                return json.loads(process.stdout)
+
+            def names(reply):
+                return [entry['name'] for entry in reply['listing']['entries']]
+
+            # The shell's own directory, before it reports one.
+            cli('send', pane['id'], f"cd {project} && echo CD_''DONE", '--literal', '--enter')
+            wait(lambda: 'CD_DONE' in cli('save-buffer', 'verifier', '-'))
+            by_process = listing('--pane', pane['id'])
+            assert Path(by_process['listing']['path']).resolve() == project.resolve(), by_process
+            assert names(by_process) == ['docs', 'src'], by_process
+            # A report that names another machine is refused, not listed here.
+            cli('send', pane['id'], "printf '\\033]7;file://elsewhere.example/srv\\007FOREIGN_''DONE\\n'", '--literal', '--enter')
+            wait(lambda: 'FOREIGN_DONE' in cli('save-buffer', 'verifier', '-'))
+            foreign = listing('--pane', pane['id'])
+            assert foreign['error']['kind'] == 'foreign_host', foreign
+            # A local report is listed, hidden folders on request.
+            cli('send', pane['id'], "printf '\\033]7;file://localhost%s\\007LOCAL_''DONE\\n' \"$PWD/src/..\"", '--literal', '--enter')
+            wait(lambda: 'LOCAL_DONE' in cli('save-buffer', 'verifier', '-'))
+            reported = listing(stdin=json.dumps({'version': 1, 'pane': pane['id'], 'hidden': True}))
+            assert names(reported) == ['.git', 'docs', 'src'], reported
+            assert listing('--pane', 999999)['error']['kind'] == 'not_found'
+            (out / 'dir-list.json').write_text(json.dumps(
+                {'by_process': by_process, 'foreign': foreign, 'reported': reported}, indent=2) + '\n')
+            result['dir_list'] = 'pane cwd, foreign host, reported cwd'
         else:
             cli('space', 'save', 'verify')
             cli('space', 'open', 'verify', '--no-attach', '--no-run')

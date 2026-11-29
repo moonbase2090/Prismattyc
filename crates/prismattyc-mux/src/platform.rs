@@ -1222,6 +1222,37 @@ pub fn executable_name(name: &str) -> String {
         name.into()
     }
 }
+/// This machine's host name, if the platform reports one.
+pub fn host_name() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; 256];
+        // SAFETY: the buffer is writable for its whole length.
+        let rc = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let end = buffer
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(buffer.len());
+        std::str::from_utf8(&buffer[..end])
+            .ok()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|name| !name.is_empty())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 pub fn default_shell() -> String {
     let configured = configured_shell();
     #[cfg(windows)]

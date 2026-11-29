@@ -532,6 +532,12 @@ pub enum ControlRequest {
         version: u16,
         request_id: u64,
     },
+    /// A pane's working directory, for the go-to-directory picker.
+    PaneDirectory {
+        version: u16,
+        request_id: u64,
+        pane_id: u64,
+    },
     Ping {
         version: u16,
         request_id: u64,
@@ -1090,6 +1096,11 @@ impl ControlRequest {
                 version,
                 request_id,
             }
+            | Self::PaneDirectory {
+                version,
+                request_id,
+                ..
+            }
             | Self::Ping {
                 version,
                 request_id,
@@ -1436,6 +1447,7 @@ impl ControlRequest {
             | Self::PublishActivity { .. }
             | Self::ReadActivity { .. }
             | Self::ServerInfo { .. }
+            | Self::PaneDirectory { .. }
             | Self::Ping { .. }
             | Self::Snapshot { .. }
             | Self::Events { .. }
@@ -1538,6 +1550,9 @@ pub enum ControlResponseData {
     ServerInfo {
         package_version: String,
         pid: u32,
+    },
+    PaneDirectory {
+        directory: crate::dir_list::PaneDirectory,
     },
     AttentionRequests {
         requests: Vec<crate::team_attention::AttentionRequest>,
@@ -4675,6 +4690,14 @@ impl ControlPlane {
                 pid: std::process::id(),
             }),
             ControlRequest::Ping { .. } => Ok(ControlResponseData::Pong),
+            ControlRequest::PaneDirectory { pane_id, .. } => {
+                let directory = self
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.pane_directory(pane_id))
+                    .ok_or_else(|| stale_id("pane", pane_id))?;
+                Ok(ControlResponseData::PaneDirectory { directory })
+            }
             ControlRequest::Snapshot { .. } => Ok(ControlResponseData::Snapshot {
                 snapshot: self.snapshot()?,
             }),

@@ -7,6 +7,7 @@
 ### Added
 
 - On Windows, each new pane's console and program run in their own pane holder, so they can outlive one pmux server. This is the default. `pty_holder = false` in `[mux]` keeps the pane inside the server. **Settings > Multiplexer** calls the switch **Next new pane**.
+- `pmux dir list` prints the directories in a folder, or in a pane's working directory, as versioned JSON. It is the listing behind the upcoming go-to-directory picker, and it works the same over SSH for remote panes. See [docs/mux-cli.md](docs/mux-cli.md).
 
 ### Changed
 

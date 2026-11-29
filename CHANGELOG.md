@@ -7,6 +7,10 @@
 - **Go to directory** (**Ctrl+Shift+H**, **Cmd+Shift+G** on macOS) lists the folders around the focused pane's folder. Type to filter, then press Enter for a new tab there or Alt+Enter for a split. See [docs/config.md](docs/config.md#go-to-a-directory).
 - `pmux space add NAME --name N --cwd DIR` starts the new session in `DIR`.
 
+### Fixed
+
+- In **Settings > Keybindings**, Escape now cancels key capture and leaves the binding as it was. A key that cannot be bound on its own, such as a plain letter, now says why instead of being ignored. Escape with Ctrl, Alt or Super still binds.
+
 ## [0.3.83] - 2026-11-28
 
 ### Added

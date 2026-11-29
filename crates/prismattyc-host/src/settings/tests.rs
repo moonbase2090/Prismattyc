@@ -456,6 +456,96 @@ fn every_binding_captures_saves_disables_and_resets() {
     }
 }
 
+/// Open the binding editor for `keys.find` set to `ctrl+shift+f` and start
+/// capturing a new chord for that binding.
+fn capture_find_binding(fixture: &mut Fixture) {
+    prismattyc_mux::transact_config(&fixture.panel.path, |doc| {
+        let mut chords = toml_edit::Array::new();
+        chords.push("ctrl+shift+f");
+        doc["keys"]["find"] = toml_edit::value(chords);
+        Ok(())
+    })
+    .unwrap();
+    fixture.panel.refresh();
+    fixture.open_key("keys.find");
+    fixture.editor_row(|command| matches!(command, Command::Field(0)));
+    fixture.press(NamedKey::Enter);
+}
+
+fn saved_find(fixture: &mut Fixture) -> serde_json::Value {
+    fixture.save();
+    serde_json::to_value(config::load(&fixture.panel.path).unwrap()).unwrap()["keys"]["find"]
+        .clone()
+}
+
+fn row_labels(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .panel
+        .rows()
+        .1
+        .into_iter()
+        .map(|row| row.name)
+        .collect()
+}
+
+#[test]
+fn escape_cancels_binding_capture_and_keeps_the_binding() {
+    let mut fixture = Fixture::new("");
+    capture_find_binding(&mut fixture);
+    fixture.press(NamedKey::Escape);
+    assert!(
+        !row_labels(&fixture)
+            .iter()
+            .any(|label| label.starts_with("Press the chord")),
+        "Escape must leave capture"
+    );
+    // Capture is over, so this chord does not replace the binding.
+    fixture.press_with_modifiers(
+        NamedKey::F24,
+        ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::ALT,
+    );
+    assert_eq!(
+        saved_find(&mut fixture),
+        serde_json::json!(["ctrl+shift+f"])
+    );
+}
+
+#[test]
+fn a_key_without_a_modifier_is_refused_with_the_reason_and_capture_continues() {
+    let mut fixture = Fixture::new("");
+    capture_find_binding(&mut fixture);
+    fixture
+        .panel
+        .key(&Key::Character("a".into()), ModifiersState::empty(), false);
+    let labels = row_labels(&fixture);
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("needs ctrl, alt, or super") && label.contains("Esc")),
+        "the refused key says why and how to cancel: {labels:?}"
+    );
+    // Still capturing: a real chord binds.
+    fixture.press_with_modifiers(NamedKey::F24, ModifiersState::CONTROL | ModifiersState::ALT);
+    assert_eq!(
+        saved_find(&mut fixture),
+        serde_json::json!(["ctrl+alt+f24"])
+    );
+}
+
+#[test]
+fn escape_with_a_modifier_is_still_a_bindable_chord() {
+    let mut fixture = Fixture::new("");
+    capture_find_binding(&mut fixture);
+    fixture.press_with_modifiers(
+        NamedKey::Escape,
+        ModifiersState::CONTROL | ModifiersState::ALT,
+    );
+    assert_eq!(
+        saved_find(&mut fixture),
+        serde_json::json!(["ctrl+alt+escape"])
+    );
+}
+
 #[test]
 fn enter_cycles_every_finite_choice_and_persists_immediately() {
     let cases: &[(&str, &[&str])] = &[

@@ -462,6 +462,14 @@ impl App {
             };
             status["server_card"] = host.server_card_shown.into();
             status["restore_prompt"] = crate::restore_prompt::status(host);
+            // What the terminal keys see: selection, keyboard select mode,
+            // find, and keymap load warnings.
+            status["keys"] = serde_json::json!({
+                "selection": host.selection.range().is_some(),
+                "keyboard_select": host.keyboard_select_mode,
+                "find_active": host.find.active,
+                "warnings": host.keymap.warnings(),
+            });
             status["tab_overview"] = host
                 .tab_overview
                 .as_ref()

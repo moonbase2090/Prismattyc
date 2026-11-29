@@ -21,6 +21,17 @@ Preconditions: build and set the variables in the skill's Launch section; use a 
 - It sends body `literal-mail-proof`, claims exactly that letter, commits its returned ID, and requires the next claim to contain no letters.
 - Inspect `commands.jsonl`, `pane.txt`, and `result.json`. The final snapshot must preserve the session ID and child PID. Cleanup must preserve those evidence files.
 
+## Directory listings (`pmux dir list`)
+
+The go-to-directory picker lists folders through `pmux dir list`, locally and over SSH. Run the helper with `--feature dir-list`:
+
+- It sends `cd PROJECT` to the verifier pane, then requires `pmux dir list --pane ID` to list exactly `docs` and `src` there: the shell's own directory, before it reports one.
+- It makes the shell report `file://elsewhere.example/srv` (OSC 7) and requires the `foreign_host` error, not a listing.
+- It makes the shell report its local directory as `.../src/..` and requires the stdin request `{"version":1,"pane":ID,"hidden":true}` to list `.git`, `docs` and `src`.
+- An unknown pane must reply `not_found`. Inspect `dir-list.json` and `commands.jsonl`.
+
+On Windows there is no helper: build, then run `pmux dir list --path` and `--pane` against a private `pmuxd`, as in [Windows](windows.md).
+
 ## Gotchas
 
 Pane IDs differ from session IDs. Never send to a guessed ID or use `--force` against another client. The helper is noninteractive and does not prove attach keyboard routing; use the existing PTY integration tests in `crates/prismattyc-mux/tests/interactive_attach.rs` when that path changes. Mail in this fixture stays inside its private daemon.

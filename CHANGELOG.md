@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `pmux dir list` prints the directories in a folder, or in a pane's working directory, as versioned JSON. It is the listing behind the upcoming go-to-directory picker, and it works the same over SSH for remote panes. See [docs/mux-cli.md](docs/mux-cli.md).
+
 ## [0.3.82] - 2026-11-28
 
 ### Added

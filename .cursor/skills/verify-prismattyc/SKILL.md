@@ -38,13 +38,15 @@ when changing the shared presenter or Lunatui input pin. The thin frontend has a
 manifest and lockfile, covered by Launch above. The production runtime driver
 installs and explicitly grants the packages inside its private daemon.
 
-For short-lived CLI drives, the helper below starts a fresh private `pmuxd` for each feature and waits for its Unix socket. It clears inherited mux/application variables and isolates HOME, configuration, data, state, and runtime paths. A disposable shell wrapper bypasses login startup files, so they cannot reset the isolated HOME or prompt. It owns teardown. Run the two drives serially:
+For short-lived CLI drives, the helper below starts a fresh private `pmuxd` for each feature and waits for its Unix socket. It clears inherited mux/application variables and isolates HOME, configuration, data, state, and runtime paths. A disposable shell wrapper bypasses login startup files, so they cannot reset the isolated HOME or prompt. It owns teardown. Run the drives serially:
 
 ```sh
 .cursor/skills/verify-prismattyc/scripts/verify-cli.py \
   --bins "$verify_bins" --out "$verify_evidence/sessions-mail" --feature sessions-mail
 .cursor/skills/verify-prismattyc/scripts/verify-cli.py \
   --bins "$verify_bins" --out "$verify_evidence/spaces" --feature spaces
+.cursor/skills/verify-prismattyc/scripts/verify-cli.py \
+  --bins "$verify_bins" --out "$verify_evidence/dir-list" --feature dir-list
 ```
 
 Each `--out` must be new. A successful drive prints `"status": "PASS"`. For desktop UI, use the native fixture in [desktop](features/desktop.md); it owns separate host and daemon processes. For Windows use [Windows](features/windows.md), not this Unix launch recipe.

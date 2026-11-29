@@ -1342,6 +1342,22 @@ impl LiveRuntime {
         Ok(())
     }
 
+    /// The pane's working directory: what its shell last reported (OSC 7),
+    /// else the program's own working directory. `None` for an unknown pane.
+    pub(crate) fn pane_directory(&self, pane_id: u64) -> Option<crate::dir_list::PaneDirectory> {
+        let pane = self.panes.get(&pane_id)?;
+        Some(match pane.emulator.cwd() {
+            Some(path) => crate::dir_list::PaneDirectory {
+                path: Some(path.to_path_buf()),
+                host: pane.emulator.cwd_host().map(str::to_owned),
+            },
+            None => crate::dir_list::PaneDirectory {
+                path: pane.child_pid.and_then(crate::procinfo::cwd_of),
+                host: None,
+            },
+        })
+    }
+
     #[cfg(any(unix, windows))]
     pub(crate) fn has_pane(&self, pane_id: u64) -> bool {
         self.panes.contains_key(&pane_id)
@@ -3109,6 +3125,37 @@ mod handoff_tests {
                 "never saw {needle:?} in {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_pane_directory_is_the_shell_report_with_its_host_even_after_a_live_update() {
+        let mut runtime =
+            one_pane("printf '\\033]7;file://build-box/srv/app\\007reported\\n'; exec sleep 30");
+        wait_for(&mut runtime, "reported");
+        let expected = crate::dir_list::PaneDirectory {
+            path: Some(PathBuf::from("/srv/app")),
+            host: Some("build-box".into()),
+        };
+        assert_eq!(runtime.pane_directory(1), Some(expected.clone()));
+        assert_eq!(
+            runtime.pane_directory(2),
+            None,
+            "an unknown pane has no directory"
+        );
+        let adopted = hand_over(runtime);
+        assert_eq!(adopted.pane_directory(1), Some(expected));
+    }
+
+    #[test]
+    fn a_pane_without_a_shell_report_uses_its_program_directory() {
+        let mut runtime = one_pane("printf 'started\\n'; exec sleep 30");
+        wait_for(&mut runtime, "started");
+        let directory = runtime.pane_directory(1).expect("pane");
+        assert_eq!(directory.host, None);
+        assert_eq!(
+            directory.path.map(|path| path.canonicalize().unwrap()),
+            Some(PathBuf::from("/tmp").canonicalize().unwrap()),
+        );
     }
 
     fn alive(pid: u32) -> bool {

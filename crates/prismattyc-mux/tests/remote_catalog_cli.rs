@@ -213,6 +213,140 @@ fn catalog_lists_owned_live_sessions_and_explains_the_rest_without_side_effects(
     );
 }
 
+fn dir_list(f: &Fixture, args: &[&str], stdin: Option<&str>) -> serde_json::Value {
+    let mut command = f.command(env!("CARGO_BIN_EXE_pmux"));
+    command.args(["dir", "list"]).args(args);
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = prismattyc_process::spawn(&mut command).unwrap();
+    if let Some(text) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "one reply line: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+fn entry_names(reply: &serde_json::Value) -> Vec<String> {
+    reply["listing"]["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no listing in {reply}"))
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn dir_list_answers_for_a_pane_a_path_and_bad_requests_as_json() {
+    let mut f = Fixture::new();
+    let project = f.dir.join("project");
+    for dir in ["src", "docs", ".git"] {
+        std::fs::create_dir_all(project.join(dir)).unwrap();
+    }
+    std::fs::write(project.join("README"), b"x").unwrap();
+    let created = prismattyc_process::spawn(
+        f.command(env!("CARGO_BIN_EXE_pmux"))
+            .current_dir(&project)
+            .args([
+                "new",
+                "--no-attach",
+                "work",
+                "--",
+                "/bin/sh",
+                "-c",
+                "exec sleep 999",
+            ]),
+    )
+    .and_then(std::process::Child::wait_with_output)
+    .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let text = String::from_utf8_lossy(&created.stdout);
+    let pane = text
+        .split("pane ")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .unwrap_or_else(|| panic!("no pane id in {text}"))
+        .to_string();
+    let canonical = project.canonicalize().unwrap();
+
+    // The pane's working directory, from its pmux server.
+    let by_pane = dir_list(&f, &["--pane", &pane], None);
+    assert_eq!(by_pane["version"], 1);
+    assert_eq!(
+        PathBuf::from(by_pane["listing"]["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        canonical
+    );
+    assert_eq!(entry_names(&by_pane), ["docs", "src"]);
+
+    // The machine-readable form the picker sends over SSH.
+    let request = format!(r#"{{"version":1,"pane":{pane},"hidden":true}}"#);
+    assert_eq!(
+        entry_names(&dir_list(&f, &[], Some(&request))),
+        [".git", "docs", "src"]
+    );
+    let by_path = format!(
+        r#"{{"version":1,"path":{}}}"#,
+        serde_json::to_string(&project.join("src").join("..")).unwrap()
+    );
+    assert_eq!(
+        entry_names(&dir_list(&f, &[], Some(&by_path))),
+        ["docs", "src"]
+    );
+
+    let error_kind =
+        |reply: serde_json::Value| reply["error"]["kind"].as_str().unwrap().to_string();
+    assert_eq!(
+        error_kind(dir_list(&f, &["--pane", "999"], None)),
+        "not_found"
+    );
+    assert_eq!(
+        error_kind(dir_list(
+            &f,
+            &[],
+            Some(r#"{"version":1,"path":"/tmp","then":"rm -rf"}"#)
+        )),
+        "invalid"
+    );
+    assert_eq!(
+        error_kind(dir_list(&f, &[], Some(r#"{"version":9,"path":"/tmp"}"#))),
+        "unsupported"
+    );
+
+    // A path needs no server; a pane does, and none is started for it.
+    f.stop_daemon();
+    assert_eq!(
+        entry_names(&dir_list(&f, &["--path", project.to_str().unwrap()], None)),
+        ["docs", "src"]
+    );
+    assert_eq!(
+        error_kind(dir_list(&f, &["--pane", &pane], None)),
+        "no_server"
+    );
+    assert!(
+        !support::accepts_connections(&f.socket),
+        "dir list must not start a server"
+    );
+}
+
 #[test]
 fn catalog_reports_a_stopped_daemon_as_an_error() {
     let mut f = Fixture::new();

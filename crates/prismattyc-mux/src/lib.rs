@@ -18,6 +18,7 @@ pub mod config;
 mod control;
 pub mod daemon_lock;
 pub mod default_space;
+pub mod dir_list;
 mod domain;
 pub mod executable;
 mod float_record;

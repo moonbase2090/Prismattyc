@@ -421,7 +421,7 @@ fn mail_watch_reports_when_the_daemon_exits() {
     .expect("spawn mail watch");
     let watcher = child.id();
     let connected = std::time::Instant::now();
-    while !process_has_unix_socket(watcher) {
+    while !watcher_connected_to_daemon(watcher, &socket) {
         if connected.elapsed() > Duration::from_secs(2) || child.try_wait().ok().flatten().is_some()
         {
             let output = child.wait_with_output().expect("watch output");
@@ -456,22 +456,91 @@ fn mail_watch_reports_when_the_daemon_exits() {
     assert!(output.stdout.is_empty(), "{output:?}");
 }
 
-/// True once `pid` has a socket open. `pmux mail watch` opens the control
-/// socket and nothing else, so this is the connected daemon peer.
-#[cfg(not(target_os = "macos"))]
-fn process_has_unix_socket(pid: u32) -> bool {
-    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        std::fs::read_link(entry.path())
-            .ok()
-            .is_some_and(|link| link.to_string_lossy().starts_with("socket:["))
+/// True once `pid` has a connected unix socket for this control path.
+///
+/// Any socket descriptor is not enough. On macOS the client already holds a
+/// kernel-control socket before `connect`, and stopping the daemon then makes
+/// the real connect fail with connection refused.
+fn watcher_connected_to_daemon(pid: u32, socket: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_connected_to_daemon(pid, socket)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        linux_connected_to_daemon(pid, socket)
+    }
+}
+
+/// `St` `01` is an established unix socket (`TCP_ESTABLISHED` in `/proc/net/unix`).
+/// A client socket has an empty local path; a different named socket does not count.
+fn unix_socket_is_connected(table: &str, inodes: &[u64], socket: &str) -> bool {
+    table.lines().any(|line| {
+        let Some((state, inode, path)) = parse_proc_net_unix(line) else {
+            return false;
+        };
+        state == "01" && inodes.contains(&inode) && (path.is_empty() || path == socket)
     })
 }
 
+fn parse_proc_net_unix(line: &str) -> Option<(&str, u64, &str)> {
+    let rest = line.split_once(':')?.1.trim_start();
+    let mut fields = rest.split_whitespace();
+    let _refcount = fields.next()?;
+    let _protocol = fields.next()?;
+    let _flags = fields.next()?;
+    let _kind = fields.next()?;
+    let state = fields.next()?;
+    let inode = fields.next()?.parse().ok()?;
+    let path = fields.next().unwrap_or("");
+    Some((state, inode, path))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn linux_connected_to_daemon(pid: u32, socket: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let mut inodes = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(link) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let text = link.to_string_lossy();
+        let Some(inner) = text.strip_prefix("socket:[") else {
+            continue;
+        };
+        let Some(inner) = inner.strip_suffix(']') else {
+            continue;
+        };
+        if let Ok(inode) = inner.parse() {
+            inodes.push(inode);
+        }
+    }
+    if inodes.is_empty() {
+        return false;
+    }
+    let Ok(table) = std::fs::read_to_string("/proc/net/unix") else {
+        return false;
+    };
+    unix_socket_is_connected(&table, &inodes, &socket.to_string_lossy())
+}
+
 #[cfg(target_os = "macos")]
-fn process_has_unix_socket(pid: u32) -> bool {
+fn macos_connected_to_daemon(pid: u32, socket: &Path) -> bool {
+    // `socket_fdinfo` in `<sys/proc_info.h>`. The peer path lives in
+    // `soi_proto.pri_un.unsi_caddr.sun_path`; the bound path is `unsi_addr`.
+    const INFO_BYTES: usize = 792;
+    const FAMILY_OFFSET: usize = 184;
+    const STATE_OFFSET: usize = 192;
+    const KIND_OFFSET: usize = 256;
+    const ADDR_PATH_OFFSET: usize = 282;
+    const PEER_PATH_OFFSET: usize = 537;
+    const PATH_CAP: usize = 104;
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SOCKINFO_UN: i32 = 3;
+    const SOI_S_ISCONNECTED: i16 = 0x0002;
+
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -500,7 +569,79 @@ fn process_has_unix_socket(pid: u32) -> bool {
     if received <= 0 || received as usize > descriptors.len() * entry_size {
         return false;
     }
+    let want = socket.to_string_lossy();
     descriptors[..received as usize / entry_size]
         .iter()
-        .any(|descriptor| descriptor.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+        .filter(|descriptor| descriptor.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+        .any(|descriptor| {
+            let mut info = vec![0u8; INFO_BYTES];
+            let wrote = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    descriptor.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    info.as_mut_ptr().cast(),
+                    INFO_BYTES as libc::c_int,
+                )
+            };
+            wrote as usize > PEER_PATH_OFFSET
+                && read_i32(&info, FAMILY_OFFSET) == Some(libc::AF_UNIX)
+                && read_i32(&info, KIND_OFFSET) == Some(SOCKINFO_UN)
+                && read_i16(&info, STATE_OFFSET)
+                    .is_some_and(|state| state & SOI_S_ISCONNECTED == SOI_S_ISCONNECTED)
+                && [ADDR_PATH_OFFSET, PEER_PATH_OFFSET]
+                    .into_iter()
+                    .any(|offset| c_path_at(&info, offset, PATH_CAP) == want.as_ref())
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let end = offset.checked_add(4)?;
+    Some(i32::from_ne_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+#[cfg(target_os = "macos")]
+fn read_i16(bytes: &[u8], offset: usize) -> Option<i16> {
+    let end = offset.checked_add(2)?;
+    Some(i16::from_ne_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+#[cfg(target_os = "macos")]
+fn c_path_at(bytes: &[u8], offset: usize, cap: usize) -> &str {
+    let Some(region) = bytes.get(offset..offset.saturating_add(cap).min(bytes.len())) else {
+        return "";
+    };
+    let end = region
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(region.len());
+    std::str::from_utf8(&region[..end]).unwrap_or("")
+}
+
+#[test]
+fn unix_socket_table_ignores_a_socket_that_is_not_connected_to_the_daemon() {
+    let table = "\
+Num RefCount Protocol Flags Type St Inode Path
+0000000000000000: 00000002 00000000 00010000 0001 0A 111 /tmp/pmux.sock
+0000000000000000: 00000003 00000000 00000000 0001 07 222
+0000000000000000: 00000003 00000000 00000000 0001 01 333
+0000000000000000: 00000003 00000000 00000000 0001 01 444 /tmp/other.sock
+";
+    assert!(
+        !unix_socket_is_connected(table, &[111], "/tmp/pmux.sock"),
+        "a listening socket is not the connected client"
+    );
+    assert!(
+        !unix_socket_is_connected(table, &[222], "/tmp/pmux.sock"),
+        "an unconnected socket is not the mail connection"
+    );
+    assert!(
+        unix_socket_is_connected(table, &[333], "/tmp/pmux.sock"),
+        "an established client socket has an empty local path"
+    );
+    assert!(
+        !unix_socket_is_connected(table, &[444], "/tmp/pmux.sock"),
+        "a different named socket is not this daemon"
+    );
 }

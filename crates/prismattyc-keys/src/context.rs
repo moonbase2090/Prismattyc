@@ -309,7 +309,7 @@ pub struct ContextAction {
     pub tier: Tier,
 }
 
-use MatchBy::{Character, Either};
+use self::MatchBy::{Character, Either};
 
 const MOTION_ALT: &str = "guest_alt_screen && super_held";
 

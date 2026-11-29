@@ -468,6 +468,10 @@ impl App {
                 "selection": host.selection.range().is_some(),
                 "keyboard_select": host.keyboard_select_mode,
                 "find_active": host.find.active,
+                "contexts": crate::active_contexts(host)
+                    .into_iter()
+                    .map(|context| context.name())
+                    .collect::<Vec<_>>(),
                 "warnings": host.keymap.warnings(),
             });
             status["tab_overview"] = host

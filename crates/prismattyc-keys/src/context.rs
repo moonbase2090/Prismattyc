@@ -58,12 +58,14 @@ pub enum Context {
     Settings,
     /// A text field in the Space panel.
     SpaceField,
+    /// Mouse gestures.
+    Pointer,
     /// A pane whose session has ended.
     Placeholder,
 }
 
 impl Context {
-    pub const ALL: [Context; 22] = [
+    pub const ALL: [Context; 23] = [
         Context::Terminal,
         Context::MacosMenu,
         Context::Palette,
@@ -86,6 +88,7 @@ impl Context {
         Context::Rename,
         Context::Settings,
         Context::SpaceField,
+        Context::Pointer,
     ];
 
     pub fn name(self) -> &'static str {
@@ -111,6 +114,7 @@ impl Context {
             Context::Rename => "rename",
             Context::Settings => "settings",
             Context::SpaceField => "space_field",
+            Context::Pointer => "pointer",
             Context::Placeholder => "placeholder",
         }
     }
@@ -145,6 +149,7 @@ impl Context {
             Context::Rename => "renaming a tab in place",
             Context::Settings => "the Settings panel",
             Context::SpaceField => "a text field in the Space panel",
+            Context::Pointer => "mouse gestures",
             Context::Placeholder => "a pane whose session has ended",
         }
     }
@@ -173,6 +178,7 @@ impl Context {
             Context::Rename => RENAME,
             Context::Settings => SETTINGS,
             Context::SpaceField => SPACE_FIELD,
+            Context::Pointer => POINTER,
             Context::Placeholder => PLACEHOLDER,
         }
     }
@@ -183,7 +189,10 @@ impl Context {
 
     /// Overlays own the keyboard while open and always keep a way to close.
     pub fn is_overlay(self) -> bool {
-        !matches!(self, Context::Terminal | Context::MacosMenu)
+        !matches!(
+            self,
+            Context::Terminal | Context::MacosMenu | Context::Pointer
+        )
     }
 
     /// True when config may not leave this action with no key: an overlay's
@@ -487,6 +496,8 @@ pub struct DefaultBinding {
     pub mac_only: bool,
     /// Only when `macos_shortcuts` is on.
     pub shortcuts: bool,
+    /// Only off macOS.
+    pub not_mac: bool,
 }
 
 /// Modifiers a binding tolerates beyond its chord.
@@ -528,6 +539,13 @@ pub mod extra {
         alt: false,
         super_key: true,
     };
+    /// Alt only.
+    pub const ALT: Mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: true,
+        super_key: false,
+    };
     /// Any modifier.
     pub const ANY: Mods = Mods {
         ctrl: true,
@@ -545,6 +563,7 @@ const fn bind(chord: &'static str, match_by: MatchBy, when: &'static str) -> Def
         extra: extra::LEGACY,
         mac_only: false,
         shortcuts: false,
+        not_mac: false,
     }
 }
 
@@ -557,6 +576,7 @@ const fn loose(chord: &'static str, match_by: MatchBy, when: &'static str) -> De
         extra: extra::ANY,
         mac_only: false,
         shortcuts: false,
+        not_mac: false,
     }
 }
 
@@ -568,6 +588,7 @@ const fn mac(chord: &'static str) -> DefaultBinding {
         extra: extra::LEGACY,
         mac_only: true,
         shortcuts: false,
+        not_mac: false,
     }
 }
 
@@ -585,6 +606,7 @@ const fn mac_edit(chord: &'static str, shortcuts: bool) -> DefaultBinding {
         extra: Mods::NONE,
         mac_only: true,
         shortcuts,
+        not_mac: false,
     }
 }
 
@@ -597,6 +619,7 @@ const fn with(chord: &'static str, extra: Mods) -> DefaultBinding {
         extra,
         mac_only: false,
         shortcuts: false,
+        not_mac: false,
     }
 }
 
@@ -620,12 +643,28 @@ const fn any_when(chord: &'static str, when: &'static str) -> DefaultBinding {
         extra: extra::ANY,
         mac_only: false,
         shortcuts: false,
+        not_mac: false,
     }
 }
 
 /// An overlay key that matches only exactly as written.
 const fn exact(chord: &'static str) -> DefaultBinding {
     exact_when(chord, "")
+}
+
+/// A pointer gesture: a mouse button with exactly the modifiers named, plus
+/// those in `extra`. `mac` is Some(true) for macOS only, Some(false) for
+/// other platforms only.
+const fn gesture(chord: &'static str, extra: Mods, mac: Option<bool>) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Either,
+        when: "",
+        extra,
+        mac_only: matches!(mac, Some(true)),
+        shortcuts: false,
+        not_mac: matches!(mac, Some(false)),
+    }
 }
 
 /// An overlay key that tolerates exactly the modifiers in `extra`, under
@@ -638,6 +677,7 @@ const fn with_when(chord: &'static str, extra: Mods, when: &'static str) -> Defa
         extra,
         mac_only: false,
         shortcuts: false,
+        not_mac: false,
     }
 }
 
@@ -650,6 +690,7 @@ const fn exact_when(chord: &'static str, when: &'static str) -> DefaultBinding {
         extra: Mods::NONE,
         mac_only: false,
         shortcuts: false,
+        not_mac: false,
     }
 }
 
@@ -662,6 +703,7 @@ const fn key_when(chord: &'static str, when: &'static str) -> DefaultBinding {
         extra: extra::SHIFT,
         mac_only: false,
         shortcuts: false,
+        not_mac: false,
     }
 }
 
@@ -674,6 +716,7 @@ const fn typed(chord: &'static str, extra: Mods, when: &'static str) -> DefaultB
         extra,
         mac_only: false,
         shortcuts: false,
+        not_mac: false,
     }
 }
 
@@ -1731,6 +1774,32 @@ pub const SPACE_FIELD: &[ContextAction] = &[
     },
 ];
 
+/// Pointer gestures: mouse buttons with modifiers. The defaults reproduce
+/// the gestures the app handled before they were bindings.
+pub const POINTER: &[ContextAction] = &[
+    ContextAction {
+        name: "take_mouse",
+        describe: "the terminal takes the mouse (select, scroll) even when the program reads it; only the modifiers count",
+        defaults: &[gesture("shift+click", extra::ANY, None)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "open_link",
+        describe: "open the link under the pointer",
+        defaults: &[
+            gesture("super+click", extra::ALT, Some(true)),
+            gesture("ctrl+click", extra::ALT, Some(false)),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "pane_menu",
+        describe: "open the pane's menu",
+        defaults: &[gesture("right_click", extra::NOT_SHIFT, None)],
+        tier: Tier::Normal,
+    },
+];
+
 /// macOS application menu items that are not global actions.
 pub const MACOS_MENU: &[ContextAction] = &[
     ContextAction {
@@ -1804,6 +1873,21 @@ impl Binding {
         mods_ok && !self.when.excludes(other.when)
     }
 
+    /// True when `mods` hold every modifier the chord names and no other
+    /// the binding does not tolerate.
+    pub fn modifiers_match(&self, mods: Mods) -> bool {
+        let chord = self.chord;
+        // (named by the chord, held now, tolerated when unnamed)
+        [
+            (chord.ctrl, mods.ctrl, self.extra.ctrl),
+            (chord.shift, mods.shift, self.extra.shift),
+            (chord.alt, mods.alt, self.extra.alt),
+            (chord.super_key, mods.super_key, self.extra.super_key),
+        ]
+        .into_iter()
+        .all(|(named, held, extra)| if named { held } else { !held || extra })
+    }
+
     pub fn matches(&self, logical: &Logical, physical: Physical, mods: Mods, facts: Facts) -> bool {
         self.matches_in(logical, physical, mods, facts, false)
     }
@@ -1869,6 +1953,15 @@ impl ContextMaps {
             .iter()
             .find(|binding| binding.matches_in(logical, physical, mods, facts, literal_shift))
             .map(|binding| binding.action)
+    }
+
+    /// True when the held modifiers satisfy some binding of `action`,
+    /// whatever its key: for modifier gestures, where the key does not
+    /// matter.
+    pub fn modifiers_hold(&self, context: Context, action: &str, mods: Mods, facts: Facts) -> bool {
+        self.chords(context, action)
+            .into_iter()
+            .any(|binding| binding.when.holds(facts) && binding.modifiers_match(mods))
     }
 
     /// Bindings of one action.
@@ -1973,6 +2066,13 @@ fn parse_entry(
         ),
     };
     let chord = Chord::parse_any(text).map_err(|e| format!("{where_}: {e}"))?;
+    if chord.is_mouse() != (context == Context::Pointer) {
+        return Err(if chord.is_mouse() {
+            format!("{where_}: {text:?} is a mouse button; bind it under [key_contexts.pointer]")
+        } else {
+            format!("{where_}: pointer gestures need a mouse button (click, right_click, middle_click), not {text:?}")
+        });
+    }
     let match_by = match match_by {
         None => MatchBy::Either,
         Some(name) => MatchBy::from_name(name).ok_or_else(|| {
@@ -2070,6 +2170,7 @@ pub fn build(
                 None => {
                     for default in action.defaults {
                         if (default.mac_only && !mac_platform)
+                            || (default.not_mac && mac_platform)
                             || (default.shortcuts && !macos_shortcuts)
                         {
                             continue;
@@ -2722,6 +2823,82 @@ mod tests {
             named(Context::SpaceField, Enter, ctrl, none),
             Some("submit")
         );
+    }
+
+    #[test]
+    fn pointer_gestures_keep_their_modifiers_and_mouse_chords_stay_there() {
+        let gesture = |maps: &ContextMaps, button, mods| {
+            maps.resolve(
+                Context::Pointer,
+                &Logical::Named(button),
+                Physical::Unidentified,
+                mods,
+                Facts::default(),
+            )
+        };
+        let m = |ctrl, shift, alt, super_key| Mods {
+            ctrl,
+            shift,
+            alt,
+            super_key,
+        };
+        use crate::KeyName::{MouseLeft, MouseRight};
+        for mac in [false, true] {
+            let maps = build(None, mac, false).unwrap();
+            // Shift with anything takes the mouse from the program.
+            assert_eq!(
+                gesture(&maps, MouseLeft, m(true, true, false, false)),
+                Some("take_mouse")
+            );
+            // Right-click opens the pane menu unless Shift is held.
+            assert_eq!(
+                gesture(&maps, MouseRight, m(true, false, true, true)),
+                Some("pane_menu")
+            );
+            assert_eq!(
+                gesture(&maps, MouseRight, m(false, true, false, false)),
+                None
+            );
+            // Links: Cmd on macOS, Ctrl elsewhere; Alt may join; Shift never.
+            let (open, other) = if mac {
+                (m(false, false, true, true), m(true, false, false, false))
+            } else {
+                (m(true, false, true, false), m(false, false, false, true))
+            };
+            assert_eq!(
+                gesture(&maps, MouseLeft, open),
+                Some("open_link"),
+                "mac {mac}"
+            );
+            assert_eq!(gesture(&maps, MouseLeft, other), None, "mac {mac}");
+            assert_eq!(gesture(&maps, MouseLeft, Mods::NONE), None);
+        }
+        // Mouse chords belong to [key_contexts.pointer] only, and pointer
+        // gestures need a mouse button.
+        let one = |context: &str, action: &str, chord: &str| {
+            let mut map = KeyContexts::new();
+            map.insert(
+                context.into(),
+                [(
+                    action.to_string(),
+                    ContextValue::One(ChordEntry::Text(chord.into())),
+                )]
+                .into_iter()
+                .collect(),
+            );
+            KeyMap::from_config_full(None, Some(&map), None, false, false)
+        };
+        assert!(one("pointer", "open_link", "alt+click").is_ok());
+        assert!(one("pointer", "open_link", "ctrl+o")
+            .unwrap_err()
+            .contains("mouse button"));
+        assert!(one("palette", "down", "click")
+            .unwrap_err()
+            .contains("pointer"));
+        let mut keys = BTreeMap::new();
+        keys.insert("zoom_pane".to_string(), KeysValue::One("ctrl+click".into()));
+        let err = KeyMap::from_config_full(Some(&keys), None, None, false, false).unwrap_err();
+        assert!(err.contains("mouse button"), "{err}");
     }
 
     #[test]

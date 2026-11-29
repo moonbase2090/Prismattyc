@@ -1642,6 +1642,13 @@ pub(super) fn activate(host: &mut HostState, index: usize) {
 /// `winit::event::KeyEvent` cannot be built outside winit: its platform
 /// field is crate-private. The event loop calls this; tests call
 /// [`input_key_logical`] with the same logical key.
+/// True when the panel's text field has the keyboard.
+pub(super) fn field_open(host: &HostState) -> bool {
+    host.space_panel
+        .as_ref()
+        .is_some_and(|panel| panel.input.is_some())
+}
+
 pub(super) fn input_key(host: &mut HostState, event: &winit::event::KeyEvent) -> bool {
     let action = crate::overlay_action(host, crate::keybind::Context::SpaceField, event);
     input_key_resolved(host, &event.logical_key, action)

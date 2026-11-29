@@ -19,7 +19,6 @@ crates/prismattyc/src/main.rs	encode_key_kitty_report_all	permanent	byte encoder
 crates/prismattyc/src/main.rs	encode_key_kitty_functional_or_u	permanent	byte encoder of the terminal program
 crates/prismattyc/src/splash.rs	key_action	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
 crates/prismattyc-host/src/dir_picker.rs	handle_key	permanent	passes typed text and the event to the dir_picker context
-crates/prismattyc-host/src/hyperlink.rs	is_open_url_click	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/keybind.rs	*	permanent	converts winit key events into keymap types; binds nothing
 crates/prismattyc-host/src/keys.rs	encode_key_event_with_modes	permanent	byte encoder: translates a key event into the bytes the program receives
 crates/prismattyc-host/src/keys.rs	encode_named_with_flags	permanent	byte encoder: translates a named key and its modifiers into the bytes the program receives
@@ -40,7 +39,6 @@ crates/prismattyc-host/src/main.rs	command_modifier_blocks_text	permanent	typing
 crates/prismattyc-host/src/main.rs	handle_context_menu_key	permanent	passes the event and its unmodified key to the menu context, whose cancel closes menus first
 crates/prismattyc-host/src/main.rs	handle_space_rail_key	permanent	passes the event to the rail and text contexts
 crates/prismattyc-host/src/main.rs	handle_space_name_key	permanent	typing gate for the Space name field: Ctrl or Super select or paste through the text context, Alt does not type
-crates/prismattyc-host/src/main.rs	handle_pane_handle_press	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/main.rs	handle_palette_key	permanent	passes typed text and the event to the palette context
 crates/prismattyc-host/src/main.rs	find_key_try_open	permanent	passes the event's physical key to the terminal context's find chords
 crates/prismattyc-host/src/main.rs	find_key_while_open	permanent	typed query text and its modifier gate; find keys resolve through the find context
@@ -55,7 +53,7 @@ crates/prismattyc-host/src/main.rs	terminal_action	permanent	the keymap dispatch
 crates/prismattyc-host/src/main.rs	extend_motion	permanent	maps a terminal action to a selection motion; matches no key events
 crates/prismattyc-host/src/main.rs	handle_selection_key	permanent	passes the event's physical key to the terminal context
 crates/prismattyc-host/src/main.rs	clear_guest_alt_selection_for_key	permanent	classifies modifier-only events so a selection survives them
-crates/prismattyc-host/src/main.rs	window_event	temporary	the key and pointer routing chain moves onto the context stack in slice 1c
+crates/prismattyc-host/src/main.rs	window_event	permanent	event conversion only: Escape spellings, modifier state for mouse reports, the Ctrl+Shift chord footer, and passing events to the keymap and pointer contexts
 crates/prismattyc-host/src/palette.rs	is_escape	permanent	event normalisation: Escape delivered as its control character
 crates/prismattyc-host/src/palette.rs	typed_character_key	permanent	chooses the typed character for query text
 crates/prismattyc-host/src/render_diagnostics.rs	publish_render_status	permanent	reports modifier state in render status; display only

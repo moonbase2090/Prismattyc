@@ -324,7 +324,7 @@ mod tests {
             .skip(1)
             .map(|block| block.split("```").next().unwrap())
             .collect();
-        assert_eq!(examples.len(), 2, "both examples are found");
+        assert_eq!(examples.len(), 3, "every example is found");
         for example in examples {
             validate(example).unwrap_or_else(|e| panic!("{e:#}\n{example}"));
         }

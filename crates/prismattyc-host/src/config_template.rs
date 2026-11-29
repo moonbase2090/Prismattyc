@@ -747,9 +747,10 @@ fn emit_key_contexts_section(out: &mut String) {
                     if let Some(extra) = extra_modifiers_text(default.extra) {
                         fields.push(format!("extra_modifiers = {extra}"));
                     }
-                    let mac = match (default.mac_only, default.shortcuts) {
-                        (true, true) => " # macOS, with macos_shortcuts",
-                        (true, false) => " # macOS",
+                    let mac = match (default.mac_only, default.shortcuts, default.not_mac) {
+                        (true, true, _) => " # macOS, with macos_shortcuts",
+                        (true, false, _) => " # macOS",
+                        (_, _, true) => " # not macOS",
                         _ => "",
                     };
                     (format!("{{ {} }}", fields.join(", ")), mac)

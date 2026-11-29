@@ -12286,6 +12286,59 @@ fn is_escape_event(event: &winit::event::KeyEvent) -> bool {
 
 /// The modifier-free key an overlay should act on: Escape is always named as
 /// such, so a platform that reports it as text or under a modifier still closes.
+/// The key contexts open now, top first, in the order the key handler
+/// tries them: the first one takes the key. Text-field keys sit under the
+/// overlay that owns the field. The terminal is always last.
+fn active_contexts(host: &HostState) -> Vec<keybind::Context> {
+    use keybind::Context::*;
+    let mut stack = Vec::new();
+    let mut push = |open: bool, contexts: &[keybind::Context]| {
+        if open {
+            stack.extend_from_slice(contexts);
+        }
+    };
+    push(host.session_prompt.is_some(), &[Prompt, Text]);
+    push(host.splash.is_some(), &[Splash]);
+    push(host.restore_prompt.is_some(), &[Restore]);
+    push(host.restart_modal.is_some(), &[Dialog]);
+    push(tab_overview::is_open(host), &[Overview, Text]);
+    push(server_card_accepts_input(host), &[Card]);
+    push(host.space_rail.edit.is_some(), &[Rail, Text]);
+    push(host.settings.is_some(), &[Settings, Text]);
+    push(host.transparency.is_some(), &[Transparency, Text]);
+    push(host.dir_picker.is_some(), &[DirPicker, Text]);
+    push(host.palette.is_some(), &[Palette, Text]);
+    push(space_panel::field_open(host), &[SpaceField]);
+    push(
+        host.context_menu.is_some() || host.space_panel.is_some(),
+        &[Menu],
+    );
+    push(host.space_rail.is_active(), &[Rail]);
+    push(host.theme_picker.is_some(), &[ThemePicker]);
+    push(host.space_picker.is_some(), &[Picker, Text]);
+    push(host.tab_rename.is_some(), &[Rename, Text]);
+    push(host.find.active, &[Find, Text]);
+    push(walkthrough_caption_view(host).is_some(), &[Caption]);
+    push(
+        host.mux.is_placeholder(host.mux.focused_id()),
+        &[Placeholder],
+    );
+    stack.push(Terminal);
+    stack.dedup();
+    stack
+}
+
+/// The pointer gesture a mouse `button` makes with the held modifiers.
+fn pointer_gesture(host: &HostState, button: keybind::KeyName) -> Option<&'static str> {
+    keybind::pointer_action(&host.keymap, button, host.modifiers)
+}
+
+/// True when the held modifiers make the terminal take the mouse (select,
+/// scroll) even while the program reads it: Shift by default.
+fn takes_mouse(host: &HostState) -> bool {
+    keybind::takes_mouse(&host.keymap, host.modifiers)
+}
+
 /// The action `event` triggers in an overlay `context`, from the keymap.
 fn overlay_action(
     host: &HostState,
@@ -12334,10 +12387,11 @@ fn command_modifier_blocks_text(logical: &Key, modifiers: ModifiersState) -> boo
 
 /// The menu context's cancel key (Escape by default) closes an open context
 /// menu or the Space panel before any other key handling, and before
-/// anything reaches the focused pane or plug-in view; Settings closes the
-/// same way on its own cancel key. It does not depend on the menu having
-/// rows to show, and Escape's default ignores modifiers and every spelling
-/// of the key. `repeat` says the key is held, for bindings conditioned on it.
+/// anything reaches the focused pane or plug-in view. (Settings handles
+/// every key, its own cancel included, before this runs.) It does not
+/// depend on the menu having rows to show, and Escape's default ignores
+/// modifiers and every spelling of the key. `repeat` says the key is held,
+/// for bindings conditioned on it.
 fn escape_dismisses_overlay(
     host: &mut HostState,
     logical: &Key,
@@ -12354,12 +12408,9 @@ fn escape_dismisses_overlay(
             keybind::Facts::default().with(keybind::Fact::Repeat, repeat),
         ) == Some("cancel")
     };
-    let (menu, settings) = (keybind::Context::Menu, keybind::Context::Settings);
+    let menu = keybind::Context::Menu;
     let menu_open = host.context_menu.is_some() || host.space_panel.is_some();
-    let menu_cancel = menu_open && (cancel(menu, logical) || cancel(menu, unmodified));
-    let settings_cancel =
-        host.settings.is_some() && (cancel(settings, logical) || cancel(settings, unmodified));
-    if !(menu_cancel || settings_cancel) {
+    if !(menu_open && (cancel(menu, logical) || cancel(menu, unmodified))) {
         return false;
     }
     close_context_menu(host);
@@ -16137,7 +16188,8 @@ fn handle_pane_handle_press(host: &mut HostState, button: MouseButton) -> bool {
         return false;
     }
     if !(matches!(button, MouseButton::Left)
-        || button == MouseButton::Right && !host.modifiers.shift_key())
+        || button == MouseButton::Right
+            && pointer_gesture(host, keybind::KeyName::MouseRight) == Some("pane_menu"))
     {
         return false;
     }
@@ -22663,7 +22715,7 @@ impl ApplicationHandler<UserAction> for App {
                 }
                 let focused = host.mux.focused_id();
                 let app_owns_mouse = host.emulator.mouse_tracking().is_on()
-                    && !host.modifiers.shift_key()
+                    && !takes_mouse(host)
                     && !host.link_click_gesture.selecting_drag();
                 if app_owns_mouse {
                     if let Some((pane, row, col)) =
@@ -22727,7 +22779,7 @@ impl ApplicationHandler<UserAction> for App {
                     host.window.request_redraw();
                     return;
                 }
-                let shift = host.modifiers.shift_key();
+                let shift = takes_mouse(host);
                 let focused_pane = host.mux.focused_id();
                 let pane_id = wheel_target_pane(
                     focused_pane,
@@ -22824,7 +22876,7 @@ impl ApplicationHandler<UserAction> for App {
                 }
                 if state == ElementState::Pressed
                     && button == MouseButton::Right
-                    && !host.modifiers.shift_key()
+                    && pointer_gesture(host, keybind::KeyName::MouseRight) == Some("pane_menu")
                 {
                     match right_click_route(sidebar_pointer_hit(host), host.cursor_cell.is_some()) {
                         RightClickRoute::Sidebar | RightClickRoute::FallThrough => {}
@@ -22864,7 +22916,8 @@ impl ApplicationHandler<UserAction> for App {
                     return;
                 }
                 if state == ElementState::Pressed
-                    && !(button == MouseButton::Right && host.modifiers.shift_key())
+                    && !(button == MouseButton::Right
+                        && pointer_gesture(host, keybind::KeyName::MouseRight) != Some("pane_menu"))
                 {
                     // Sidebar mode routes presses through the tree instead
                     // of the (unpainted, possibly stale) tab strip.
@@ -23026,7 +23079,7 @@ impl ApplicationHandler<UserAction> for App {
                         link_click::Release::Ignore => {}
                     }
                 }
-                let shift = host.modifiers.shift_key();
+                let shift = takes_mouse(host);
                 if state == ElementState::Pressed {
                     if let Some(pane) = host.cursor_cell.map(|(pane, _, _)| pane) {
                         if host.mux.focus(pane) {
@@ -23046,7 +23099,8 @@ impl ApplicationHandler<UserAction> for App {
                 } else {
                     None
                 };
-                let open_gesture = hyperlink::is_open_url_click(host.modifiers);
+                let open_gesture =
+                    pointer_gesture(host, keybind::KeyName::MouseLeft) == Some("open_link");
                 let link_click_allowed = link_click::open_allowed(
                     host.link_click_mode,
                     host.modifiers.is_empty(),

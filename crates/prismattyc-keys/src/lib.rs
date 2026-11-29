@@ -38,6 +38,12 @@ pub enum KeyName {
     Insert,
     Paste,
     ContextMenu,
+    /// The primary mouse button (`click`), for pointer bindings.
+    MouseLeft,
+    /// The secondary mouse button (`right_click`).
+    MouseRight,
+    /// The middle mouse button (`middle_click`).
+    MouseMiddle,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
@@ -1074,6 +1080,14 @@ const NAMED: &[(&[&str], KeyName, Option<Code>, &str)] = &[
         Some(Code::ContextMenu),
         "Menu",
     ),
+    (&["click"], KeyName::MouseLeft, None, "Click"),
+    (&["right_click"], KeyName::MouseRight, None, "Right-click"),
+    (
+        &["middle_click"],
+        KeyName::MouseMiddle,
+        None,
+        "Middle-click",
+    ),
     (&["home"], KeyName::Home, Some(Code::Home), "Home"),
     (&["end"], KeyName::End, Some(Code::End), "End"),
     (
@@ -1171,11 +1185,31 @@ fn named_entry(
     NAMED.iter().find(|entry| entry.1 == key)
 }
 
+impl KeyName {
+    /// True for the mouse buttons, which only pointer bindings use.
+    pub fn is_mouse(self) -> bool {
+        matches!(
+            self,
+            KeyName::MouseLeft | KeyName::MouseRight | KeyName::MouseMiddle
+        )
+    }
+}
+
 impl Chord {
+    /// True when the chord's key is a mouse button.
+    pub fn is_mouse(&self) -> bool {
+        matches!(self.key, KeySpec::Named(name) if name.is_mouse())
+    }
+
     /// Parse `mod+…+key` (case-insensitive, whitespace ignored). Shifted
     /// glyphs fold to their key (`|` → `\`); Shift must be named explicitly.
     pub fn parse(text: &str) -> Result<Chord, String> {
         let chord = Self::parse_any(text)?;
+        if chord.is_mouse() {
+            return Err(format!(
+                "{text:?} is a mouse button; bind it under [key_contexts.pointer]"
+            ));
+        }
         if !(chord.ctrl || chord.alt || chord.super_key) {
             return Err(format!(
                 "{text:?}: a chord needs ctrl, alt, or super (plain and shift-only keys go to the terminal)"
@@ -1883,6 +1917,19 @@ impl KeyMap {
     ) -> Option<&'static str> {
         self.contexts
             .resolve(context, logical, physical, modifiers, facts)
+    }
+
+    /// True when the held modifiers satisfy some binding of a context
+    /// action, whatever its key (modifier gestures such as take_mouse).
+    pub fn context_modifiers_hold(
+        &self,
+        context: Context,
+        action: &str,
+        modifiers: Mods,
+        facts: Facts,
+    ) -> bool {
+        self.contexts
+            .modifiers_hold(context, action, modifiers, facts)
     }
 
     /// Bytes a `[[key_sends]]` chord sends for this key event.

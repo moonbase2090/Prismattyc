@@ -363,6 +363,8 @@ bar_color_next = "ctrl+shift+b"
 # focus_last_pane = []
 # new tab.
 new_tab = "ctrl+shift+t"
+# go to directory: open a terminal in a folder you pick.
+go_to_directory = ["ctrl+shift+g", "super+shift+g"]
 # new blank terminal tab.
 new_blank_tab = "ctrl+alt+shift+t"
 # new automatically named session tab.
@@ -1369,6 +1371,31 @@ restore shell variables, running commands, or scrollback. If a directory
 no longer exists, the shell starts in your home directory. Managed sessions
 keep their existing processes. Closing the window ends its local shells.
 Turning the setting off removes this window's saved blank terminal layout.
+
+### Go to a directory
+
+`go_to_directory` (**Ctrl+Shift+G**, or **Cmd+Shift+G** on macOS, and in the
+palette) opens a list of folders, starting in the focused pane's folder. For
+a pane run by the pmux server, the server reports that folder. For a blank
+terminal it is the folder the shell last reported (OSC 7), else the
+program's own folder.
+
+- Type to filter the folders by name. A path that starts with `/` or `~`
+  (or a drive letter on Windows) goes to that folder.
+- **Enter** opens a new tab in the highlighted folder; the first row, `.`, is
+  the folder being listed. **Alt+Enter** splits the focused pane there
+  instead. Clicking a row opens it like Enter.
+- **Tab** or **Right** opens a folder in the list. **Backspace** on an empty
+  query or **Left** goes up a level.
+- **Cmd+Shift+.** (Ctrl+Shift+. elsewhere) shows or hides hidden folders.
+- **Esc** closes the list.
+
+The new terminal is opened the way a new tab or split is: a managed session
+with a suggested name, or a blank terminal with `session_naming = "blank"`
+or when the pmux server is not running. A program already running in the
+focused pane is never typed into. If the pane's shell reports a folder on
+another machine, as in a shell reached with `ssh`, the list says so instead
+of showing this machine's folders.
 
 ### Find an existing terminal
 

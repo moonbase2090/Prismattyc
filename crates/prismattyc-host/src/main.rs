@@ -22,6 +22,7 @@ mod config_schema;
 mod config_template;
 mod content;
 mod daemon_startup;
+mod dir_picker;
 mod file_writer;
 mod font_fallback;
 mod font_file;
@@ -1271,6 +1272,8 @@ struct HostState {
     /// Graphite transparency dialog (#112). Classic chrome leaves this empty.
     transparency: Option<transparency::Dialog>,
     palette: Option<Palette>,
+    /// The go-to-directory picker, while open.
+    dir_picker: Option<dir_picker::DirPicker>,
     /// Last painted palette / space-picker list geometry (PT-201).
     palette_layout: Option<PaletteLayout>,
     /// RECENT section source, most recent first (PT-92).
@@ -4244,6 +4247,7 @@ impl App {
             maybe_e2e_dismiss_splash(host);
             restore_prompt::poll(host);
             restore_prompt::poll_release(host);
+            dir_picker::poll(host);
             let due_link_opens = host.link_click_gesture.take_due(Instant::now());
             for url in due_link_opens {
                 let _ = open_url(&url);
@@ -4808,6 +4812,7 @@ impl App {
                 ui_wake: self.wake.clone(),
                 transparency: None,
                 palette: None,
+                dir_picker: None,
                 palette_layout: None,
                 palette_recent: palette_recent_path
                     .as_deref()
@@ -6384,6 +6389,8 @@ fn open_modal(host: &HostState) -> Option<&'static str> {
         } else {
             "menu"
         })
+    } else if host.dir_picker.is_some() {
+        Some("directory picker")
     } else if host.space_picker.is_some() {
         Some("space picker")
     } else if host.palette.is_some() {
@@ -8523,6 +8530,52 @@ fn rasterize_frame(
         if sync_chrome_hover(host) {
             host.window.request_redraw();
         }
+    }
+    let painted_dirs = if let Some(picker) = host.dir_picker.as_ref() {
+        let focus = focus_border_rgb(host.focus_border);
+        let (rows, query, subtitle) = dir_picker::frame_rows(picker);
+        let title = picker.title();
+        let header = if title.is_empty() {
+            "GO TO DIRECTORY".to_string()
+        } else {
+            title
+        };
+        let sections = [PaletteSection {
+            header: &header,
+            subtitle: &subtitle,
+            rows: &rows,
+        }];
+        let frame = PaletteFrame {
+            layout_mode: PaletteLayoutMode::FixedHeight,
+            query: Some(&query),
+            query_focused: true,
+            chips: None,
+            sections: &sections,
+            selected: picker.selected,
+            scroll: picker.scroll,
+            detail: None,
+            footer: dir_picker::FOOTER,
+        };
+        paint_palette_overlay_anchored(
+            &host.font,
+            &host.theme,
+            geom.chrome,
+            focus,
+            &frame,
+            overlay_surface,
+            buffer,
+            width as usize,
+            height as usize,
+            None,
+        )
+    } else {
+        None
+    };
+    if let Some(layout) = painted_dirs {
+        if let Some(picker) = host.dir_picker.as_mut() {
+            picker.scroll = layout.start;
+        }
+        host.palette_layout = Some(layout);
     }
     let painted_context = if host.context_menu.is_some() {
         let focus = focus_border_rgb(host.focus_border);
@@ -18247,6 +18300,7 @@ fn mux_command_for(action: keybind::Action) -> Option<MuxCommand> {
         | Action::SessionSplitRight
         | Action::SessionSplitDown
         | Action::TerminalSwitcher
+        | Action::GoToDirectory
         | Action::StartServer
         | Action::StopServer
         | Action::AttachSession
@@ -18334,6 +18388,16 @@ fn spawn_owned_space_pane(
     axis: Option<prismattyc_mux::Axis>,
     requested: Option<&str>,
 ) -> Result<()> {
+    spawn_owned_space_pane_in(host, axis, requested, None)
+}
+
+/// [`spawn_owned_space_pane`] with the new session starting in `cwd`.
+fn spawn_owned_space_pane_in(
+    host: &mut HostState,
+    axis: Option<prismattyc_mux::Axis>,
+    requested: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Result<()> {
     let space = resolve_host_space(host).context("current Space ownership is unresolved")?;
     let name = host
         .space_rail
@@ -18345,6 +18409,10 @@ fn spawn_owned_space_pane(
         pmux_capture_command()
             .args(["space", "add", name])
             .args(requested.into_iter().flat_map(|name| ["--name", name]))
+            .args(
+                cwd.into_iter()
+                    .flat_map(|cwd| [std::ffi::OsStr::new("--cwd"), cwd.as_os_str()]),
+            )
             .stdin(std::process::Stdio::null()),
     )
     .and_then(std::process::Child::wait_with_output)?;
@@ -21029,6 +21097,10 @@ fn dispatch_action(
         terminal_switcher::open(host);
         return Dispatch::Handled;
     }
+    if action == A::GoToDirectory {
+        dir_picker::open(host);
+        return Dispatch::Handled;
+    }
     if action == A::StartServer {
         host.server_card_request = Some(server_state::CardAction::Start);
         host.window.request_redraw();
@@ -21800,6 +21872,16 @@ impl ApplicationHandler<UserAction> for App {
                         return;
                     }
                     apply_palette_pointer(host);
+                    if host.dir_picker.is_some() {
+                        if *state == ElementState::Pressed && *button == MouseButton::Left {
+                            if let Some((x, y)) = host.pointer_px.filter(|(x, y)| {
+                                x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0
+                            }) {
+                                dir_picker::click(host, x as usize, y as usize);
+                            }
+                        }
+                        return;
+                    }
                     if host.palette.is_some()
                         && *state == ElementState::Pressed
                         && *button == MouseButton::Left
@@ -22046,6 +22128,9 @@ impl ApplicationHandler<UserAction> for App {
                 let action = if event.repeat { None } else { action_any };
                 if handle_transparency_key(host, &event, action) {
                     host.window.request_redraw();
+                    return;
+                }
+                if dir_picker::handle_key(host, &event) {
                     return;
                 }
                 match handle_palette_key(host, &event, action) {

@@ -4,6 +4,11 @@
 
 ### Added
 
+- **Go to directory** (**Ctrl+Shift+G**, **Cmd+Shift+G** on macOS) lists the folders around the focused pane's folder. Type to filter, then press Enter for a new tab there or Alt+Enter for a split. See [docs/config.md](docs/config.md#go-to-a-directory).
+- `pmux space add NAME --name N --cwd DIR` starts the new session in `DIR`.
+
+### Added
+
 - `pmux dir list` prints the directories in a folder, or in a pane's working directory, as versioned JSON. It is the listing behind the upcoming go-to-directory picker, and it works the same over SSH for remote panes. See [docs/mux-cli.md](docs/mux-cli.md).
 
 ## [0.3.82] - 2026-11-28

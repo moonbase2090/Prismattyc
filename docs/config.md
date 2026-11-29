@@ -1660,7 +1660,8 @@ platform to send those bytes.
 
 While an overlay is open it owns the keyboard: its bindings act, and any
 other key types into its search field or does nothing. An overlay's `cancel`
-cannot be left without a key: `cancel = []` is refused.
+always keeps a key that works on every press: `cancel = []`, or a cancel
+whose every key has a `when` other than `"!repeat"`, is refused.
 
 ```toml
 [key_contexts.terminal]

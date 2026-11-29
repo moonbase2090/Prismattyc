@@ -421,6 +421,16 @@ impl When {
         self.terms().iter().any(|term| *term == Term::default())
     }
 
+    /// True when every fresh key press satisfies the condition, whatever
+    /// the facts: some alternative requires nothing and refuses at most
+    /// `repeat`.
+    pub fn holds_on_every_press(self) -> bool {
+        let repeat = Fact::Repeat.bit();
+        self.terms()
+            .iter()
+            .any(|term| term.required == 0 && term.refused & !repeat == 0)
+    }
+
     /// Facts that satisfy the condition: its first alternative's required
     /// facts.
     pub fn example(self) -> Facts {
@@ -2042,17 +2052,19 @@ pub fn build(
         let mut bindings = Vec::new();
         for action in context.actions() {
             match configured.and_then(|actions| actions.get(action.name)) {
-                Some(value) if value.entries().is_empty() && context.keeps_one(action.name) => {
-                    return Err(format!(
-                        "key_contexts.{context}.{}: needs at least one key, so the {} can always be closed",
-                        action.name,
-                        context.describe()
-                    ));
-                }
                 Some(value) => {
+                    let mut always = false;
                     for entry in value.entries() {
                         let (binding, _) = parse_entry(context, action.name, entry)?;
+                        always |= binding.when.holds_on_every_press();
                         bindings.push(binding);
+                    }
+                    if !always && context.keeps_one(action.name) {
+                        return Err(format!(
+                            "key_contexts.{context}.{}: needs a key with no condition (only \"!repeat\" is allowed), so the {} can always be closed",
+                            action.name,
+                            context.describe()
+                        ));
                     }
                 }
                 None => {
@@ -2726,6 +2738,48 @@ mod tests {
             err.contains("palette.cancel") && err.contains("always be closed"),
             "{err}"
         );
+        // A cancel that only works under a condition is refused too; one
+        // that only skips held keys is fine.
+        let conditional = |when: &str| {
+            let mut map = KeyContexts::new();
+            map.insert(
+                "menu".into(),
+                [(
+                    "cancel".to_string(),
+                    ContextValue::One(ChordEntry::Full {
+                        chord: "escape".into(),
+                        match_by: None,
+                        when: Some(when.into()),
+                        confirm_reserved: None,
+                        extra_modifiers: None,
+                    }),
+                )]
+                .into_iter()
+                .collect(),
+            );
+            KeyMap::from_config_full(None, Some(&map), None, false, false)
+        };
+        let err = conditional("guest_alt_screen").unwrap_err();
+        assert!(
+            err.contains("menu.cancel") && err.contains("no condition"),
+            "{err}"
+        );
+        assert!(conditional("guest_alt_screen || selection").is_err());
+        assert!(conditional("!repeat").is_ok());
+        assert!(conditional("guest_alt_screen || !repeat").is_ok());
+        // Every default cancel meets the same rule.
+        let defaults = build(None, true, true).unwrap();
+        for context in Context::ALL.into_iter().filter(|c| c.keeps_one("cancel")) {
+            if context.action("cancel").is_some() {
+                assert!(
+                    defaults
+                        .chords(context, "cancel")
+                        .iter()
+                        .any(|binding| binding.when.holds_on_every_press()),
+                    "{context}"
+                );
+            }
+        }
         // Moving it to another key is fine.
         map.get_mut("palette").unwrap().insert(
             "cancel".into(),

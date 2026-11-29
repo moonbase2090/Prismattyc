@@ -1245,24 +1245,17 @@ impl Panel {
                     _ => None,
                 };
                 if let Some(spec) = spec {
-                    let chord = crate::keybind::Chord {
-                        ctrl: mods.control_key(),
-                        shift: mods.shift_key(),
-                        alt: mods.alt_key(),
-                        super_key: mods.super_key(),
-                        key: spec,
-                    };
-                    let parsed = crate::keybind::Chord::parse(&chord.to_string());
+                    let parsed = crate::keybind::capture_chord(
+                        spec,
+                        mods.control_key(),
+                        mods.shift_key(),
+                        mods.alt_key(),
+                        mods.super_key(),
+                    );
                     if let Err(reason) = &parsed {
-                        // Short enough that the Esc hint stays on screen.
-                        let refused = if chord.ctrl || chord.alt || chord.super_key {
-                            reason.clone()
-                        } else {
-                            format!("{chord} needs Ctrl, Alt or Super")
-                        };
                         editor.cursor = EditorFocus::Capture {
                             row,
-                            refused: Some(refused),
+                            refused: Some(reason.clone()),
                         };
                     }
                     if let Ok(chord) = parsed {

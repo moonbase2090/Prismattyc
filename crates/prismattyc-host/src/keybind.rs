@@ -943,6 +943,37 @@ const SPELLED: &[(&str, char)] = &[
     ("plus", '+'),
 ];
 
+/// The chord for a key pressed during capture in Settings, or a short reason
+/// it cannot be bound. The reason stays short so the Esc hint beside it is
+/// not cut off. A key that the chord names cannot express is refused rather
+/// than round-tripped into a different chord.
+pub(crate) fn capture_chord(
+    key: KeySpec,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    super_key: bool,
+) -> Result<Chord, String> {
+    let key = match key {
+        KeySpec::Char(' ') => KeySpec::Named(NamedKey::Space),
+        KeySpec::Named(named) if named_entry(named).is_none() => {
+            return Err("This key can't be bound".into());
+        }
+        other => other,
+    };
+    let chord = Chord {
+        ctrl,
+        shift,
+        alt,
+        super_key,
+        key,
+    };
+    if !(ctrl || alt || super_key) {
+        return Err(format!("{chord} needs Ctrl, Alt or Super"));
+    }
+    Chord::parse(&chord.to_string()).map_err(|_| format!("{chord} can't be bound"))
+}
+
 fn named_entry(
     key: NamedKey,
 ) -> Option<&'static (

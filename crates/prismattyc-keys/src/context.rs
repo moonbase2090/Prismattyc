@@ -2802,6 +2802,82 @@ mod tests {
     }
 
     #[test]
+    fn pointer_gestures_keep_their_modifiers_and_mouse_chords_stay_there() {
+        let gesture = |maps: &ContextMaps, button, mods| {
+            maps.resolve(
+                Context::Pointer,
+                &Logical::Named(button),
+                Physical::Unidentified,
+                mods,
+                Facts::default(),
+            )
+        };
+        let m = |ctrl, shift, alt, super_key| Mods {
+            ctrl,
+            shift,
+            alt,
+            super_key,
+        };
+        use crate::KeyName::{MouseLeft, MouseRight};
+        for mac in [false, true] {
+            let maps = build(None, mac, false).unwrap();
+            // Shift with anything takes the mouse from the program.
+            assert_eq!(
+                gesture(&maps, MouseLeft, m(true, true, false, false)),
+                Some("take_mouse")
+            );
+            // Right-click opens the pane menu unless Shift is held.
+            assert_eq!(
+                gesture(&maps, MouseRight, m(true, false, true, true)),
+                Some("pane_menu")
+            );
+            assert_eq!(
+                gesture(&maps, MouseRight, m(false, true, false, false)),
+                None
+            );
+            // Links: Cmd on macOS, Ctrl elsewhere; Alt may join; Shift never.
+            let (open, other) = if mac {
+                (m(false, false, true, true), m(true, false, false, false))
+            } else {
+                (m(true, false, true, false), m(false, false, false, true))
+            };
+            assert_eq!(
+                gesture(&maps, MouseLeft, open),
+                Some("open_link"),
+                "mac {mac}"
+            );
+            assert_eq!(gesture(&maps, MouseLeft, other), None, "mac {mac}");
+            assert_eq!(gesture(&maps, MouseLeft, Mods::NONE), None);
+        }
+        // Mouse chords belong to [key_contexts.pointer] only, and pointer
+        // gestures need a mouse button.
+        let one = |context: &str, action: &str, chord: &str| {
+            let mut map = KeyContexts::new();
+            map.insert(
+                context.into(),
+                [(
+                    action.to_string(),
+                    ContextValue::One(ChordEntry::Text(chord.into())),
+                )]
+                .into_iter()
+                .collect(),
+            );
+            KeyMap::from_config_full(None, Some(&map), None, false, false)
+        };
+        assert!(one("pointer", "open_link", "alt+click").is_ok());
+        assert!(one("pointer", "open_link", "ctrl+o")
+            .unwrap_err()
+            .contains("mouse button"));
+        assert!(one("palette", "down", "click")
+            .unwrap_err()
+            .contains("pointer"));
+        let mut keys = BTreeMap::new();
+        keys.insert("zoom_pane".to_string(), KeysValue::One("ctrl+click".into()));
+        let err = KeyMap::from_config_full(Some(&keys), None, None, false, false).unwrap_err();
+        assert!(err.contains("mouse button"), "{err}");
+    }
+
+    #[test]
     fn an_overlay_cancel_cannot_be_unbound() {
         let mut map = KeyContexts::new();
         map.insert(

@@ -4,6 +4,8 @@
 
 ### Added
 
+- Mouse gestures can be rebound under `[key_contexts.pointer]`: opening a link (Ctrl+click, Cmd+click on macOS), the pane menu (right-click) and the Shift override that lets the terminal select while a program reads the mouse. The defaults are the gestures used before.
+
 - The keys of Settings, the Space rail and sidebar, tab and Space renames and the Space panel's fields can be rebound under `[key_contexts.<name>]`, and `[keys]` entries take a `when` condition (`||` joins alternatives). On macOS the Cmd and Option line-editing keys are terminal bindings you can move. The defaults are the keys they used before. See [docs/config.md](docs/config.md#keys-that-act-in-one-part-of-the-app).
 
 ## [0.3.84] - 2026-11-29

@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Terminal keys resolve through the keymap's terminal context, in a real window.
+"""Overlay keys resolve through the keymap's overlay contexts, in a real window.
 
-The app runs `cat > received` in its pane on a raw terminal, so every byte
-the program gets is in the file `received` at once. The config moves the selection mark from Ctrl+Space
-to Ctrl+Alt+M with [key_contexts.terminal] and adds a [[key_sends]] chord.
-The drive then checks, with the app's render status and the received bytes:
+The config moves `cancel` from Escape to Ctrl+Alt+Q in [key_contexts.palette],
+[key_contexts.find] and [key_contexts.overview]. For the command palette,
+find and the tab overview, the drive checks with the app's render status:
 
-- Ctrl+Space no longer marks; it reaches the program as NUL.
-- Ctrl+Alt+M marks (keyboard select on), Shift+Right extends, Escape clears.
-- The find fallback Ctrl+Shift+/ opens find; Escape closes it.
-- Ctrl+Alt+X sends its configured bytes to the program.
+- the global chord opens the overlay, and the status's context stack names
+  it on top;
+- Escape no longer closes it;
+- a typed letter still reaches its query;
+- Ctrl+Alt+Q closes it, and the stack is the terminal alone again.
 
 Keys go to the host process (macOS) or its X11 window (Linux, under Xvfb).
 
-Usage: terminal-keys-e2e.py --bins DIR --out DIR
+Usage: overlay-keys-e2e.py --bins DIR --out DIR
 """
 import argparse
 import ctypes
@@ -129,6 +129,7 @@ def main():
         # Command palette: its query is the status value; null when closed.
         key('p', ('ctrl', 'shift'))
         wait(lambda: status()['palette'] == '', 'Ctrl+Shift+P opens the palette')
+        assert keys_state()['contexts'][:2] == ['palette', 'text'], keys_state()['contexts']
         key('Escape')
         time.sleep(.6)
         assert status()['palette'] == '', 'Escape no longer closes the palette'
@@ -136,11 +137,13 @@ def main():
         wait(lambda: status()['palette'] == 'x', 'a letter types into the palette')
         key('q', ('ctrl', 'alt'))
         wait(lambda: status()['palette'] is None, 'Ctrl+Alt+Q closes the palette')
-        record('palette: Escape stays open, x types, Ctrl+Alt+Q closes')
+        assert keys_state()['contexts'] == ['terminal'], keys_state()['contexts']
+        record('palette: on top of the context stack; Escape stays open, x types, Ctrl+Alt+Q closes')
 
         # Find.
         key('f', ('ctrl', 'shift'))
         wait(lambda: keys_state()['find_active'], 'Ctrl+Shift+F opens find')
+        assert keys_state()['contexts'][0] == 'find', keys_state()['contexts']
         key('Escape')
         time.sleep(.6)
         assert keys_state()['find_active'], 'Escape no longer closes find'
@@ -151,6 +154,7 @@ def main():
         # Tab overview: its filter shows typed text.
         key('g', ('ctrl', 'shift'))
         wait(lambda: status()['tab_overview'] is not None, 'Ctrl+Shift+G opens the overview')
+        assert keys_state()['contexts'][0] == 'overview', keys_state()['contexts']
         key('Escape')
         time.sleep(.6)
         assert status()['tab_overview'] is not None, 'Escape no longer closes the overview'

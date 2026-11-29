@@ -1669,6 +1669,24 @@ text fields, and tab, Space and session names; the Space panel's field has
 its own `space_field` keys. An overlay's own keys come first. The generated
 template lists every action with its defaults.
 
+`pointer` holds mouse gestures. Its chords name a mouse button (`click`,
+`right_click`, `middle_click`) with modifiers, and mouse buttons work only
+there:
+
+```toml
+[key_contexts.pointer]
+# Open links with Alt+click instead of Ctrl+click (Cmd+click on macOS).
+open_link = "alt+click"
+```
+
+`take_mouse` (Shift by default) lets the terminal select and scroll even
+while the program reads the mouse; only its modifiers count. `pane_menu`
+(right-click without Shift) opens a pane's menu.
+
+`pmux render-status --json` lists the contexts open now under
+`keys.contexts`, top first: the first one in the list gets a key before the
+others.
+
 On macOS, `terminal` also has `line_start`, `line_end` and `kill_line`
 (Cmd+Left, Cmd+Right and Cmd+Backspace when `macos_shortcuts` is on) and
 `word_left` and `word_right` (Option+Left and Option+Right). They send the

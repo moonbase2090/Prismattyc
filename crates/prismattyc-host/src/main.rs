@@ -12286,6 +12286,48 @@ fn is_escape_event(event: &winit::event::KeyEvent) -> bool {
 
 /// The modifier-free key an overlay should act on: Escape is always named as
 /// such, so a platform that reports it as text or under a modifier still closes.
+/// The key contexts open now, top first, in the order the key handler
+/// tries them: the first one takes the key. Text-field keys sit under the
+/// overlay that owns the field. The terminal is always last.
+fn active_contexts(host: &HostState) -> Vec<keybind::Context> {
+    use keybind::Context::*;
+    let mut stack = Vec::new();
+    let mut push = |open: bool, contexts: &[keybind::Context]| {
+        if open {
+            stack.extend_from_slice(contexts);
+        }
+    };
+    push(host.session_prompt.is_some(), &[Prompt, Text]);
+    push(host.splash.is_some(), &[Splash]);
+    push(host.restore_prompt.is_some(), &[Restore]);
+    push(host.restart_modal.is_some(), &[Dialog]);
+    push(tab_overview::is_open(host), &[Overview, Text]);
+    push(server_card_accepts_input(host), &[Card]);
+    push(host.space_rail.edit.is_some(), &[Rail, Text]);
+    push(host.settings.is_some(), &[Settings, Text]);
+    push(host.transparency.is_some(), &[Transparency, Text]);
+    push(host.dir_picker.is_some(), &[DirPicker, Text]);
+    push(host.palette.is_some(), &[Palette, Text]);
+    push(space_panel::field_open(host), &[SpaceField]);
+    push(
+        host.context_menu.is_some() || host.space_panel.is_some(),
+        &[Menu],
+    );
+    push(host.space_rail.is_active(), &[Rail]);
+    push(host.theme_picker.is_some(), &[ThemePicker]);
+    push(host.space_picker.is_some(), &[Picker, Text]);
+    push(host.tab_rename.is_some(), &[Rename, Text]);
+    push(host.find.active, &[Find, Text]);
+    push(walkthrough_caption_view(host).is_some(), &[Caption]);
+    push(
+        host.mux.is_placeholder(host.mux.focused_id()),
+        &[Placeholder],
+    );
+    stack.push(Terminal);
+    stack.dedup();
+    stack
+}
+
 /// The pointer gesture a mouse `button` makes with the held modifiers.
 fn pointer_gesture(host: &HostState, button: keybind::KeyName) -> Option<&'static str> {
     keybind::pointer_action(&host.keymap, button, host.modifiers)

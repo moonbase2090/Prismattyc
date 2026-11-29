@@ -70,14 +70,15 @@ most 16 entries. A full terminal reset clears both stacks.
 
 What the flags change depends on the program:
 
-- The terminal (`prismattyc`) encodes keys by the flags: disambiguate, event
-  types (repeat and release), report all keys, and report associated text.
+- The terminal (`prismattyc`) encodes keys by all five flags: disambiguate,
+  event types (repeat and release), report alternate keys, report all keys,
+  and report associated text.
 - The desktop app (`prismattyc-host`) keeps the same flag stacks but applies
   only two flags today. With report all keys, Enter is sent as `ESC [ 13 u`
   (`ESC [ 13 ; mod u` with modifiers). With disambiguate, Enter stays legacy,
   and unmodified Home, End and arrow keys keep the CSI form even in
   application cursor mode. Every other key, including Escape and Ctrl+letter,
-  uses the legacy xterm encoding. The desktop app does not send key repeat or
-  release events.
+  uses the legacy xterm encoding. A held key repeats as ordinary presses, and
+  the desktop app does not report Kitty repeat or release event types.
 
 The compatibility matrix lists the supported flags and remaining limits.

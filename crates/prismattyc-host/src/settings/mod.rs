@@ -416,8 +416,8 @@ impl Panel {
                         format!("{}: {}",row_label(&row.command,&row.label),text.into_iter().collect::<String>())
                     }
                     EditorFocus::Capture{row:active_row,refused} if *active_row==index=>match refused {
-                        Some(reason)=>format!("{reason}. Press another chord, or Esc to cancel"),
-                        None=>"Press the chord to bind, or Esc to cancel (Enter and Escape bind with Ctrl, Alt or Super)".into(),
+                        Some(reason)=>format!("{reason} · Esc cancels"),
+                        None=>"Press a chord to bind · Esc cancels".into(),
                     },
                     _=>row.label,
                 };
@@ -1246,9 +1246,15 @@ impl Panel {
                     };
                     let parsed = crate::keybind::Chord::parse(&chord.to_string());
                     if let Err(reason) = &parsed {
+                        // Short enough that the Esc hint stays on screen.
+                        let refused = if chord.ctrl || chord.alt || chord.super_key {
+                            reason.clone()
+                        } else {
+                            format!("{chord} needs Ctrl, Alt or Super")
+                        };
                         editor.cursor = EditorFocus::Capture {
                             row,
-                            refused: Some(reason.clone()),
+                            refused: Some(refused),
                         };
                     }
                     if let Ok(chord) = parsed {

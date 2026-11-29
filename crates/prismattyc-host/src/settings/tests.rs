@@ -496,7 +496,7 @@ fn escape_cancels_binding_capture_and_keeps_the_binding() {
     assert!(
         !row_labels(&fixture)
             .iter()
-            .any(|label| label.starts_with("Press the chord")),
+            .any(|label| label.starts_with("Press a chord")),
         "Escape must leave capture"
     );
     // Capture is over, so this chord does not replace the binding.
@@ -521,7 +521,7 @@ fn a_key_without_a_modifier_is_refused_with_the_reason_and_capture_continues() {
     assert!(
         labels
             .iter()
-            .any(|label| label.contains("needs ctrl, alt, or super") && label.contains("Esc")),
+            .any(|label| label == "a needs Ctrl, Alt or Super · Esc cancels"),
         "the refused key says why and how to cancel: {labels:?}"
     );
     // Still capturing: a real chord binds.

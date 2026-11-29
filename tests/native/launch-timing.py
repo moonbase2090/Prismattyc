@@ -28,7 +28,8 @@ app and server logs.
   launch-timing.py --bins target/release --out DIR [--runs 5] [--key-relay DIR]
                    [--app-arg ARG ...]
 
---app-arg passes an argument to the app, such as --gpu for the GPU present.
+--app-arg passes an argument to the app. Join an argument that starts with a
+dash with `=`, as in --app-arg=--gpu for the GPU present.
 """
 import argparse
 import importlib.util

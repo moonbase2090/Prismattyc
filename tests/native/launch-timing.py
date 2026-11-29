@@ -19,6 +19,8 @@ new-window key), so each figure covers everything the user waits for:
 - to_window_ms: spawn to the window existing and visible;
 - to_frame_ms:  spawn to the window's first presented frame.
 
+The profile turns the splash off, so the first frame is the terminal itself.
+
 OUT gets result.json (every run and the medians), result.md (a table) and the
 app and server logs.
 
@@ -64,7 +66,9 @@ class Profile:
         for name in ('home', 'config', 'data', 'state', 'runtime'):
             (self.root / name).mkdir(mode=0o700)
         self.config = self.root / 'config.toml'
-        self.config.write_text('start_at_login = false\nautomatic_update_checks = false\n'
+        # The splash is off, so the first frame is the terminal itself, and
+        # the new-window key is not taken by the splash.
+        self.config.write_text('splash = false\nstart_at_login = false\nautomatic_update_checks = false\n'
                                'install_agent_skills = false\n'
                                + ('[mux]\nshell = "cmd.exe"\n' if os.name == 'nt' else '')
                                + '[keys]\nnew_window = "ctrl+shift+m"\n')

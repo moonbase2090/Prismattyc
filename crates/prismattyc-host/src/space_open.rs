@@ -56,6 +56,11 @@ pub struct Completion {
     pub session_name: Option<String>,
 }
 
+/// How long after a failed helper exits its stderr reader may still be
+/// finishing. The reader thread can be scheduled late under load, so the
+/// diagnostic waits for it across polls instead of blocking a poll.
+const STDERR_GRACE: Duration = Duration::from_secs(2);
+
 fn capture_stderr(child: &mut Child) -> Option<std::sync::mpsc::Receiver<String>> {
     use std::io::Read;
     let mut stderr = child.stderr.take()?;
@@ -164,11 +169,16 @@ impl Opens {
         let failed_without_write =
             !status.success() && current == active.before && active.applied.is_none();
         let error = if !status.success() {
-            let detail = active
-                .stderr
-                .as_ref()
-                .and_then(|rx| rx.recv_timeout(Duration::from_millis(20)).ok())
-                .filter(|message| !message.is_empty());
+            let detail = match active.stderr.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(message)) => Some(message),
+                Some(Err(std::sync::mpsc::TryRecvError::Empty))
+                    if exited_at.elapsed() < STDERR_GRACE =>
+                {
+                    return None;
+                }
+                _ => None,
+            }
+            .filter(|message| !message.is_empty());
             Some(detail.unwrap_or_else(|| format!("pmux exited {status}")))
         } else if active.request.mode == Mode::NewWindow || active.applied == Some(true) {
             None
@@ -415,6 +425,72 @@ mod tests {
         assert_eq!(
             opens.next().unwrap().session_name.as_deref(),
             Some("available")
+        );
+    }
+
+    /// A failed helper whose stderr reader has not delivered yet, with the
+    /// reader's sender held by the test.
+    fn failed_with_pending_stderr(opens: &mut Opens) -> std::sync::mpsc::Sender<String> {
+        start(opens, "work", Mode::Switch, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let active = opens.active.as_mut().unwrap();
+        active.stderr = Some(rx);
+        drop(active.child.stdin.take());
+        let status = active.child.wait().unwrap();
+        active.exited = Some((status, Instant::now()));
+        tx
+    }
+
+    #[test]
+    fn failed_helper_waits_for_a_late_stderr_reader() {
+        let mut opens = Opens::default();
+        let tx = failed_with_pending_stderr(&mut opens);
+        assert!(
+            opens.poll(None).is_none(),
+            "the diagnostic must wait for the reader"
+        );
+        assert!(opens.busy());
+        tx.send("session name taken is already in use".into())
+            .unwrap();
+        let completed = opens.poll(None).expect("completes once stderr arrives");
+        assert_eq!(
+            completed.error.as_deref(),
+            Some("session name taken is already in use")
+        );
+    }
+
+    #[test]
+    fn failed_helper_falls_back_to_its_status_without_stderr() {
+        let mut opens = Opens::default();
+        let tx = failed_with_pending_stderr(&mut opens);
+        drop(tx);
+        let completed = opens.poll(None).expect("a closed reader ends the wait");
+        assert!(
+            completed
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("pmux exited "),
+            "{:?}",
+            completed.error
+        );
+
+        let mut opens = Opens::default();
+        let _tx = failed_with_pending_stderr(&mut opens);
+        let active = opens.active.as_mut().unwrap();
+        let status = active.exited.unwrap().0;
+        active.exited = Some((status, Instant::now() - STDERR_GRACE));
+        let completed = opens
+            .poll(None)
+            .expect("a stalled reader ends at the grace");
+        assert!(
+            completed
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("pmux exited "),
+            "{:?}",
+            completed.error
         );
     }
 

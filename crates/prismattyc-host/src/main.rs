@@ -102,6 +102,7 @@ mod update_check;
 mod update_flow;
 mod update_meter;
 mod update_notes;
+mod warmup;
 // cargo-mutants 27.1 does not recognize nested cfg(all(test, ...)).
 // Keep cfg(test) separate so mutation targets exclude the test fixture.
 #[cfg(test)]
@@ -3300,6 +3301,8 @@ struct App {
     update_restart_notice: Option<String>,
     #[cfg(windows)]
     restart_resume: Option<restart::Resume>,
+    /// Startup work running on threads; see [`warmup`].
+    warmup: warmup::Warmup,
     /// Set when a second launch arrives before the first window exists.
     #[cfg(windows)]
     pending_focus: bool,
@@ -3312,9 +3315,6 @@ impl App {
         startup_config_error: Option<String>,
         proxy: EventLoopProxy<UserAction>,
     ) -> Result<Self> {
-        if file_config.chrome_style() == config::ChromeStyle::Graphite {
-            graphite::preload_chrome_font();
-        }
         let wake_pending = Arc::new(AtomicBool::new(false));
         let pending = wake_pending.clone();
         let event_proxy = proxy.clone();
@@ -3410,6 +3410,7 @@ impl App {
             update_restart_notice: None,
             #[cfg(windows)]
             restart_resume: None,
+            warmup: warmup::Warmup::default(),
             #[cfg(windows)]
             pending_focus: false,
         })
@@ -21709,9 +21710,8 @@ fn mouse_input_decision(context: MouseInputContext) -> MouseInputDecision {
 }
 
 impl App {
-    fn ensure_pmuxd_for_startup(&self) -> Result<()> {
-        let socket = host_mux_socket().context("mux socket path")?;
-        daemon_startup::ensure_pmuxd_started(&pmux_bin(), &socket)
+    fn ensure_pmuxd_for_startup(&mut self) -> Result<()> {
+        self.warmup.pmuxd(&pmux_bin(), host_mux_socket().as_deref())
     }
 
     /// Fold the probe's sample into the server state, copy it to every
@@ -21907,6 +21907,7 @@ impl ApplicationHandler<UserAction> for App {
             restore_prompt::sync_login_registration();
         }
         if restart::resume(self, event_loop) {
+            self.warmup.release_terminal_font();
             return;
         }
         let (reopened, unopened) = update_flow::open_saved_windows(self, event_loop);
@@ -21917,6 +21918,8 @@ impl ApplicationHandler<UserAction> for App {
                 event_loop.exit();
             }
         }
+        // The first windows have their terminal faces now.
+        self.warmup.release_terminal_font();
         update_flow::resume(self, &unopened);
     }
 
@@ -23578,6 +23581,19 @@ fn main() -> Result<()> {
         );
     }
 
+    // Start the font parses and the pmux server on threads now, so they
+    // overlap building the event loop, the app state and the first window.
+    let warmup = warmup::Warmup::start(
+        file_config.chrome_style() == config::ChromeStyle::Graphite,
+        (
+            file_config.font.clone(),
+            file_config.font_fallback.clone().unwrap_or_default(),
+        ),
+        cli.gpu,
+        pmux_bin(),
+        host_mux_socket(),
+    );
+
     let mut event_loop_builder = EventLoop::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -23599,6 +23615,7 @@ fn main() -> Result<()> {
     }
 
     let mut app = App::new(cli, file_config, startup_config_error, proxy)?;
+    app.warmup = warmup;
     #[cfg(windows)]
     {
         app.restart_resume = restart_resume;

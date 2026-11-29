@@ -797,10 +797,13 @@ mod tests {
             ),
             "700",
         );
-        let woke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = woke.clone();
+        // The worker sends its result and then wakes the window, so the test
+        // waits for the wake itself rather than reading a flag right after
+        // the result arrives.
+        let (woke_tx, woke) = std::sync::mpsc::channel();
+        let woke_tx = std::sync::Mutex::new(woke_tx);
         let wake: mux::Wake = std::sync::Arc::new(move || {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = woke_tx.lock().unwrap().send(());
         });
         let release = spawn_release(
             pmux,
@@ -822,7 +825,7 @@ mod tests {
             .expect("the worker reports");
         assert_eq!(failures, ["alpha: server busy"]);
         assert!(
-            woke.load(std::sync::atomic::Ordering::SeqCst),
+            woke.recv_timeout(Duration::from_secs(30)).is_ok(),
             "the window is woken"
         );
         assert_eq!(release.space, "work");

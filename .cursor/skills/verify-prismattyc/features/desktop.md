@@ -406,3 +406,23 @@ window width while keeping the terminal cell count constant as well.
 No host or VM input is permitted without the coordinator's desktop allocation.
 A missing allocation, display, Accessibility permission, or relevant OS is an
 unmet prerequisite. Report it separately from passing non-window probes.
+
+## Measure launch time
+
+`PRISMATTYC_LAUNCH_TIMING=1` makes the app print `prismattyc-host: launch:` lines at
+process entry (`main`), when each window exists and is visible
+(`window_created`) and at each window's first presented frame (`first_frame`),
+with `unix_ms` and `since_main_ms`. Nothing is printed by default.
+
+`tests/native/launch-timing.py --bins "$verify_bins" --out "$verify_evidence/launch" --runs 5`
+measures, on a private profile with the splash off:
+
+- cold: no pmux server running;
+- warm: a server already running (the launch shows the restore prompt);
+- second: a second window from the new-window key, after closing that prompt.
+
+It writes `result.json` and a median table in `result.md`. Each figure runs
+from the drive's own clock before it spawns the app or presses the key. On
+Linux, run it under Xvfb with Openbox as in the drives above; the figures then
+reflect software rendering. On macOS in a VM, pass `--key-relay DIR` with a
+relay that sends the keys over VNC. Never run it in the owner's session.

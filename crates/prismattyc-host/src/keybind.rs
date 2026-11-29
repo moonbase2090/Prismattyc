@@ -1155,11 +1155,12 @@ impl KeysValue {
 
 /// Inputs that stay hard-coded (D-K3). A user chord equal to one of these is
 /// a load error: it would be swallowed before the table, or break a
-/// semantic rule (Ctrl+C with a selection copies, otherwise interrupts).
+/// semantic rule (plain Ctrl+C interrupts, and copies a selection only when
+/// `smart_ctrl_c` is on).
 const FIXED: &[(&str, &str)] = &[
     (
         "ctrl+c",
-        "plain Ctrl+C: copy with a selection, else interrupt (text selection D-H4)",
+        "interrupt; copies a selection when smart_ctrl_c is on",
     ),
     ("ctrl+2", "keyboard-select mark (text selection D-H3)"),
     ("ctrl+space", "keyboard-select mark (text selection D-H3)"),
@@ -2450,6 +2451,15 @@ mod tests {
             let err = KeyMap::from_config(Some(&one("copy", reserved))).unwrap_err();
             assert!(err.contains("reserved"), "{reserved}: {err}");
         }
+        let err = KeyMap::from_config(Some(&one("copy", "ctrl+c"))).unwrap_err();
+        assert!(
+            err.contains("smart_ctrl_c") && err.contains("interrupt"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("copy with a selection, else interrupt"),
+            "{err}"
+        );
     }
 }
 

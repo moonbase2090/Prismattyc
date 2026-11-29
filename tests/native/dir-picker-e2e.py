@@ -8,12 +8,13 @@ starts in PROJECT. PROJECT holds the folders `alpha`, `beta` (with
 
 1. presses Ctrl+Shift+G and waits for the listing of PROJECT: four rows
    (`.`, `..`, `alpha/`, `beta/`), the hidden folder and the file left out;
-2. types `be` and waits for one row (`beta/`);
+2. types `b` and waits for one row (`beta/`);
 3. presses Tab and waits for the listing of `beta`: three rows, one level
    deeper;
 4. presses Enter on the first row (`.`, the folder being listed) and waits
    for the picker to close. A new session must then exist whose pane's
-   working directory, as the pmux server reports it, is PROJECT/beta;
+   working directory, as the pmux server reports it, is PROJECT/beta, and
+   whose shell prints that folder;
 5. opens the picker again and closes it with Escape.
 
 Waits are on the app's change lines (PRISMATTYC_UI_EVENTS=1), which carry
@@ -128,6 +129,20 @@ def main():
         elif sys.platform.startswith('linux'):
             subprocess.run(['import', '-window', 'root', str(path)], check=True, timeout=60)
 
+    def await_text(session, pane, needle):
+        """Wait until the pane shows `needle`, through a watching attach."""
+        socket = ['--socket', str(socket_path)] if socket_path else []
+        watch = subprocess.Popen([str(bins / ('pmux' + EXE)), *socket, 'attach', session, '--watch', '--json',
+                                  '--pane', pane], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True, errors='replace')
+        reader = LineReader(watch, out / 'watch.log', lambda line: needle in line)
+        try:
+            reader.await_line(lambda line: needle in line, f'{needle!r} in the pane', 60)
+        finally:
+            watch.terminate()
+            watch.wait(10)
+            reader.thread.join(10)
+
     def sessions():
         return {line.split()[1] for line in cli('ls').splitlines() if line.startswith('session ')}
 
@@ -161,10 +176,9 @@ def main():
         record('Ctrl+Shift+G lists the pane folder: ., .., alpha/, beta/ (no hidden folder, no file)')
 
         keys.press('b')
-        keys.press('e')
         filtered = change(picker(lambda state: state['rows'] == 1), 'filtered to beta')
         capture('picker-filtered', filtered['seq'])
-        record('typing "be" leaves one row')
+        record('typing "b" leaves one row, beta/')
 
         keys.press('Tab')
         inside = change(picker(lambda state: state['rows'] == 3 and state['depth'] == depth + 1), 'listing of beta')
@@ -175,15 +189,21 @@ def main():
         closed = change(lambda ui: ui.get('modal') is None, 'picker closed after Enter')
         new = sorted(sessions() - before)
         assert len(new) == 1, f'expected one new session, got {new}'
-        reply = json.loads(cli('dir', 'list', '--pane', pane_of(new[0])))
+        pane = pane_of(new[0])
+        reply = json.loads(cli('dir', 'list', '--pane', pane))
         where = Path(reply['listing']['path']).resolve()
         assert where == (project / 'beta').resolve(), reply
         assert [entry['name'] for entry in reply['listing']['entries']] == ['inner'], reply
-        capture('after-open', closed['seq'])
+        # The new tab's shell prints where it is; capture the frame after.
+        cli('send', pane, 'cd' if os.name == 'nt' else 'pwd', '--enter')
+        await_text(new[0], pane, 'beta')
         record(f'Enter opened session {new[0]} whose pane works in project/beta')
 
+        # Reopening the picker gives a change line; the frame just before it
+        # shows the new tab after its shell printed its folder.
         keys.press('g', ctrl=True, shift=True)
-        change(picker(lambda state: True), 'picker open again')
+        reopened = change(picker(lambda state: True), 'picker open again')
+        capture('after-open', reopened['seq'] - 1)
         keys.press('Escape')
         change(lambda ui: ui.get('modal') is None, 'picker closed by Escape')
         assert sessions() == before | set(new), 'Escape must not open anything'

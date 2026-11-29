@@ -18466,6 +18466,7 @@ fn event_action(
     keymap: &keybind::KeyMap,
     event: &winit::event::KeyEvent,
     modifiers: ModifiersState,
+    facts: keybind::Facts,
 ) -> Option<keybind::Action> {
     let shortcut = event.key_without_modifiers();
     event_action_from_keys(
@@ -18474,6 +18475,7 @@ fn event_action(
         &event.logical_key,
         event.physical_key,
         modifiers,
+        facts,
     )
 }
 
@@ -18485,41 +18487,37 @@ fn event_action_from_keys(
     logical: &Key,
     physical: PhysicalKey,
     modifiers: ModifiersState,
+    facts: keybind::Facts,
 ) -> Option<keybind::Action> {
-    keymap.action(shortcut, physical, modifiers).or_else(|| {
-        if shortcut != logical {
-            keymap.action(logical, physical, modifiers)
-        } else {
-            None
-        }
-    })
+    keymap
+        .action_with(shortcut, physical, modifiers, facts)
+        .or_else(|| {
+            if shortcut != logical {
+                keymap.action_with(logical, physical, modifiers, facts)
+            } else {
+                None
+            }
+        })
 }
 
+/// True when the default keymap stops `action` inside a full-screen program
+/// (tests): copy, select all and line scroll give way unless Super is held.
+#[cfg(test)]
 fn action_blocked_by_guest_alt(
     action: keybind::Action,
     guest_alt: bool,
     modifiers: ModifiersState,
 ) -> bool {
-    guest_alt
-        && matches!(
-            action,
-            keybind::Action::Copy
-                | keybind::Action::SelectAll
-                | keybind::Action::ScrollLineUp
-                | keybind::Action::ScrollLineDown
-        )
-        && !modifiers.super_key()
+    let facts = keybind::Facts::default()
+        .with(keybind::Fact::GuestAltScreen, guest_alt)
+        .with(keybind::Fact::SuperHeld, modifiers.super_key());
+    !keybind::default_keymap().action_allowed(action, facts)
 }
 
-fn repeated_copy_action_is_consumed(
-    action: Option<keybind::Action>,
-    repeat: bool,
-    guest_alt: bool,
-    modifiers: ModifiersState,
-) -> bool {
-    repeat
-        && action == Some(keybind::Action::Copy)
-        && !action_blocked_by_guest_alt(keybind::Action::Copy, guest_alt, modifiers)
+/// A held copy chord is consumed so it never repeats into the program.
+/// `action` already honours the keymap's conditions.
+fn repeated_copy_action_is_consumed(action: Option<keybind::Action>, repeat: bool) -> bool {
+    repeat && action == Some(keybind::Action::Copy)
 }
 
 enum MuxApplyResult {
@@ -19173,14 +19171,10 @@ fn selected_clipboard_text(selection: &Selection, content: content::Content<'_>)
     Some(text)
 }
 
-fn dispatch_copy_action(
-    guest_alt: bool,
-    modifiers: ModifiersState,
-    copy: impl FnOnce() -> bool,
-) -> Dispatch {
+fn dispatch_copy_action(allowed: bool, copy: impl FnOnce() -> bool) -> Dispatch {
     // Copy is handled even when no selection is available; it must not fall
     // through to terminal input (where it could become Ctrl+C / ETX).
-    if !action_blocked_by_guest_alt(keybind::Action::Copy, guest_alt, modifiers) {
+    if allowed {
         let _ = copy();
     }
     Dispatch::Handled
@@ -21321,11 +21315,14 @@ fn dispatch_action(
             let _ = paste_clipboard_native(host);
             Dispatch::Handled
         }
-        ActionRoute::Copy => dispatch_copy_action(
-            guest_alt_blocks_host_select(&host.emulator, host.mux.focused().content()),
-            host.modifiers,
-            || copy_selection_native(host),
-        ),
+        ActionRoute::Copy => {
+            let guest_alt =
+                guest_alt_blocks_host_select(&host.emulator, host.mux.focused().content());
+            let allowed = host
+                .keymap
+                .action_allowed(keybind::Action::Copy, terminal_facts(host, guest_alt));
+            dispatch_copy_action(allowed, || copy_selection_native(host))
+        }
         ActionRoute::SelectAll => {
             if !guest_alt_blocks_host_select(&host.emulator, host.mux.focused().content()) {
                 select_all_viewport(host);
@@ -22326,7 +22323,14 @@ impl ApplicationHandler<UserAction> for App {
                 // One key-table lookup per event (keybindings). Repeats never
                 // fire one-shot actions; history scroll may repeat.
                 let keymap = self.keymap.clone();
-                let action_any = event_action(&keymap, &event, host.modifiers);
+                let guest_alt =
+                    guest_alt_blocks_host_select(&host.emulator, host.mux.focused().content());
+                let action_any = event_action(
+                    &keymap,
+                    &event,
+                    host.modifiers,
+                    terminal_facts(host, guest_alt),
+                );
                 let action = if event.repeat { None } else { action_any };
                 if handle_transparency_key(host, &event, action) {
                     host.window.request_redraw();
@@ -22478,19 +22482,12 @@ impl ApplicationHandler<UserAction> for App {
                     }
                     _ => {}
                 }
-                if repeated_copy_action_is_consumed(
-                    action_any,
-                    event.repeat,
-                    !host_select,
-                    host.modifiers,
-                ) {
+                if repeated_copy_action_is_consumed(action_any, event.repeat) {
                     host.window.request_redraw();
                     return;
                 }
                 if let Some(action) = action {
-                    let blocked_by_guest_alt =
-                        action_blocked_by_guest_alt(action, !host_select, host.modifiers);
-                    if !blocked_by_guest_alt {
+                    {
                         match dispatch_action(host, action, &self.cli.program, &self.cli.child_args)
                         {
                             Dispatch::Exit => {
@@ -27200,7 +27197,14 @@ mod tests {
         apply_modifier_key_event(&mut cmd, &super_key, ElementState::Pressed);
         assert!(cmd.super_key());
         let c = Key::Character("c".into());
-        let copy = event_action_from_keys(&keymap, &c, &c, PhysicalKey::Code(KeyCode::KeyC), cmd)
+        // A full-screen program owns the alternate screen, and Super is held.
+        let in_guest = |mods: ModifiersState| {
+            keybind::Facts::default()
+                .with(keybind::Fact::GuestAltScreen, true)
+                .with(keybind::Fact::SuperHeld, mods.super_key())
+        };
+        let key_c = PhysicalKey::Code(KeyCode::KeyC);
+        let copy = event_action_from_keys(&keymap, &c, &c, key_c, cmd, in_guest(cmd))
             .expect("Cmd+C resolves through the active keymap");
 
         // winit reports the macOS Command modifier as SUPER. The input path
@@ -27218,7 +27222,8 @@ mod tests {
             },
         );
         let mut copied = None;
-        let result = dispatch_copy_action(true, cmd, || {
+        let allowed = keymap.action_allowed(keybind::Action::Copy, in_guest(cmd));
+        let result = dispatch_copy_action(allowed, || {
             let Some(text) = selected_text else {
                 return false;
             };
@@ -27228,18 +27233,19 @@ mod tests {
 
         assert_eq!(result, Dispatch::Handled);
         assert_eq!(copied.as_deref(), Some("copy me"));
-        assert!(repeated_copy_action_is_consumed(
-            Some(copy),
-            true,
-            true,
-            cmd,
-        ));
-        assert!(!repeated_copy_action_is_consumed(
-            Some(copy),
-            true,
-            true,
+        assert!(repeated_copy_action_is_consumed(Some(copy), true));
+        // Ctrl+Shift+C without Super gives way to the full-screen program, so
+        // a held one is not consumed: it resolves to no action at all.
+        let plain = event_action_from_keys(
+            &keymap,
+            &c,
+            &c,
+            key_c,
             mods(true, true),
-        ));
+            in_guest(mods(true, true)),
+        );
+        assert_eq!(plain, None);
+        assert!(!repeated_copy_action_is_consumed(plain, true));
     }
 
     #[test]

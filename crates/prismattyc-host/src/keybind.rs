@@ -290,6 +290,15 @@ pub trait KeyMapExt {
         physical_key: PhysicalKey,
         modifiers: ModifiersState,
     ) -> Option<Action>;
+
+    /// The action for a key event whose binding's condition holds.
+    fn action_with(
+        &self,
+        key: &Key,
+        physical_key: PhysicalKey,
+        modifiers: ModifiersState,
+        facts: Facts,
+    ) -> Option<Action>;
 }
 
 impl KeyMapExt for KeyMap {
@@ -300,6 +309,21 @@ impl KeyMapExt for KeyMap {
         modifiers: ModifiersState,
     ) -> Option<Action> {
         self.action_for_key(&logical(key), physical(physical_key), mods(modifiers))
+    }
+
+    fn action_with(
+        &self,
+        key: &Key,
+        physical_key: PhysicalKey,
+        modifiers: ModifiersState,
+        facts: Facts,
+    ) -> Option<Action> {
+        self.action_for_key_with(
+            &logical(key),
+            physical(physical_key),
+            mods(modifiers),
+            facts,
+        )
     }
 }
 

@@ -1530,7 +1530,12 @@ can also say:
 - `when`: a condition built from `guest_alt_screen`, `selection`,
   `select_mode`, `keyboard_select`, `scrolled_back`, `smart_ctrl_c`,
   `query_empty`, `super_held`, `family_collapsed` and `repeat` (the key is
-  held down), joined with `&&`, each optionally negated with `!`.
+  held down), joined with `&&`, each optionally negated with `!`. Up to four
+  such alternatives may be joined with `||`. `when` works in `[keys]` too:
+  `copy`, `select_all`, `scroll_line_up` and `scroll_line_down` default to
+  `"!guest_alt_screen || super_held"`, so they give way to a full-screen
+  program unless Super is held, and an entry without its own `when` keeps
+  that condition.
 - `extra_modifiers`: modifiers the chord does not name that may also be
   held. `true` allows any, `false` none, and a list such as `["shift"]`
   allows exactly those. Without it, Super may be held too, as for every

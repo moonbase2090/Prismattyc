@@ -49,7 +49,6 @@ crates/prismattyc-host/src/main.rs	find_key_while_open	permanent	typed query tex
 crates/prismattyc-host/src/main.rs	transparency_key_input	permanent	typed digits; Transparency keys resolve through the dialog context
 crates/prismattyc-host/src/main.rs	event_action	permanent	the keymap dispatch itself: hands the event to the keymap
 crates/prismattyc-host/src/main.rs	event_action_from_keys	permanent	converts a key event for the global keymap lookup
-crates/prismattyc-host/src/main.rs	action_blocked_by_guest_alt	temporary	global actions gain when-conditions in slice 1c
 crates/prismattyc-host/src/main.rs	apply_modifier_key_event	permanent	event normalisation: folds modifier keys into modifier state
 crates/prismattyc-host/src/main.rs	apply_modifier_physical	permanent	event normalisation: folds modifier keys into modifier state
 crates/prismattyc-host/src/main.rs	extend_selection_keyboard	permanent	moves the selection by a motion; matches no key events

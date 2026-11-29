@@ -290,78 +290,138 @@ impl Facts {
     }
 }
 
-/// A binding's condition: every term must hold. Empty means always.
+/// One alternative of a condition: facts that must hold and facts that
+/// must not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct When {
+struct Term {
     required: u16,
     refused: u16,
 }
 
+impl Term {
+    fn holds(self, facts: Facts) -> bool {
+        facts.0 & self.required == self.required && facts.0 & self.refused == 0
+    }
+
+    fn excludes(self, other: Term) -> bool {
+        self.required & other.refused != 0 || self.refused & other.required != 0
+    }
+}
+
+/// The most `||` alternatives one condition may have.
+const MAX_ALTERNATIVES: usize = 4;
+
+/// A binding's condition: `fact && !fact`, optionally several such
+/// alternatives joined with `||`. Empty means always.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct When {
+    terms: [Term; MAX_ALTERNATIVES],
+    len: u8,
+}
+
+impl Default for When {
+    fn default() -> When {
+        When::ALWAYS
+    }
+}
+
 impl When {
     pub const ALWAYS: When = When {
-        required: 0,
-        refused: 0,
+        terms: [Term {
+            required: 0,
+            refused: 0,
+        }; MAX_ALTERNATIVES],
+        len: 1,
     };
 
-    /// Parse `fact && !fact && …`.
+    fn terms(&self) -> &[Term] {
+        &self.terms[..self.len as usize]
+    }
+
+    /// Parse `fact && !fact && … || fact && …`.
     pub fn parse(text: &str) -> Result<When, String> {
-        let mut when = When::ALWAYS;
-        for term in text.split("&&").map(str::trim) {
-            if term.is_empty() {
-                return Err(format!("{text:?}: empty condition term"));
-            }
-            let (negated, name) = match term.strip_prefix('!') {
-                Some(name) => (true, name.trim()),
-                None => (false, term),
-            };
-            let fact = Fact::from_name(name).ok_or_else(|| {
-                let known: Vec<&str> = Fact::ALL.iter().map(|fact| fact.name()).collect();
-                format!(
-                    "{text:?}: unknown condition {name:?}; known: {}",
-                    known.join(", ")
-                )
-            })?;
-            if negated {
-                when.refused |= fact.bit();
-            } else {
-                when.required |= fact.bit();
+        let alternatives: Vec<&str> = text.split("||").collect();
+        if alternatives.len() > MAX_ALTERNATIVES {
+            return Err(format!(
+                "{text:?}: at most {MAX_ALTERNATIVES} alternatives joined with ||"
+            ));
+        }
+        let mut when = When {
+            len: alternatives.len() as u8,
+            ..When::ALWAYS
+        };
+        for (slot, alternative) in alternatives.into_iter().enumerate() {
+            let term = &mut when.terms[slot];
+            for part in alternative.split("&&").map(str::trim) {
+                if part.is_empty() {
+                    return Err(format!("{text:?}: empty condition term"));
+                }
+                let (negated, name) = match part.strip_prefix('!') {
+                    Some(name) => (true, name.trim()),
+                    None => (false, part),
+                };
+                let fact = Fact::from_name(name).ok_or_else(|| {
+                    let known: Vec<&str> = Fact::ALL.iter().map(|fact| fact.name()).collect();
+                    format!(
+                        "{text:?}: unknown condition {name:?}; known: {}",
+                        known.join(", ")
+                    )
+                })?;
+                if negated {
+                    term.refused |= fact.bit();
+                } else {
+                    term.required |= fact.bit();
+                }
             }
         }
         Ok(when)
     }
 
-    /// True when no facts can satisfy both: one needs a fact the other
-    /// refuses.
+    /// True when no facts can satisfy both: every alternative of one needs
+    /// a fact that every alternative of the other refuses, pair by pair.
     pub fn excludes(self, other: When) -> bool {
-        self.required & other.refused != 0 || self.refused & other.required != 0
+        self.terms()
+            .iter()
+            .all(|a| other.terms().iter().all(|b| a.excludes(*b)))
     }
 
     pub fn holds(self, facts: Facts) -> bool {
-        facts.0 & self.required == self.required && facts.0 & self.refused == 0
+        self.terms().iter().any(|term| term.holds(facts))
     }
 
     pub fn is_always(self) -> bool {
-        self == When::ALWAYS
+        self.terms().iter().any(|term| *term == Term::default())
+    }
+
+    /// Facts that satisfy the condition: its first alternative's required
+    /// facts.
+    pub fn example(self) -> Facts {
+        Facts(self.terms[0].required)
     }
 }
 
 impl fmt::Display for When {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut first = true;
-        for fact in Fact::ALL {
-            let bit = fact.bit();
-            let prefix = if self.required & bit != 0 {
-                ""
-            } else if self.refused & bit != 0 {
-                "!"
-            } else {
-                continue;
-            };
-            if !first {
-                f.write_str(" && ")?;
+        for (index, term) in self.terms().iter().enumerate() {
+            if index > 0 {
+                f.write_str(" || ")?;
             }
-            first = false;
-            write!(f, "{prefix}{}", fact.name())?;
+            let mut first = true;
+            for fact in Fact::ALL {
+                let bit = fact.bit();
+                let prefix = if term.required & bit != 0 {
+                    ""
+                } else if term.refused & bit != 0 {
+                    "!"
+                } else {
+                    continue;
+                };
+                if !first {
+                    f.write_str(" && ")?;
+                }
+                first = false;
+                write!(f, "{prefix}{}", fact.name())?;
+            }
         }
         Ok(())
     }
@@ -1745,7 +1805,7 @@ pub fn sends(entries: Option<&[KeySend]>) -> Result<Vec<Send>, String> {
 }
 
 impl When {
-    fn parse_or_always(text: &str) -> When {
+    pub(crate) fn parse_or_always(text: &str) -> When {
         if text.is_empty() {
             When::ALWAYS
         } else {
@@ -1986,7 +2046,7 @@ mod tests {
             logical,
             Physical::Unidentified,
             mods,
-            Facts(binding.when.required),
+            binding.when.example(),
         )
     }
 
@@ -2160,6 +2220,73 @@ mod tests {
         assert_eq!(typed(Context::Text, "a", ctrl, none), Some("select_all"));
         // The walkthrough caption hides on Escape, with any modifier.
         assert_eq!(named(Context::Caption, Escape, ctrl, none), Some("dismiss"));
+    }
+
+    #[test]
+    fn conditions_take_alternatives_and_global_keys_honour_them() {
+        let either = When::parse("!guest_alt_screen || super_held").unwrap();
+        let guest = Facts::default().with(Fact::GuestAltScreen, true);
+        assert!(either.holds(Facts::default()));
+        assert!(!either.holds(guest));
+        assert!(either.holds(guest.with(Fact::SuperHeld, true)));
+        assert_eq!(either.to_string(), "!guest_alt_screen || super_held");
+        // Exclusive only when every pair of alternatives is.
+        assert!(!either.excludes(When::parse("guest_alt_screen").unwrap()));
+        assert!(When::parse("selection || scrolled_back")
+            .unwrap()
+            .excludes(When::parse("!selection && !scrolled_back").unwrap()));
+        assert!(
+            When::parse("selection || selection || selection || selection || selection").is_err()
+        );
+
+        // Copy's default chord gives way inside a full-screen program unless
+        // Super is held; an entry with its own condition replaces that.
+        let copy_key = |map: &KeyMap, mods: Mods, facts| {
+            map.action_for_key_with(
+                &Logical::Character("C".into()),
+                Physical::Unidentified,
+                mods,
+                facts,
+            )
+        };
+        let ctrl_shift = Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::NONE
+        };
+        let held_super = Mods {
+            super_key: true,
+            ..ctrl_shift
+        };
+        let defaults = KeyMap::from_config_full(None, None, None, false, false).unwrap();
+        assert_eq!(
+            copy_key(&defaults, ctrl_shift, Facts::default()),
+            Some(crate::Action::Copy)
+        );
+        assert_eq!(copy_key(&defaults, ctrl_shift, guest), None);
+        assert_eq!(
+            copy_key(&defaults, held_super, guest.with(Fact::SuperHeld, true)),
+            Some(crate::Action::Copy)
+        );
+        assert!(!defaults.action_allowed(crate::Action::Copy, guest));
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            "copy".to_string(),
+            KeysValue::Table(ChordEntry::Full {
+                chord: "ctrl+shift+c".into(),
+                match_by: None,
+                when: Some("selection".into()),
+                confirm_reserved: None,
+                extra_modifiers: None,
+            }),
+        );
+        let own = KeyMap::from_config_full(Some(&keys), None, None, false, false).unwrap();
+        let selected = guest.with(Fact::Selection, true);
+        assert_eq!(
+            copy_key(&own, ctrl_shift, selected),
+            Some(crate::Action::Copy)
+        );
+        assert_eq!(copy_key(&own, ctrl_shift, Facts::default()), None);
     }
 
     #[test]

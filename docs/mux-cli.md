@@ -526,8 +526,8 @@ never shell text:
 Only directories are listed: links to directories are included and marked,
 and broken links are left out. Entries are sorted by name, and hidden ones
 (a leading `.`, or the hidden attribute on Windows) appear only with
-`--hidden`. A reply carries at most 2000 entries and sets `truncated` when
-there were more:
+`--hidden`. A reply carries at most 2000 entries and at most 256 KiB of
+JSON, and sets `truncated` when entries were left out:
 
 ```json
 {"version":1,"listing":{"path":"/home/me/src","parent":"/home/me",
@@ -538,7 +538,8 @@ A failure is a reply too, with the exit status 0:
 `{"version":1,"error":{"kind":"not_found","message":"..."}}`. The kinds are
 `not_found`, `permission_denied`, `not_a_directory`, `not_absolute`,
 `no_working_directory`, `foreign_host` (the pane's shell reported a directory
-on another machine, as in a shell reached with `ssh`), `no_server`,
+on another machine, as in a shell reached with `ssh`; a full host name in
+another domain counts as another machine), `no_server`,
 `unsupported` (another request version, or a pmux server older than this
 command), `invalid` and `other`. Requests over 16 KiB, of another version, or
 with unknown fields are refused. `pmux dir list` never starts a pmux server.

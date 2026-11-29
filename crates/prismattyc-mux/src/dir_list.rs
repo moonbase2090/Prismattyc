@@ -22,9 +22,9 @@ pub const MAX_ENTRIES: usize = 2000;
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 /// Largest reply a reader accepts. Entry names stop well before it.
 pub const MAX_REPLY_BYTES: usize = 256 * 1024;
-/// Name bytes one reply carries before it is truncated, leaving room for the
-/// JSON around them.
-const NAME_BUDGET: usize = MAX_REPLY_BYTES / 2;
+/// Reply bytes kept for everything around the entries, besides the path and
+/// parent themselves.
+const FRAME_BYTES: usize = 512;
 
 /// What to list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,15 +319,21 @@ pub fn list_dir(path: &Path, hidden: bool) -> Result<DirListing, DirListError> {
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.name.cmp(&b.name))
     });
+    // Budget by the size each entry takes in the JSON reply: escaping can
+    // double a name. The path appears twice, as `path` and as part of
+    // `parent`.
+    let path_bytes = serde_json::to_vec(&path).map_or(MAX_REPLY_BYTES, |json| json.len());
+    let mut budget = MAX_REPLY_BYTES.saturating_sub(FRAME_BYTES + 2 * path_bytes);
     let mut truncated = false;
-    let mut budget = NAME_BUDGET;
     let mut kept = 0;
     for entry in &entries {
-        if kept == MAX_ENTRIES || entry.name.len() > budget {
+        // The entry and the comma before the next one.
+        let size = serde_json::to_vec(entry).map_or(usize::MAX, |json| json.len() + 1);
+        if kept == MAX_ENTRIES || size > budget {
             truncated = true;
             break;
         }
-        budget -= entry.name.len();
+        budget -= size;
         kept += 1;
     }
     entries.truncate(kept);
@@ -378,16 +384,26 @@ pub fn is_this_host(host: &str) -> bool {
     host_matches(host, &crate::platform::host_name())
 }
 
+/// Two full names (with a domain) must be equal. Only when either side is a
+/// bare short name do the first labels decide, so a same-named machine in
+/// another domain never counts as this one.
 fn host_matches(host: &str, this: &Option<String>) -> bool {
-    let host = host.trim().to_ascii_lowercase();
+    let normalize = |name: &str| name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = normalize(host);
     if host.is_empty() || host == "localhost" || host == "127.0.0.1" || host == "::1" {
         return true;
     }
-    let short = |name: &str| name.split('.').next().unwrap_or_default().to_string();
-    this.as_deref().is_some_and(|this| {
-        let this = this.to_ascii_lowercase();
-        host == this || short(&host) == short(&this)
-    })
+    let Some(this) = this.as_deref().map(normalize) else {
+        return false;
+    };
+    if host == this {
+        return true;
+    }
+    let first = |name: &str| name.split('.').next().unwrap_or_default().to_string();
+    match (host.contains('.'), this.contains('.')) {
+        (true, true) => false,
+        _ => first(&host) == first(&this),
+    }
 }
 
 #[cfg(test)]
@@ -500,6 +516,26 @@ mod tests {
         assert_eq!(parse_reply(&reply).unwrap().entries.len(), MAX_ENTRIES);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn names_that_grow_when_escaped_still_fit_the_reply_limit() {
+        // Every backslash doubles in JSON, so raw name bytes undercount the
+        // reply.
+        let scratch = Scratch::new("escaped");
+        for index in 0..700 {
+            scratch.dir(&format!("{index:04}{}", "\\".repeat(240)));
+        }
+        let listing = list_dir(&scratch.0, false).unwrap();
+        let reply = serde_json::to_vec(&DirListReply::from_result(Ok(listing.clone()))).unwrap();
+        assert!(reply.len() <= MAX_REPLY_BYTES, "{} bytes", reply.len());
+        assert!(listing.truncated, "dropped entries must be marked");
+        assert!(listing.entries.len() < 700);
+        assert_eq!(
+            parse_reply(&reply).unwrap().entries.len(),
+            listing.entries.len()
+        );
+    }
+
     #[test]
     fn dot_and_dot_dot_resolve_by_name() {
         let scratch = Scratch::new("normalize");
@@ -610,10 +646,22 @@ mod tests {
         assert!(host_matches("", &this));
         assert!(host_matches("localhost", &this));
         assert!(host_matches("dev-box", &this));
-        assert!(host_matches("dev-box.local", &this));
         assert!(host_matches("DEV-BOX.example.net", &this));
+        assert!(
+            host_matches("dev-box.example.net.", &this),
+            "a trailing root dot"
+        );
         assert!(!host_matches("build-box", &this));
         assert!(!host_matches("build-box", &None));
+        // A full name in another domain is another machine, even with the
+        // same first label.
+        assert!(!host_matches("dev-box.other.net", &this));
+        assert!(!host_matches("dev-box.local", &this));
+        // When this machine knows only its short name, a full name with
+        // that first label is accepted.
+        let short = Some("dev-box".to_string());
+        assert!(host_matches("dev-box.example.net", &short));
+        assert!(!host_matches("other-box.example.net", &short));
     }
 
     #[test]

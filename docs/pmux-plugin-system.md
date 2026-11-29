@@ -1,8 +1,10 @@
-# Proposal: a versioned pmux plug-in system
+# The pmux plug-in system
 
-Status: proposed, for owner review before implementation. The commands,
-manifests and interfaces below do not exist yet. This proposal changes no
-runtime behavior and does not authorize merging the held connector.
+Status: implemented. The plug-in API is version 2.0.0, and the commands,
+manifests and interfaces below exist. `pmux plugin --help` lists the current
+commands. This page started as the design proposal, so some sections still
+explain the reasoning behind the design. It does not authorize merging the
+held connector.
 
 Use portable WebAssembly components with explicit host capabilities. Keep one
 plug-in manager in each existing pmuxd instance. The daemon continues to own
@@ -12,14 +14,12 @@ ambient filesystem, network or process access.
 
 ## What a user does
 
-All examples in this section describe the proposed interface.
-
 ```sh
-pmux plugin search activity
-pmux plugin install org.moonbase.activity-monitor@1.1.0
+pmux plugin discover
+pmux plugin install org.moonbase.activity-monitor
 pmux plugin inspect org.moonbase.activity-monitor
 pmux plugin enable org.moonbase.activity-monitor --allow activity.read:local
-pmux plugin run org.moonbase.activity-monitor:main
+pmux plugin run org.moonbase.activity-monitor
 pmux plugin update org.moonbase.activity-monitor
 pmux plugin disable org.moonbase.activity-monitor
 ```
@@ -89,11 +89,11 @@ The connector is another package using the same installation and capability
 contracts:
 
 ```sh
-pmux plugin install org.moonbase.activity-connector@1.1.0
+pmux plugin install org.moonbase.activity-connector --version 1.1.0
 pmux plugin enable org.moonbase.activity-connector --allow activity.read:local
-pmux plugin invoke org.moonbase.activity-connector:seats --json '{}'
-pmux plugin invoke org.moonbase.activity-connector:wait --json '{"seat":"worker-a","kinds":["mail_received","room_message"],"timeout_ms":750}'
-pmux plugin invoke org.moonbase.activity-connector:wait --json '{"seat":"worker-a","kinds":["mail_received"],"timeout_ms":0,"cursor":"a0:7"}'
+pmux plugin invoke org.moonbase.activity-connector seats '{}'
+pmux plugin invoke org.moonbase.activity-connector wait '{"seat":"worker-a","kinds":["mail_received","room_message"],"timeout_ms":750}'
+pmux plugin invoke org.moonbase.activity-connector wait '{"seat":"worker-a","kinds":["mail_received"],"timeout_ms":0,"cursor":"a0:7"}'
 pmux-mcp --activity-only
 ```
 
@@ -185,7 +185,7 @@ Its [configuration and packaging PR](https://github.com/moonbase2090/Prismattyc/
 at `4d2fbfd159d28720036974fa0d4b37f07a5b9068` establishes the migration contract
 below. That PR is unmerged at the time of this update, and its release version
 bump is separate. Confirm the final merged source before implementation;
-neither this proposal nor the plug-in port gates that delivery.
+neither this design nor the plug-in port gates that delivery.
 
 The new work is a reusable package, API, permission and lifecycle contract.
 Activity metadata is its first data capability. Installation and invocation
@@ -443,12 +443,12 @@ select the administrative invocation form.
 Supervision must preserve the original allowlist. `--activity-only` is an
 explicit four-export selection, not an implicit global registration policy.
 
-| Proposed module | Responsibility |
+| Module | Responsibility |
 | --- | --- |
 | `pmux-plugin-api` | Versioned WIT, pure domain types, generated guest bindings and validation metadata. |
 | `prismattyc-mux::plugins` | Per-instance desired state, grants, package selection, instances, dispatch, revocation and complete management operations. Wire/storage internals are private. |
 | Manager package store | Verified discovery and immutable publication. No enabled selection or independent grant policy. |
-| Manager runtime | Owned component workers, imports, resource limits, cancellation and version-bound launch. |
+| Manager runtime (`pmux-plugin-runtime`) | Owned component workers, imports, resource limits, cancellation and version-bound launch. |
 | Activity provider | Typed local reads and trusted configured endpoint I/O. It never exposes the full control protocol to a component. |
 | Native view and MCP adapters | Validated presentation/input and approved tool transport. No duplicate registry. |
 | Monitor and connector packages | Pure model/layout/query logic and event handlers using negotiated capabilities. |
@@ -586,7 +586,7 @@ Preserve the shared configuration key from the independent delivery:
 experimental_activity = false
 ```
 
-This proposal shipped with a default of false. The default is now true;
+This design shipped with a default of false. The default is now true;
 false opts out of metadata collection. pmuxd reads this
 setting during startup and watches the config for live changes. The existing
 `--experimental-activity` flag also works; the effective state is flag OR key.
@@ -764,6 +764,10 @@ The eventual implementation needs real packaged behavior proof:
   Mac, Windows and Linux matrix. Core/plugin upgrade and rollback are exercised
   from the separately shipped monitor release.
 
-This proposal has source and document validation only. Runtime containment,
-component portability, package activation and UI parity remain unimplemented
-and unproven.
+Runtime containment is implemented. `pmux-plugin-runtime` hosts each plug-in
+as a wasmtime component with no WASI imports: the linker provides only the
+declared plug-in interfaces. Each instance has a 64 MiB memory cap, a fuel
+budget per call and epoch interruption. Unit tests in `pmux-plugin-runtime`
+cover these limits, and the Contained plug-ins CI job runs the packaged
+plug-ins through the real CLI, daemon and workers on macOS, Windows and
+Ubuntu.

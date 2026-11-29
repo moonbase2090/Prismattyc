@@ -54,12 +54,14 @@ pub enum Context {
     Rail,
     /// Renaming a tab in place.
     Rename,
+    /// The Settings panel.
+    Settings,
     /// A pane whose session has ended.
     Placeholder,
 }
 
 impl Context {
-    pub const ALL: [Context; 20] = [
+    pub const ALL: [Context; 21] = [
         Context::Terminal,
         Context::MacosMenu,
         Context::Palette,
@@ -80,6 +82,7 @@ impl Context {
         Context::Caption,
         Context::Rail,
         Context::Rename,
+        Context::Settings,
     ];
 
     pub fn name(self) -> &'static str {
@@ -103,6 +106,7 @@ impl Context {
             Context::Caption => "caption",
             Context::Rail => "rail",
             Context::Rename => "rename",
+            Context::Settings => "settings",
             Context::Placeholder => "placeholder",
         }
     }
@@ -135,6 +139,7 @@ impl Context {
             Context::Caption => "the walkthrough caption",
             Context::Rail => "the Space rail and sidebar with keyboard focus",
             Context::Rename => "renaming a tab in place",
+            Context::Settings => "the Settings panel",
             Context::Placeholder => "a pane whose session has ended",
         }
     }
@@ -161,6 +166,7 @@ impl Context {
             Context::Caption => CAPTION,
             Context::Rail => RAIL,
             Context::Rename => RENAME,
+            Context::Settings => SETTINGS,
             Context::Placeholder => PLACEHOLDER,
         }
     }
@@ -604,6 +610,19 @@ const fn any_when(chord: &'static str, when: &'static str) -> DefaultBinding {
 /// An overlay key that matches only exactly as written.
 const fn exact(chord: &'static str) -> DefaultBinding {
     exact_when(chord, "")
+}
+
+/// An overlay key that tolerates exactly the modifiers in `extra`, under
+/// `when`.
+const fn with_when(chord: &'static str, extra: Mods, when: &'static str) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Either,
+        when,
+        extra,
+        mac_only: false,
+        shortcuts: false,
+    }
 }
 
 /// An overlay key that matches only exactly as written, under `when`.
@@ -1405,6 +1424,36 @@ pub const TEXT: &[ContextAction] = &[
         ],
         tier: Tier::Normal,
     },
+    ContextAction {
+        name: "caret_left",
+        describe: "move the caret left",
+        defaults: &[any("left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "caret_right",
+        describe: "move the caret right",
+        defaults: &[any("right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "line_start",
+        describe: "move the caret to the start",
+        defaults: &[any("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "line_end",
+        describe: "move the caret to the end",
+        defaults: &[any("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_forward",
+        describe: "delete the character after the caret",
+        defaults: &[any("delete")],
+        tier: Tier::Normal,
+    },
 ];
 
 /// The Transparency dialog. The defaults reproduce the keys it handled
@@ -1579,6 +1628,54 @@ pub const RENAME: &[ContextAction] = &[
         name: "cancel",
         describe: "keep the old name",
         defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The Settings panel. The defaults reproduce the keys it handled
+/// before they were bindings. Key capture records raw keys and is not a
+/// binding; Escape on its own always cancels it.
+pub const SETTINGS: &[ContextAction] = &[
+    ContextAction {
+        name: "up",
+        describe: "the row above, or back to the sections",
+        defaults: &[any("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "the row below, or into the rows",
+        defaults: &[any("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "left",
+        describe: "the previous section, or step the value down",
+        defaults: &[any("left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "right",
+        describe: "the next section, or step the value up",
+        defaults: &[any("right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "activate",
+        describe: "change or open the row",
+        defaults: &[with_when("enter", extra::NOT_SHIFT, "!repeat")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "edit",
+        describe: "edit the row's value",
+        defaults: &[any_when("shift+enter", "!repeat")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "back out one level, or close Settings",
+        defaults: &[any_when("escape", "!repeat")],
         tier: Tier::Normal,
     },
 ];

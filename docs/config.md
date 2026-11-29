@@ -1041,6 +1041,26 @@ sidebar_collapse = "ctrl+alt+shift+s"
 #   { chord = "ctrl+a", match = "character", extra_modifiers = true },
 #   { chord = "super+a", match = "character", extra_modifiers = true },
 # ]
+# move the caret left.
+# caret_left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# move the caret right.
+# caret_right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# move the caret to the start.
+# line_start = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# move the caret to the end.
+# line_end = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# delete the character after the caret.
+# delete_forward = [
+#   { chord = "delete", extra_modifiers = true },
+# ]
 # [key_contexts.transparency] the Transparency dialog
 # the control above.
 # up = [
@@ -1147,6 +1167,35 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # keep the old name.
 # cancel = [
 #   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.settings] the Settings panel
+# the row above, or back to the sections.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# the row below, or into the rows.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# the previous section, or step the value down.
+# left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# the next section, or step the value up.
+# right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# change or open the row.
+# activate = [
+#   { chord = "enter", when = "!repeat", extra_modifiers = ["ctrl", "alt", "super"] },
+# ]
+# edit the row's value.
+# edit = [
+#   { chord = "shift+enter", when = "!repeat", extra_modifiers = true },
+# ]
+# back out one level, or close Settings.
+# cancel = [
+#   { chord = "escape", when = "!repeat", extra_modifiers = true },
 # ]
 # [[key_sends]] sends up to 16 bytes to the program; only a person edits these.
 # chord = "ctrl+alt+c"

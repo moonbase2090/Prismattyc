@@ -542,11 +542,31 @@ impl Panel {
             other => other,
         };
         self.select(index);
-        let _ = self.key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+        let _ = self.key_resolved(
+            &Key::Dead(None),
+            ModifiersState::empty(),
+            false,
+            (Some("activate"), None),
+        );
     }
 
-    /// Return true only when the modal closes. Every event is otherwise consumed.
+    /// Handle a key under the default keymap (tests).
+    #[cfg(test)]
     pub fn input_key(&mut self, key: &Key, mods: ModifiersState, repeat: bool) -> InputResult {
+        let actions = default_actions(key, mods, repeat);
+        self.input_key_resolved(key, mods, repeat, actions)
+    }
+
+    /// Return true only when the modal closes. Every event is otherwise
+    /// consumed. `actions` are the settings and text-field contexts'
+    /// actions for the key.
+    pub fn input_key_resolved(
+        &mut self,
+        key: &Key,
+        mods: ModifiersState,
+        repeat: bool,
+        actions: (Option<&str>, Option<&str>),
+    ) -> InputResult {
         let text_focus = matches!(
             self.focus,
             Focus::Editing(Editor {
@@ -554,35 +574,45 @@ impl Panel {
                 ..
             })
         );
-        if text_focus
-            && (mods.control_key() || mods.super_key())
-            && matches!(key,Key::Character(text)if text.eq_ignore_ascii_case("v"))
-        {
+        if text_focus && actions.1 == Some("paste") {
             InputResult::Paste
-        } else if self.key(key, mods, repeat) {
+        } else if self.key_resolved(key, mods, repeat, actions) {
             InputResult::Close
         } else {
             InputResult::Consumed
         }
     }
 
+    /// Handle a key under the default keymap (tests).
+    #[cfg(test)]
     pub fn key(&mut self, key: &Key, mods: ModifiersState, repeat: bool) -> bool {
-        if repeat && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
-            return false;
-        }
+        let actions = default_actions(key, mods, repeat);
+        self.key_resolved(key, mods, repeat, actions)
+    }
+
+    /// Handle a key. `action` is the settings context's action for it and
+    /// `text` the text-field context's; held Enter and Escape resolve to
+    /// neither. Key capture reads the raw key.
+    pub fn key_resolved(
+        &mut self,
+        key: &Key,
+        mods: ModifiersState,
+        repeat: bool,
+        (action, text): (Option<&str>, Option<&str>),
+    ) -> bool {
         let focus = std::mem::replace(&mut self.focus, Focus::Sections);
         match focus {
-            Focus::Sections => match key {
-                Key::Named(NamedKey::Escape) => return true,
-                Key::Named(NamedKey::ArrowLeft) => {
+            Focus::Sections => match action {
+                Some("cancel") => return true,
+                Some("left") => {
                     self.section = (self.section + Section::ALL.len() - 1) % Section::ALL.len();
                     self.scroll = 0;
                 }
-                Key::Named(NamedKey::ArrowRight) => {
+                Some("right") => {
                     self.section = (self.section + 1) % Section::ALL.len();
                     self.scroll = 0;
                 }
-                Key::Named(NamedKey::ArrowDown | NamedKey::Enter) => {
+                Some("down" | "activate" | "edit") => {
                     self.focus = Focus::Rows(
                         self.remembered[self.section].min(self.row_count().saturating_sub(1)),
                     )
@@ -592,19 +622,19 @@ impl Panel {
             Focus::Rows(mut row) if Section::ALL[self.section] == Section::Plugins => {
                 row = row.min(self.row_count().saturating_sub(1));
                 self.focus = Focus::Rows(row);
-                match key {
-                    Key::Named(NamedKey::Escape) => self.focus = Focus::Sections,
-                    Key::Named(NamedKey::ArrowUp) => {
+                match action {
+                    Some("cancel") => self.focus = Focus::Sections,
+                    Some("up") => {
                         self.focus = if row == 0 {
                             Focus::Sections
                         } else {
                             Focus::Rows(row - 1)
                         }
                     }
-                    Key::Named(NamedKey::ArrowDown) => {
+                    Some("down") => {
                         self.focus = Focus::Rows((row + 1).min(self.row_count().saturating_sub(1)))
                     }
-                    Key::Named(NamedKey::Enter) if self.plugins.activate(row) => {
+                    Some("activate" | "edit") if self.plugins.activate(row) => {
                         self.focus = Focus::Rows(0);
                         self.scroll = 0;
                     }
@@ -618,31 +648,29 @@ impl Panel {
                 let row_count = self.row_count();
                 row = row.min(row_count.saturating_sub(1));
                 self.focus = Focus::Rows(row);
-                match key {
-                    Key::Named(NamedKey::Escape) if self.stop_confirmation.take().is_some() => {}
-                    Key::Named(NamedKey::Escape) => self.focus = Focus::Sections,
-                    Key::Named(NamedKey::ArrowUp) => {
+                match action {
+                    Some("cancel") if self.stop_confirmation.take().is_some() => {}
+                    Some("cancel") => self.focus = Focus::Sections,
+                    Some("up") => {
                         self.focus = if row == 0 {
                             Focus::Sections
                         } else {
                             Focus::Rows(row - 1)
                         }
                     }
-                    Key::Named(NamedKey::ArrowDown) => {
+                    Some("down") => {
                         self.focus = Focus::Rows((row + 1).min(row_count.saturating_sub(1)))
                     }
-                    Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
-                        if self.pending.is_none() =>
-                    {
+                    Some(step @ ("left" | "right")) if self.pending.is_none() => {
                         if let Some(index) = self.control_at(row) {
-                            self.step(index, matches!(key, Key::Named(NamedKey::ArrowRight)));
+                            self.step(index, step == "right");
                         }
                     }
-                    Key::Named(NamedKey::Enter) if self.pending.is_none() => {
+                    Some(how @ ("activate" | "edit")) if self.pending.is_none() => {
                         if let Some(action) = self.mux_action().filter(|_| row == 0) {
                             self.activate_server(action);
                         } else if let Some(index) = self.control_at(row) {
-                            if mods.shift_key() || !self.controls[index].kind.cycles_on_enter() {
+                            if how == "edit" || !self.controls[index].kind.cycles_on_enter() {
                                 self.edit(index)
                             } else {
                                 self.cycle(index);
@@ -659,7 +687,7 @@ impl Panel {
                 }
             }
             Focus::Editing(mut editor) => {
-                self.editor_key(&mut editor, key, mods);
+                self.editor_key(&mut editor, key, mods, repeat, (action, text));
                 if !matches!(self.focus, Focus::Rows(_)) {
                     self.focus = Focus::Editing(editor);
                 }
@@ -1224,10 +1252,23 @@ impl Panel {
         rows
     }
 
-    fn editor_key(&mut self, editor: &mut Editor, key: &Key, mods: ModifiersState) {
+    fn editor_key(
+        &mut self,
+        editor: &mut Editor,
+        key: &Key,
+        mods: ModifiersState,
+        repeat: bool,
+        (action, text_action): (Option<&str>, Option<&str>),
+    ) {
         let cursor = std::mem::replace(&mut editor.cursor, EditorFocus::Row(0));
         match cursor {
             EditorFocus::Capture { row, refused } => {
+                // Capture records the raw key. A held Enter or Escape is
+                // not a new press.
+                if repeat && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
+                    editor.cursor = EditorFocus::Capture { row, refused };
+                    return;
+                }
                 // Escape on its own cancels and leaves the binding as it was.
                 // With Ctrl, Alt or Super it is a chord like any other.
                 if matches!(key, Key::Named(NamedKey::Escape))
@@ -1293,26 +1334,24 @@ impl Panel {
                 let mut chars: Vec<char> = text.chars().collect();
                 let mut finish = false;
                 let mut cancel = false;
-                match key {
-                    Key::Named(NamedKey::Escape) => cancel = true,
-                    Key::Named(NamedKey::Enter) => finish = true,
-                    Key::Named(NamedKey::ArrowLeft) => {
+                match (text_action, action) {
+                    (Some("caret_left"), _) => {
                         caret = caret.saturating_sub(1);
                         select_all = false;
                     }
-                    Key::Named(NamedKey::ArrowRight) => {
+                    (Some("caret_right"), _) => {
                         caret = (caret + 1).min(chars.len());
                         select_all = false;
                     }
-                    Key::Named(NamedKey::Home) => {
+                    (Some("line_start"), _) => {
                         caret = 0;
                         select_all = false;
                     }
-                    Key::Named(NamedKey::End) => {
+                    (Some("line_end"), _) => {
                         caret = chars.len();
                         select_all = false;
                     }
-                    Key::Named(NamedKey::Backspace) => {
+                    (Some("delete_back"), _) => {
                         if select_all {
                             chars.clear();
                             caret = 0;
@@ -1322,7 +1361,7 @@ impl Panel {
                             chars.remove(caret);
                         }
                     }
-                    Key::Named(NamedKey::Delete) => {
+                    (Some("delete_forward"), _) => {
                         if select_all {
                             chars.clear();
                             caret = 0;
@@ -1331,29 +1370,28 @@ impl Panel {
                             chars.remove(caret);
                         }
                     }
-                    Key::Character(value)
-                        if (mods.control_key() || mods.super_key())
-                            && value.eq_ignore_ascii_case("a") =>
-                    {
-                        select_all = true
-                    }
-                    Key::Character(value)
-                        if !mods.control_key() && !mods.super_key() && !mods.alt_key() =>
-                    {
-                        if select_all {
-                            chars.clear();
-                            caret = 0;
-                            select_all = false;
-                        }
-                        for ch in value.chars().filter(|ch| !ch.is_control()) {
-                            if chars.len() >= 4096 {
-                                break;
+                    (Some("select_all"), _) => select_all = true,
+                    (_, Some("cancel")) => cancel = true,
+                    (_, Some("activate" | "edit")) => finish = true,
+                    // Everything else types. Ctrl, Alt and Super never do.
+                    _ => {
+                        if let Key::Character(value) = key {
+                            if !mods.control_key() && !mods.super_key() && !mods.alt_key() {
+                                if select_all {
+                                    chars.clear();
+                                    caret = 0;
+                                    select_all = false;
+                                }
+                                for ch in value.chars().filter(|ch| !ch.is_control()) {
+                                    if chars.len() >= 4096 {
+                                        break;
+                                    }
+                                    chars.insert(caret, ch);
+                                    caret += 1;
+                                }
                             }
-                            chars.insert(caret, ch);
-                            caret += 1;
                         }
                     }
-                    _ => {}
                 }
                 text = chars.into_iter().collect();
                 if finish {
@@ -1384,30 +1422,24 @@ impl Panel {
                 let rows = self.editor_rows(editor);
                 row = row.min(rows.len().saturating_sub(1));
                 editor.cursor = EditorFocus::Row(row);
-                match key {
-                    Key::Named(NamedKey::Escape) => {
+                match action {
+                    Some("cancel") => {
                         self.focus = Focus::Rows(self.remembered[self.section]);
                         self.notice.clear();
                     }
-                    Key::Named(NamedKey::ArrowUp) => {
-                        editor.cursor = EditorFocus::Row(row.saturating_sub(1))
-                    }
-                    Key::Named(NamedKey::ArrowDown) => {
+                    Some("up") => editor.cursor = EditorFocus::Row(row.saturating_sub(1)),
+                    Some("down") => {
                         editor.cursor =
                             EditorFocus::Row((row + 1).min(rows.len().saturating_sub(1)))
                     }
-                    Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                    Some(step @ ("left" | "right")) => {
                         if let Some(Command::Field(index)) =
                             rows.get(row).map(|row| row.command.clone())
                         {
-                            self.step_draft(
-                                editor,
-                                index,
-                                matches!(key, Key::Named(NamedKey::ArrowRight)),
-                            );
+                            self.step_draft(editor, index, step == "right");
                         }
                     }
-                    Key::Named(NamedKey::Enter) if self.pending.is_none() => {
+                    Some("activate" | "edit") if self.pending.is_none() => {
                         if let Some(action) = rows.get(row).map(|row| row.command.clone()) {
                             self.editor_action(editor, row, action)
                         }
@@ -1851,17 +1883,40 @@ pub(super) fn choose_plugin_restart(host: &mut crate::HostState) {
     }
 }
 
+/// The settings and text-field actions for a key under the default keymap
+/// (tests).
+#[cfg(test)]
+fn default_actions(
+    key: &Key,
+    mods: ModifiersState,
+    repeat: bool,
+) -> (Option<&'static str>, Option<&'static str>) {
+    use crate::keybind::{default_overlay_action_with, Context, Fact, Facts};
+    let facts = Facts::default().with(Fact::Repeat, repeat);
+    (
+        default_overlay_action_with(Context::Settings, key, mods, facts),
+        default_overlay_action_with(Context::Text, key, mods, facts),
+    )
+}
+
 pub(super) fn handle_key(host: &mut crate::HostState, event: &winit::event::KeyEvent) -> bool {
-    let Some(panel) = host.settings.as_mut() else {
+    if host.settings.is_none() {
         return false;
-    };
+    }
     let logical = crate::palette::typed_character_key(
         &crate::overlay_key(event),
         &event.logical_key,
         event.text.as_deref(),
         host.modifiers,
     );
-    let close = match panel.input_key(&logical, host.modifiers, event.repeat) {
+    let actions = (
+        crate::overlay_action(host, crate::keybind::Context::Settings, event),
+        crate::text_action(host, event),
+    );
+    let Some(panel) = host.settings.as_mut() else {
+        return false;
+    };
+    let close = match panel.input_key_resolved(&logical, host.modifiers, event.repeat, actions) {
         InputResult::Paste => {
             if let Ok(text) =
                 arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text())

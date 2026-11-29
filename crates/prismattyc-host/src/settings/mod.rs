@@ -55,6 +55,8 @@ enum EditorFocus {
     },
     Capture {
         row: usize,
+        /// Why the last key was not bound, shown in place of the prompt.
+        refused: Option<String>,
     },
 }
 
@@ -407,16 +409,24 @@ impl Panel {
     pub fn rows(&self) -> (String, Vec<PaletteRow>) {
         if let Focus::Editing(editor) = &self.focus {
             let rows = self.editor_rows(editor).into_iter().enumerate().map(|(index,row)| {
-                let active = matches!(&editor.cursor,EditorFocus::Text{row,..}|EditorFocus::Capture{row} if *row==index);
-                let label = match &editor.cursor {
+                let active = matches!(&editor.cursor,EditorFocus::Text{row,..}|EditorFocus::Capture{row,..} if *row==index);
+                let (label, detail) = match &editor.cursor {
                     EditorFocus::Text{row:active_row,text,caret,..} if *active_row==index => {
                         let mut text:Vec<_>=text.chars().collect(); text.insert((*caret).min(text.len()), '│');
-                        format!("{}: {}",row_label(&row.command,&row.label),text.into_iter().collect::<String>())
+                        (format!("{}: {}",row_label(&row.command,&row.label),text.into_iter().collect::<String>()), row.detail)
                     }
-                    EditorFocus::Capture{row:active_row} if *active_row==index=>"Press the chord to bind (including Enter or Escape)".into(),
-                    _=>row.label,
+                    // The label column is narrow; the instruction and any
+                    // refusal go in the wider detail column.
+                    EditorFocus::Capture{row:active_row,refused} if *active_row==index=>(
+                        format!("{}: press a chord", row_label(&row.command,&row.label)),
+                        match refused {
+                            Some(reason)=>format!("{reason}. Esc cancels."),
+                            None=>CAPTURE_HINT.into(),
+                        },
+                    ),
+                    _=>(row.label,row.detail),
                 };
-                PaletteRow::plain(label,row.detail,if active {"Editing"}else{"Enter"}.into())
+                PaletteRow::plain(label,detail,if active {"Editing"}else{"Enter"}.into())
             }).collect();
             let notice = if self.notice.is_empty() {
                 "↑/↓ rows · ←/→ value · Enter edit · Escape cancel"
@@ -442,7 +452,7 @@ impl Panel {
             Focus::Editing(editor) => match &editor.cursor {
                 EditorFocus::Row(row)
                 | EditorFocus::Text { row, .. }
-                | EditorFocus::Capture { row } => *row,
+                | EditorFocus::Capture { row, .. } => *row,
             },
         }
     }
@@ -1003,6 +1013,9 @@ fn cycle_choice(choices: &[String], current: Option<&toml::Value>, right: bool) 
     };
     choices[next].clone().into()
 }
+/// The detail shown while a binding waits for a chord.
+const CAPTURE_HINT: &str = "Esc cancels. Enter and Escape bind with Ctrl, Alt or Super.";
+
 fn row_label<'a>(_command: &Command, label: &'a str) -> &'a str {
     label.split(':').next().unwrap_or(label)
 }
@@ -1214,8 +1227,16 @@ impl Panel {
     fn editor_key(&mut self, editor: &mut Editor, key: &Key, mods: ModifiersState) {
         let cursor = std::mem::replace(&mut editor.cursor, EditorFocus::Row(0));
         match cursor {
-            EditorFocus::Capture { row } => {
-                editor.cursor = EditorFocus::Capture { row };
+            EditorFocus::Capture { row, refused } => {
+                // Escape on its own cancels and leaves the binding as it was.
+                // With Ctrl, Alt or Super it is a chord like any other.
+                if matches!(key, Key::Named(NamedKey::Escape))
+                    && !(mods.control_key() || mods.alt_key() || mods.super_key())
+                {
+                    editor.cursor = EditorFocus::Row(row);
+                    return;
+                }
+                editor.cursor = EditorFocus::Capture { row, refused };
                 let spec = match key {
                     Key::Character(text) if text.chars().count() == 1 => {
                         Some(crate::keybind::KeySpec::Char(text.chars().next().unwrap()))
@@ -1231,7 +1252,20 @@ impl Panel {
                         super_key: mods.super_key(),
                         key: spec,
                     };
-                    if let Ok(chord) = crate::keybind::Chord::parse(&chord.to_string()) {
+                    let parsed = crate::keybind::Chord::parse(&chord.to_string());
+                    if let Err(reason) = &parsed {
+                        // Short enough that the Esc hint stays on screen.
+                        let refused = if chord.ctrl || chord.alt || chord.super_key {
+                            reason.clone()
+                        } else {
+                            format!("{chord} needs Ctrl, Alt or Super")
+                        };
+                        editor.cursor = EditorFocus::Capture {
+                            row,
+                            refused: Some(refused),
+                        };
+                    }
+                    if let Ok(chord) = parsed {
                         if let Some(Command::Field(index)) = self
                             .editor_rows(editor)
                             .get(row)
@@ -1412,7 +1446,7 @@ impl Panel {
         match action {
             Command::Field(_) | Command::RemoteField(_, _) | Command::Custom => {
                 if matches!(editor.draft, Draft::Binding(_)) {
-                    editor.cursor = EditorFocus::Capture { row };
+                    editor.cursor = EditorFocus::Capture { row, refused: None };
                 } else {
                     let text = self.editor_text(editor, &action);
                     editor.cursor = EditorFocus::Text {

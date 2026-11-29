@@ -19,7 +19,7 @@ mod guest {
     use std::cell::{Cell, RefCell};
 
     use pmux_plugin_api::guest::pmux::{
-        activity::read, plugin::lifecycle, tool::call, view::frame,
+        activity::read, keys::actions, plugin::lifecycle, tool::call, view::frame,
     };
 
     thread_local! {
@@ -115,6 +115,15 @@ mod guest {
                             "F"
                         }
                         .into();
+                    }
+                    // A key the user's keymap binds to one of this view's
+                    // actions spells the action after the F.
+                    if let frame::Event::Key(key) = &event.event {
+                        if let Some(action) = actions::action_for(event.id, *key) {
+                            for (cell, letter) in cells.iter_mut().skip(1).zip(action.chars()) {
+                                cell.text = letter.to_string();
+                            }
+                        }
                     }
                     Ok(lifecycle::Reply::Frame(lifecycle::ViewFrame {
                         next_tick_ms: 1000,

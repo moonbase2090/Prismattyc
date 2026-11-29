@@ -1115,6 +1115,12 @@ mod tests {
             Ok(manage::Removal::Missing)
         }
 
+        /// The fixture's view binds `p` to `ping` in view 7.
+        fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
+            (view == 7 && key.code == frame::KeyCode::Character('p') && key.modifiers == 0)
+                .then(|| "ping".into())
+        }
+
         fn endpoints(&mut self) -> Result<Vec<read::Endpoint>, read::Error> {
             Ok(vec![read::Endpoint {
                 handle: 7,
@@ -1365,6 +1371,55 @@ mod tests {
     }
 
     #[test]
+    fn a_real_view_asks_the_keymap_for_its_actions() {
+        let runtime = Runtime::new().unwrap();
+        let (provider, _, _) = provider();
+        let role = lifecycle::Role::View(lifecycle::ViewReference {
+            preferences: frame::Preferences::default(),
+            id: 7,
+            contribution: "main".into(),
+            viewport: frame::Viewport {
+                columns: 8,
+                rows: 1,
+                pixels: None,
+            },
+        });
+        let mut active = runtime
+            .prepare(component(), context(false, role), provider, BTreeMap::new())
+            .unwrap()
+            .activate();
+        let press = |c| {
+            lifecycle::Message::View(lifecycle::ViewEvent {
+                id: 7,
+                event: frame::Event::Key(frame::Key {
+                    code: frame::KeyCode::Character(c),
+                    modifiers: 0,
+                }),
+            })
+        };
+        let text = |reply| {
+            let lifecycle::Reply::Frame(frame) = reply else {
+                panic!("expected frame");
+            };
+            frame
+                .content
+                .cells
+                .iter()
+                .map(|cell| cell.text.clone())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(text(active.handle(press('p')).unwrap()), "Fping");
+        assert_eq!(
+            text(active.handle(press('q')).unwrap()),
+            "F",
+            "an unbound key has no action"
+        );
+        active.stop().unwrap();
+    }
+
+    #[test]
     fn a_real_component_cannot_grow_past_its_memory_limit() {
         let runtime = Runtime::new().unwrap();
         let (provider, _, _) = provider();
@@ -1404,5 +1459,72 @@ mod tests {
             Some(wasmtime::Trap::OutOfFuel | wasmtime::Trap::Interrupt)
         ));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod key_action_tests {
+    use super::*;
+    use pmux_plugin_api::host::pmux::keys::actions::Host as _;
+
+    /// A provider that names the view and key it was asked about.
+    struct Keys;
+    impl ActivityProvider for Keys {
+        fn endpoints(&mut self) -> Result<Vec<read::Endpoint>, read::Error> {
+            Ok(vec![])
+        }
+        fn poll(
+            &mut self,
+            _: u64,
+            _: Option<domain::ActivityCursor>,
+            _: u16,
+        ) -> Result<domain::ActivityPage, read::Error> {
+            Err(read::Error::NotActivated)
+        }
+        fn remove_stopped(&mut self, _: u64, _: u64) -> Result<manage::Removal, String> {
+            Err("unused".into())
+        }
+        fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
+            match key.code {
+                frame::KeyCode::Character(c) => Some(format!("{view}:{c}")),
+                _ => None,
+            }
+        }
+    }
+
+    fn state(phase: Phase) -> HostState {
+        HostState {
+            limits: StoreLimitsBuilder::new().build(),
+            phase,
+            activity: false,
+            session_manage: false,
+            provider: Box::new(Keys),
+            assets: BTreeMap::new(),
+            started: Instant::now(),
+            imports: BTreeMap::new(),
+            calls: 0,
+        }
+    }
+
+    #[test]
+    fn action_for_asks_the_provider_only_while_active_and_within_budget() {
+        let key = frame::Key {
+            code: frame::KeyCode::Character('p'),
+            modifiers: 0,
+        };
+        assert_eq!(
+            state(Phase::Prepared).action_for(7, key),
+            None,
+            "not before activation"
+        );
+        assert_eq!(
+            state(Phase::Revoked).action_for(7, key),
+            None,
+            "not after revocation"
+        );
+        let mut active = state(Phase::Active);
+        assert_eq!(active.action_for(7, key).as_deref(), Some("7:p"));
+        active.calls = pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL;
+        assert_eq!(active.action_for(7, key), None, "the call budget applies");
     }
 }

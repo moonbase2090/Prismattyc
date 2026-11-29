@@ -11,6 +11,9 @@ and a shell), and a second Space named other stays closed. The drive then:
 - checks that opening it resized no pane (nothing under it reflows);
 - reloads the config with another theme while it is open and checks the
   selected card is rendered again, then switches back;
+- keeps a hidden ticker tab printing and checks its card follows at most ten
+  times a second (or, with --reduced-motion, stays a snapshot), and that a
+  letter sent to it under the overview shows as mail on its card;
 - moves with the arrows, filters by typing, and opens the match with Enter;
 - reopens it, closes it with Escape and with its own key, and checks the tab
   in front did not change.
@@ -80,6 +83,16 @@ done <<'EOF'
 }}
 EOF
 ''',
+    # Busy output in a tab that stays hidden: its card must keep up, at most
+    # ten times a second.
+    'ticker': '''
+i=0
+while :; do
+  i=$((i+1))
+  printf 'tick %d\\n' "$i"
+  sleep 0.05
+done
+''',
     'notes': '''
 printf 'TODO\\n\\n- check the overview frames\\n- try a long tab name\\n- read it with a screen reader\\n'
 ''',
@@ -90,6 +103,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bins', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--reduced-motion', action='store_true',
+                        help='turn on reduced_motion: cards are a snapshot until the selection moves')
     args = parser.parse_args()
     bins, out = args.bins.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -104,7 +119,8 @@ def main():
     config = out / 'config.toml'
     config.write_text('splash = false\nstart_at_login = false\nautomatic_update_checks = false\n'
                       'install_agent_skills = false\nspace_startup = "fresh"\nchrome_style = "graphite"\n'
-                      '[keys]\njoin_pane = "ctrl+alt+j"\n')
+                      + ('reduced_motion = true\n' if args.reduced_motion else '')
+                      + '[keys]\njoin_pane = "ctrl+alt+j"\n')
     for name, body in SCRIPTS.items():
         # Each program draws its screen, then waits without a prompt.
         (out / 'scripts' / f'{name}.sh').write_text(body + 'exec sleep 100000\n')
@@ -219,13 +235,13 @@ def main():
         wait(lambda: status()['server'] == 'running', 'server running', timeout=60)
 
         cli('space', 'create', 'work', '--session-name', 'shell', '--no-attach')
-        for name in ('build', 'logs', 'code', 'notes'):
+        for name in ('build', 'logs', 'code', 'notes', 'ticker'):
             cli('new', '--no-attach', name, '--', '/bin/sh', str(out / 'scripts' / f'{name}.sh'))
-        for session in ('build', 'logs', 'code', 'notes'):
+        for session in ('build', 'logs', 'code', 'notes', 'ticker'):
             cli('space', 'add', 'work', '--session', session, '--tab', session)
         cli('space', 'create', 'other', '--session-name', 'other-1', '--no-attach')
         cli('space', 'open', 'work', '--no-run')
-        wait(lambda: (s := status()) and s['space'] == 'work' and s['tab_count'] == 5 and s,
+        wait(lambda: (s := status()) and s['space'] == 'work' and s['tab_count'] == 6 and s,
              'work open with its tabs', timeout=60)
         # Notes joins the code tab as a split, so one card shows two panes.
         key('4', ('ctrl', 'shift'))
@@ -233,7 +249,7 @@ def main():
         key('5', ('ctrl', 'shift'))
         wait(lambda: status()['selected_tab'] == 4, 'notes tab in front')
         key('j', ('ctrl', 'alt'))
-        wait(lambda: status()['tab_count'] == 4, 'notes joined the code tab')
+        wait(lambda: status()['tab_count'] == 5, 'notes joined the code tab')
         key('1', ('ctrl', 'shift'))
         wait(lambda: status()['selected_tab'] == 0, 'first tab in front')
         time.sleep(2)  # let every program draw
@@ -272,17 +288,65 @@ def main():
         wait(lambda: (v := overview()) and v['true_renders'] > renders, 'card rendered back in the old theme')
         record('theme reload with the overview open: the selected card was rendered again, both ways')
 
+        # Live refresh: the ticker keeps printing in a hidden tab. Its card
+        # follows at most every 100 ms, and the window repaints only that
+        # often; cards whose tabs did not change are not drawn again. With
+        # reduced motion the cards stay a snapshot.
+        def renders(view, title):
+            return next(c['renders'] for c in view['cards'] if c['title'].split(' ·')[0] == title)
+        first, painted = overview(), seq()
+        time.sleep(3.0)
+        then, painted = overview(), seq() - painted
+        raster_ms = status()['last_raster']['timing']['raster_us'] / 1000
+        refreshed = then['live']['refreshes'] - first['live']['refreshes']
+        ticker = renders(then, 'ticker') - renders(first, 'ticker')
+        assert renders(then, 'build') == renders(first, 'build'), 'an unchanged card is not drawn again'
+        if args.reduced_motion:
+            assert then['live']['reduced_motion']
+            assert refreshed == 0 and ticker == 0, f'snapshot cards: {refreshed} refreshes, {ticker} ticker draws'
+            assert painted <= 3, f'no repaints for output under the overview: {painted} frames'
+            capture('2c-snapshot')
+            record(f'reduced motion: in 3 s of ticker output, no refresh and {painted} frames; cards stayed a snapshot')
+        else:
+            # At most one refresh per 100 ms. A slow debug frame lowers the
+            # count, so the floor only proves the card kept following.
+            assert 1 <= refreshed <= 33, f'at most 10 refreshes a second: {refreshed} in 3 s'
+            assert 1 <= ticker <= refreshed, f'the ticker card followed its tab: {ticker} draws'
+            assert painted <= refreshed + 5, f'output under the overview repaints only on refresh: {painted} frames'
+            capture('2c-live')
+            record(f'live: in 3 s of ticker output, {refreshed} refreshes, {painted} frames, '
+                   f'{ticker} ticker card draws (last frame {raster_ms:.0f} ms); unchanged cards reused')
+
+        # Card text follows the tabs while the overview is open: a letter to
+        # the hidden ticker session shows as mail on its card (text is not
+        # motion, so reduced motion keeps it current too).
+        cli('mail', '--as', 'e2e', 'send', 'ticker', '--summary', 'check the ticker', '--body', 'hello')
+        try:
+            named = wait(lambda: (v := overview()) and any(
+                c['title'].split(' ·')[0] == 'ticker' and 'mail' in c['description'] for c in v['cards']) and v,
+                'card text follows new mail')
+        except AssertionError:
+            raise AssertionError(f"card text after a letter: {json.dumps(overview()['cards'])}") from None
+        assert named['live']['text_refreshes'] >= 1, named['live']
+        record('a letter to a hidden tab under the open overview: its card shows the mail')
+
         start = overview()['selected']
+        before_move = overview()
         key('Right')
         moved = wait(lambda: (v := overview()) and v['selected'] != start and v, 'selection moved')
         assert moved['cards'][moved['selected']]['preview'] == 'true', 'the true render follows the selection'
+        if args.reduced_motion:
+            after_move = overview()
+            assert renders(after_move, 'ticker') == renders(before_move, 'ticker') + 1, \
+                'reduced motion: a new selection takes a new snapshot'
+            record('reduced motion: moving the selection took a new snapshot of the cards')
         capture('3-moved')
         record('Right moved the selection; the true render moved with it')
 
         for letter in 'lo':
             key(letter)
         filtered = wait(lambda: (v := overview()) and v['filter'] == 'lo' and v, 'filter typed')
-        assert [c['title'] for c in filtered['cards']] == ['logs'], filtered['cards']
+        assert [c['title'].split(' ·')[0] for c in filtered['cards']] == ['logs'], filtered['cards']
         capture('4-filtered')
         record('typing "lo" left only the logs card')
 

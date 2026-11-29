@@ -1,0 +1,15 @@
+{
+  "status": "PASS",
+  "platform": "darwin",
+  "checks": [
+    "open: 5 tab cards (one split) and 2 Space name cards; the current tab is selected and truly rendered; no pane was resized",
+    "theme reload with the overview open: the selected card was rendered again, both ways",
+    "reduced motion: in 3 s of ticker output, no refresh and 1 frames; cards stayed a snapshot",
+    "a letter to a hidden tab under the open overview: its card shows the mail",
+    "reduced motion: moving the selection took a new snapshot of the cards",
+    "Right moved the selection; the true render moved with it",
+    "typing \"lo\" left only the logs card",
+    "Enter opened the logs tab",
+    "Escape and the overview key both close it without changing the tab"
+  ]
+}

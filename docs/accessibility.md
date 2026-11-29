@@ -35,7 +35,9 @@ native accessibility adapter.
 The tab overview is a dialog with one list row per card. Each row names the
 tab, its pane count and Space, and whether it is current, has mail, unseen
 output or needs attention. A tab with several panes also lists their names.
-The previews are pictures only; open the tab to read its text.
+The previews are pictures only; open the tab to read its text. With reduced
+motion, the previews do not change while you look at them; they are taken
+again when the selection moves.
 
 ## Verify native accessibility
 

@@ -4253,9 +4253,11 @@ impl App {
                 phase_started.elapsed(),
             );
             let phase_started = Instant::now();
+            let was_dirty = host.dirty;
             if Self::drain_pty(host, pty_drain_deadline) {
                 more = true;
             }
+            tab_overview::poll(host, Instant::now(), was_dirty);
             timing.record_phase(pump_timing::Phase::DrainPty, phase_started.elapsed());
             let phase_started = Instant::now();
             maybe_e2e_dismiss_splash(host);
@@ -4341,7 +4343,10 @@ impl App {
                     earliest(toast_end, notice_end),
                     earliest(
                         earliest(
-                            earliest(splash_frame, cache_poll),
+                            earliest(
+                                earliest(splash_frame, cache_poll),
+                                tab_overview::deadline(host),
+                            ),
                             host.restore_prompt
                                 .as_ref()
                                 .and_then(restore_prompt::RestorePrompt::deadline),

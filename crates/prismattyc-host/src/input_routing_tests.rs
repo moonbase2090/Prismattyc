@@ -1011,6 +1011,119 @@ fn verify_tab_overview(host: &mut HostState) {
     host.font_fallback.pop();
     host.font_path = prior_font;
 
+    // Cards are cached: a repaint with nothing new draws no minimap again.
+    let live = |host: &HostState, field: &str| {
+        host.tab_overview.as_ref().unwrap().status()["live"][field]
+            .as_u64()
+            .unwrap()
+    };
+    tab_overview::paint(host, &mut again, w, h);
+    let minimaps = live(host, "minimap_renders");
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        live(host, "minimap_renders"),
+        minimaps,
+        "unchanged cards are reused"
+    );
+
+    // Output under the overview does not repaint the window by itself; with
+    // nothing new to show, the drain's dirty flag is dropped.
+    let later = Instant::now() + tab_overview::LIVE_INTERVAL * 4;
+    // Settle: a first drain brings the card text up to date.
+    host.dirty = true;
+    tab_overview::poll(host, later, false);
+    host.dirty = true;
+    tab_overview::poll(host, later + tab_overview::LIVE_INTERVAL * 4, false);
+    assert!(
+        !host.dirty,
+        "no repaint without new content under the overview"
+    );
+    host.dirty = true;
+    tab_overview::poll(host, later + tab_overview::LIVE_INTERVAL * 8, true);
+    assert!(host.dirty, "a repaint asked for before the drain stays");
+
+    // Live: moving the selection draws at most the card that lost it as a
+    // minimap. Reduced motion: every minimap is a snapshot, taken again.
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
+    tab_overview::paint(host, &mut again, w, h);
+    let before = live(host, "minimap_renders");
+    tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    tab_overview::paint(host, &mut again, w, h);
+    assert!(
+        live(host, "minimap_renders") <= before + 1,
+        "live: at most the card that lost the selection is drawn again"
+    );
+    tab_overview::close(host);
+    host.reduced_motion = true;
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    assert_eq!(
+        host.tab_overview.as_ref().unwrap().status()["live"]["reduced_motion"],
+        true
+    );
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
+    tab_overview::paint(host, &mut again, w, h);
+    let before = live(host, "minimap_renders");
+    tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        live(host, "minimap_renders"),
+        before + (tabs as u64 - 1),
+        "reduced motion: a new selection retakes every minimap"
+    );
+    tab_overview::close(host);
+    host.reduced_motion = false;
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+
+    // Card text follows the tabs while the overview is open: a tab renamed
+    // under it shows its new name after the next drain, on the same clock,
+    // and the selection stays on its card.
+    let titles = |host: &HostState| -> Vec<String> {
+        host.tab_overview.as_ref().unwrap().status()["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|card| card["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let selected_title = |host: &HostState| {
+        titles(host)[host.tab_overview.as_ref().unwrap().status()["selected"]
+            .as_u64()
+            .unwrap() as usize]
+            .clone()
+    };
+    let before_titles = titles(host);
+    let chosen = selected_title(host);
+    let renamed_window = host.mux.window_ids()[0];
+    host.mux
+        .set_fixed_tab_name(renamed_window, Some("renamed under the overview"))
+        .unwrap();
+    let start = Instant::now() + tab_overview::LIVE_INTERVAL * 20;
+    host.dirty = false;
+    tab_overview::poll(host, start, false);
+    assert_eq!(
+        titles(host),
+        before_titles,
+        "nothing touched: the text waits"
+    );
+    host.dirty = true; // what the pass that saw the change leaves behind
+    tab_overview::poll(host, start + tab_overview::LIVE_INTERVAL * 2, false);
+    assert!(
+        titles(host)
+            .iter()
+            .any(|title| title == "renamed under the overview"),
+        "the renamed tab's card shows its new name: {:?}",
+        titles(host)
+    );
+    assert!(host.dirty, "new card text repaints");
+    if chosen != before_titles[0] {
+        assert_eq!(
+            selected_title(host),
+            chosen,
+            "the selection stays on its card"
+        );
+    }
+    host.mux.set_fixed_tab_name(renamed_window, None).unwrap();
+
     let target = if front == 0 { 1 } else { 0 };
     tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
     if target == 1 {

@@ -12,6 +12,7 @@
 use super::*;
 use crate::graphite::{Face, Rect};
 use prismattyc_mux::{CellRect, WindowId};
+use std::collections::HashMap;
 
 /// What a card opens.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -113,6 +114,46 @@ impl TrueRender {
     }
 }
 
+/// Cards refresh at most this often while the overview is open. Pane output
+/// under it never repaints the window by itself.
+pub(super) const LIVE_INTERVAL: Duration = Duration::from_millis(100);
+/// The selected card's true render, the costly one, refreshes at most this
+/// often while its tab keeps changing.
+pub(super) const TRUE_RENDER_INTERVAL: Duration = Duration::from_millis(250);
+
+/// What changed pane content under the open overview asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Refresh {
+    /// Nothing to show, or reduced motion holds the snapshot.
+    Idle,
+    /// Repaint now.
+    Now,
+    /// Repaint at this time, one interval after the last refresh.
+    At(Instant),
+}
+
+pub(super) fn refresh(
+    changed: bool,
+    reduced: bool,
+    last: Option<Instant>,
+    now: Instant,
+) -> Refresh {
+    if !changed || reduced {
+        return Refresh::Idle;
+    }
+    match last.map(|at| at + LIVE_INTERVAL) {
+        Some(due) if due > now => Refresh::At(due),
+        _ => Refresh::Now,
+    }
+}
+
+/// A card's minimap as last drawn.
+struct CardCache {
+    key: (usize, usize, u64),
+    inputs: RenderInputs,
+    pixels: Vec<u32>,
+}
+
 pub(super) struct Overview {
     cards: Vec<Card>,
     /// Index into `cards`.
@@ -125,10 +166,43 @@ pub(super) struct Overview {
     true_render: Option<TrueRender>,
     /// True renders made since the overview opened, for render status.
     true_renders: u64,
+    /// When the last true render was made, for its own refresh interval.
+    last_true_at: Option<Instant>,
+    /// A true render held back by its interval, due at this time.
+    true_due: Option<Instant>,
+    minimaps: HashMap<Target, CardCache>,
+    minimap_renders: u64,
+    /// Renders per card (minimap or true), for render status.
+    renders: HashMap<Target, u64>,
+    /// Reduced motion (the setting or the system's), read at open: cards are
+    /// a snapshot, taken again only when the selection changes.
+    reduced: bool,
+    /// The selection the snapshot was taken for.
+    snapshot_selected: usize,
+    /// Pane content the cards last refreshed for.
+    seen: u64,
+    last_refresh: Option<Instant>,
+    /// A refresh held back by the interval, due at this time.
+    due: Option<Instant>,
+    refreshes: u64,
+    /// Parked view names, read at open.
+    names: ViewNames,
+    /// Card text (titles, pane names, mail, unseen, attention, tabs opened
+    /// or closed) is rebuilt at most once an interval after output.
+    text_checked: Option<Instant>,
+    text_due: Option<Instant>,
+    text_refreshes: u64,
 }
 
 impl Overview {
+    #[cfg(test)]
     pub(super) fn new(cards: Vec<Card>) -> Self {
+        Self::live(cards, false, 0)
+    }
+
+    /// An overview over `cards`; `reduced` holds snapshot cards, `seen` is
+    /// the pane content they open with.
+    pub(super) fn live(cards: Vec<Card>, reduced: bool, seen: u64) -> Self {
         let selected = cards.iter().position(|card| card.current).unwrap_or(0);
         Self {
             cards,
@@ -139,7 +213,50 @@ impl Overview {
             hits: Vec::new(),
             true_render: None,
             true_renders: 0,
+            last_true_at: None,
+            true_due: None,
+            minimaps: HashMap::new(),
+            minimap_renders: 0,
+            renders: HashMap::new(),
+            reduced,
+            snapshot_selected: selected,
+            seen,
+            last_refresh: None,
+            due: None,
+            refreshes: 0,
+            names: ViewNames::new(),
+            text_checked: None,
+            text_due: None,
+            text_refreshes: 0,
         }
+    }
+
+    /// Take freshly built cards. The selection stays on the same card when it
+    /// is still there; previews of cards that are gone are dropped. Returns
+    /// whether anything a person sees changed.
+    pub(super) fn replace_cards(&mut self, cards: Vec<Card>) -> bool {
+        if cards == self.cards {
+            return false;
+        }
+        let target = self
+            .cards
+            .get(self.selected)
+            .map(|card| card.target.clone());
+        let kept = target
+            .as_ref()
+            .and_then(|target| cards.iter().position(|card| &card.target == target));
+        let snapshot_kept = kept.is_some() && self.snapshot_selected == self.selected;
+        self.selected = kept.unwrap_or_else(|| self.selected.min(cards.len().saturating_sub(1)));
+        if snapshot_kept {
+            self.snapshot_selected = self.selected;
+        }
+        self.cards = cards;
+        if self.position().is_none() {
+            self.select_visible(0);
+        }
+        let targets: Vec<Target> = self.cards.iter().map(|card| card.target.clone()).collect();
+        self.minimaps.retain(|target, _| targets.contains(target));
+        true
     }
 
     /// Cards that match the filter, as indexes into `cards`.
@@ -236,6 +353,9 @@ impl Overview {
                         Target::Space { .. } => "space",
                     },
                     "current": card.current,
+                    "description": card.description,
+                    "panes": card.panes,
+                    "renders": self.renders.get(&card.target).copied().unwrap_or(0),
                     "preview": match (&card.target, *index == self.selected) {
                         (Target::Space { .. }, _) => "name",
                         (Target::Tab { .. }, true) => "true",
@@ -247,6 +367,13 @@ impl Overview {
             "filter": self.filter,
             "columns": self.columns,
             "true_renders": self.true_renders,
+            "live": {
+                "reduced_motion": self.reduced,
+                "refreshes": self.refreshes,
+                "minimap_renders": self.minimap_renders,
+                "text_refreshes": self.text_refreshes,
+                "refresh_due": self.due.is_some() || self.true_due.is_some() || self.text_due.is_some(),
+            },
             "reader_rows": self.reader_rows(),
         })
     }
@@ -417,9 +544,22 @@ fn view_cards(
     }
 }
 
+/// Space names of the parked views, read from the saved Spaces. Read once
+/// when the overview opens; card refreshes reuse them.
+pub(super) type ViewNames = HashMap<Option<String>, Option<String>>;
+
+pub(super) fn view_names(host: &HostState) -> ViewNames {
+    host.local_views
+        .parked
+        .keys()
+        .map(|owner| (owner.clone(), local_views::owner_name(owner).ok().flatten()))
+        .collect()
+}
+
 /// Every card, in order: the Space in front, parked Space views, then the
-/// other Spaces on the rail.
-pub(super) fn cards(host: &HostState) -> Vec<Card> {
+/// other Spaces on the rail. `names` are the parked views' Space names, read
+/// at open; a view parked later has its name read here.
+pub(super) fn cards_named(host: &HostState, names: &ViewNames) -> Vec<Card> {
     let mut cards = Vec::new();
     let current = host.space_rail.current.clone();
     let front = current.clone().unwrap_or_else(|| "This window".into());
@@ -430,7 +570,13 @@ pub(super) fn cards(host: &HostState) -> Vec<Card> {
         .parked
         .iter()
         .filter(|(owner, _)| **owner != host.mux.space_id)
-        .map(|(owner, view)| (local_views::owner_name(owner).ok().flatten(), view))
+        .map(|(owner, view)| {
+            let name = names
+                .get(owner)
+                .cloned()
+                .unwrap_or_else(|| local_views::owner_name(owner).ok().flatten());
+            (name, view)
+        })
         .collect();
     parked.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, view) in parked {
@@ -471,9 +617,108 @@ pub(super) fn toggle(host: &mut HostState) {
     if open_modal(host).is_some() || host.splash.is_some() {
         return;
     }
-    host.tab_overview = Some(Overview::new(cards(host)));
+    let reduced = host.reduced_motion || system_accessibility::read().reduce_motion;
+    let names = view_names(host);
+    let mut overview = Overview::live(
+        cards_named(host, &names),
+        reduced,
+        content_fingerprint(host),
+    );
+    overview.names = names;
+    host.tab_overview = Some(overview);
     host.dirty = true;
     host.window.request_redraw();
+}
+
+/// Sum of the content epochs of every pane the cards can show: the Space
+/// in front and the parked Space views. It changes when any of them does.
+pub(super) fn content_fingerprint(host: &HostState) -> u64 {
+    let mut sum = 0u64;
+    let views =
+        std::iter::once(&host.mux).chain(host.local_views.parked.values().map(|view| &view.mux));
+    for mux in views {
+        for (_, panes) in mux.tab_panes() {
+            for pane in panes {
+                if let Some(runtime) = mux.pane(pane) {
+                    sum = sum.wrapping_add(runtime.last_content_epoch);
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// Run after the panes drain. Output under the open overview does not
+/// repaint the window by itself (`was_dirty` is the flag before the drain);
+/// the cards refresh on their own clock instead, and not at all while
+/// reduced motion holds them as a snapshot.
+pub(super) fn poll(host: &mut HostState, now: Instant, was_dirty: bool) {
+    if host.tab_overview.is_none() {
+        return;
+    }
+    // Something changed this pass, in the drain (output, a title, mail, a
+    // closed pane) or before it (a title or name the pmux server pushed).
+    let touched = host.dirty;
+    if !was_dirty {
+        host.dirty = false;
+    }
+    let fingerprint = content_fingerprint(host);
+    let overview = host.tab_overview.as_mut().unwrap();
+    match refresh(
+        fingerprint != overview.seen,
+        overview.reduced,
+        overview.last_refresh,
+        now,
+    ) {
+        Refresh::Idle => {
+            overview.seen = fingerprint;
+            overview.due = None;
+        }
+        Refresh::Now => {
+            overview.seen = fingerprint;
+            overview.last_refresh = Some(now);
+            overview.due = None;
+            overview.refreshes += 1;
+            host.dirty = true;
+        }
+        Refresh::At(at) => overview.due = Some(at),
+    }
+    let overview = host.tab_overview.as_mut().unwrap();
+    if overview.due.is_some_and(|at| at <= now) {
+        overview.due = None;
+    }
+    if overview.true_due.is_some_and(|at| at <= now) {
+        overview.true_due = None;
+        host.dirty = true;
+    }
+    // Card text follows the tabs too, on the same clock. Titles and badges
+    // are not motion, so reduced motion keeps them current.
+    if touched || overview.text_due.is_some_and(|at| at <= now) {
+        match overview.text_checked.map(|at| at + LIVE_INTERVAL) {
+            Some(due) if due > now => overview.text_due = Some(due),
+            _ => {
+                let names = std::mem::take(&mut overview.names);
+                let cards = cards_named(host, &names);
+                let overview = host.tab_overview.as_mut().unwrap();
+                overview.names = names;
+                overview.text_checked = Some(now);
+                overview.text_due = None;
+                if overview.replace_cards(cards) {
+                    overview.text_refreshes += 1;
+                    host.dirty = true;
+                }
+            }
+        }
+    }
+}
+
+/// When a held-back refresh is due, for the event loop's timer.
+pub(super) fn deadline(host: &HostState) -> Option<Instant> {
+    let overview = host.tab_overview.as_ref()?;
+    [overview.due, overview.true_due, overview.text_due]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 pub(super) fn close(host: &mut HostState) {
@@ -1000,6 +1245,15 @@ fn paint_overview(
             clip.1,
         );
     }
+    let inputs = RenderInputs::of(host);
+    let now = Instant::now();
+    // Reduced motion: a new selection takes a new snapshot of every card.
+    if overview.reduced && overview.snapshot_selected != overview.selected {
+        overview.snapshot_selected = overview.selected;
+        overview.minimaps.clear();
+        overview.true_render = None;
+    }
+    let ground = raster::pack_argb(raster::OPAQUE_ALPHA, tok.ground);
     let used_w = grid.columns * grid.thumb_w + grid.columns.saturating_sub(1) * gap;
     let left = area.x + area.w.saturating_sub(used_w) / 2;
     let first = overview.first_row * grid.columns;
@@ -1024,23 +1278,34 @@ fn paint_overview(
         let drawn = match &card.target {
             Target::Tab { owner, window } => match view_for(host, owner) {
                 Some(mux) if selected => {
-                    let key = (
-                        card.target.clone(),
-                        thumb.w,
-                        thumb.h,
-                        tab_epoch(mux, *window),
-                    );
-                    let inputs = RenderInputs::of(host);
-                    if overview
-                        .true_render
-                        .as_ref()
-                        .is_none_or(|cached| !cached.fits(&key, &inputs))
-                    {
+                    let epoch = if overview.reduced {
+                        0
+                    } else {
+                        tab_epoch(mux, *window)
+                    };
+                    let key = (card.target.clone(), thumb.w, thumb.h, epoch);
+                    let cached = overview.true_render.as_ref();
+                    let stale = cached.is_none_or(|cached| !cached.fits(&key, &inputs));
+                    // Only newer content on the same card waits for the
+                    // interval; a new card, size, theme or font renders now.
+                    let only_content = cached.is_some_and(|cached| {
+                        cached.inputs == inputs
+                            && (&cached.key.0, cached.key.1, cached.key.2) == (&key.0, key.1, key.2)
+                    });
+                    let held = overview
+                        .last_true_at
+                        .map(|at| at + TRUE_RENDER_INTERVAL)
+                        .filter(|due| stale && only_content && *due > now);
+                    if let Some(due) = held {
+                        overview.true_due = Some(due);
+                    } else if stale {
                         overview.true_renders += 1;
+                        *overview.renders.entry(card.target.clone()).or_default() += 1;
+                        overview.last_true_at = Some(now);
                         overview.true_render = true_render(host, mux, *window, thumb.w, thumb.h)
                             .map(|pixels| TrueRender {
                                 key,
-                                inputs,
+                                inputs: inputs.clone(),
                                 pixels,
                             });
                     }
@@ -1052,7 +1317,43 @@ fn paint_overview(
                         None => false,
                     }
                 }
-                Some(mux) => paint_minimap(&host.theme, mux, *window, buffer, width, thumb),
+                Some(mux) => {
+                    let epoch = if overview.reduced {
+                        0
+                    } else {
+                        tab_epoch(mux, *window)
+                    };
+                    let key = (thumb.w, thumb.h, epoch);
+                    let fresh = overview
+                        .minimaps
+                        .get(&card.target)
+                        .is_some_and(|cached| cached.key == key && cached.inputs == inputs);
+                    if !fresh {
+                        let mut pixels = vec![ground; thumb.w * thumb.h];
+                        let area = Rect::new(0, 0, thumb.w, thumb.h);
+                        if paint_minimap(&host.theme, mux, *window, &mut pixels, thumb.w, area) {
+                            overview.minimap_renders += 1;
+                            *overview.renders.entry(card.target.clone()).or_default() += 1;
+                            overview.minimaps.insert(
+                                card.target.clone(),
+                                CardCache {
+                                    key,
+                                    inputs: inputs.clone(),
+                                    pixels,
+                                },
+                            );
+                        } else {
+                            overview.minimaps.remove(&card.target);
+                        }
+                    }
+                    match overview.minimaps.get(&card.target) {
+                        Some(cached) => {
+                            blit(buffer, width, thumb, &cached.pixels);
+                            true
+                        }
+                        None => false,
+                    }
+                }
                 None => false,
             },
             Target::Space { .. } => false,
@@ -1393,6 +1694,72 @@ mod tests {
         assert!(
             !cached.fits(&(key.0.clone(), 200, 120, 8), &inputs),
             "new content"
+        );
+    }
+
+    #[test]
+    fn new_card_text_keeps_the_selection_on_the_same_card() {
+        let mut view = overview(&["a", "b", "c"], 1);
+        assert!(
+            !view.replace_cards(view.cards.clone()),
+            "same cards: nothing to show"
+        );
+        // A tab opens in front of the selected one and another is renamed.
+        let mut cards = vec![card("new", false)];
+        cards.extend(view.cards.clone());
+        cards[3].title = "c renamed".into();
+        assert!(view.replace_cards(cards));
+        assert_eq!(view.selected_card().unwrap().title, "b");
+        assert_eq!(view.cards[3].title, "c renamed");
+        // The selected tab closes: the selection stays at its place.
+        let cards: Vec<Card> = view
+            .cards
+            .iter()
+            .filter(|card| card.title != "b")
+            .cloned()
+            .collect();
+        assert!(view.replace_cards(cards));
+        assert_eq!(view.selected_card().unwrap().title, "c renamed");
+        // A filter that matches only a card that then closes leaves nothing
+        // selected, and clearing the filter brings a selection back.
+        for letter in ["r", "e", "n"] {
+            view.key(&Key::Character(letter.into()), Some(letter));
+        }
+        assert_eq!(view.selected_card().unwrap().title, "c renamed");
+        let rest = view
+            .cards
+            .iter()
+            .filter(|card| card.title != "c renamed")
+            .cloned()
+            .collect();
+        assert!(view.replace_cards(rest));
+        assert!(view.selected_card().is_none());
+        assert_eq!(view.key(&Key::Named(NamedKey::Enter), None), Verdict::Stay);
+        for _ in 0..3 {
+            view.key(&Key::Named(NamedKey::Backspace), None);
+        }
+        assert!(view.selected_card().is_some());
+    }
+
+    #[test]
+    fn output_under_the_overview_refreshes_at_most_once_an_interval() {
+        let now = Instant::now();
+        assert_eq!(refresh(false, false, None, now), Refresh::Idle);
+        assert_eq!(refresh(true, false, None, now), Refresh::Now);
+        let last = now - LIVE_INTERVAL / 2;
+        assert_eq!(
+            refresh(true, false, Some(last), now),
+            Refresh::At(last + LIVE_INTERVAL)
+        );
+        assert_eq!(
+            refresh(true, false, Some(now - LIVE_INTERVAL), now),
+            Refresh::Now
+        );
+        // Reduced motion holds the snapshot however much changes.
+        assert_eq!(refresh(true, true, None, now), Refresh::Idle);
+        assert_eq!(
+            refresh(true, true, Some(now - LIVE_INTERVAL * 10), now),
+            Refresh::Idle
         );
     }
 

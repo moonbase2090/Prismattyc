@@ -241,7 +241,19 @@ fn spawn_standalone(
     axis: Option<prismattyc_mux::Axis>,
     name: &str,
 ) -> Result<()> {
-    run(&["new", "--no-attach", name])?;
+    spawn_standalone_in(host, axis, name, None)
+}
+
+fn spawn_standalone_in(
+    host: &mut HostState,
+    axis: Option<prismattyc_mux::Axis>,
+    name: &str,
+    cwd: Option<&std::path::Path>,
+) -> Result<()> {
+    match cwd.and_then(std::path::Path::to_str) {
+        Some(cwd) => run(&["new", "--no-attach", "--cwd", cwd, name])?,
+        None => run(&["new", "--no-attach", name])?,
+    };
     let snapshot =
         attach_log::live_snapshot().context("session created; daemon snapshot unavailable")?;
     let session = snapshot
@@ -400,6 +412,56 @@ fn apply(host: &mut HostState, target: &Target, name: &str) -> Result<()> {
             .map_err(|error| anyhow::anyhow!(error))?;
         }
     }
+    finish_arrangement(host);
+    Ok(())
+}
+
+/// Open a terminal in `cwd` as a new tab (`axis` is `None`) or a split, the
+/// way a new pane opens but without asking for a name. Without a running
+/// pmux server, or with blank session naming, it is a blank terminal;
+/// otherwise a named session in the current Space, or on its own.
+pub(super) fn create_in(
+    host: &mut HostState,
+    axis: Option<prismattyc_mux::Axis>,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    let blank = host.server != super::server_state::ServerState::Running
+        || config::load(&config::config_path())
+            .unwrap_or_default()
+            .session_naming
+            .map(crate::config::SessionNaming::as_str)
+            == Some("blank");
+    let prior_slot = axis
+        .is_some()
+        .then(|| host.mux.floated_window_slot())
+        .flatten();
+    let spawned = (|| -> Result<()> {
+        if blank {
+            let command = prismattyc_mux::platform::default_shell_command();
+            let pane = if let Some(axis) = axis {
+                host.mux
+                    .split_focused_in(&command[0], &command[1..], axis, 0.5, Some(cwd))?
+            } else {
+                host.mux.new_tab_in(&command[0], &command[1..], Some(cwd))?;
+                let title = cwd
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Terminal");
+                host.mux.rename_window(host.mux.active_window(), title)?;
+                host.mux.focused_id()
+            };
+            host.mux.retain_local_terminal(pane);
+            return Ok(());
+        }
+        let name = suggested(host.space_rail.current.as_deref().unwrap_or("session"));
+        if host.space_rail.current.is_some() {
+            spawn_owned_space_pane_in(host, axis, Some(&name), Some(cwd))
+        } else {
+            spawn_standalone_in(host, axis, &name, Some(cwd))
+        }
+    })();
+    super::persist_docked_float(host, prior_slot);
+    spawned?;
     finish_arrangement(host);
     Ok(())
 }

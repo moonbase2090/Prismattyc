@@ -2089,7 +2089,7 @@ impl PaneRuntime {
 
     /// Best-effort working directory for a new split: OSC 7 from the emulator,
     /// else the child process cwd (`/proc` on Linux, libproc on macOS).
-    fn cwd_for_split(&self) -> Option<PathBuf> {
+    pub(crate) fn cwd_for_split(&self) -> Option<PathBuf> {
         if let Some(path) = self.emulator.cwd() {
             if path.is_absolute() {
                 // Prefer existing dirs; still return path if it vanished mid-flight.
@@ -3473,9 +3473,25 @@ impl MuxRuntime {
         axis: Axis,
         ratio: f64,
     ) -> Result<PaneId> {
+        self.split_focused_in(program, child_args, axis, ratio, None)
+    }
+
+    /// Split the focused pane, starting the new pane in `cwd`, or in the
+    /// focused pane's directory when `cwd` is `None`.
+    pub(crate) fn split_focused_in(
+        &mut self,
+        program: &str,
+        child_args: &[String],
+        axis: Axis,
+        ratio: f64,
+        cwd: Option<&Path>,
+    ) -> Result<PaneId> {
         self.unzoom()?;
         let prior = self.focused_id();
-        let inherit_cwd = self.panes.get(&prior).and_then(PaneRuntime::cwd_for_split);
+        let inherit_cwd = match cwd {
+            Some(cwd) => Some(cwd.to_path_buf()),
+            None => self.panes.get(&prior).and_then(PaneRuntime::cwd_for_split),
+        };
         let prior_rects = self.rects.clone();
         let pane = self.domain.split_pane(
             self.active_window(),
@@ -5355,6 +5371,17 @@ impl MuxRuntime {
     }
 
     pub(crate) fn new_tab(&mut self, program: &str, child_args: &[String]) -> Result<WindowId> {
+        self.new_tab_in(program, child_args, None)
+    }
+
+    /// Open a tab whose first pane starts in `cwd` (the default directory
+    /// when `None`).
+    pub(crate) fn new_tab_in(
+        &mut self,
+        program: &str,
+        child_args: &[String],
+        cwd: Option<&Path>,
+    ) -> Result<WindowId> {
         let (window, pane) = self
             .domain
             .create_window(self.session_id(), "tab")
@@ -5377,7 +5404,7 @@ impl MuxRuntime {
             child_args,
             pty_cols,
             pty_rows,
-            None,
+            cwd,
             self.experimental,
             self.alt_screen_scrollback,
             self.wake.clone(),

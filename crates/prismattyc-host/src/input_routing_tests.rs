@@ -1029,6 +1029,8 @@ fn verify_tab_overview(host: &mut HostState) {
     // Output under the overview does not repaint the window by itself; with
     // nothing new to show, the drain's dirty flag is dropped.
     let later = Instant::now() + tab_overview::LIVE_INTERVAL * 4;
+    // Settle: a first drain brings the card text up to date.
+    host.dirty = true;
     tab_overview::poll(host, later, false);
     host.dirty = true;
     tab_overview::poll(host, later + tab_overview::LIVE_INTERVAL * 4, false);
@@ -1071,6 +1073,56 @@ fn verify_tab_overview(host: &mut HostState) {
     tab_overview::close(host);
     host.reduced_motion = false;
     assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+
+    // Card text follows the tabs while the overview is open: a tab renamed
+    // under it shows its new name after the next drain, on the same clock,
+    // and the selection stays on its card.
+    let titles = |host: &HostState| -> Vec<String> {
+        host.tab_overview.as_ref().unwrap().status()["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|card| card["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let selected_title = |host: &HostState| {
+        titles(host)[host.tab_overview.as_ref().unwrap().status()["selected"]
+            .as_u64()
+            .unwrap() as usize]
+            .clone()
+    };
+    let before_titles = titles(host);
+    let chosen = selected_title(host);
+    let renamed_window = host.mux.window_ids()[0];
+    host.mux
+        .set_fixed_tab_name(renamed_window, Some("renamed under the overview"))
+        .unwrap();
+    let start = Instant::now() + tab_overview::LIVE_INTERVAL * 20;
+    host.dirty = false;
+    tab_overview::poll(host, start, false);
+    assert_eq!(
+        titles(host),
+        before_titles,
+        "nothing touched: the text waits"
+    );
+    host.dirty = true; // what the pass that saw the change leaves behind
+    tab_overview::poll(host, start + tab_overview::LIVE_INTERVAL * 2, false);
+    assert!(
+        titles(host)
+            .iter()
+            .any(|title| title == "renamed under the overview"),
+        "the renamed tab's card shows its new name: {:?}",
+        titles(host)
+    );
+    assert!(host.dirty, "new card text repaints");
+    if chosen != before_titles[0] {
+        assert_eq!(
+            selected_title(host),
+            chosen,
+            "the selection stays on its card"
+        );
+    }
+    host.mux.set_fixed_tab_name(renamed_window, None).unwrap();
 
     let target = if front == 0 { 1 } else { 0 };
     tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);

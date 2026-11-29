@@ -40,6 +40,7 @@ mod icon;
 mod instance;
 mod keybind;
 mod keys;
+mod launch_timing;
 mod link_click;
 mod local_views;
 #[cfg(target_os = "macos")]
@@ -1315,6 +1316,10 @@ struct HostState {
     tab_overview: Option<tab_overview::Overview>,
     /// The last opt-in UI change line's state (see `ui_events`).
     ui_events_last: Option<serde_json::Value>,
+    /// This window's number for launch timing, and whether its first frame
+    /// is still to be reported.
+    launch_window: u64,
+    launch_first_frame_pending: bool,
     /// Change lines waiting for `ui_events::flush`.
     ui_events_pending: Vec<String>,
     session_prompt: Option<session_prompt::Prompt>,
@@ -4433,6 +4438,8 @@ impl App {
             );
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
+        let launch_window = launch_timing::next_window();
+        launch_timing::mark("window_created", Some(launch_window));
         window.set_window_icon(icon::load_window_icon());
         #[cfg(target_os = "macos")]
         macos_window::install_titlebar_background(
@@ -4866,6 +4873,8 @@ impl App {
                 restart_modal: None,
                 tab_overview: None,
                 ui_events_last: None,
+                launch_window,
+                launch_first_frame_pending: true,
                 ui_events_pending: Vec::new(),
                 session_prompt: None,
                 e2e_dismiss_at: e2e_dismiss_splash_ms().map(|ms| (Instant::now(), ms)),
@@ -5074,6 +5083,10 @@ impl App {
 
     fn finish_paint(host: &mut HostState) {
         host.render_frame.present_succeeded = true;
+        if host.launch_first_frame_pending {
+            host.launch_first_frame_pending = false;
+            launch_timing::mark("first_frame", Some(host.launch_window));
+        }
         ui_events::observe(host);
         let parse_us = host.render_frame.timing.finish_frame_parse();
         if let Some(summary) = host.render_window.record(host.render_frame, Instant::now()) {
@@ -23277,6 +23290,7 @@ impl App {
 }
 
 fn main() -> Result<()> {
+    launch_timing::start();
     if prismattyc_mux::plugins::print_bundled_identity()? {
         return Ok(());
     }

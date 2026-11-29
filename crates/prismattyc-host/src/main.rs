@@ -39,6 +39,7 @@ mod hyperlink;
 mod icon;
 mod instance;
 mod keybind;
+use keybind::KeyMapExt;
 mod keys;
 mod launch_timing;
 mod link_click;
@@ -3489,6 +3490,8 @@ impl App {
             eprintln!("{}", config::host_warning_line(warning));
         }
         if self.file_config.keys != prior.keys
+            || self.file_config.key_contexts != prior.key_contexts
+            || self.file_config.key_sends != prior.key_sends
             || self.file_config.macos_shortcuts() != prior.macos_shortcuts()
         {
             // Rebuild the key table; the chord strip labels repaint with it.
@@ -3496,6 +3499,9 @@ impl App {
             #[cfg(target_os = "macos")]
             macos_menu::refresh_shortcuts(&self.keymap);
             for warning in self.file_config.macos_override_warnings() {
+                eprintln!("prismattyc-host: warning: {warning}");
+            }
+            for warning in self.file_config.keymap_warnings() {
                 eprintln!("prismattyc-host: warning: {warning}");
             }
             for host in self.windows.values_mut() {
@@ -16360,7 +16366,7 @@ fn chord_help(
                 && !chord.ctrl
                 && !chord.shift
                 && !chord.super_key
-                && chord.key == keybind::KeySpec::Named(NamedKey::ArrowLeft)
+                && chord.key == keybind::KeySpec::Named(keybind::KeyName::ArrowLeft)
         });
         if default_alt_arrow {
             "Alt+arrow".to_string()
@@ -16419,31 +16425,6 @@ fn chord_help(
         help.bare_text(format!("!{unseen}"));
     }
     (help.out.trim_end().to_string(), help.runs)
-}
-
-/// Fixed find fallbacks (keybindings D-K3): punctuation chords that match the
-/// nested host, because outer terminals often steal Ctrl+Shift+F. The
-/// primary chord is the `find` action in the key table.
-fn is_find_fallback_chord(logical: &Key, modifiers: ModifiersState) -> bool {
-    modifiers.control_key()
-        && modifiers.shift_key()
-        && !modifiers.alt_key()
-        && (is_logical_char(logical, '/')
-            || is_logical_char(logical, '?')
-            || is_logical_char(logical, ';')
-            || is_logical_char(logical, ':')
-            || is_logical_char(logical, '\'')
-            || is_logical_char(logical, '"')
-            || is_logical_char(logical, '.')
-            || is_logical_char(logical, '>'))
-}
-
-fn is_scroll_slash_find(logical: &Key, modifiers: ModifiersState, view_scroll: usize) -> bool {
-    view_scroll > 0
-        && !modifiers.control_key()
-        && !modifiers.alt_key()
-        && !modifiers.shift_key()
-        && is_logical_char(logical, '/')
 }
 
 fn find_prompt_label(query: &str, rank: Option<(usize, usize)>) -> String {
@@ -17048,9 +17029,17 @@ fn find_key_try_open(
     action: Option<keybind::Action>,
     repeat: bool,
 ) -> bool {
+    // The fallback chords and / while scrolled back are terminal bindings;
+    // they match the typed character, so no physical key is needed.
+    let fallback = terminal_action(
+        &host.keymap,
+        logical,
+        PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+        host.modifiers,
+        terminal_facts(host, false),
+    );
     let open = action == Some(keybind::Action::Find)
-        || is_find_fallback_chord(logical, host.modifiers)
-        || is_scroll_slash_find(logical, host.modifiers, host.view_scroll);
+        || matches!(fallback, Some("find_fallback" | "find_slash"));
     if !open || repeat {
         return false;
     }
@@ -19009,50 +18998,6 @@ fn is_copy_chord(logical: &Key, modifiers: ModifiersState, has_selection: bool) 
     modifiers.shift_key() || has_selection
 }
 
-/// Paste fallbacks that stay fixed (keybindings D-K3): **Shift+Insert**
-/// (classic X11) and the dedicated Paste key. The primary chord is the
-/// `paste` action in the key table. Plain Ctrl+V is **not** claimed — many
-/// apps (vim, readline) own it.
-fn is_paste_fallback(logical: &Key, physical: PhysicalKey, modifiers: ModifiersState) -> bool {
-    if modifiers.alt_key() || !modifiers.shift_key() {
-        return false;
-    }
-    // The dedicated Paste key pastes with Shift or Ctrl+Shift, as before.
-    if matches!(logical, Key::Named(NamedKey::Paste)) {
-        return true;
-    }
-    !modifiers.control_key()
-        && (matches!(logical, Key::Named(NamedKey::Insert))
-            || matches!(physical, PhysicalKey::Code(KeyCode::Insert)))
-}
-
-fn is_mark_key(logical: &Key, modifiers: ModifiersState) -> bool {
-    if !modifiers.control_key() || modifiers.alt_key() || modifiers.shift_key() {
-        return false;
-    }
-    matches!(logical, Key::Named(NamedKey::Space))
-        || is_logical_char(logical, ' ')
-        || is_logical_char(logical, '2')
-}
-
-fn selection_motion(logical: &Key) -> Option<NamedKey> {
-    let Key::Named(named) = logical else {
-        return None;
-    };
-    matches!(
-        named,
-        NamedKey::ArrowLeft
-            | NamedKey::ArrowRight
-            | NamedKey::ArrowUp
-            | NamedKey::ArrowDown
-            | NamedKey::Home
-            | NamedKey::End
-            | NamedKey::PageUp
-            | NamedKey::PageDown
-    )
-    .then_some(*named)
-}
-
 fn extend_selection_keyboard(
     selection: &mut Selection,
     content: content::Content<'_>,
@@ -20549,47 +20494,140 @@ fn recreate_session(host: &HostState, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Host-owned keyboard selection gesture inside a guest alternate screen
-/// (issue #74). Super (Command) plus a primary-screen selection key selects
-/// host-visible text; without Super the key still goes to the child TUI.
-/// Extend requires Shift so bare Super+arrow navigation stays with the child.
-fn guest_alt_select_gesture(logical: &Key, modifiers: ModifiersState) -> bool {
-    if !modifiers.super_key() {
-        return false;
-    }
-    if is_mark_key(logical, modifiers) {
-        return true;
-    }
-    selection_motion(logical).is_some() && modifiers.shift_key()
+/// Facts about the focused pane for terminal-context bindings.
+fn terminal_facts(host: &HostState, guest_alt: bool) -> keybind::Facts {
+    use keybind::Fact;
+    keybind::Facts::default()
+        .with(Fact::GuestAltScreen, guest_alt)
+        .with(Fact::Selection, selection_claims_ctrl_c(&host.selection))
+        .with(
+            Fact::SelectMode,
+            host.selection.range().is_some() || host.keyboard_select_mode,
+        )
+        .with(Fact::KeyboardSelect, host.keyboard_select_mode)
+        .with(Fact::ScrolledBack, host.view_scroll > 0)
+        .with(Fact::SmartCtrlC, host.smart_ctrl_c)
+        .with(Fact::SuperHeld, host.modifiers.super_key())
 }
 
-fn handle_selection_key(host: &mut HostState, logical: &Key) -> bool {
+/// The terminal-context action bound to this key event, if any.
+fn terminal_action(
+    keymap: &keybind::KeyMap,
+    logical: &Key,
+    physical: PhysicalKey,
+    modifiers: ModifiersState,
+    facts: keybind::Facts,
+) -> Option<&'static str> {
+    keymap.context_action(
+        keybind::Context::Terminal,
+        &keybind::logical(logical),
+        keybind::physical(physical),
+        keybind::mods(modifiers),
+        facts,
+    )
+}
+
+/// The motion an extend action moves the selection by.
+fn extend_motion(action: &str) -> Option<NamedKey> {
+    Some(match action {
+        "extend_left" => NamedKey::ArrowLeft,
+        "extend_right" => NamedKey::ArrowRight,
+        "extend_up" => NamedKey::ArrowUp,
+        "extend_down" => NamedKey::ArrowDown,
+        "extend_line_start" => NamedKey::Home,
+        "extend_line_end" => NamedKey::End,
+        "extend_page_up" => NamedKey::PageUp,
+        "extend_page_down" => NamedKey::PageDown,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+fn default_terminal_action(
+    logical: &Key,
+    physical: PhysicalKey,
+    modifiers: ModifiersState,
+    facts: keybind::Facts,
+) -> Option<&'static str> {
+    terminal_action(
+        &keybind::KeyMap::default(),
+        logical,
+        physical,
+        modifiers,
+        facts,
+    )
+}
+
+#[cfg(test)]
+fn is_find_fallback_chord(logical: &Key, modifiers: ModifiersState) -> bool {
+    default_terminal_action(
+        logical,
+        PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+        modifiers,
+        keybind::Facts::default(),
+    ) == Some("find_fallback")
+}
+
+#[cfg(test)]
+fn is_scroll_slash_find(logical: &Key, modifiers: ModifiersState, view_scroll: usize) -> bool {
+    default_terminal_action(
+        logical,
+        PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+        modifiers,
+        keybind::Facts::default().with(keybind::Fact::ScrolledBack, view_scroll > 0),
+    ) == Some("find_slash")
+}
+
+#[cfg(test)]
+fn is_paste_fallback(logical: &Key, physical: PhysicalKey, modifiers: ModifiersState) -> bool {
+    default_terminal_action(logical, physical, modifiers, keybind::Facts::default())
+        == Some("paste_fallback")
+}
+
+#[cfg(test)]
+fn is_mark_key(logical: &Key, modifiers: ModifiersState) -> bool {
+    let physical = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
+    default_terminal_action(logical, physical, modifiers, keybind::Facts::default()) == Some("mark")
+}
+
+#[cfg(test)]
+fn guest_alt_select_gesture(logical: &Key, modifiers: ModifiersState) -> bool {
+    let facts = keybind::Facts::default()
+        .with(keybind::Fact::GuestAltScreen, true)
+        .with(keybind::Fact::SuperHeld, modifiers.super_key());
+    let physical = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
+    default_terminal_action(logical, physical, modifiers, facts)
+        .is_some_and(|action| action == "mark" || extend_motion(action).is_some())
+}
+
+fn handle_selection_key(host: &mut HostState, logical: &Key, physical: PhysicalKey) -> bool {
     // Guest alt (vim/less): refuse host selection so Ctrl+C interrupts the child.
     // Attach 1049+7700 is chrome, not a guest TUI.
-    if guest_alt_blocks_host_select(&host.emulator, host.mux.focused().content()) {
-        // Explicit host-owned gesture for alternate-screen apps: Super plus
-        // the primary-screen mark/extend keys. Each step needs Super (no
-        // sticky keyboard-select mode), so ordinary Shift+arrow and Ctrl+Space
-        // keep flowing to the child TUI.
-        if guest_alt_select_gesture(logical, host.modifiers) {
-            if is_mark_key(logical, host.modifiers) {
-                let (row, column) = {
-                    let caret = host.mux.focused().content().absolute_cursor();
-                    (caret.row, caret.column)
-                };
-                host.selection.begin(row, column);
-                host.selection.dragged = true;
-                host.dirty = true;
-                return true;
-            }
-            if let Some(motion) = selection_motion(logical) {
-                let changed = {
-                    let (content, selection, _) = host.mux.focused_mut().selectable_content();
-                    extend_selection_keyboard(selection, content, motion)
-                };
-                host.dirty |= changed;
-                return true;
-            }
+    let guest_alt = guest_alt_blocks_host_select(&host.emulator, host.mux.focused().content());
+    let facts = terminal_facts(host, guest_alt);
+    let action = terminal_action(&host.keymap, logical, physical, host.modifiers, facts);
+    if guest_alt {
+        // Alternate-screen apps get the selection keys only with Super held
+        // (their default bindings say so), and each step needs it: no sticky
+        // keyboard-select mode, so ordinary Shift+arrow and Ctrl+Space keep
+        // flowing to the child TUI.
+        if action == Some("mark") {
+            let (row, column) = {
+                let caret = host.mux.focused().content().absolute_cursor();
+                (caret.row, caret.column)
+            };
+            host.selection.begin(row, column);
+            host.selection.dragged = true;
+            host.dirty = true;
+            return true;
+        }
+        if let Some(motion) = action.and_then(extend_motion) {
+            let changed = {
+                let (content, selection, _) = host.mux.focused_mut().selectable_content();
+                extend_selection_keyboard(selection, content, motion)
+            };
+            host.dirty |= changed;
+            return true;
         }
         let had = {
             let pane = host.mux.focused_mut();
@@ -20606,52 +20644,40 @@ fn handle_selection_key(host: &mut HostState, logical: &Key) -> bool {
         return false;
     }
 
-    // Fixed copy fallback (text selection D-H4): plain Ctrl+C with a multi-cell
-    // selection. The Ctrl+Shift+C chord is the `copy` table action and is
-    // dispatched before this point, so only the unshifted form is checked.
-    if host.smart_ctrl_c
-        && !host.modifiers.shift_key()
-        && is_copy_chord(
-            logical,
-            host.modifiers,
-            selection_claims_ctrl_c(&host.selection),
-        )
-    {
-        let _ = copy_selection_native(host);
-        return true;
-    }
-
-    if matches!(logical, Key::Named(NamedKey::Escape))
-        && (host.selection.range().is_some() || host.keyboard_select_mode)
-    {
-        host.selection.clear();
-        host.keyboard_select_mode = false;
-        host.dirty = true;
-        return true;
-    }
-
-    if is_mark_key(logical, host.modifiers) {
-        let (row, column) = {
-            let caret = host.mux.focused().content().absolute_cursor();
-            (caret.row, caret.column)
-        };
-        host.selection.begin(row, column);
-        host.selection.dragged = true;
-        host.keyboard_select_mode = true;
-        host.dirty = true;
-        return true;
-    }
-
-    if let Some(motion) = selection_motion(logical) {
-        if host.modifiers.shift_key() || host.keyboard_select_mode {
-            host.keyboard_select_mode = true;
-            let changed = {
-                let (content, selection, _) = host.mux.focused_mut().selectable_content();
-                extend_selection_keyboard(selection, content, motion)
-            };
-            host.dirty |= changed;
+    match action {
+        Some("copy_selection") => {
+            let _ = copy_selection_native(host);
             return true;
         }
+        Some("clear_selection") => {
+            host.selection.clear();
+            host.keyboard_select_mode = false;
+            host.dirty = true;
+            return true;
+        }
+        Some("mark") => {
+            let (row, column) = {
+                let caret = host.mux.focused().content().absolute_cursor();
+                (caret.row, caret.column)
+            };
+            host.selection.begin(row, column);
+            host.selection.dragged = true;
+            host.keyboard_select_mode = true;
+            host.dirty = true;
+            return true;
+        }
+        Some(name) => {
+            if let Some(motion) = extend_motion(name) {
+                host.keyboard_select_mode = true;
+                let changed = {
+                    let (content, selection, _) = host.mux.focused_mut().selectable_content();
+                    extend_selection_keyboard(selection, content, motion)
+                };
+                host.dirty |= changed;
+                return true;
+            }
+        }
+        None => {}
     }
 
     if host.keyboard_select_mode {
@@ -22358,17 +22384,33 @@ impl ApplicationHandler<UserAction> for App {
                     }
                 }
                 if !event.repeat
-                    && is_paste_fallback(&event.logical_key, event.physical_key, host.modifiers)
+                    && terminal_action(
+                        &host.keymap,
+                        &event.logical_key,
+                        event.physical_key,
+                        host.modifiers,
+                        terminal_facts(host, false),
+                    ) == Some("paste_fallback")
                 {
                     let _ = paste_clipboard_native(host);
                     host.window.request_redraw();
                     return;
                 }
-                if handle_selection_key(host, &event.logical_key) {
+                if handle_selection_key(host, &event.logical_key, event.physical_key) {
                     host.window.request_redraw();
                     return;
                 }
                 if handle_placeholder_key(host, &event) {
+                    host.window.request_redraw();
+                    return;
+                }
+                // A [[key_sends]] chord sends its bytes in place of the key.
+                if let Some(bytes) = host.keymap.send_for_key(
+                    &keybind::logical(&event.logical_key),
+                    keybind::physical(event.physical_key),
+                    keybind::mods(host.modifiers),
+                ) {
+                    let _ = host.try_send_bytes(bytes.to_vec());
                     host.window.request_redraw();
                     return;
                 }

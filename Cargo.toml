@@ -6,6 +6,7 @@ members = [
     "crates/prismattyc-process",
     "crates/prismattyc-emulator",
     "crates/prismattyc-host",
+    "crates/prismattyc-keys",
     "crates/prismattyc-labs",
     "crates/prismattyc-mux",
     "crates/prismattyc-protocol",

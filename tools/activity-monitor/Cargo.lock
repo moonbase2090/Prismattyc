@@ -1660,6 +1660,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "prismattyc-keys"
+version = "0.3.83"
+dependencies = [
+ "schemars",
+ "serde",
+]
+
+[[package]]
 name = "prismattyc-mux"
 version = "0.3.83"
 dependencies = [
@@ -1682,6 +1690,7 @@ dependencies = [
  "postcard",
  "prismattyc-core",
  "prismattyc-emulator",
+ "prismattyc-keys",
  "prismattyc-process",
  "prismattyc-winres",
  "rusqlite",

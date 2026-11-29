@@ -1241,7 +1241,19 @@ impl Panel {
                     Key::Character(text) if text.chars().count() == 1 => {
                         Some(crate::keybind::KeySpec::Char(text.chars().next().unwrap()))
                     }
-                    Key::Named(named) => Some(crate::keybind::KeySpec::Named(*named)),
+                    Key::Named(named) => match crate::keybind::key_name(*named) {
+                        Some(name) => Some(crate::keybind::KeySpec::Named(name)),
+                        None if !crate::keys::is_modifier_only(*named) => {
+                            // A key with no chord name is refused rather than
+                            // bound as some other key.
+                            editor.cursor = EditorFocus::Capture {
+                                row,
+                                refused: Some(crate::keybind::UNNAMED_KEY.to_string()),
+                            };
+                            return;
+                        }
+                        None => None,
+                    },
                     _ => None,
                 };
                 if let Some(spec) = spec {

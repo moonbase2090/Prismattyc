@@ -144,6 +144,9 @@ pub(crate) fn leaves() -> Vec<(String, Value)> {
     // This rejected input exists only to produce a clear error for inline
     // webhook secrets; it is not an editable preference or setting.
     out.retain(|(path, _)| path != "mux.activity_webhook_secret");
+    // Context bindings and key sends are edited by the keybinding tools, not
+    // by Settings rows.
+    out.retain(|(path, _)| !path.starts_with("key_contexts") && !path.starts_with("key_sends"));
     out
 }
 

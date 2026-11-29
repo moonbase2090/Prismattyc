@@ -90,6 +90,7 @@ mod snapshot_client;
 #[cfg(any(target_os = "macos", test))]
 mod surface_damage;
 mod system_accessibility;
+mod tab_overview;
 mod terminal_switcher;
 #[cfg(test)]
 mod test_support;
@@ -1310,6 +1311,8 @@ struct HostState {
     /// failures it reports, once done.
     start_fresh_release: Option<restore_prompt::Release>,
     restart_modal: Option<restart_modal::RestartModal>,
+    /// Every tab as a live preview, picked from the keyboard.
+    tab_overview: Option<tab_overview::Overview>,
     /// The last opt-in UI change line's state (see `ui_events`).
     ui_events_last: Option<serde_json::Value>,
     /// Change lines waiting for `ui_events::flush`.
@@ -4861,6 +4864,7 @@ impl App {
                 restore_prompt,
                 start_fresh_release: None,
                 restart_modal: None,
+                tab_overview: None,
                 ui_events_last: None,
                 ui_events_pending: Vec::new(),
                 session_prompt: None,
@@ -5595,6 +5599,13 @@ fn document_for_content(
 }
 
 fn chrome_overlay(host: &HostState) -> a11y::OverlayKind {
+    if let Some(overview) = host.tab_overview.as_ref() {
+        return a11y::OverlayKind::Choices {
+            title: "Tab overview".into(),
+            rows: overview.reader_rows(),
+            selected: overview.reader_selected(),
+        };
+    }
     if let Some(panel) = host.settings.as_ref() {
         let (header, rows) = panel.rows();
         let status = rows.iter().find_map(|row| {
@@ -5744,6 +5755,10 @@ fn dispatch_overlay_activate(
     program: &str,
     child_args: &[String],
 ) -> Dispatch {
+    if tab_overview::is_open(host) {
+        tab_overview::activate(host, index);
+        return Dispatch::Handled;
+    }
     if host.transparency.is_some() {
         let count = host
             .transparency
@@ -6371,7 +6386,9 @@ fn transient_overlay_visible(state: TransientOverlayState) -> bool {
 /// paints over [`modal_scrim`]; inline prompts (find, tab rename), toasts,
 /// the walkthrough and the splash are not modals.
 fn open_modal(host: &HostState) -> Option<&'static str> {
-    if host.transparency.is_some() {
+    if host.tab_overview.is_some() {
+        Some("tab overview")
+    } else if host.transparency.is_some() {
         Some("transparency")
     } else if host.session_prompt.is_some() {
         Some("session prompt")
@@ -7051,6 +7068,7 @@ fn rasterize_frame(
         restore_prompt: host.restore_prompt.is_some()
             || host.session_prompt.is_some()
             || host.restart_modal.is_some()
+            || host.tab_overview.is_some()
             // The server card appears and ages with no pane damage.
             || host.server != server_state::ServerState::Running,
         palette: host.palette.is_some(),
@@ -7243,6 +7261,7 @@ fn rasterize_frame(
         }
     }
     let ime_modal = host.restore_prompt.is_some()
+        || host.tab_overview.is_some()
         || host.session_prompt.is_some()
         || host.splash.is_some()
         || host.transparency.is_some()
@@ -8763,6 +8782,7 @@ fn rasterize_frame(
             );
         }
     }
+    tab_overview::paint(host, buffer, width as usize, height as usize);
     restore_prompt::paint(host, buffer, width as usize, height as usize);
     restart_modal::paint(host, buffer, width as usize, height as usize);
     session_prompt::paint(host, buffer, width as usize, height as usize);
@@ -12819,6 +12839,7 @@ fn scroll_theme_picker_with_wheel(host: &mut HostState, delta: &MouseScrollDelta
 
 fn pointer_hover_blocked(host: &HostState) -> bool {
     host.restore_prompt.is_some()
+        || host.tab_overview.is_some()
         || host.find.active
         || host.tab_rename.is_some()
         || host.session_prompt.is_some()
@@ -18301,6 +18322,7 @@ fn mux_command_for(action: keybind::Action) -> Option<MuxCommand> {
         | Action::SessionSplitDown
         | Action::TerminalSwitcher
         | Action::GoToDirectory
+        | Action::TabOverview
         | Action::StartServer
         | Action::StopServer
         | Action::AttachSession
@@ -19613,6 +19635,7 @@ fn pane_scrollbar_at(
     if host.theme_picker.is_some()
         || host.transparency.is_some()
         || host.palette.is_some()
+        || host.tab_overview.is_some()
         || host.splash.is_some()
     {
         return None;
@@ -19641,6 +19664,7 @@ fn pane_scrollbar_at(
 
 fn walkthrough_overlay_open(host: &HostState) -> bool {
     host.palette.is_some()
+        || host.tab_overview.is_some()
         || host.transparency.is_some()
         || host.theme_picker.is_some()
         || host.find.active
@@ -21101,6 +21125,10 @@ fn dispatch_action(
         dir_picker::open(host);
         return Dispatch::Handled;
     }
+    if action == A::TabOverview {
+        tab_overview::toggle(host);
+        return Dispatch::Handled;
+    }
     if action == A::StartServer {
         host.server_card_request = Some(server_state::CardAction::Start);
         host.window.request_redraw();
@@ -21782,6 +21810,9 @@ impl ApplicationHandler<UserAction> for App {
         if restart_modal::handle_pointer(host, &event) {
             return;
         }
+        if tab_overview::handle_pointer(host, &event) {
+            return;
+        }
         if server_card_accepts_input(host) {
             if let WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -22097,6 +22128,10 @@ impl ApplicationHandler<UserAction> for App {
                 }
                 if host.restart_modal.is_some() {
                     restart_modal::dispatch_key(host, &event.logical_key, event.repeat);
+                    return;
+                }
+                if tab_overview::is_open(host) {
+                    tab_overview::dispatch_key(host, &event);
                     return;
                 }
                 if server_card_accepts_input(host) {

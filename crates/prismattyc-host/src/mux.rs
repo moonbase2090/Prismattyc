@@ -4236,7 +4236,7 @@ impl MuxRuntime {
         })
     }
 
-    fn window_rects(&self, window: WindowId) -> Result<Vec<(PaneId, CellRect)>> {
+    pub(crate) fn window_rects(&self, window: WindowId) -> Result<Vec<(PaneId, CellRect)>> {
         rects_for(
             &self.domain,
             window,

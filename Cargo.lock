@@ -3610,6 +3610,7 @@ dependencies = [
  "portable-pty",
  "prismattyc-core",
  "prismattyc-emulator",
+ "prismattyc-keys",
  "prismattyc-mux",
  "prismattyc-process",
  "prismattyc-protocol",
@@ -3635,6 +3636,14 @@ dependencies = [
  "winit",
  "x11rb",
  "yeslogic-fontconfig-sys",
+]
+
+[[package]]
+name = "prismattyc-keys"
+version = "0.3.83"
+dependencies = [
+ "schemars",
+ "serde",
 ]
 
 [[package]]

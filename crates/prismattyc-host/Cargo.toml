@@ -28,6 +28,7 @@ graphite-core = { git = "https://github.com/moonbase2090/graphite", rev = "2a59b
 portable-pty.workspace = true
 prismattyc-core = { path = "../prismattyc-core" }
 prismattyc-emulator = { path = "../prismattyc-emulator" }
+prismattyc-keys = { path = "../prismattyc-keys" }
 prismattyc-mux = { path = "../prismattyc-mux" }
 prismattyc-protocol = { path = "../prismattyc-protocol" }
 prismattyc-render = { path = "../prismattyc-render" }

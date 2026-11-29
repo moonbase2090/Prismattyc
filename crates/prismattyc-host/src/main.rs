@@ -39,6 +39,7 @@ mod hyperlink;
 mod icon;
 mod instance;
 mod keybind;
+use keybind::KeyMapExt;
 mod keys;
 mod link_click;
 mod local_views;
@@ -16347,7 +16348,7 @@ fn chord_help(
                 && !chord.ctrl
                 && !chord.shift
                 && !chord.super_key
-                && chord.key == keybind::KeySpec::Named(NamedKey::ArrowLeft)
+                && chord.key == keybind::KeySpec::Named(keybind::KeyName::ArrowLeft)
         });
         if default_alt_arrow {
             "Alt+arrow".to_string()

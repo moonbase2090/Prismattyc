@@ -1220,7 +1220,9 @@ impl Panel {
                     Key::Character(text) if text.chars().count() == 1 => {
                         Some(crate::keybind::KeySpec::Char(text.chars().next().unwrap()))
                     }
-                    Key::Named(named) => Some(crate::keybind::KeySpec::Named(*named)),
+                    Key::Named(named) => {
+                        crate::keybind::key_name(*named).map(crate::keybind::KeySpec::Named)
+                    }
                     _ => None,
                 };
                 if let Some(spec) = spec {

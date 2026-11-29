@@ -11,6 +11,9 @@ and a shell), and a second Space named other stays closed. The drive then:
 - checks that opening it resized no pane (nothing under it reflows);
 - reloads the config with another theme while it is open and checks the
   selected card is rendered again, then switches back;
+- keeps a hidden ticker tab printing and checks its card follows at most ten
+  times a second (or, with --reduced-motion, stays a snapshot), and that a
+  letter sent to it under the overview shows as mail on its card;
 - moves with the arrows, filters by typing, and opens the match with Enter;
 - reopens it, closes it with Escape and with its own key, and checks the tab
   in front did not change.
@@ -313,6 +316,19 @@ def main():
             capture('2c-live')
             record(f'live: in 3 s of ticker output, {refreshed} refreshes, {painted} frames, '
                    f'{ticker} ticker card draws (last frame {raster_ms:.0f} ms); unchanged cards reused')
+
+        # Card text follows the tabs while the overview is open: a letter to
+        # the hidden ticker session shows as mail on its card (text is not
+        # motion, so reduced motion keeps it current too).
+        cli('mail', '--as', 'e2e', 'send', 'ticker', '--summary', 'check the ticker', '--body', 'hello')
+        try:
+            named = wait(lambda: (v := overview()) and any(
+                c['title'].split(' ·')[0] == 'ticker' and 'mail' in c['description'] for c in v['cards']) and v,
+                'card text follows new mail')
+        except AssertionError:
+            raise AssertionError(f"card text after a letter: {json.dumps(overview()['cards'])}") from None
+        assert named['live']['text_refreshes'] >= 1, named['live']
+        record('a letter to a hidden tab under the open overview: its card shows the mail')
 
         start = overview()['selected']
         before_move = overview()

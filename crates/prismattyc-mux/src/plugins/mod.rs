@@ -8,6 +8,7 @@ mod client;
 mod endpoint;
 mod endpoint_import;
 mod input;
+mod keys;
 mod manager;
 mod manifest;
 mod package;

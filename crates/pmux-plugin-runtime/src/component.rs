@@ -43,6 +43,15 @@ pub trait ActivityProvider: Send {
     fn theme(&mut self) -> Option<colors::Theme> {
         None
     }
+    /// The plug-in's own key action `key` triggers in view `view` under the
+    /// user's keymap, if any.
+    fn key_action(
+        &mut self,
+        _view: u64,
+        _key: pmux_plugin_api::host::pmux::view::frame::Key,
+    ) -> Option<String> {
+        None
+    }
 }
 
 pub struct Runtime {
@@ -332,6 +341,21 @@ impl colors::Host for HostState {
         }
         self.calls += 1;
         self.provider.theme()
+    }
+}
+impl pmux_plugin_api::host::pmux::keys::actions::Host for HostState {
+    fn action_for(
+        &mut self,
+        view: u64,
+        key: pmux_plugin_api::host::pmux::view::frame::Key,
+    ) -> Option<String> {
+        if !matches!(self.phase, Phase::Active)
+            || self.calls >= pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL
+        {
+            return None;
+        }
+        self.calls += 1;
+        self.provider.key_action(view, key)
     }
 }
 impl pmux_plugin_api::host::pmux::tool::call::Host for HostState {}

@@ -261,6 +261,8 @@ struct Worker {
     rate_window: Instant,
     reads: u16,
     last_reads: BTreeMap<(String, u64), Instant>,
+    /// The key actions of the view this worker draws, if it has any.
+    keys: Option<super::keys::ViewKeys>,
 }
 
 #[derive(Clone)]
@@ -1390,6 +1392,14 @@ impl Manager {
                     rate_window: Instant::now(),
                     reads: 0,
                     last_reads: BTreeMap::new(),
+                    keys: match &role {
+                        lifecycle::Role::View(reference) => super::keys::ViewKeys::new(
+                            &selection.package.manifest,
+                            reference.id,
+                            &reference.contribution,
+                        ),
+                        _ => None,
+                    },
                 },
             );
             if let Some((connection, handle)) = &view {
@@ -1462,13 +1472,13 @@ impl Manager {
                 "command arguments exceed their byte budget"
             );
         }
-        let process = {
+        let (process, keys) = {
             let state = self.state.lock().unwrap();
             let worker = admitted(&state, identity)?;
             let Phase::Running(process) = &worker.phase else {
                 bail!("plug-in worker is starting");
             };
-            process.clone()
+            (process.clone(), worker.keys.clone())
         };
         let mut provider = Provider {
             manager: self.clone(),
@@ -1478,6 +1488,7 @@ impl Manager {
             connection: connection.into(),
             min_interval_ms,
             read: BTreeSet::new(),
+            keys,
         };
         let response = process.invoke(event, &mut provider);
         if let Err(error) = response {
@@ -1798,11 +1809,18 @@ struct Provider {
     connection: String,
     min_interval_ms: u32,
     read: BTreeSet<u64>,
+    keys: Option<super::keys::ViewKeys>,
 }
 
 impl ActivityProvider for Provider {
     fn theme(&mut self) -> Option<colors::Theme> {
         crate::host_theme::read(&self.manager.socket).map(view_theme)
+    }
+
+    fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
+        let keys = self.keys.as_ref().filter(|keys| keys.view == view)?;
+        let user = super::keys::user_contexts(&crate::config::prism_config_path());
+        keys.action(user.as_ref(), &key)
     }
 
     fn remove_stopped(

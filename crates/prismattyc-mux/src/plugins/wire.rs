@@ -77,6 +77,7 @@ pub(super) enum Request {
     RemoveStopped { endpoint: u64, session_id: u64 },
     RemovedStopped(Result<pmux_plugin_api::host::pmux::activity::manage::Removal, String>),
     Theme(Option<pmux_plugin_api::host::pmux::theme::colors::Theme>),
+    KeyAction(Option<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +100,10 @@ pub(super) enum Response {
     Theme,
     Failed(String),
     Rejected,
+    KeyAction {
+        view: u64,
+        key: pmux_plugin_api::host::pmux::view::frame::Key,
+    },
 }
 
 pub(super) fn write<T: Serialize>(output: &mut impl Write, value: &T) -> Result<()> {

@@ -945,6 +945,36 @@ fn verify_tab_overview(host: &mut HostState) {
         "painting resizes no pane"
     );
 
+    // A theme change while the overview is open redraws the selected card,
+    // which is a cached true render, in the new theme.
+    let card = host
+        .tab_overview
+        .as_ref()
+        .and_then(|overview| overview.selected_rect())
+        .expect("the selected card was painted");
+    let pixels = |frame: &[u32]| -> Vec<u32> {
+        (card.y..card.y + card.h / 2)
+            .flat_map(|y| frame[y * w + card.x..y * w + card.x + card.w].to_vec())
+            .collect()
+    };
+    let before = pixels(&frame);
+    let prior_theme = host.theme.clone();
+    host.theme = crate::theme::builtins()
+        .iter()
+        .find(|theme| theme.default_bg != prior_theme.default_bg)
+        .expect("a theme with another background")
+        .clone();
+    let mut again = vec![0u32; w * h];
+    tab_overview::paint(host, &mut again, w, h);
+    let after = pixels(&again);
+    let target_bg = raster::pack_argb(raster::OPAQUE_ALPHA, host.theme.default_bg);
+    assert_ne!(before, after, "the selected card follows the theme");
+    assert!(
+        after.contains(&target_bg),
+        "the selected card shows the new theme's background"
+    );
+    host.theme = prior_theme;
+
     let target = if front == 0 { 1 } else { 0 };
     tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
     if target == 1 {

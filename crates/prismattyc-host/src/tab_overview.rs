@@ -68,7 +68,43 @@ impl Card {
 /// A selected card's true render, kept until its tab changes.
 struct TrueRender {
     key: (Target, usize, usize, u64),
+    inputs: RenderInputs,
     pixels: Vec<u32>,
+}
+
+/// Everything besides the tab's content that a true render depends on. A
+/// theme reload, an appearance change or a font change repaints the
+/// overview; the cached render is reused only while all of these hold.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RenderInputs {
+    theme: theme::Theme,
+    font: String,
+    font_px: u32,
+    cell: (usize, usize),
+    /// Fallback glyphs still loading: when one lands, render again.
+    pending_glyphs: usize,
+    ligatures: bool,
+    features: Vec<String>,
+}
+
+impl RenderInputs {
+    pub(super) fn of(host: &HostState) -> Self {
+        Self {
+            theme: host.theme.clone(),
+            font: host.font.primary_name().to_string(),
+            font_px: host.font.px.to_bits(),
+            cell: (host.font.cell_w, host.font.cell_h),
+            pending_glyphs: host.font.pending_fallback_count(),
+            ligatures: host.font_ligatures,
+            features: host.font_features.clone(),
+        }
+    }
+}
+
+impl TrueRender {
+    fn fits(&self, key: &(Target, usize, usize, u64), inputs: &RenderInputs) -> bool {
+        self.key == *key && self.inputs == *inputs
+    }
 }
 
 pub(super) struct Overview {
@@ -214,6 +250,15 @@ impl Overview {
 
     pub(super) fn reader_selected(&self) -> usize {
         self.position().unwrap_or(0)
+    }
+
+    /// The selected card's preview and label area from the last paint.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn selected_rect(&self) -> Option<Rect> {
+        self.hits
+            .iter()
+            .find(|(index, _)| *index == self.selected)
+            .map(|(_, rect)| *rect)
     }
 
     /// The card under a pixel, as an index into `cards`.
@@ -975,13 +1020,18 @@ fn paint_overview(
                         thumb.h,
                         tab_epoch(mux, *window),
                     );
+                    let inputs = RenderInputs::of(host);
                     if overview
                         .true_render
                         .as_ref()
-                        .is_none_or(|cached| cached.key != key)
+                        .is_none_or(|cached| !cached.fits(&key, &inputs))
                     {
                         overview.true_render = true_render(host, mux, *window, thumb.w, thumb.h)
-                            .map(|pixels| TrueRender { key, pixels });
+                            .map(|pixels| TrueRender {
+                                key,
+                                inputs,
+                                pixels,
+                            });
                     }
                     match &overview.true_render {
                         Some(cached) => {
@@ -1266,6 +1316,62 @@ mod tests {
         assert_eq!(inked, vec![3, 4, 5, 6, 7, 13, 14, 15, 16, 17]);
         // Rows under three pixels ink everything.
         assert!((0..4).all(|py| ink_band(py, py * 2 / 4, 2, 4)));
+    }
+
+    #[test]
+    fn a_cached_render_is_reused_only_while_every_input_holds() {
+        let themes = crate::theme::builtins();
+        let inputs = RenderInputs {
+            theme: themes[0].clone(),
+            font: "mono".into(),
+            font_px: 14.0f32.to_bits(),
+            cell: (8, 17),
+            pending_glyphs: 0,
+            ligatures: false,
+            features: Vec::new(),
+        };
+        let key = (
+            Target::Space {
+                name: "work".into(),
+            },
+            200,
+            120,
+            7,
+        );
+        let cached = TrueRender {
+            key: key.clone(),
+            inputs: inputs.clone(),
+            pixels: Vec::new(),
+        };
+        assert!(cached.fits(&key, &inputs));
+        let other = themes
+            .iter()
+            .find(|theme| theme.default_bg != themes[0].default_bg)
+            .unwrap();
+        for changed in [
+            RenderInputs {
+                theme: other.clone(),
+                ..inputs.clone()
+            },
+            RenderInputs {
+                font_px: 16.0f32.to_bits(),
+                ..inputs.clone()
+            },
+            RenderInputs {
+                pending_glyphs: 1,
+                ..inputs.clone()
+            },
+            RenderInputs {
+                features: vec!["calt".into()],
+                ..inputs.clone()
+            },
+        ] {
+            assert!(!cached.fits(&key, &changed), "{changed:?}");
+        }
+        assert!(
+            !cached.fits(&(key.0.clone(), 200, 120, 8), &inputs),
+            "new content"
+        );
     }
 
     #[test]

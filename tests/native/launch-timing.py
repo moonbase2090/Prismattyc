@@ -26,6 +26,9 @@ OUT gets result.json (every run and the medians), result.md (a table) and the
 app and server logs.
 
   launch-timing.py --bins target/release --out DIR [--runs 5] [--key-relay DIR]
+                   [--app-arg ARG ...]
+
+--app-arg passes an argument to the app, such as --gpu for the GPU present.
 """
 import argparse
 import importlib.util
@@ -61,8 +64,9 @@ def unix_ms():
 class Profile:
     """A private home, config and pmux socket for one run."""
 
-    def __init__(self, bins, out):
+    def __init__(self, bins, out, app_args=()):
         self.bins = bins
+        self.app_args = list(app_args)
         self.out = out
         self.root = Path(tempfile.mkdtemp(prefix='plaunch-'))
         for name in ('home', 'config', 'data', 'state', 'runtime'):
@@ -105,7 +109,8 @@ class Profile:
 def launch(profile, log):
     """Spawn the app and return (process, reader, spawn time)."""
     started = unix_ms()
-    app = subprocess.Popen([str(profile.bins / ('prismattyc-host' + EXE))], env=profile.env, cwd=profile.root,
+    app = subprocess.Popen([str(profile.bins / ('prismattyc-host' + EXE)), *profile.app_args],
+                           env=profile.env, cwd=profile.root,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     keep = lambda line: line.startswith((PREFIX, UI))
     return app, LineReader(app, log, keep), started
@@ -160,10 +165,10 @@ def stop(app, reader):
     reader.thread.join(10)
 
 
-def one_run(bins, out, index, relay):
+def one_run(bins, out, index, relay, app_args):
     run = {}
     # Cold: no server is running.
-    profile = Profile(bins, out)
+    profile = Profile(bins, out, app_args)
     try:
         app, reader, started = launch(profile, out / f'run{index}-cold-host.log')
         try:
@@ -173,7 +178,7 @@ def one_run(bins, out, index, relay):
     finally:
         profile.close()
     # Warm, then the second window.
-    profile = Profile(bins, out)
+    profile = Profile(bins, out, app_args)
     try:
         profile.pmux('up')
         app, reader, started = launch(profile, out / f'run{index}-warm-host.log')
@@ -201,13 +206,14 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--key-relay', type=Path, help='send keys through a relay (macOS guest)')
+    parser.add_argument('--app-arg', action='append', default=[], help='an argument for the app (repeatable)')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     bins = args.bins.resolve()
     runs = []
     for index in range(1, args.runs + 1):
-        runs.append(one_run(bins, out, index, args.key_relay))
+        runs.append(one_run(bins, out, index, args.key_relay, args.app_arg))
         print(f'run {index}: {json.dumps(runs[-1])}', flush=True)
     medians = {case: {figure: round(statistics.median(run[case][figure] for run in runs), 1)
                       for figure in FIGURES if all(figure in run[case] for run in runs)}

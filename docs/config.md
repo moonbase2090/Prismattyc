@@ -1645,10 +1645,18 @@ contexts are `terminal`, `macos_menu`, and one per overlay: `palette`,
 attach and remote pickers), `theme_picker`, `dir_picker`, `overview`,
 `find`, `dialog` (the restart dialog), `transparency`, `prompt` (the session
 name prompt), `restore`, `splash`, `card` (the server card), `placeholder`
-(a pane whose session ended) and `caption` (the walkthrough caption).
-`text` holds the keys every overlay's text field shares: delete back,
-paste and select all. An overlay's own keys come first. The generated
+(a pane whose session ended), `caption` (the walkthrough caption), `rail`
+(the Space rail or sidebar with keyboard focus), `rename` (renaming a tab),
+`settings` and `space_field` (a text field in the Space panel). `text`
+holds the keys text fields share: delete back and forward, paste, select
+all, and caret moves. An overlay's own keys come first. The generated
 template lists every action with its defaults.
+
+On macOS, `terminal` also has `line_start`, `line_end` and `kill_line`
+(Cmd+Left, Cmd+Right and Cmd+Backspace when `macos_shortcuts` is on) and
+`word_left` and `word_right` (Option+Left and Option+Right). They send the
+shell's own keys: Ctrl+A, Ctrl+E, Ctrl+U, Esc b and Esc f. Bind them on any
+platform to send those bytes.
 
 While an overlay is open it owns the keyboard: its bindings act, and any
 other key types into its search field or does nothing. An overlay's `cancel`
@@ -1680,8 +1688,9 @@ can also say:
   `[keys]`.
 - `when`: a condition built from `guest_alt_screen`, `selection`,
   `select_mode`, `keyboard_select`, `scrolled_back`, `smart_ctrl_c`,
-  `query_empty`, `super_held`, `family_collapsed` and `repeat` (the key is
-  held down), joined with `&&`, each optionally negated with `!`. Up to four
+  `query_empty`, `super_held`, `family_collapsed`, `repeat` (the key is
+  held down) and `rail_vertical` (the Space rail runs top to bottom),
+  joined with `&&`, each optionally negated with `!`. Up to four
   such alternatives may be joined with `||`. `when` works in `[keys]` too:
   `copy`, `select_all`, `scroll_line_up` and `scroll_line_down` default to
   `"!guest_alt_screen || super_held"`, so they give way to a full-screen

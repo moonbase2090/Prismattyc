@@ -27284,6 +27284,40 @@ mod tests {
     }
 
     #[test]
+    fn remapped_rail_keys_act_and_the_old_keys_do_not() {
+        use keybind::{action_in, keymap_from_contexts, Context};
+        let keymap = keymap_from_contexts(
+            "[key_contexts.rail]\nnext = [{ chord = \"j\", when = \"rail_vertical\" }]\n",
+        );
+        let side = space_rail::RailSide::Left;
+        let none = ModifiersState::empty();
+        let decide = |key: Key| {
+            let facts = keybind::Facts::default().with(keybind::Fact::RailVertical, true);
+            let rail = keybind::overlay_action(
+                &keymap,
+                Context::Rail,
+                &key,
+                PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+                none,
+                facts,
+            );
+            let text = action_in(&keymap, Context::Text, &key, none);
+            space_rail_key_resolved(true, side, none, (rail, text), &key)
+        };
+        assert_eq!(
+            decide(Key::Character("j".into())),
+            SpaceRailKeyDecision::Key(space_rail::RailKey::Next)
+        );
+        // Down is no longer a rail key, so it falls to name editing.
+        assert_eq!(
+            decide(Key::Named(NamedKey::ArrowDown)),
+            SpaceRailKeyDecision::Key(space_rail::RailKey::Edit(
+                space_rail::EditStroke::DropSelection
+            ))
+        );
+    }
+
+    #[test]
     fn macos_line_edit_keys_send_the_shell_bytes_through_the_terminal_context() {
         let left = Key::Named(NamedKey::ArrowLeft);
         let right = Key::Named(NamedKey::ArrowRight);

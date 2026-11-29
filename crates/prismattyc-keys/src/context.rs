@@ -2629,6 +2629,90 @@ mod tests {
     }
 
     #[test]
+    fn rail_settings_rename_and_field_defaults_keep_their_keys() {
+        let maps = build(None, false, false).unwrap();
+        let named = |context, key, mods, facts| {
+            maps.resolve(
+                context,
+                &Logical::Named(key),
+                Physical::Unidentified,
+                mods,
+                facts,
+            )
+        };
+        let typed = |context, text: &str, mods| {
+            maps.resolve(
+                context,
+                &Logical::Character(text.into()),
+                Physical::Unidentified,
+                mods,
+                Facts::default(),
+            )
+        };
+        use crate::KeyName::{
+            ArrowLeft, ArrowUp, ContextMenu, Delete, Enter, Escape, Home, Tab, F10, F2,
+        };
+        let none = Facts::default();
+        let vertical = none.with(Fact::RailVertical, true);
+        let held = none.with(Fact::Repeat, true);
+        let m = |ctrl, shift, alt, super_key| Mods {
+            ctrl,
+            shift,
+            alt,
+            super_key,
+        };
+        let plain = Mods::NONE;
+        let shift = m(false, true, false, false);
+        let ctrl = m(true, false, false, false);
+        let cmd = m(false, false, false, true);
+        // The rail: arrows follow its orientation, Shift moves the Space,
+        // Ctrl, Alt or Super leave it (no binding), Escape always cancels.
+        assert_eq!(named(Context::Rail, ArrowLeft, plain, none), Some("prev"));
+        assert_eq!(named(Context::Rail, ArrowLeft, plain, vertical), None);
+        assert_eq!(named(Context::Rail, ArrowUp, plain, vertical), Some("prev"));
+        assert_eq!(
+            named(Context::Rail, ArrowLeft, shift, none),
+            Some("move_prev")
+        );
+        assert_eq!(named(Context::Rail, ArrowLeft, ctrl, none), None);
+        assert_eq!(named(Context::Rail, Tab, shift, none), Some("prev"));
+        assert_eq!(named(Context::Rail, Enter, shift, none), Some("open"));
+        assert_eq!(named(Context::Rail, Enter, cmd, none), None);
+        assert_eq!(named(Context::Rail, F10, shift, none), Some("menu"));
+        assert_eq!(named(Context::Rail, F10, plain, none), None);
+        assert_eq!(named(Context::Rail, ContextMenu, plain, none), Some("menu"));
+        assert_eq!(named(Context::Rail, F2, shift, none), Some("rename"));
+        assert_eq!(named(Context::Rail, Escape, ctrl, none), Some("cancel"));
+        // Tab rename.
+        assert_eq!(named(Context::Rename, Enter, shift, none), Some("commit"));
+        assert_eq!(named(Context::Rename, Enter, ctrl, none), None);
+        // Settings: Enter changes, Shift+Enter edits; held Enter or Escape
+        // do nothing; arrows ignore modifiers.
+        assert_eq!(
+            named(Context::Settings, Enter, ctrl, none),
+            Some("activate")
+        );
+        assert_eq!(named(Context::Settings, Enter, shift, none), Some("edit"));
+        assert_eq!(named(Context::Settings, Enter, plain, held), None);
+        assert_eq!(named(Context::Settings, Escape, plain, held), None);
+        assert_eq!(named(Context::Settings, ArrowUp, cmd, none), Some("up"));
+        // Text fields: caret keys ignore modifiers.
+        assert_eq!(named(Context::Text, Home, shift, none), Some("line_start"));
+        assert_eq!(
+            named(Context::Text, Delete, ctrl, none),
+            Some("delete_forward")
+        );
+        // The Space panel field: select all and paste on Ctrl, not Command.
+        assert_eq!(typed(Context::SpaceField, "a", ctrl), Some("select_all"));
+        assert_eq!(typed(Context::SpaceField, "a", cmd), None);
+        assert_eq!(typed(Context::SpaceField, "v", ctrl), Some("paste"));
+        assert_eq!(
+            named(Context::SpaceField, Enter, ctrl, none),
+            Some("submit")
+        );
+    }
+
+    #[test]
     fn an_overlay_cancel_cannot_be_unbound() {
         let mut map = KeyContexts::new();
         map.insert(

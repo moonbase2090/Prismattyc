@@ -7,6 +7,7 @@
 - **Go to directory** (**Ctrl+Shift+H**, **Cmd+Shift+G** on macOS) lists the folders around the focused pane's folder. Type to filter, then press Enter for a new tab there or Alt+Enter for a split. See [docs/config.md](docs/config.md#go-to-a-directory).
 - `pmux space add NAME --name N --cwd DIR` starts the new session in `DIR`.
 - The keys inside the command palette, menus, pickers, find, the tab overview, the dialogs and the startup prompts can be rebound in the config under `[key_contexts.<name>]`. The defaults are the keys they used before. See [docs/config.md](docs/config.md#keys-that-act-in-one-part-of-the-app).
+- Settings, the Space rail and sidebar, tab and Space renames and the Space panel's fields join them, and `[keys]` entries take a `when` condition (`||` joins alternatives). On macOS the Cmd and Option line-editing keys are now terminal bindings you can move.
 
 ### Fixed
 

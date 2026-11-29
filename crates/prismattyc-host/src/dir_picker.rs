@@ -123,6 +123,19 @@ impl DirPicker {
         changed
     }
 
+    /// The picker's state for a native driver's change lines: counts and
+    /// flags only, never folder names.
+    pub(crate) fn ui_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rows": self.rows().len(),
+            "selected": self.selected,
+            "loading": self.pending.is_some(),
+            "error": self.error.is_some(),
+            "hidden": self.hidden,
+            "depth": self.current().map_or(0, |path| path.components().count()),
+        })
+    }
+
     /// The status line under the query, if any.
     pub(crate) fn status(&self) -> Option<String> {
         if let Some(what) = &self.pending {

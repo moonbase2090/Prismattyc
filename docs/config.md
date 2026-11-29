@@ -1075,6 +1075,56 @@ Any action can be rebound by its name in `[keys]`; a string binds one chord,
 an array binds aliases, and `[]` disables it. The list command shows actions
 with no active chord as `(unbound)`.
 
+### Keys that act in one part of the app
+
+Some keys only act in one part of the app, such as the terminal's selection
+keys or the macOS menu. They are bound under `[key_contexts.<context>]`, so
+their names never clash with `[keys]`. The contexts are `terminal` and
+`macos_menu`; the generated template lists every action with its defaults.
+
+```toml
+[key_contexts.terminal]
+# / while scrolled back opens find; also use ? for it.
+find_slash = [{ chord = "/", match = "character", when = "scrolled_back" },
+              { chord = "?", match = "character", when = "scrolled_back" }]
+# Turn the Shift+Insert paste fallback off.
+paste_fallback = []
+
+[key_contexts.macos_menu]
+minimize = "super+alt+m"
+```
+
+A context binding may be a plain or Shift-only key. Written as a table, it
+can also say:
+
+- `match`: `"character"` matches the character the layout types,
+  `"position"` matches the physical key, and `"either"` (the default) tries
+  the position first, then the character. The same table form works in
+  `[keys]`.
+- `when`: a condition built from `guest_alt_screen`, `selection`,
+  `select_mode`, `keyboard_select`, `scrolled_back`, `smart_ctrl_c`,
+  `query_empty`, `super_held` and `family_collapsed`, joined with `&&`, each
+  optionally negated with `!`.
+- `extra_modifiers = true`: the binding still matches when modifiers it does
+  not name are also held.
+
+Programs in the terminal rely on some keys: Ctrl+C, Ctrl+Space, Ctrl+2,
+Shift+Insert and the find fallbacks. Binding one of them to an action in
+`[keys]` is refused unless the entry says so on purpose, as in
+`zoom_pane = { chord = "ctrl+c", confirm_reserved = true }`. The program in
+the terminal then no longer receives that key, and the app prints a warning
+when it loads the config.
+
+`[[key_sends]]` binds a chord that sends fixed bytes to the program, at most
+16 bytes. Use it to give a program back a key you bound to an action:
+
+```toml
+[[key_sends]]
+chord = "ctrl+alt+c"
+bytes = "\u0003"
+note = "Ctrl+C for the program"
+```
+
 Layout presets (`preset_single`, `preset_split_h`, `preset_split_v`,
 `preset_grid`, `preset_main_vertical`, `preset_main_horizontal`) retile
 the current tab's existing panes. They do not spawn or close a pane.

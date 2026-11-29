@@ -310,6 +310,32 @@ mod tests {
     }
 
     #[test]
+    fn the_documented_key_context_examples_are_valid() {
+        let docs = include_str!("../../../docs/config.md");
+        let section = docs
+            .split("### Keys that act in one part of the app")
+            .nth(1)
+            .expect("docs section")
+            .split("\n## ")
+            .next()
+            .unwrap();
+        let examples: Vec<&str> = section
+            .split("```toml\n")
+            .skip(1)
+            .map(|block| block.split("```").next().unwrap())
+            .collect();
+        assert_eq!(examples.len(), 2, "both examples are found");
+        for example in examples {
+            validate(example).unwrap_or_else(|e| panic!("{e:#}\n{example}"));
+        }
+        let reserved = "[keys]\nzoom_pane = { chord = \"ctrl+c\", confirm_reserved = true }\n";
+        assert!(validate(reserved)
+            .unwrap()
+            .iter()
+            .any(|w| w.contains("bound on purpose")));
+    }
+
+    #[test]
     fn a_reserved_key_is_written_only_when_confirmed() {
         let (_dir, path) = config("");
         let committed = commit(

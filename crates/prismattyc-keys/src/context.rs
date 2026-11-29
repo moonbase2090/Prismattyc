@@ -2049,6 +2049,28 @@ fn parse_entry(
     entry: &ChordEntry,
 ) -> Result<(Binding, bool), String> {
     let where_ = format!("key_contexts.{context}.{action}");
+    let static_name = context
+        .action(action)
+        .map(|a| a.name)
+        .ok_or_else(|| format!("{where_}: unknown action {action:?} in context {context}"))?;
+    let (binding, confirm) = parse_chord_entry(&where_, entry, context == Context::Pointer)?;
+    Ok((
+        Binding {
+            action: static_name,
+            ..binding
+        },
+        confirm,
+    ))
+}
+
+/// Parse one chord entry into a binding with no action name yet, and
+/// whether it confirms a reserved key. `pointer` says the context takes
+/// mouse buttons rather than keys.
+fn parse_chord_entry(
+    where_: &str,
+    entry: &ChordEntry,
+    pointer: bool,
+) -> Result<(Binding, bool), String> {
     let (text, match_by, when, confirm, extra) = match entry {
         ChordEntry::Text(text) => (text.as_str(), None, None, None, None),
         ChordEntry::Full {
@@ -2066,7 +2088,7 @@ fn parse_entry(
         ),
     };
     let chord = Chord::parse_any(text).map_err(|e| format!("{where_}: {e}"))?;
-    if chord.is_mouse() != (context == Context::Pointer) {
+    if chord.is_mouse() != pointer {
         return Err(if chord.is_mouse() {
             format!("{where_}: {text:?} is a mouse button; bind it under [key_contexts.pointer]")
         } else {
@@ -2093,7 +2115,7 @@ fn parse_entry(
                     "shift" => mods.shift = true,
                     "alt" => mods.alt = true,
                     "super" => mods.super_key = true,
-                    other => return Err(unknown_modifier(&where_, other)),
+                    other => return Err(unknown_modifier(where_, other)),
                 }
             }
             mods
@@ -2103,13 +2125,9 @@ fn parse_entry(
         None => When::ALWAYS,
         Some(text) => When::parse(text).map_err(|e| format!("{where_}: {e}"))?,
     };
-    let static_name = context
-        .action(action)
-        .map(|a| a.name)
-        .ok_or_else(|| format!("{where_}: unknown action {action:?} in context {context}"))?;
     Ok((
         Binding {
-            action: static_name,
+            action: "",
             chord,
             match_by,
             when,
@@ -2117,6 +2135,84 @@ fn parse_entry(
         },
         confirm.unwrap_or(false),
     ))
+}
+
+/// Plug-in key contexts are named `plugin.<plug-in id>.<contribution>`.
+/// The plug-in's manifest, not this crate, lists their actions, so
+/// [`build`] leaves them to [`plugin_bindings`].
+pub const PLUGIN_CONTEXT_PREFIX: &str = "plugin.";
+
+/// The key context of one plug-in contribution.
+pub fn plugin_context(plugin: &str, contribution: &str) -> String {
+    format!("{PLUGIN_CONTEXT_PREFIX}{plugin}.{contribution}")
+}
+
+/// One binding of a plug-in action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginBinding {
+    pub action: String,
+    pub binding: Binding,
+}
+
+/// Build a plug-in context's bindings from its actions (name and default
+/// chords, from the manifest) and the user's `[key_contexts."<context>"]`,
+/// where an entry replaces that action's defaults and `[]` unbinds it. An
+/// unknown action, a bad chord or two actions one key press could match
+/// are refused.
+pub fn plugin_bindings(
+    user: Option<&KeyContexts>,
+    context: &str,
+    actions: &[(String, Vec<String>)],
+) -> Result<Vec<PluginBinding>, String> {
+    let configured = user.and_then(|user| user.get(context));
+    if let Some(configured) = configured {
+        for action in configured.keys() {
+            if !actions.iter().any(|(name, _)| name == action) {
+                return Err(format!("key_contexts.{context}: unknown action {action:?}"));
+            }
+        }
+    }
+    let mut bindings = Vec::new();
+    for (action, defaults) in actions {
+        let where_ = format!("key_contexts.{context}.{action}");
+        let entries: Vec<ChordEntry> = match configured.and_then(|c| c.get(action)) {
+            Some(value) => value.entries().into_iter().cloned().collect(),
+            None => defaults.iter().cloned().map(ChordEntry::Text).collect(),
+        };
+        for entry in &entries {
+            let (binding, _) = parse_chord_entry(&where_, entry, false)?;
+            bindings.push(PluginBinding {
+                action: action.clone(),
+                binding,
+            });
+        }
+    }
+    for (i, a) in bindings.iter().enumerate() {
+        if let Some(b) = bindings[i + 1..]
+            .iter()
+            .find(|b| b.action != a.action && a.binding.overlaps(&b.binding))
+        {
+            return Err(format!(
+                "key_contexts.{context}: {} ({}) and {} ({}) can match the same key",
+                a.action, a.binding.chord, b.action, b.binding.chord
+            ));
+        }
+    }
+    Ok(bindings)
+}
+
+/// The plug-in action a key event triggers, if any.
+pub fn resolve_plugin<'a>(
+    bindings: &'a [PluginBinding],
+    logical: &Logical,
+    physical: Physical,
+    mods: Mods,
+    facts: Facts,
+) -> Option<&'a str> {
+    bindings
+        .iter()
+        .find(|b| b.binding.matches(logical, physical, mods, facts))
+        .map(|b| b.action.as_str())
 }
 
 fn unknown_modifier(where_: &str, name: &str) -> String {
@@ -2132,6 +2228,9 @@ pub fn build(
 ) -> Result<ContextMaps, String> {
     if let Some(user) = user {
         for (name, actions) in user {
+            if name.starts_with(PLUGIN_CONTEXT_PREFIX) {
+                continue;
+            }
             let context = Context::from_name(name).ok_or_else(|| {
                 let known: Vec<&str> = Context::ALL.iter().map(|c| c.name()).collect();
                 format!(
@@ -2899,6 +2998,88 @@ mod tests {
         keys.insert("zoom_pane".to_string(), KeysValue::One("ctrl+click".into()));
         let err = KeyMap::from_config_full(Some(&keys), None, None, false, false).unwrap_err();
         assert!(err.contains("mouse button"), "{err}");
+    }
+
+    #[test]
+    fn plugin_contexts_bind_manifest_defaults_and_user_overrides() {
+        let context = plugin_context("org.example.monitor", "main");
+        assert_eq!(context, "plugin.org.example.monitor.main");
+        let actions = vec![
+            (
+                "refresh".to_string(),
+                vec!["r".to_string(), "f5".to_string()],
+            ),
+            ("remove".to_string(), vec!["x".to_string()]),
+        ];
+        let key = |text: &str| Logical::Character(text.into());
+        let press = |bindings: &[PluginBinding], logical: Logical| {
+            resolve_plugin(
+                bindings,
+                &logical,
+                Physical::Unidentified,
+                Mods::NONE,
+                Facts::default(),
+            )
+            .map(str::to_string)
+        };
+        // Defaults come from the manifest.
+        let defaults = plugin_bindings(None, &context, &actions).unwrap();
+        assert_eq!(press(&defaults, key("r")).as_deref(), Some("refresh"));
+        assert_eq!(
+            press(&defaults, Logical::Named(crate::KeyName::F5)).as_deref(),
+            Some("refresh")
+        );
+        assert_eq!(press(&defaults, key("x")).as_deref(), Some("remove"));
+        assert_eq!(press(&defaults, key("q")), None);
+        // The user's entry replaces an action's defaults; [] unbinds it.
+        let mut user = KeyContexts::new();
+        user.insert(
+            context.clone(),
+            [
+                (
+                    "refresh".to_string(),
+                    ContextValue::One(ChordEntry::Text("ctrl+r".into())),
+                ),
+                ("remove".to_string(), ContextValue::Many(vec![])),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let moved = plugin_bindings(Some(&user), &context, &actions).unwrap();
+        assert_eq!(press(&moved, key("r")), None);
+        assert_eq!(
+            resolve_plugin(
+                &moved,
+                &key("r"),
+                Physical::Unidentified,
+                Mods {
+                    ctrl: true,
+                    ..Mods::NONE
+                },
+                Facts::default()
+            ),
+            Some("refresh")
+        );
+        assert_eq!(press(&moved, key("x")), None);
+        // Unknown actions and overlaps are refused.
+        user.get_mut(&context).unwrap().insert(
+            "teleport".into(),
+            ContextValue::One(ChordEntry::Text("t".into())),
+        );
+        assert!(plugin_bindings(Some(&user), &context, &actions)
+            .unwrap_err()
+            .contains("teleport"));
+        let clash = vec![
+            ("a".to_string(), vec!["k".to_string()]),
+            ("b".to_string(), vec!["k".to_string()]),
+        ];
+        assert!(plugin_bindings(None, &context, &clash)
+            .unwrap_err()
+            .contains("same key"));
+        // The app's keymap leaves plug-in contexts to the plug-in's manifest.
+        let mut config = KeyContexts::new();
+        config.insert(context.clone(), BTreeMap::new());
+        assert!(KeyMap::from_config_full(None, Some(&config), None, false, false).is_ok());
     }
 
     #[test]

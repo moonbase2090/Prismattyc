@@ -1011,6 +1011,67 @@ fn verify_tab_overview(host: &mut HostState) {
     host.font_fallback.pop();
     host.font_path = prior_font;
 
+    // Cards are cached: a repaint with nothing new draws no minimap again.
+    let live = |host: &HostState, field: &str| {
+        host.tab_overview.as_ref().unwrap().status()["live"][field]
+            .as_u64()
+            .unwrap()
+    };
+    tab_overview::paint(host, &mut again, w, h);
+    let minimaps = live(host, "minimap_renders");
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        live(host, "minimap_renders"),
+        minimaps,
+        "unchanged cards are reused"
+    );
+
+    // Output under the overview does not repaint the window by itself; with
+    // nothing new to show, the drain's dirty flag is dropped.
+    let later = Instant::now() + tab_overview::LIVE_INTERVAL * 4;
+    tab_overview::poll(host, later, false);
+    host.dirty = true;
+    tab_overview::poll(host, later + tab_overview::LIVE_INTERVAL * 4, false);
+    assert!(
+        !host.dirty,
+        "no repaint without new content under the overview"
+    );
+    host.dirty = true;
+    tab_overview::poll(host, later + tab_overview::LIVE_INTERVAL * 8, true);
+    assert!(host.dirty, "a repaint asked for before the drain stays");
+
+    // Live: moving the selection draws at most the card that lost it as a
+    // minimap. Reduced motion: every minimap is a snapshot, taken again.
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
+    tab_overview::paint(host, &mut again, w, h);
+    let before = live(host, "minimap_renders");
+    tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    tab_overview::paint(host, &mut again, w, h);
+    assert!(
+        live(host, "minimap_renders") <= before + 1,
+        "live: at most the card that lost the selection is drawn again"
+    );
+    tab_overview::close(host);
+    host.reduced_motion = true;
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    assert_eq!(
+        host.tab_overview.as_ref().unwrap().status()["live"]["reduced_motion"],
+        true
+    );
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
+    tab_overview::paint(host, &mut again, w, h);
+    let before = live(host, "minimap_renders");
+    tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        live(host, "minimap_renders"),
+        before + (tabs as u64 - 1),
+        "reduced motion: a new selection retakes every minimap"
+    );
+    tab_overview::close(host);
+    host.reduced_motion = false;
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+
     let target = if front == 0 { 1 } else { 0 };
     tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
     if target == 1 {

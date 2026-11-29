@@ -12,6 +12,7 @@
 use super::*;
 use crate::graphite::{Face, Rect};
 use prismattyc_mux::{CellRect, WindowId};
+use std::collections::HashMap;
 
 /// What a card opens.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -113,6 +114,46 @@ impl TrueRender {
     }
 }
 
+/// Cards refresh at most this often while the overview is open. Pane output
+/// under it never repaints the window by itself.
+pub(super) const LIVE_INTERVAL: Duration = Duration::from_millis(100);
+/// The selected card's true render, the costly one, refreshes at most this
+/// often while its tab keeps changing.
+pub(super) const TRUE_RENDER_INTERVAL: Duration = Duration::from_millis(250);
+
+/// What changed pane content under the open overview asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Refresh {
+    /// Nothing to show, or reduced motion holds the snapshot.
+    Idle,
+    /// Repaint now.
+    Now,
+    /// Repaint at this time, one interval after the last refresh.
+    At(Instant),
+}
+
+pub(super) fn refresh(
+    changed: bool,
+    reduced: bool,
+    last: Option<Instant>,
+    now: Instant,
+) -> Refresh {
+    if !changed || reduced {
+        return Refresh::Idle;
+    }
+    match last.map(|at| at + LIVE_INTERVAL) {
+        Some(due) if due > now => Refresh::At(due),
+        _ => Refresh::Now,
+    }
+}
+
+/// A card's minimap as last drawn.
+struct CardCache {
+    key: (usize, usize, u64),
+    inputs: RenderInputs,
+    pixels: Vec<u32>,
+}
+
 pub(super) struct Overview {
     cards: Vec<Card>,
     /// Index into `cards`.
@@ -125,10 +166,36 @@ pub(super) struct Overview {
     true_render: Option<TrueRender>,
     /// True renders made since the overview opened, for render status.
     true_renders: u64,
+    /// When the last true render was made, for its own refresh interval.
+    last_true_at: Option<Instant>,
+    /// A true render held back by its interval, due at this time.
+    true_due: Option<Instant>,
+    minimaps: HashMap<Target, CardCache>,
+    minimap_renders: u64,
+    /// Renders per card (minimap or true), for render status.
+    renders: HashMap<Target, u64>,
+    /// Reduced motion (the setting or the system's), read at open: cards are
+    /// a snapshot, taken again only when the selection changes.
+    reduced: bool,
+    /// The selection the snapshot was taken for.
+    snapshot_selected: usize,
+    /// Pane content the cards last refreshed for.
+    seen: u64,
+    last_refresh: Option<Instant>,
+    /// A refresh held back by the interval, due at this time.
+    due: Option<Instant>,
+    refreshes: u64,
 }
 
 impl Overview {
+    #[cfg(test)]
     pub(super) fn new(cards: Vec<Card>) -> Self {
+        Self::live(cards, false, 0)
+    }
+
+    /// An overview over `cards`; `reduced` holds snapshot cards, `seen` is
+    /// the pane content they open with.
+    pub(super) fn live(cards: Vec<Card>, reduced: bool, seen: u64) -> Self {
         let selected = cards.iter().position(|card| card.current).unwrap_or(0);
         Self {
             cards,
@@ -139,6 +206,17 @@ impl Overview {
             hits: Vec::new(),
             true_render: None,
             true_renders: 0,
+            last_true_at: None,
+            true_due: None,
+            minimaps: HashMap::new(),
+            minimap_renders: 0,
+            renders: HashMap::new(),
+            reduced,
+            snapshot_selected: selected,
+            seen,
+            last_refresh: None,
+            due: None,
+            refreshes: 0,
         }
     }
 
@@ -236,6 +314,7 @@ impl Overview {
                         Target::Space { .. } => "space",
                     },
                     "current": card.current,
+                    "renders": self.renders.get(&card.target).copied().unwrap_or(0),
                     "preview": match (&card.target, *index == self.selected) {
                         (Target::Space { .. }, _) => "name",
                         (Target::Tab { .. }, true) => "true",
@@ -247,6 +326,12 @@ impl Overview {
             "filter": self.filter,
             "columns": self.columns,
             "true_renders": self.true_renders,
+            "live": {
+                "reduced_motion": self.reduced,
+                "refreshes": self.refreshes,
+                "minimap_renders": self.minimap_renders,
+                "refresh_due": self.due.is_some() || self.true_due.is_some(),
+            },
             "reader_rows": self.reader_rows(),
         })
     }
@@ -471,9 +556,83 @@ pub(super) fn toggle(host: &mut HostState) {
     if open_modal(host).is_some() || host.splash.is_some() {
         return;
     }
-    host.tab_overview = Some(Overview::new(cards(host)));
+    let reduced = host.reduced_motion || system_accessibility::read().reduce_motion;
+    host.tab_overview = Some(Overview::live(
+        cards(host),
+        reduced,
+        content_fingerprint(host),
+    ));
     host.dirty = true;
     host.window.request_redraw();
+}
+
+/// Sum of the content epochs of every pane the cards can show: the Space
+/// in front and the parked Space views. It changes when any of them does.
+pub(super) fn content_fingerprint(host: &HostState) -> u64 {
+    let mut sum = 0u64;
+    let views =
+        std::iter::once(&host.mux).chain(host.local_views.parked.values().map(|view| &view.mux));
+    for mux in views {
+        for (_, panes) in mux.tab_panes() {
+            for pane in panes {
+                if let Some(runtime) = mux.pane(pane) {
+                    sum = sum.wrapping_add(runtime.last_content_epoch);
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// Run after the panes drain. Output under the open overview does not
+/// repaint the window by itself (`was_dirty` is the flag before the drain);
+/// the cards refresh on their own clock instead, and not at all while
+/// reduced motion holds them as a snapshot.
+pub(super) fn poll(host: &mut HostState, now: Instant, was_dirty: bool) {
+    if host.tab_overview.is_none() {
+        return;
+    }
+    if !was_dirty {
+        host.dirty = false;
+    }
+    let fingerprint = content_fingerprint(host);
+    let overview = host.tab_overview.as_mut().unwrap();
+    match refresh(
+        fingerprint != overview.seen,
+        overview.reduced,
+        overview.last_refresh,
+        now,
+    ) {
+        Refresh::Idle => {
+            overview.seen = fingerprint;
+            overview.due = None;
+        }
+        Refresh::Now => {
+            overview.seen = fingerprint;
+            overview.last_refresh = Some(now);
+            overview.due = None;
+            overview.refreshes += 1;
+            host.dirty = true;
+        }
+        Refresh::At(at) => overview.due = Some(at),
+    }
+    let overview = host.tab_overview.as_mut().unwrap();
+    if overview.due.is_some_and(|at| at <= now) {
+        overview.due = None;
+    }
+    if overview.true_due.is_some_and(|at| at <= now) {
+        overview.true_due = None;
+        host.dirty = true;
+    }
+}
+
+/// When a held-back refresh is due, for the event loop's timer.
+pub(super) fn deadline(host: &HostState) -> Option<Instant> {
+    let overview = host.tab_overview.as_ref()?;
+    match (overview.due, overview.true_due) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 pub(super) fn close(host: &mut HostState) {
@@ -1000,6 +1159,15 @@ fn paint_overview(
             clip.1,
         );
     }
+    let inputs = RenderInputs::of(host);
+    let now = Instant::now();
+    // Reduced motion: a new selection takes a new snapshot of every card.
+    if overview.reduced && overview.snapshot_selected != overview.selected {
+        overview.snapshot_selected = overview.selected;
+        overview.minimaps.clear();
+        overview.true_render = None;
+    }
+    let ground = raster::pack_argb(raster::OPAQUE_ALPHA, tok.ground);
     let used_w = grid.columns * grid.thumb_w + grid.columns.saturating_sub(1) * gap;
     let left = area.x + area.w.saturating_sub(used_w) / 2;
     let first = overview.first_row * grid.columns;
@@ -1024,23 +1192,34 @@ fn paint_overview(
         let drawn = match &card.target {
             Target::Tab { owner, window } => match view_for(host, owner) {
                 Some(mux) if selected => {
-                    let key = (
-                        card.target.clone(),
-                        thumb.w,
-                        thumb.h,
-                        tab_epoch(mux, *window),
-                    );
-                    let inputs = RenderInputs::of(host);
-                    if overview
-                        .true_render
-                        .as_ref()
-                        .is_none_or(|cached| !cached.fits(&key, &inputs))
-                    {
+                    let epoch = if overview.reduced {
+                        0
+                    } else {
+                        tab_epoch(mux, *window)
+                    };
+                    let key = (card.target.clone(), thumb.w, thumb.h, epoch);
+                    let cached = overview.true_render.as_ref();
+                    let stale = cached.is_none_or(|cached| !cached.fits(&key, &inputs));
+                    // Only newer content on the same card waits for the
+                    // interval; a new card, size, theme or font renders now.
+                    let only_content = cached.is_some_and(|cached| {
+                        cached.inputs == inputs
+                            && (&cached.key.0, cached.key.1, cached.key.2) == (&key.0, key.1, key.2)
+                    });
+                    let held = overview
+                        .last_true_at
+                        .map(|at| at + TRUE_RENDER_INTERVAL)
+                        .filter(|due| stale && only_content && *due > now);
+                    if let Some(due) = held {
+                        overview.true_due = Some(due);
+                    } else if stale {
                         overview.true_renders += 1;
+                        *overview.renders.entry(card.target.clone()).or_default() += 1;
+                        overview.last_true_at = Some(now);
                         overview.true_render = true_render(host, mux, *window, thumb.w, thumb.h)
                             .map(|pixels| TrueRender {
                                 key,
-                                inputs,
+                                inputs: inputs.clone(),
                                 pixels,
                             });
                     }
@@ -1052,7 +1231,43 @@ fn paint_overview(
                         None => false,
                     }
                 }
-                Some(mux) => paint_minimap(&host.theme, mux, *window, buffer, width, thumb),
+                Some(mux) => {
+                    let epoch = if overview.reduced {
+                        0
+                    } else {
+                        tab_epoch(mux, *window)
+                    };
+                    let key = (thumb.w, thumb.h, epoch);
+                    let fresh = overview
+                        .minimaps
+                        .get(&card.target)
+                        .is_some_and(|cached| cached.key == key && cached.inputs == inputs);
+                    if !fresh {
+                        let mut pixels = vec![ground; thumb.w * thumb.h];
+                        let area = Rect::new(0, 0, thumb.w, thumb.h);
+                        if paint_minimap(&host.theme, mux, *window, &mut pixels, thumb.w, area) {
+                            overview.minimap_renders += 1;
+                            *overview.renders.entry(card.target.clone()).or_default() += 1;
+                            overview.minimaps.insert(
+                                card.target.clone(),
+                                CardCache {
+                                    key,
+                                    inputs: inputs.clone(),
+                                    pixels,
+                                },
+                            );
+                        } else {
+                            overview.minimaps.remove(&card.target);
+                        }
+                    }
+                    match overview.minimaps.get(&card.target) {
+                        Some(cached) => {
+                            blit(buffer, width, thumb, &cached.pixels);
+                            true
+                        }
+                        None => false,
+                    }
+                }
                 None => false,
             },
             Target::Space { .. } => false,
@@ -1393,6 +1608,28 @@ mod tests {
         assert!(
             !cached.fits(&(key.0.clone(), 200, 120, 8), &inputs),
             "new content"
+        );
+    }
+
+    #[test]
+    fn output_under_the_overview_refreshes_at_most_once_an_interval() {
+        let now = Instant::now();
+        assert_eq!(refresh(false, false, None, now), Refresh::Idle);
+        assert_eq!(refresh(true, false, None, now), Refresh::Now);
+        let last = now - LIVE_INTERVAL / 2;
+        assert_eq!(
+            refresh(true, false, Some(last), now),
+            Refresh::At(last + LIVE_INTERVAL)
+        );
+        assert_eq!(
+            refresh(true, false, Some(now - LIVE_INTERVAL), now),
+            Refresh::Now
+        );
+        // Reduced motion holds the snapshot however much changes.
+        assert_eq!(refresh(true, true, None, now), Refresh::Idle);
+        assert_eq!(
+            refresh(true, true, Some(now - LIVE_INTERVAL * 10), now),
+            Refresh::Idle
         );
     }
 

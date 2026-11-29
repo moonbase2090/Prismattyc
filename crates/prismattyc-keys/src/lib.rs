@@ -15,8 +15,15 @@
 //! chord, missing Ctrl/Alt/Super, two actions on one chord, or a chord equal
 //! to a fixed input. Parsing is total; a bad chord never panics.
 
+pub mod context;
+
 use std::collections::BTreeMap;
 use std::fmt;
+
+pub use context::{
+    Binding, ChordEntry, Context, ContextMaps, ContextValue, Fact, Facts, KeyContexts, KeySend,
+    MatchBy, Send, When,
+};
 
 /// A named key the keymap knows. Platform layers convert their own key
 /// types into this one.
@@ -29,6 +36,7 @@ pub enum KeyName {
     Escape,
     Space,
     Insert,
+    Paste,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
@@ -122,6 +130,7 @@ pub enum Code {
     Escape,
     Space,
     Insert,
+    Paste,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
@@ -1048,6 +1057,7 @@ const NAMED: &[(&[&str], KeyName, Option<Code>, &str)] = &[
         Some(Code::ArrowRight),
         "Right",
     ),
+    (&["paste"], KeyName::Paste, Some(Code::Paste), "Paste"),
     (&["home"], KeyName::Home, Some(Code::Home), "Home"),
     (&["end"], KeyName::End, Some(Code::End), "End"),
     (
@@ -1119,6 +1129,18 @@ impl Chord {
     /// Parse `mod+…+key` (case-insensitive, whitespace ignored). Shifted
     /// glyphs fold to their key (`|` → `\`); Shift must be named explicitly.
     pub fn parse(text: &str) -> Result<Chord, String> {
+        let chord = Self::parse_any(text)?;
+        if !(chord.ctrl || chord.alt || chord.super_key) {
+            return Err(format!(
+                "{text:?}: a chord needs ctrl, alt, or super (plain and shift-only keys go to the terminal)"
+            ));
+        }
+        Ok(chord)
+    }
+
+    /// Parse like [`Chord::parse`] but allow plain and Shift-only keys, which
+    /// context bindings may use (Escape, `/`, Shift+Insert).
+    pub fn parse_any(text: &str) -> Result<Chord, String> {
         let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         if cleaned.is_empty() {
             return Err("empty chord".into());
@@ -1170,11 +1192,6 @@ impl Chord {
         }
         chord.key =
             parse_key(key_text).ok_or_else(|| format!("{text:?}: unknown key {key_text:?}"))?;
-        if !(chord.ctrl || chord.alt || chord.super_key) {
-            return Err(format!(
-                "{text:?}: a chord needs ctrl, alt, or super (plain and shift-only keys go to the terminal)"
-            ));
-        }
         Ok(chord)
     }
 
@@ -1226,6 +1243,48 @@ impl Chord {
                 }
                 false
             }
+        }
+    }
+
+    /// True when this key event is this chord under `match_by`. With
+    /// `extra_mods`, modifiers the chord does not name may also be held.
+    pub fn matches_by(
+        &self,
+        logical: &Logical,
+        physical: Physical,
+        modifiers: Mods,
+        match_by: MatchBy,
+        extra_mods: bool,
+    ) -> bool {
+        let named_ok = |want: bool, got: bool| if want { got } else { extra_mods || !got };
+        if !named_ok(self.ctrl, modifiers.control_key())
+            || !named_ok(self.shift, modifiers.shift_key())
+            || !named_ok(self.alt, modifiers.alt_key())
+            || (self.super_key && !modifiers.super_key())
+        {
+            return false;
+        }
+        let by_position = || match (self.key, physical) {
+            (KeySpec::Char(c), Physical::Code(code)) => codes_for_char(c).contains(&code),
+            (KeySpec::Named(named), Physical::Code(code)) => {
+                named_entry(named).is_some_and(|entry| entry.2 == Some(code))
+            }
+            _ => false,
+        };
+        let by_character = || match (self.key, logical) {
+            (KeySpec::Char(c), Logical::Character(text)) => {
+                let mut chars = text.chars();
+                matches!((chars.next(), chars.next()), (Some(got), None) if unshift(got) == c)
+            }
+            (KeySpec::Char(' '), Logical::Named(KeyName::Space)) => true,
+            (KeySpec::Named(named), Logical::Named(got)) => *got == named,
+            (KeySpec::Named(KeyName::Space), Logical::Character(text)) => text == " ",
+            _ => false,
+        };
+        match match_by {
+            MatchBy::Either => by_position() || by_character(),
+            MatchBy::Character => by_character(),
+            MatchBy::Position => by_position(),
         }
     }
 
@@ -1303,57 +1362,64 @@ fn parse_key(text: &str) -> Option<KeySpec> {
 pub enum KeysValue {
     One(String),
     Many(Vec<String>),
+    /// One chord as a table: `{ chord = "...", match = "position",
+    /// confirm_reserved = true }`.
+    Table(ChordEntry),
+    /// Several chords, strings or tables.
+    Tables(Vec<ChordEntry>),
+}
+
+/// One `[keys]` chord after reading: its text, how it matches, and whether a
+/// reserved key is used on purpose.
+struct GlobalEntry<'a> {
+    text: &'a str,
+    match_by: Option<&'a str>,
+    confirm_reserved: bool,
 }
 
 impl KeysValue {
     fn chords(&self) -> Vec<&str> {
+        self.entries().into_iter().map(|entry| entry.text).collect()
+    }
+
+    fn entries(&self) -> Vec<GlobalEntry<'_>> {
+        fn entry(e: &ChordEntry) -> GlobalEntry<'_> {
+            match e {
+                ChordEntry::Text(text) => GlobalEntry {
+                    text,
+                    match_by: None,
+                    confirm_reserved: false,
+                },
+                ChordEntry::Full {
+                    chord,
+                    match_by,
+                    confirm_reserved,
+                    ..
+                } => GlobalEntry {
+                    text: chord,
+                    match_by: match_by.as_deref(),
+                    confirm_reserved: confirm_reserved.unwrap_or(false),
+                },
+            }
+        }
         match self {
-            KeysValue::One(s) => vec![s.as_str()],
-            KeysValue::Many(v) => v.iter().map(String::as_str).collect(),
+            KeysValue::One(s) => vec![GlobalEntry {
+                text: s,
+                match_by: None,
+                confirm_reserved: false,
+            }],
+            KeysValue::Many(v) => v
+                .iter()
+                .map(|s| GlobalEntry {
+                    text: s,
+                    match_by: None,
+                    confirm_reserved: false,
+                })
+                .collect(),
+            KeysValue::Table(e) => vec![entry(e)],
+            KeysValue::Tables(v) => v.iter().map(entry).collect(),
         }
     }
-}
-
-/// Inputs that stay hard-coded. A user chord equal to one of these is
-/// a load error: it would be swallowed before the table, or break a
-/// semantic rule (Ctrl+C with a selection copies, otherwise interrupts).
-const FIXED: &[(&str, &str)] = &[
-    (
-        "ctrl+c",
-        "plain Ctrl+C: copy with a selection, else interrupt",
-    ),
-    ("ctrl+2", "keyboard-select mark"),
-    ("ctrl+space", "keyboard-select mark"),
-    ("shift+insert", "paste fallback"),
-    ("ctrl+shift+/", "find fallback for nested hosts"),
-    ("ctrl+shift+;", "find fallback for nested hosts"),
-    ("ctrl+shift+'", "find fallback for nested hosts"),
-    ("ctrl+shift+.", "find fallback for nested hosts"),
-];
-
-fn fixed_chord(text: &str) -> Chord {
-    // FIXED entries that lack ctrl/alt/super (shift+insert) are still
-    // comparable; build them without the modifier rule.
-    let mut chord = Chord {
-        ctrl: false,
-        shift: false,
-        alt: false,
-        super_key: false,
-        key: KeySpec::Char('a'),
-    };
-    let mut parts: Vec<&str> = text.split('+').collect();
-    let key = parts.pop().expect("key");
-    for m in parts {
-        match m {
-            "ctrl" => chord.ctrl = true,
-            "shift" => chord.shift = true,
-            "alt" => chord.alt = true,
-            "super" => chord.super_key = true,
-            _ => {}
-        }
-    }
-    chord.key = parse_key(key).expect("fixed table key parses");
-    chord
 }
 
 /// Additional standard macOS Command shortcuts, opt-in through
@@ -1559,6 +1625,15 @@ pub fn default_chords(action: Action) -> Vec<&'static str> {
 pub struct KeyMap {
     /// Ordered (action, chord) pairs; no chord appears twice.
     bindings: Vec<(Action, Chord)>,
+    /// How each global binding matches, aligned with `bindings`.
+    modes: Vec<MatchBy>,
+    /// Bindings of every other context.
+    contexts: ContextMaps,
+    /// `[[key_sends]]`: chords that send bytes to the program.
+    sends: Vec<Send>,
+    /// Things that load but deserve a word: reserved keys bound on purpose,
+    /// an unbound command palette.
+    warnings: Vec<String>,
 }
 
 impl Default for KeyMap {
@@ -1596,18 +1671,40 @@ impl KeyMap {
         macos_shortcuts: bool,
         mac_platform: bool,
     ) -> Result<KeyMap, String> {
+        Self::from_config_full(keys, None, None, macos_shortcuts, mac_platform)
+    }
+
+    /// Build the whole map: `[keys]`, `[key_contexts]` and `[[key_sends]]`.
+    pub fn from_config_full(
+        keys: Option<&BTreeMap<String, KeysValue>>,
+        key_contexts: Option<&KeyContexts>,
+        key_sends: Option<&[KeySend]>,
+        macos_shortcuts: bool,
+        mac_platform: bool,
+    ) -> Result<KeyMap, String> {
         let mut bindings: Vec<(Action, Chord)> = Vec::new();
-        let mut user_chords: Vec<(Action, Chord)> = Vec::new();
+        let mut modes: Vec<MatchBy> = Vec::new();
+        let mut user_chords: Vec<(Action, Chord, bool)> = Vec::new();
         for action in Action::all() {
             let name = action.name();
             let user = keys.and_then(|k| k.get(&name));
             match user {
                 Some(value) => {
-                    for text in value.chords() {
-                        let chord = Chord::parse(text).map_err(|e| format!("keys.{name}: {e}"))?;
+                    for entry in value.entries() {
+                        let chord =
+                            Chord::parse(entry.text).map_err(|e| format!("keys.{name}: {e}"))?;
+                        let mode = match entry.match_by {
+                            None => MatchBy::Either,
+                            Some(text) => MatchBy::from_name(text).ok_or_else(|| {
+                                format!(
+                                    "keys.{name}: match must be \"either\", \"character\" or \"position\", not {text:?}"
+                                )
+                            })?,
+                        };
                         if !bindings.contains(&(action, chord)) {
                             bindings.push((action, chord));
-                            user_chords.push((action, chord));
+                            modes.push(mode);
+                            user_chords.push((action, chord, entry.confirm_reserved));
                         }
                     }
                 }
@@ -1615,12 +1712,14 @@ impl KeyMap {
                     for text in platform_default_chords(action, mac_platform) {
                         let chord = Chord::parse(text).expect("default chord parses");
                         bindings.push((action, chord));
+                        modes.push(MatchBy::Either);
                     }
                     if macos_shortcuts {
                         if let Some(text) = macos_chord(action) {
                             let chord = Chord::parse(text).expect("macOS chord parses");
                             if !bindings.contains(&(action, chord)) {
                                 bindings.push((action, chord));
+                                modes.push(MatchBy::Either);
                             }
                         }
                     }
@@ -1636,11 +1735,19 @@ impl KeyMap {
                 }
             }
         }
-        for (action, chord) in &user_chords {
-            for (text, why) in FIXED {
-                if fixed_chord(text) == *chord {
+        let contexts = context::build(key_contexts, mac_platform)?;
+        let mut warnings = Vec::new();
+        let reserved = context::reserved_terminal_chords(&contexts);
+        for (action, chord, confirmed) in &user_chords {
+            if let Some((_, why)) = reserved.iter().find(|(taken, _)| taken == chord) {
+                if *confirmed {
+                    warnings.push(format!(
+                        "keys.{}: {chord} is reserved ({why}); bound on purpose, so the terminal no longer gets it",
+                        action.name()
+                    ));
+                } else {
                     return Err(format!(
-                        "keys.{}: {chord} is reserved — {why}",
+                        "keys.{}: {chord} is reserved — {why}. To use it anyway, write {{ chord = \"{chord}\", confirm_reserved = true }}",
                         action.name()
                     ));
                 }
@@ -1655,7 +1762,68 @@ impl KeyMap {
                 ));
             }
         }
-        Ok(KeyMap { bindings })
+        if !bindings
+            .iter()
+            .any(|(action, _)| *action == Action::CommandPalette)
+        {
+            warnings.push(
+                "keys.command_palette has no chord; the palette is the way back to every action, so keep one"
+                    .to_string(),
+            );
+        }
+        let sends = context::sends(key_sends)?;
+        for send in &sends {
+            if let Some((action, _)) = bindings.iter().find(|(_, chord)| *chord == send.chord) {
+                return Err(format!(
+                    "key_sends: {} is already bound to {}",
+                    send.chord,
+                    action.name()
+                ));
+            }
+        }
+        Ok(KeyMap {
+            bindings,
+            modes,
+            contexts,
+            sends,
+            warnings,
+        })
+    }
+
+    /// Bindings of the non-global contexts.
+    pub fn contexts(&self) -> &ContextMaps {
+        &self.contexts
+    }
+
+    /// The first action in `context` bound to this key event under `facts`.
+    pub fn context_action(
+        &self,
+        context: Context,
+        logical: &Logical,
+        physical: Physical,
+        modifiers: Mods,
+        facts: Facts,
+    ) -> Option<&'static str> {
+        self.contexts
+            .resolve(context, logical, physical, modifiers, facts)
+    }
+
+    /// Bytes a `[[key_sends]]` chord sends for this key event.
+    pub fn send_for_key(
+        &self,
+        logical: &Logical,
+        physical: Physical,
+        modifiers: Mods,
+    ) -> Option<&[u8]> {
+        self.sends
+            .iter()
+            .find(|send| send.chord.matches_key(logical, physical, modifiers))
+            .map(|send| send.bytes.as_slice())
+    }
+
+    /// Warnings from loading: the config is valid, but these are worth saying.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Actions whose macOS Command shortcut is suppressed by an explicit
@@ -1727,8 +1895,11 @@ impl KeyMap {
     ) -> Option<Action> {
         self.bindings
             .iter()
-            .find(|(_, chord)| chord.matches_key(logical, physical, modifiers))
-            .map(|(action, _)| *action)
+            .zip(&self.modes)
+            .find(|((_, chord), mode)| {
+                chord.matches_by(logical, physical, modifiers, **mode, false)
+            })
+            .map(|((action, _), _)| *action)
     }
 
     /// Every (action, chord) pair, in table order.

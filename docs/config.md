@@ -546,6 +546,123 @@ scroll_line_down = "ctrl+shift+down"
 # collapse or expand the spaces sidebar.
 sidebar_collapse = "ctrl+alt+shift+s"
 
+# -- key contexts --
+# [key_contexts] and [[key_sends]]: keys that act in one part of the app, and
+# chords that send bytes to the program. An action takes a chord, an array,
+# or a table { chord = "...", match = "character" | "position" | "either",
+# when = "fact && !fact", extra_modifiers = true, confirm_reserved = true }.
+# An entry replaces that action's defaults; [] unbinds it.
+# [key_contexts.terminal] keys the terminal handles before the program sees them
+# copy the selection instead of sending Ctrl+C (with smart_ctrl_c).
+# copy_selection = [
+#   { chord = "ctrl+c", match = "character", when = "selection && smart_ctrl_c && !guest_alt_screen" },
+# ]
+# clear the selection and leave keyboard select mode.
+# clear_selection = [
+#   { chord = "escape", when = "select_mode && !guest_alt_screen", extra_modifiers = true },
+# ]
+# start a keyboard selection at the cursor.
+# mark = [
+#   { chord = "ctrl+space", match = "character", when = "!guest_alt_screen" },
+#   { chord = "ctrl+2", match = "character", when = "!guest_alt_screen" },
+#   { chord = "ctrl+space", match = "character", when = "guest_alt_screen && super_held" },
+#   { chord = "ctrl+2", match = "character", when = "guest_alt_screen && super_held" },
+# ]
+# extend the selection left.
+# extend_left = [
+#   { chord = "shift+left", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "left", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+left", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection right.
+# extend_right = [
+#   { chord = "shift+right", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "right", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+right", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection up.
+# extend_up = [
+#   { chord = "shift+up", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "up", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+up", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection down.
+# extend_down = [
+#   { chord = "shift+down", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "down", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+down", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection to the line start.
+# extend_line_start = [
+#   { chord = "shift+home", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "home", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+home", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection to the line end.
+# extend_line_end = [
+#   { chord = "shift+end", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "end", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+end", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection a page up.
+# extend_page_up = [
+#   { chord = "shift+pageup", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "pageup", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+pageup", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection a page down.
+# extend_page_down = [
+#   { chord = "shift+pagedown", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "pagedown", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+pagedown", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# paste with Shift+Insert or the Paste key.
+# paste_fallback = [
+#   { chord = "shift+insert" },
+#   { chord = "shift+paste" },
+#   { chord = "ctrl+shift+paste" },
+# ]
+# open find from nested terminals that take Ctrl+Shift+F.
+# find_fallback = [
+#   { chord = "ctrl+shift+/", match = "character" },
+#   { chord = "ctrl+shift+;", match = "character" },
+#   { chord = "ctrl+shift+'", match = "character" },
+#   { chord = "ctrl+shift+.", match = "character" },
+# ]
+# open find with / while scrolled back.
+# find_slash = [
+#   { chord = "/", match = "character", when = "scrolled_back" },
+# ]
+# [key_contexts.macos_menu] macOS application menu items
+# Edit > Undo.
+# undo = [
+#   { chord = "super+z" } # macOS,
+# ]
+# Edit > Redo.
+# redo = [
+#   { chord = "super+shift+z" } # macOS,
+# ]
+# Edit > Cut.
+# cut = [
+#   { chord = "super+x" } # macOS,
+# ]
+# Hide Prismattyc.
+# hide = [
+#   { chord = "super+h" } # macOS,
+# ]
+# Hide Others.
+# hide_others = [
+#   { chord = "super+alt+h" } # macOS,
+# ]
+# Window > Minimize.
+# minimize = [
+#   { chord = "super+m" } # macOS,
+# ]
+# [[key_sends]] sends up to 16 bytes to the program; only a person edits these.
+# chord = "ctrl+alt+c"
+# bytes = "\u0003"
+# note = "Ctrl+C for the program"
+
 # -- accessibility --
 [a11y]
 # Expose host chrome through AccessKit (VoiceOver / Orca). true|false.

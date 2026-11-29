@@ -686,6 +686,65 @@ fn emit_keys_table(out: &mut String) {
 }
 
 /// Full template: every key at its default, grouped, with comments.
+/// `[key_contexts]` and `[[key_sends]]`, all commented: every context's
+/// actions with their default bindings.
+fn emit_key_contexts_section(out: &mut String) {
+    use keybind::{Context, MatchBy};
+    out.push_str("# -- key contexts --\n");
+    out.push_str("# [key_contexts] and [[key_sends]]: keys that act in one part of the app, and\n");
+    out.push_str("# chords that send bytes to the program. An action takes a chord, an array,\n");
+    out.push_str(
+        "# or a table { chord = \"...\", match = \"character\" | \"position\" | \"either\",\n",
+    );
+    out.push_str(
+        "# when = \"fact && !fact\", extra_modifiers = true, confirm_reserved = true }.\n",
+    );
+    out.push_str("# An entry replaces that action's defaults; [] unbinds it.\n");
+    for context in Context::ALL {
+        out.push_str(&format!(
+            "# [key_contexts.{}] {}\n",
+            context.name(),
+            context.describe()
+        ));
+        for action in context.actions() {
+            out.push_str(&format!("# {}.\n", action.describe));
+            let entries: Vec<String> = action
+                .defaults
+                .iter()
+                .map(|default| {
+                    let mut fields = vec![format!("chord = {}", toml_edit::value(default.chord))];
+                    if default.match_by != MatchBy::Either {
+                        fields.push(format!("match = \"{}\"", default.match_by.name()));
+                    }
+                    if !default.when.is_empty() {
+                        fields.push(format!("when = \"{}\"", default.when));
+                    }
+                    if default.extra_mods {
+                        fields.push("extra_modifiers = true".to_string());
+                    }
+                    let mac = if default.mac_only { " # macOS" } else { "" };
+                    format!("{{ {} }}{mac}", fields.join(", "))
+                })
+                .collect();
+            if entries.is_empty() {
+                out.push_str(&format!("# {} = []\n", action.name));
+            } else {
+                out.push_str(&format!("# {} = [\n", action.name));
+                for entry in entries {
+                    out.push_str(&format!("#   {entry},\n"));
+                }
+                out.push_str("# ]\n");
+            }
+        }
+    }
+    out.push_str(
+        "# [[key_sends]] sends up to 16 bytes to the program; only a person edits these.\n",
+    );
+    out.push_str("# chord = \"ctrl+alt+c\"\n");
+    out.push_str("# bytes = \"\\u0003\"\n");
+    out.push_str("# note = \"Ctrl+C for the program\"\n");
+}
+
 pub fn render_template() -> String {
     let mut out = String::from("# Prismattyc host config. Every key is at its default.\n");
     out.push_str("# Edit in place. CLI flags and PRISMATTYC_* env vars still win.\n\n");
@@ -706,6 +765,8 @@ pub fn render_template() -> String {
     out.push_str(&render_mux_section());
     out.push('\n');
     emit_keys_table(&mut out);
+    out.push('\n');
+    emit_key_contexts_section(&mut out);
     out.push('\n');
     out.push_str(&render_a11y_section());
     out.push('\n');
@@ -1175,7 +1236,14 @@ mod tests {
             assert!(present, "template missing {field}");
             if !matches!(
                 field,
-                "mux" | "keys" | "a11y" | "spaces" | "theme_overrides" | "remote"
+                "mux"
+                    | "keys"
+                    | "key_contexts"
+                    | "key_sends"
+                    | "a11y"
+                    | "spaces"
+                    | "theme_overrides"
+                    | "remote"
             ) {
                 assert!(
                     CONFIG_KEYS.iter().any(|key| key.name == field),

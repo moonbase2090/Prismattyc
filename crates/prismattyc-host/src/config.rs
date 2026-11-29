@@ -403,6 +403,15 @@ pub struct ConfigFile {
     /// default chords. See `crate::keybind`.
     #[serde(default)]
     pub keys: Option<std::collections::BTreeMap<String, crate::keybind::KeysValue>>,
+    /// `[key_contexts.<context>]`: bindings that act in one part of the app
+    /// (the terminal, the macOS menu). Same values as `[keys]`, plus tables
+    /// with `match`, `when` and `confirm_reserved`.
+    #[serde(default)]
+    pub key_contexts: Option<crate::keybind::KeyContexts>,
+    /// `[[key_sends]]`: chords that send fixed bytes to the program in the
+    /// terminal (at most 16 bytes each). Only a person edits these.
+    #[serde(default)]
+    pub key_sends: Option<Vec<crate::keybind::KeySend>>,
     /// Add standard macOS Command-key bindings before applying `[keys]`.
     /// Defaults off so these new shortcuts can be enabled explicitly.
     pub macos_shortcuts: Option<bool>,
@@ -460,8 +469,10 @@ impl ConfigFile {
         // macOS moves focus_left/right to Ctrl+Option+arrows unless [keys]
         // sets them. The generated template leaves those two keys commented
         // so this overlay applies to a fresh config on every OS.
-        crate::keybind::KeyMap::from_config_with_platform(
+        crate::keybind::KeyMap::from_config_full(
             self.keys.as_ref(),
+            self.key_contexts.as_ref(),
+            self.key_sends.as_deref(),
             self.macos_shortcuts.unwrap_or(false),
             cfg!(target_os = "macos"),
         )
@@ -484,6 +495,20 @@ impl ConfigFile {
     /// included, and unknown action names never enter the executable keymap.
     pub fn unknown_key_warnings(&self) -> &[String] {
         &self.unknown_warnings
+    }
+
+    /// Warnings from building the keymap: reserved keys bound on purpose,
+    /// an unbound command palette.
+    pub fn keymap_warnings(&self) -> Vec<String> {
+        crate::keybind::KeyMap::from_config_full(
+            self.keys.as_ref(),
+            self.key_contexts.as_ref(),
+            self.key_sends.as_deref(),
+            self.macos_shortcuts(),
+            cfg!(target_os = "macos"),
+        )
+        .map(|map| map.warnings().to_vec())
+        .unwrap_or_default()
     }
 
     pub fn macos_override_warnings(&self) -> Vec<String> {
@@ -920,8 +945,10 @@ pub(crate) fn parse(raw: &str, path: &Path) -> Result<ConfigFile> {
             "panes {panes} outside 1..={MAX_INITIAL_PANES}"
         );
     }
-    crate::keybind::KeyMap::from_config_with_platform(
+    crate::keybind::KeyMap::from_config_full(
         config.keys.as_ref(),
+        config.key_contexts.as_ref(),
+        config.key_sends.as_deref(),
         config.macos_shortcuts(),
         cfg!(target_os = "macos"),
     )

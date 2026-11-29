@@ -55,7 +55,7 @@ fn standard_item(
 /// Adds the standard Window menu (Minimize, Zoom) to `main_menu`. Both items
 /// have no explicit target, so AppKit routes them to the key window through
 /// the responder chain.
-fn add_window_menu(mtm: MainThreadMarker, main_menu: &NSMenu) -> Retained<NSMenu> {
+fn add_window_menu(mtm: MainThreadMarker, main_menu: &NSMenu, keymap: &KeyMap) -> Retained<NSMenu> {
     let window_menu_item = NSMenuItem::new(mtm);
     window_menu_item.setTitle(&NSString::from_str("Window"));
     let window_menu = NSMenu::new(mtm);
@@ -63,8 +63,9 @@ fn add_window_menu(mtm: MainThreadMarker, main_menu: &NSMenu) -> Retained<NSMenu
 
     let minimize_item = NSMenuItem::new(mtm);
     minimize_item.setTitle(&NSString::from_str("Minimize"));
-    minimize_item.setKeyEquivalent(&NSString::from_str("m"));
-    minimize_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    let (key, modifiers) = menu_binding_shortcut(keymap, "minimize");
+    minimize_item.setKeyEquivalent(&NSString::from_str(&key));
+    minimize_item.setKeyEquivalentModifierMask(modifiers);
     // SAFETY: `performMiniaturize:` is a standard `NSWindow` action; leaving
     // the target unset routes it through the responder chain.
     unsafe {
@@ -239,6 +240,7 @@ fn key_equivalent(chord: Chord) -> Option<(String, NSEventModifierFlags)> {
             crate::keybind::KeyName::ArrowLeft => "\u{f702}".into(),
             crate::keybind::KeyName::ArrowRight => "\u{f703}".into(),
             crate::keybind::KeyName::Insert => "\u{f727}".into(),
+            crate::keybind::KeyName::Paste => return None,
             crate::keybind::KeyName::F1 => "\u{f704}".into(),
             crate::keybind::KeyName::F2 => "\u{f705}".into(),
             crate::keybind::KeyName::F3 => "\u{f706}".into(),
@@ -289,6 +291,40 @@ fn set_action_shortcut(item: &NSMenuItem, keymap: &KeyMap, action: Action) {
     item.setKeyEquivalentModifierMask(modifiers);
 }
 
+/// Standard menu items whose shortcuts are `macos_menu` context bindings:
+/// selector, binding name.
+const MENU_ITEM_BINDINGS: &[(&str, &str)] = &[
+    ("undo:", "undo"),
+    ("redo:", "redo"),
+    ("cut:", "cut"),
+    ("hide:", "hide"),
+    ("hideOtherApplications:", "hide_others"),
+    ("performMiniaturize:", "minimize"),
+];
+
+/// The key equivalent the keymap gives a `macos_menu` binding; empty when
+/// it is unbound or has no menu form.
+fn menu_binding_shortcut(keymap: &KeyMap, name: &str) -> (String, NSEventModifierFlags) {
+    keymap
+        .contexts()
+        .chords(crate::keybind::Context::MacosMenu, name)
+        .into_iter()
+        .find_map(|binding| key_equivalent(binding.chord))
+        .unwrap_or_else(|| (String::new(), NSEventModifierFlags::empty()))
+}
+
+/// A standard item whose shortcut comes from a `macos_menu` binding.
+fn bound_standard_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Sel,
+    keymap: &KeyMap,
+    name: &str,
+) -> Retained<NSMenuItem> {
+    let (key, modifiers) = menu_binding_shortcut(keymap, name);
+    standard_item(mtm, title, action, &key, modifiers)
+}
+
 /// Refresh visible equivalents when the authoritative keymap reloads.
 pub fn refresh_shortcuts(keymap: &KeyMap) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -304,6 +340,16 @@ fn refresh_menu_shortcuts(menu: &NSMenu, keymap: &KeyMap) {
     for item in menu.itemArray() {
         if let Some(submenu) = item.submenu() {
             refresh_menu_shortcuts(&submenu, keymap);
+        }
+        if let Some(selector) = item.action() {
+            if let Some((_, name)) = MENU_ITEM_BINDINGS
+                .iter()
+                .find(|(sel_name, _)| selector.name().to_str() == Ok(*sel_name))
+            {
+                let (key, modifiers) = menu_binding_shortcut(keymap, name);
+                item.setKeyEquivalent(&NSString::from_str(&key));
+                item.setKeyEquivalentModifierMask(modifiers);
+            }
         }
         if let Some((title, action)) = item
             .tag()
@@ -387,17 +433,12 @@ fn add_edit_and_view_menus(
     edit_menu_item.setTitle(&NSString::from_str("Edit"));
     let edit_menu = NSMenu::new(mtm);
     edit_menu.setTitle(&NSString::from_str("Edit"));
-    for (title, action, key, modifiers) in [
-        ("Undo", sel!(undo:), "z", NSEventModifierFlags::Command),
-        (
-            "Redo",
-            sel!(redo:),
-            "z",
-            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-        ),
-        ("Cut", sel!(cut:), "x", NSEventModifierFlags::Command),
+    for (title, action, name) in [
+        ("Undo", sel!(undo:), "undo"),
+        ("Redo", sel!(redo:), "redo"),
+        ("Cut", sel!(cut:), "cut"),
     ] {
-        edit_menu.addItem(&standard_item(mtm, title, action, key, modifiers));
+        edit_menu.addItem(&bound_standard_item(mtm, title, action, keymap, name));
     }
     edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
     for index in 0..=3 {
@@ -537,19 +578,19 @@ pub fn install_main_menu(
     services_item.setSubmenu(Some(&services_menu));
     app_menu.addItem(&services_item);
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&standard_item(
+    app_menu.addItem(&bound_standard_item(
         mtm,
         "Hide Prismattyc",
         sel!(hide:),
-        "h",
-        NSEventModifierFlags::Command,
+        keymap,
+        "hide",
     ));
-    app_menu.addItem(&standard_item(
+    app_menu.addItem(&bound_standard_item(
         mtm,
         "Hide Others",
         sel!(hideOtherApplications:),
-        "h",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+        keymap,
+        "hide_others",
     ));
     app_menu.addItem(&standard_item(
         mtm,
@@ -583,7 +624,7 @@ pub fn install_main_menu(
     main_menu.addItem(&file_menu_item);
 
     add_edit_and_view_menus(mtm, &target, &main_menu, keymap);
-    let window_menu = add_window_menu(mtm, &main_menu);
+    let window_menu = add_window_menu(mtm, &main_menu, keymap);
 
     let help_menu = NSMenu::new(mtm);
     help_menu.setTitle(&NSString::from_str("Help"));
@@ -852,6 +893,50 @@ pub fn install_dock_menu() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standard_menu_shortcuts_come_from_macos_menu_bindings() {
+        use super::*;
+        use crate::keybind::{ChordEntry, ContextValue, KeyContexts};
+        let defaults = KeyMap::from_config_full(None, None, None, false, true).unwrap();
+        let command = NSEventModifierFlags::Command;
+        for (name, key, modifiers) in [
+            ("undo", "z", command),
+            ("redo", "z", command | NSEventModifierFlags::Shift),
+            ("cut", "x", command),
+            ("hide", "h", command),
+            ("hide_others", "h", command | NSEventModifierFlags::Option),
+            ("minimize", "m", command),
+        ] {
+            assert_eq!(
+                menu_binding_shortcut(&defaults, name),
+                (key.to_string(), modifiers),
+                "{name}"
+            );
+        }
+        let mut contexts = KeyContexts::new();
+        contexts.insert(
+            "macos_menu".into(),
+            [
+                (
+                    "minimize".to_string(),
+                    ContextValue::One(ChordEntry::Text("super+alt+m".into())),
+                ),
+                ("hide".to_string(), ContextValue::Many(vec![])),
+            ]
+            .into(),
+        );
+        let custom = KeyMap::from_config_full(None, Some(&contexts), None, false, true).unwrap();
+        assert_eq!(
+            menu_binding_shortcut(&custom, "minimize"),
+            ("m".to_string(), command | NSEventModifierFlags::Option)
+        );
+        assert_eq!(
+            menu_binding_shortcut(&custom, "hide"),
+            (String::new(), NSEventModifierFlags::empty()),
+            "an unbound item has no shortcut"
+        );
+    }
+
     #[test]
     fn configured_chord_becomes_native_equivalent() {
         use super::*;

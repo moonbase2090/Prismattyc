@@ -5805,7 +5805,7 @@ fn dispatch_overlay_activate(
         let picker = host.space_picker.as_mut().unwrap();
         if index < picker.ranked(&rows).len() {
             picker.selected = index;
-            let verdict = picker.key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), &rows);
+            let verdict = picker.activate_selected(&rows);
             apply_space_picker_verdict(host, kind, verdict);
         }
         return Dispatch::Handled;
@@ -12277,6 +12277,32 @@ fn is_escape_event(event: &winit::event::KeyEvent) -> bool {
 
 /// The modifier-free key an overlay should act on: Escape is always named as
 /// such, so a platform that reports it as text or under a modifier still closes.
+/// The action `event` triggers in an overlay `context`, from the keymap.
+fn overlay_action(
+    host: &HostState,
+    context: keybind::Context,
+    event: &winit::event::KeyEvent,
+) -> Option<&'static str> {
+    overlay_action_with(host, context, event, keybind::Facts::default())
+}
+
+/// Like [`overlay_action`], with facts for conditional bindings.
+fn overlay_action_with(
+    host: &HostState,
+    context: keybind::Context,
+    event: &winit::event::KeyEvent,
+    facts: keybind::Facts,
+) -> Option<&'static str> {
+    keybind::overlay_action(
+        &host.keymap,
+        context,
+        &overlay_key(event),
+        event.physical_key,
+        host.modifiers,
+        facts,
+    )
+}
+
 fn overlay_key(event: &winit::event::KeyEvent) -> Key {
     if is_escape_event(event) {
         Key::Named(NamedKey::Escape)
@@ -12321,12 +12347,12 @@ fn handle_context_menu_key(
     let (_, rows) = context_menu_rows(host)?;
     // Detail and status lines are painted but never selected.
     let focusable = rows.iter().filter(|row| row.kind.focusable()).count();
-    let logical = overlay_key(event);
+    let overlay = overlay_action(host, keybind::Context::Menu, event);
     let verdict = host
         .context_menu
         .as_mut()
         .expect("context menu is open")
-        .key(&logical, host.modifiers, focusable);
+        .key_resolved(overlay, focusable);
     Some(match verdict {
         ContextMenuVerdict::Consumed => {
             host.dirty = true;
@@ -16764,6 +16790,7 @@ fn handle_space_picker_key(
         return open_space_picker(host, action);
     }
     let logical = overlay_key(event);
+    let overlay = overlay_action(host, keybind::Context::Picker, event);
     let kind = host
         .space_picker
         .as_ref()
@@ -16774,7 +16801,7 @@ fn handle_space_picker_key(
         .space_picker
         .as_mut()
         .expect("space picker is open")
-        .key(&logical, host.modifiers, &spaces);
+        .key_resolved(&logical, host.modifiers, overlay, &spaces);
     apply_space_picker_verdict(host, kind, verdict)
 }
 
@@ -16977,12 +17004,12 @@ fn handle_palette_key(
         event.text.as_deref(),
         host.modifiers,
     );
-    let result = host.palette.as_mut().expect("palette is open").key(
-        &typed,
-        host.modifiers,
-        action,
-        &keymap,
-    );
+    let overlay = overlay_action(host, keybind::Context::Palette, event);
+    let result = host
+        .palette
+        .as_mut()
+        .expect("palette is open")
+        .key_resolved(&typed, host.modifiers, action, overlay, &keymap);
     finish_palette_result(host, result)
 }
 

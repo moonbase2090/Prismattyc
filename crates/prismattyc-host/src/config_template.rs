@@ -685,6 +685,31 @@ fn emit_keys_table(out: &mut String) {
     }
 }
 
+/// How a default's tolerated modifiers read in config, unless they are the
+/// default (Super only).
+fn extra_modifiers_text(extra: crate::keybind::Mods) -> Option<String> {
+    use crate::keybind::context::extra as tolerated;
+    if extra == tolerated::LEGACY {
+        return None;
+    }
+    if extra == tolerated::ANY {
+        return Some("true".into());
+    }
+    if extra == crate::keybind::Mods::NONE {
+        return Some("false".into());
+    }
+    let names: Vec<&str> = [
+        (extra.ctrl, "\"ctrl\""),
+        (extra.shift, "\"shift\""),
+        (extra.alt, "\"alt\""),
+        (extra.super_key, "\"super\""),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    Some(format!("[{}]", names.join(", ")))
+}
+
 /// Full template: every key at its default, grouped, with comments.
 /// `[key_contexts]` and `[[key_sends]]`, all commented: every context's
 /// actions with their default bindings.
@@ -719,8 +744,8 @@ fn emit_key_contexts_section(out: &mut String) {
                     if !default.when.is_empty() {
                         fields.push(format!("when = \"{}\"", default.when));
                     }
-                    if default.extra_mods {
-                        fields.push("extra_modifiers = true".to_string());
+                    if let Some(extra) = extra_modifiers_text(default.extra) {
+                        fields.push(format!("extra_modifiers = {extra}"));
                     }
                     let mac = if default.mac_only { " # macOS" } else { "" };
                     format!("{{ {} }}{mac}", fields.join(", "))

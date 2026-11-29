@@ -20,15 +20,70 @@ pub enum Context {
     Terminal,
     /// macOS application menu items outside the global actions.
     MacosMenu,
+    /// The command palette.
+    Palette,
+    /// Context menus and the Space panel.
+    Menu,
+    /// The Space, terminal, attach and remote pickers.
+    Picker,
+    /// The theme picker.
+    ThemePicker,
+    /// The go-to-directory picker.
+    DirPicker,
+    /// The tab overview.
+    Overview,
+    /// Find in the terminal.
+    Find,
+    /// The restart and Transparency dialogs.
+    Dialog,
+    /// The session name prompt.
+    Prompt,
+    /// The restore-previous-session prompt.
+    Restore,
+    /// The splash screen.
+    Splash,
+    /// The server card on a stopped pane.
+    Card,
+    /// A pane whose session has ended.
+    Placeholder,
 }
 
 impl Context {
-    pub const ALL: [Context; 2] = [Context::Terminal, Context::MacosMenu];
+    pub const ALL: [Context; 15] = [
+        Context::Terminal,
+        Context::MacosMenu,
+        Context::Palette,
+        Context::Menu,
+        Context::Picker,
+        Context::ThemePicker,
+        Context::DirPicker,
+        Context::Overview,
+        Context::Find,
+        Context::Dialog,
+        Context::Prompt,
+        Context::Restore,
+        Context::Splash,
+        Context::Card,
+        Context::Placeholder,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Context::Terminal => "terminal",
             Context::MacosMenu => "macos_menu",
+            Context::Palette => "palette",
+            Context::Menu => "menu",
+            Context::Picker => "picker",
+            Context::ThemePicker => "theme_picker",
+            Context::DirPicker => "dir_picker",
+            Context::Overview => "overview",
+            Context::Find => "find",
+            Context::Dialog => "dialog",
+            Context::Prompt => "prompt",
+            Context::Restore => "restore",
+            Context::Splash => "splash",
+            Context::Card => "card",
+            Context::Placeholder => "placeholder",
         }
     }
 
@@ -43,6 +98,19 @@ impl Context {
         match self {
             Context::Terminal => "keys the terminal handles before the program sees them",
             Context::MacosMenu => "macOS application menu items",
+            Context::Palette => "the command palette",
+            Context::Menu => "context menus and the Space panel",
+            Context::Picker => "the Space, terminal, attach and remote pickers",
+            Context::ThemePicker => "the theme picker",
+            Context::DirPicker => "the go-to-directory picker",
+            Context::Overview => "the tab overview",
+            Context::Find => "find in the terminal",
+            Context::Dialog => "the restart and Transparency dialogs",
+            Context::Prompt => "the session name prompt",
+            Context::Restore => "the restore-previous-session prompt",
+            Context::Splash => "the splash screen",
+            Context::Card => "the server card on a stopped pane",
+            Context::Placeholder => "a pane whose session has ended",
         }
     }
 
@@ -51,11 +119,35 @@ impl Context {
         match self {
             Context::Terminal => TERMINAL,
             Context::MacosMenu => MACOS_MENU,
+            Context::Palette => PALETTE,
+            Context::Menu => MENU,
+            Context::Picker => PICKER,
+            Context::ThemePicker => THEME_PICKER,
+            Context::DirPicker => DIR_PICKER,
+            Context::Overview => OVERVIEW,
+            Context::Find => FIND,
+            Context::Dialog => DIALOG,
+            Context::Prompt => PROMPT,
+            Context::Restore => RESTORE,
+            Context::Splash => SPLASH,
+            Context::Card => CARD,
+            Context::Placeholder => PLACEHOLDER,
         }
     }
 
     pub fn action(self, name: &str) -> Option<&'static ContextAction> {
         self.actions().iter().find(|action| action.name == name)
+    }
+
+    /// Overlays own the keyboard while open and always keep a way to close.
+    pub fn is_overlay(self) -> bool {
+        !matches!(self, Context::Terminal | Context::MacosMenu)
+    }
+
+    /// True when config may not leave this action with no key: an overlay's
+    /// cancel, so the overlay can always be closed from the keyboard.
+    pub fn keeps_one(self, action: &str) -> bool {
+        self.is_overlay() && action == "cancel"
     }
 }
 
@@ -269,10 +361,58 @@ pub struct DefaultBinding {
     pub chord: &'static str,
     pub match_by: MatchBy,
     pub when: &'static str,
-    /// Modifiers the chord does not name may also be held.
-    pub extra_mods: bool,
+    /// Modifiers that may also be held when the chord does not name them.
+    pub extra: Mods,
     /// Only on macOS.
     pub mac_only: bool,
+}
+
+/// Modifiers a binding tolerates beyond its chord.
+pub mod extra {
+    use crate::Mods;
+
+    /// Super only: how every chord matched before contexts existed.
+    pub const LEGACY: Mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: false,
+        super_key: true,
+    };
+    /// Shift only.
+    pub const SHIFT: Mods = Mods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+        super_key: false,
+    };
+    /// Any but Alt.
+    pub const NOT_ALT: Mods = Mods {
+        ctrl: true,
+        shift: true,
+        alt: false,
+        super_key: true,
+    };
+    /// Any but Shift.
+    pub const NOT_SHIFT: Mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: true,
+        super_key: true,
+    };
+    /// Shift and Super.
+    pub const SHIFT_SUPER: Mods = Mods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+        super_key: true,
+    };
+    /// Any modifier.
+    pub const ANY: Mods = Mods {
+        ctrl: true,
+        shift: true,
+        alt: true,
+        super_key: true,
+    };
 }
 
 const fn bind(chord: &'static str, match_by: MatchBy, when: &'static str) -> DefaultBinding {
@@ -280,7 +420,7 @@ const fn bind(chord: &'static str, match_by: MatchBy, when: &'static str) -> Def
         chord,
         match_by,
         when,
-        extra_mods: false,
+        extra: extra::LEGACY,
         mac_only: false,
     }
 }
@@ -291,7 +431,7 @@ const fn loose(chord: &'static str, match_by: MatchBy, when: &'static str) -> De
         chord,
         match_by,
         when,
-        extra_mods: true,
+        extra: extra::ANY,
         mac_only: false,
     }
 }
@@ -301,8 +441,41 @@ const fn mac(chord: &'static str) -> DefaultBinding {
         chord,
         match_by: MatchBy::Either,
         when: "",
-        extra_mods: false,
+        extra: extra::LEGACY,
         mac_only: true,
+    }
+}
+
+/// An overlay key that tolerates exactly the modifiers in `extra`.
+const fn with(chord: &'static str, extra: Mods) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Either,
+        when: "",
+        extra,
+        mac_only: false,
+    }
+}
+
+/// An overlay key: Shift may also be held (overlay keys always ignored it);
+/// Ctrl, Alt and Super may not.
+const fn key(chord: &'static str) -> DefaultBinding {
+    with(chord, extra::SHIFT)
+}
+
+/// An overlay key that any modifier may accompany.
+const fn any(chord: &'static str) -> DefaultBinding {
+    with(chord, extra::ANY)
+}
+
+/// An overlay key matched by the character it types, under `when`.
+const fn typed(chord: &'static str, extra: Mods, when: &'static str) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Character,
+        when,
+        extra,
+        mac_only: false,
     }
 }
 
@@ -458,6 +631,638 @@ pub const TERMINAL: &[ContextAction] = &[
     },
 ];
 
+/// The command palette. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const PALETTE: &[ContextAction] = &[
+    ContextAction {
+        name: "up",
+        describe: "select the row above",
+        defaults: &[key("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "select the row below",
+        defaults: &[key("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_up",
+        describe: "move up a page",
+        defaults: &[key("pageup")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_down",
+        describe: "move down a page",
+        defaults: &[key("pagedown")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "first",
+        describe: "select the first row",
+        defaults: &[key("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "last",
+        describe: "select the last row",
+        defaults: &[key("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "run",
+        describe: "run the selected row",
+        defaults: &[key("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "filter_next",
+        describe: "next filter chip",
+        defaults: &[key("right"), key("ctrl+right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "filter_prev",
+        describe: "previous filter chip",
+        defaults: &[key("left"), key("ctrl+left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_back",
+        describe: "delete the last query character",
+        defaults: &[key("backspace")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the palette",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// Context menus and the Space panel. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const MENU: &[ContextAction] = &[
+    ContextAction {
+        name: "up",
+        describe: "select the item above",
+        defaults: &[key("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "select the item below",
+        defaults: &[key("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "first",
+        describe: "select the first item",
+        defaults: &[key("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "last",
+        describe: "select the last item",
+        defaults: &[key("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "activate",
+        describe: "choose the selected item",
+        defaults: &[key("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the menu",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The Space, terminal, attach and remote pickers. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const PICKER: &[ContextAction] = &[
+    ContextAction {
+        name: "up",
+        describe: "select the row above",
+        defaults: &[key("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "select the row below",
+        defaults: &[key("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "activate",
+        describe: "open the selected row",
+        defaults: &[with("enter", Mods::NONE)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "open_new_space",
+        describe: "attach picker: open the session in a new Space",
+        defaults: &[with("shift+enter", Mods::NONE)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_back",
+        describe: "delete the last query character",
+        defaults: &[key("backspace")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the picker, or step back from a confirm",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The theme picker. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const THEME_PICKER: &[ContextAction] = &[
+    ContextAction {
+        name: "up",
+        describe: "previous theme",
+        defaults: &[any("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "next theme",
+        defaults: &[any("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_up",
+        describe: "move up a page",
+        defaults: &[any("pageup")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_down",
+        describe: "move down a page",
+        defaults: &[any("pagedown")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "first",
+        describe: "first theme",
+        defaults: &[any("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "last",
+        describe: "last theme",
+        defaults: &[any("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "open_family",
+        describe: "open the selected theme family",
+        defaults: &[any("right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "back",
+        describe: "back to the theme families",
+        defaults: &[any("left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "activate",
+        describe: "keep the selected theme",
+        defaults: &[any("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close and restore the previous theme",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The go-to-directory picker. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const DIR_PICKER: &[ContextAction] = &[
+    ContextAction {
+        name: "up",
+        describe: "select the row above",
+        defaults: &[any("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "select the row below",
+        defaults: &[any("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_up",
+        describe: "move up a page",
+        defaults: &[any("pageup")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_down",
+        describe: "move down a page",
+        defaults: &[any("pagedown")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "first",
+        describe: "select the first row",
+        defaults: &[any("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "last",
+        describe: "select the last row",
+        defaults: &[any("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "open",
+        describe: "open the directory in a new tab",
+        defaults: &[with("enter", extra::NOT_ALT)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "open_split",
+        describe: "open the directory in a split",
+        defaults: &[any("alt+enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "into",
+        describe: "list the selected directory",
+        defaults: &[any("tab"), any("right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "parent",
+        describe: "list the parent directory when the query is empty",
+        defaults: &[any("left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_back",
+        describe: "delete the last query character, or go to the parent",
+        defaults: &[any("backspace")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "toggle_hidden",
+        describe: "show or hide hidden directories",
+        defaults: &[
+            typed("ctrl+.", extra::ANY, ""),
+            typed("super+.", extra::ANY, ""),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the picker",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The tab overview. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const OVERVIEW: &[ContextAction] = &[
+    ContextAction {
+        name: "left",
+        describe: "select the card to the left",
+        defaults: &[any("left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "right",
+        describe: "select the card to the right",
+        defaults: &[any("right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "up",
+        describe: "select the card above",
+        defaults: &[any("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "select the card below",
+        defaults: &[any("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "first",
+        describe: "select the first card",
+        defaults: &[any("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "last",
+        describe: "select the last card",
+        defaults: &[any("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "next",
+        describe: "select the next card",
+        defaults: &[any("tab")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "open",
+        describe: "go to the selected tab",
+        defaults: &[any("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_back",
+        describe: "delete the last filter character",
+        defaults: &[any("backspace")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the overview",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// Find in the terminal. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const FIND: &[ContextAction] = &[
+    ContextAction {
+        name: "next",
+        describe: "next match",
+        defaults: &[with("enter", extra::LEGACY), with("f3", extra::LEGACY)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "prev",
+        describe: "previous match",
+        defaults: &[
+            with("shift+enter", extra::LEGACY),
+            with("shift+f3", extra::LEGACY),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "copy",
+        describe: "copy the selected match (smart_ctrl_c)",
+        defaults: &[
+            typed("ctrl+shift+c", extra::LEGACY, "smart_ctrl_c"),
+            typed("ctrl+c", extra::LEGACY, "smart_ctrl_c && selection"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_back",
+        describe: "delete the last query character",
+        defaults: &[with("backspace", extra::SHIFT_SUPER)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close find",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The restart and Transparency dialogs. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const DIALOG: &[ContextAction] = &[
+    ContextAction {
+        name: "up",
+        describe: "the choice above",
+        defaults: &[any("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "the choice below",
+        defaults: &[any("down"), any("tab")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "left",
+        describe: "decrease the value",
+        defaults: &[any("left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "right",
+        describe: "increase the value",
+        defaults: &[any("right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_up",
+        describe: "a larger step up",
+        defaults: &[any("pageup")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_down",
+        describe: "a larger step down",
+        defaults: &[any("pagedown")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "first",
+        describe: "the first choice",
+        defaults: &[any("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "last",
+        describe: "the last choice",
+        defaults: &[any("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "activate",
+        describe: "choose",
+        defaults: &[any("enter"), any("space")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_back",
+        describe: "delete the last typed character",
+        defaults: &[any("backspace")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the dialog",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The session name prompt. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const PROMPT: &[ContextAction] = &[
+    ContextAction {
+        name: "submit",
+        describe: "press the selected button",
+        defaults: &[any("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "next_button",
+        describe: "the next button",
+        defaults: &[with("tab", extra::NOT_SHIFT), any("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "prev_button",
+        describe: "the previous button",
+        defaults: &[any("shift+tab"), any("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "paste",
+        describe: "paste into the name",
+        defaults: &[
+            typed("ctrl+v", extra::ANY, ""),
+            typed("super+v", extra::ANY, ""),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "select_all",
+        describe: "select the whole name",
+        defaults: &[
+            typed("ctrl+a", extra::ANY, ""),
+            typed("super+a", extra::ANY, ""),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the prompt",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The restore-previous-session prompt. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const RESTORE: &[ContextAction] = &[
+    ContextAction {
+        name: "choose",
+        describe: "answer with the selected button",
+        defaults: &[any("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "toggle",
+        describe: "switch the selected button",
+        defaults: &[
+            any("up"),
+            any("down"),
+            any("left"),
+            any("right"),
+            any("tab"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "accept",
+        describe: "restore",
+        defaults: &[typed("r", extra::ANY, ""), typed("y", extra::ANY, "")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "decline",
+        describe: "start fresh",
+        defaults: &[typed("n", extra::ANY, "")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "start fresh and close the prompt",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The splash screen. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const SPLASH: &[ContextAction] = &[
+    ContextAction {
+        name: "dismiss",
+        describe: "close the splash",
+        defaults: &[any("enter"), any("escape")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "quit",
+        describe: "quit",
+        defaults: &[
+            typed("q", extra::ANY, ""),
+            typed("ctrl+c", extra::ANY, ""),
+            typed("ctrl+d", extra::ANY, ""),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "topic_1",
+        describe: "show what's new",
+        defaults: &[typed("1", extra::NOT_SHIFT, "")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "topic_2",
+        describe: "show the docs",
+        defaults: &[typed("2", extra::NOT_SHIFT, "")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "topic_3",
+        describe: "show the changelog",
+        defaults: &[typed("3", extra::NOT_SHIFT, "")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "topic_4",
+        describe: "start the walkthrough",
+        defaults: &[typed("4", extra::NOT_SHIFT, "")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The server card on a stopped pane. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const CARD: &[ContextAction] = &[ContextAction {
+    name: "activate",
+    describe: "start the server",
+    defaults: &[any("enter")],
+    tier: Tier::Normal,
+}];
+
+/// A pane whose session has ended. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const PLACEHOLDER: &[ContextAction] = &[ContextAction {
+    name: "reopen",
+    describe: "reopen the session",
+    defaults: &[with("enter", extra::LEGACY)],
+    tier: Tier::Normal,
+}];
+
 /// macOS application menu items that are not global actions.
 pub const MACOS_MENU: &[ContextAction] = &[
     ContextAction {
@@ -505,8 +1310,8 @@ pub struct Binding {
     pub chord: Chord,
     pub match_by: MatchBy,
     pub when: When,
-    /// Modifiers the chord does not name may also be held.
-    pub extra_mods: bool,
+    /// Modifiers that may also be held when the chord does not name them.
+    pub extra: Mods,
 }
 
 impl Binding {
@@ -517,25 +1322,31 @@ impl Binding {
         if self.chord.key != other.chord.key {
             return false;
         }
-        // A named modifier must be held. An unnamed one must be absent,
-        // unless extra modifiers are allowed. Super is never refused.
-        let compatible = |a_named: bool, a_loose: bool, b_named: bool, b_loose: bool| {
-            // One needs the modifier held while the other needs it absent.
-            let conflict = (a_named && !b_named && !b_loose) || (b_named && !a_named && !a_loose);
-            !conflict
+        // A named modifier must be held; an unnamed one must be absent
+        // unless the binding tolerates it.
+        let conflict = |a_named: bool, a_extra: bool, b_named: bool, b_extra: bool| {
+            (a_named && !b_named && !b_extra) || (b_named && !a_named && !a_extra)
         };
         let (a, b) = (&self.chord, &other.chord);
-        let mods_ok = compatible(a.ctrl, self.extra_mods, b.ctrl, other.extra_mods)
-            && compatible(a.shift, self.extra_mods, b.shift, other.extra_mods)
-            && compatible(a.alt, self.extra_mods, b.alt, other.extra_mods);
+        let (ax, bx) = (self.extra, other.extra);
+        let mods_ok = !conflict(a.ctrl, ax.ctrl, b.ctrl, bx.ctrl)
+            && !conflict(a.shift, ax.shift, b.shift, bx.shift)
+            && !conflict(a.alt, ax.alt, b.alt, bx.alt)
+            && !conflict(a.super_key, ax.super_key, b.super_key, bx.super_key);
         mods_ok && !self.when.excludes(other.when)
     }
 
     pub fn matches(&self, logical: &Logical, physical: Physical, mods: Mods, facts: Facts) -> bool {
-        self.when.holds(facts)
-            && self
-                .chord
-                .matches_by(logical, physical, mods, self.match_by, self.extra_mods)
+        let chord = self.chord;
+        // An unnamed modifier stops the match unless the binding tolerates it.
+        if (mods.ctrl && !chord.ctrl && !self.extra.ctrl)
+            || (mods.shift && !chord.shift && !self.extra.shift)
+            || (mods.alt && !chord.alt && !self.extra.alt)
+            || (mods.super_key && !chord.super_key && !self.extra.super_key)
+        {
+            return false;
+        }
+        self.when.holds(facts) && chord.matches_by(logical, physical, mods, self.match_by, true)
     }
 }
 
@@ -590,8 +1401,18 @@ pub enum ChordEntry {
         #[serde(default)]
         confirm_reserved: Option<bool>,
         #[serde(default)]
-        extra_modifiers: Option<bool>,
+        extra_modifiers: Option<ExtraModifiers>,
     },
+}
+
+/// `extra_modifiers`: `true` lets any modifier the chord does not name be
+/// held too, `false` none, and a list (`["shift"]`) exactly those. Without
+/// it, Super may be held too, as for every chord.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ExtraModifiers {
+    All(bool),
+    Named(Vec<String>),
 }
 
 /// One action's value in `[key_contexts.<context>]`: one chord or a list;
@@ -654,7 +1475,7 @@ fn parse_entry(
             match_by.as_deref(),
             when.as_deref(),
             *confirm_reserved,
-            *extra_modifiers,
+            extra_modifiers.as_ref(),
         ),
     };
     let chord = Chord::parse_any(text).map_err(|e| format!("{where_}: {e}"))?;
@@ -665,6 +1486,24 @@ fn parse_entry(
                 "{where_}: match must be \"either\", \"character\" or \"position\", not {name:?}"
             )
         })?,
+    };
+    let extra = match extra {
+        None => extra::LEGACY,
+        Some(ExtraModifiers::All(true)) => extra::ANY,
+        Some(ExtraModifiers::All(false)) => Mods::default(),
+        Some(ExtraModifiers::Named(names)) => {
+            let mut mods = Mods::default();
+            for name in names {
+                match name.as_str() {
+                    "ctrl" => mods.ctrl = true,
+                    "shift" => mods.shift = true,
+                    "alt" => mods.alt = true,
+                    "super" => mods.super_key = true,
+                    other => return Err(unknown_modifier(&where_, other)),
+                }
+            }
+            mods
+        }
     };
     let when = match when {
         None => When::ALWAYS,
@@ -680,10 +1519,14 @@ fn parse_entry(
             chord,
             match_by,
             when,
-            extra_mods: extra.unwrap_or(false),
+            extra,
         },
         confirm.unwrap_or(false),
     ))
+}
+
+fn unknown_modifier(where_: &str, name: &str) -> String {
+    format!("{where_}: extra_modifiers names ctrl, shift, alt or super, not {name:?}")
 }
 
 /// Build every context's bindings: defaults, then `[key_contexts]`, where an
@@ -711,6 +1554,13 @@ pub fn build(user: Option<&KeyContexts>, mac_platform: bool) -> Result<ContextMa
         let mut bindings = Vec::new();
         for action in context.actions() {
             match configured.and_then(|actions| actions.get(action.name)) {
+                Some(value) if value.entries().is_empty() && context.keeps_one(action.name) => {
+                    return Err(format!(
+                        "key_contexts.{context}.{}: needs at least one key, so the {} can always be closed",
+                        action.name,
+                        context.describe()
+                    ));
+                }
                 Some(value) => {
                     for entry in value.entries() {
                         let (binding, _) = parse_entry(context, action.name, entry)?;
@@ -728,7 +1578,7 @@ pub fn build(user: Option<&KeyContexts>, mac_platform: bool) -> Result<ContextMa
                                 .expect("context default chord parses"),
                             match_by: default.match_by,
                             when: When::parse_or_always(default.when),
-                            extra_mods: default.extra_mods,
+                            extra: default.extra,
                         });
                     }
                 }
@@ -995,7 +1845,7 @@ mod tests {
             .chords(Context::Terminal, "find_slash")
             .is_empty());
 
-        let bad_context = contexts("palette", "next", ContextValue::Many(vec![]));
+        let bad_context = contexts("studio", "next", ContextValue::Many(vec![]));
         let err =
             KeyMap::from_config_full(None, Some(&bad_context), None, false, false).unwrap_err();
         assert!(
@@ -1031,7 +1881,7 @@ mod tests {
             match_by: None,
             when: when.map(str::to_string),
             confirm_reserved: None,
-            extra_modifiers: extra.then_some(true),
+            extra_modifiers: extra.then_some(ExtraModifiers::All(true)),
         };
         let pair = |a: ChordEntry, b: ChordEntry| {
             let mut map = KeyContexts::new();

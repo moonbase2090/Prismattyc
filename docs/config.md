@@ -658,6 +658,404 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # minimize = [
 #   { chord = "super+m" } # macOS,
 # ]
+# [key_contexts.palette] the command palette
+# select the row above.
+# up = [
+#   { chord = "up", extra_modifiers = ["shift"] },
+# ]
+# select the row below.
+# down = [
+#   { chord = "down", extra_modifiers = ["shift"] },
+# ]
+# move up a page.
+# page_up = [
+#   { chord = "pageup", extra_modifiers = ["shift"] },
+# ]
+# move down a page.
+# page_down = [
+#   { chord = "pagedown", extra_modifiers = ["shift"] },
+# ]
+# select the first row.
+# first = [
+#   { chord = "home", extra_modifiers = ["shift"] },
+# ]
+# select the last row.
+# last = [
+#   { chord = "end", extra_modifiers = ["shift"] },
+# ]
+# run the selected row.
+# run = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# next filter chip.
+# filter_next = [
+#   { chord = "right", extra_modifiers = ["shift"] },
+#   { chord = "ctrl+right", extra_modifiers = ["shift"] },
+# ]
+# previous filter chip.
+# filter_prev = [
+#   { chord = "left", extra_modifiers = ["shift"] },
+#   { chord = "ctrl+left", extra_modifiers = ["shift"] },
+# ]
+# delete the last query character.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = ["shift"] },
+# ]
+# close the palette.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.menu] context menus and the Space panel
+# select the item above.
+# up = [
+#   { chord = "up", extra_modifiers = ["shift"] },
+# ]
+# select the item below.
+# down = [
+#   { chord = "down", extra_modifiers = ["shift"] },
+# ]
+# select the first item.
+# first = [
+#   { chord = "home", extra_modifiers = ["shift"] },
+# ]
+# select the last item.
+# last = [
+#   { chord = "end", extra_modifiers = ["shift"] },
+# ]
+# choose the selected item.
+# activate = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# close the menu.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.picker] the Space, terminal, attach and remote pickers
+# select the row above.
+# up = [
+#   { chord = "up", extra_modifiers = ["shift"] },
+# ]
+# select the row below.
+# down = [
+#   { chord = "down", extra_modifiers = ["shift"] },
+# ]
+# open the selected row.
+# activate = [
+#   { chord = "enter", extra_modifiers = false },
+# ]
+# attach picker: open the session in a new Space.
+# open_new_space = [
+#   { chord = "shift+enter", extra_modifiers = false },
+# ]
+# delete the last query character.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = ["shift"] },
+# ]
+# close the picker, or step back from a confirm.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.theme_picker] the theme picker
+# previous theme.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# next theme.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# move up a page.
+# page_up = [
+#   { chord = "pageup", extra_modifiers = true },
+# ]
+# move down a page.
+# page_down = [
+#   { chord = "pagedown", extra_modifiers = true },
+# ]
+# first theme.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# last theme.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# open the selected theme family.
+# open_family = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# back to the theme families.
+# back = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# keep the selected theme.
+# activate = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# close and restore the previous theme.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.dir_picker] the go-to-directory picker
+# select the row above.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# select the row below.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# move up a page.
+# page_up = [
+#   { chord = "pageup", extra_modifiers = true },
+# ]
+# move down a page.
+# page_down = [
+#   { chord = "pagedown", extra_modifiers = true },
+# ]
+# select the first row.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# select the last row.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# open the directory in a new tab.
+# open = [
+#   { chord = "enter", extra_modifiers = ["ctrl", "shift", "super"] },
+# ]
+# open the directory in a split.
+# open_split = [
+#   { chord = "alt+enter", extra_modifiers = true },
+# ]
+# list the selected directory.
+# into = [
+#   { chord = "tab", extra_modifiers = true },
+#   { chord = "right", extra_modifiers = true },
+# ]
+# list the parent directory when the query is empty.
+# parent = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# delete the last query character, or go to the parent.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = true },
+# ]
+# show or hide hidden directories.
+# toggle_hidden = [
+#   { chord = "ctrl+.", match = "character", extra_modifiers = true },
+#   { chord = "super+.", match = "character", extra_modifiers = true },
+# ]
+# close the picker.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.overview] the tab overview
+# select the card to the left.
+# left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# select the card to the right.
+# right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# select the card above.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# select the card below.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# select the first card.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# select the last card.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# select the next card.
+# next = [
+#   { chord = "tab", extra_modifiers = true },
+# ]
+# go to the selected tab.
+# open = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# delete the last filter character.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = true },
+# ]
+# close the overview.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.find] find in the terminal
+# next match.
+# next = [
+#   { chord = "enter" },
+#   { chord = "f3" },
+# ]
+# previous match.
+# prev = [
+#   { chord = "shift+enter" },
+#   { chord = "shift+f3" },
+# ]
+# copy the selected match (smart_ctrl_c).
+# copy = [
+#   { chord = "ctrl+shift+c", match = "character", when = "smart_ctrl_c" },
+#   { chord = "ctrl+c", match = "character", when = "smart_ctrl_c && selection" },
+# ]
+# delete the last query character.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = ["shift", "super"] },
+# ]
+# close find.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.dialog] the restart and Transparency dialogs
+# the choice above.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# the choice below.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+#   { chord = "tab", extra_modifiers = true },
+# ]
+# decrease the value.
+# left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# increase the value.
+# right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# a larger step up.
+# page_up = [
+#   { chord = "pageup", extra_modifiers = true },
+# ]
+# a larger step down.
+# page_down = [
+#   { chord = "pagedown", extra_modifiers = true },
+# ]
+# the first choice.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# the last choice.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# choose.
+# activate = [
+#   { chord = "enter", extra_modifiers = true },
+#   { chord = "space", extra_modifiers = true },
+# ]
+# delete the last typed character.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = true },
+# ]
+# close the dialog.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.prompt] the session name prompt
+# press the selected button.
+# submit = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# the next button.
+# next_button = [
+#   { chord = "tab", extra_modifiers = ["ctrl", "alt", "super"] },
+#   { chord = "down", extra_modifiers = true },
+# ]
+# the previous button.
+# prev_button = [
+#   { chord = "shift+tab", extra_modifiers = true },
+#   { chord = "up", extra_modifiers = true },
+# ]
+# paste into the name.
+# paste = [
+#   { chord = "ctrl+v", match = "character", extra_modifiers = true },
+#   { chord = "super+v", match = "character", extra_modifiers = true },
+# ]
+# select the whole name.
+# select_all = [
+#   { chord = "ctrl+a", match = "character", extra_modifiers = true },
+#   { chord = "super+a", match = "character", extra_modifiers = true },
+# ]
+# close the prompt.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.restore] the restore-previous-session prompt
+# answer with the selected button.
+# choose = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# switch the selected button.
+# toggle = [
+#   { chord = "up", extra_modifiers = true },
+#   { chord = "down", extra_modifiers = true },
+#   { chord = "left", extra_modifiers = true },
+#   { chord = "right", extra_modifiers = true },
+#   { chord = "tab", extra_modifiers = true },
+# ]
+# restore.
+# accept = [
+#   { chord = "r", match = "character", extra_modifiers = true },
+#   { chord = "y", match = "character", extra_modifiers = true },
+# ]
+# start fresh.
+# decline = [
+#   { chord = "n", match = "character", extra_modifiers = true },
+# ]
+# start fresh and close the prompt.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.splash] the splash screen
+# close the splash.
+# dismiss = [
+#   { chord = "enter", extra_modifiers = true },
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# quit.
+# quit = [
+#   { chord = "q", match = "character", extra_modifiers = true },
+#   { chord = "ctrl+c", match = "character", extra_modifiers = true },
+#   { chord = "ctrl+d", match = "character", extra_modifiers = true },
+# ]
+# show what's new.
+# topic_1 = [
+#   { chord = "1", match = "character", extra_modifiers = ["ctrl", "alt", "super"] },
+# ]
+# show the docs.
+# topic_2 = [
+#   { chord = "2", match = "character", extra_modifiers = ["ctrl", "alt", "super"] },
+# ]
+# show the changelog.
+# topic_3 = [
+#   { chord = "3", match = "character", extra_modifiers = ["ctrl", "alt", "super"] },
+# ]
+# start the walkthrough.
+# topic_4 = [
+#   { chord = "4", match = "character", extra_modifiers = ["ctrl", "alt", "super"] },
+# ]
+# [key_contexts.card] the server card on a stopped pane
+# start the server.
+# activate = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# [key_contexts.placeholder] a pane whose session has ended
+# reopen the session.
+# reopen = [
+#   { chord = "enter" },
+# ]
 # [[key_sends]] sends up to 16 bytes to the program; only a person edits these.
 # chord = "ctrl+alt+c"
 # bytes = "\u0003"

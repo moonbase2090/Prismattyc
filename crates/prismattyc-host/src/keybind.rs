@@ -165,9 +165,12 @@ pub fn code(raw: KeyCode) -> Option<Code> {
         .map(|(_, ours)| *ours)
 }
 
-/// A winit logical key as the keymap sees it.
+/// A winit logical key as the keymap sees it. Escape delivered as its
+/// control character is the Escape key, so a chord on Escape matches every
+/// spelling of it.
 pub fn logical(key: &Key) -> Logical {
     match key {
+        Key::Character(text) if text.as_str() == "\u{1b}" => Logical::Named(KeyName::Escape),
         Key::Character(text) => Logical::Character(text.to_string()),
         Key::Named(named) => key_name(*named).map_or(Logical::Other, Logical::Named),
         _ => Logical::Other,
@@ -190,6 +193,62 @@ pub fn mods(state: ModifiersState) -> Mods {
         alt: state.alt_key(),
         super_key: state.super_key(),
     }
+}
+
+/// The action a key event triggers in an overlay context, if any.
+pub fn overlay_action(
+    keymap: &KeyMap,
+    context: Context,
+    key: &Key,
+    physical_key: PhysicalKey,
+    modifiers: ModifiersState,
+    facts: Facts,
+) -> Option<&'static str> {
+    keymap.context_action(
+        context,
+        &logical(key),
+        physical(physical_key),
+        mods(modifiers),
+        facts,
+    )
+}
+
+/// The default keymap, for tests that drive an overlay by key.
+#[cfg(test)]
+pub fn default_keymap() -> &'static KeyMap {
+    static MAP: std::sync::OnceLock<KeyMap> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        KeyMap::from_config_full(None, None, None, false, cfg!(target_os = "macos"))
+            .expect("the default keymap is valid")
+    })
+}
+
+/// The action `key` triggers in `context` under the default keymap.
+#[cfg(test)]
+pub fn default_overlay_action(
+    context: Context,
+    key: &Key,
+    modifiers: ModifiersState,
+) -> Option<&'static str> {
+    default_overlay_action_with(context, key, modifiers, Facts::default())
+}
+
+/// Like [`default_overlay_action`], with facts.
+#[cfg(test)]
+pub fn default_overlay_action_with(
+    context: Context,
+    key: &Key,
+    modifiers: ModifiersState,
+    facts: Facts,
+) -> Option<&'static str> {
+    overlay_action(
+        default_keymap(),
+        context,
+        key,
+        PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+        modifiers,
+        facts,
+    )
 }
 
 /// Keymap lookups with winit key events.

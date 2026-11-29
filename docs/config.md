@@ -1649,7 +1649,10 @@ name prompt), `restore`, `splash`, `card` (the server card), `placeholder`
 (the Space rail or sidebar with keyboard focus), `rename` (renaming a tab),
 `settings` and `space_field` (a text field in the Space panel). `text`
 holds the keys text fields share: delete back and forward, paste, select
-all, and caret moves. An overlay's own keys come first. The generated
+all, and caret moves. It serves the search fields of the palette, pickers,
+directory picker, tab overview and find, the Transparency value, Settings'
+text fields, and tab, Space and session names; the Space panel's field has
+its own `space_field` keys. An overlay's own keys come first. The generated
 template lists every action with its defaults.
 
 On macOS, `terminal` also has `line_start`, `line_end` and `kill_line`
@@ -1660,8 +1663,9 @@ platform to send those bytes.
 
 While an overlay is open it owns the keyboard: its bindings act, and any
 other key types into its search field or does nothing. An overlay's `cancel`
-always keeps a key that works on every press: `cancel = []`, or a cancel
-whose every key has a `when` other than `"!repeat"`, is refused.
+must keep a key that works on every press: one with no `when`, or whose
+`when` is `"!repeat"` or has a `"!repeat"` alternative. `cancel = []`, or a
+cancel whose keys all need some other condition, is refused.
 
 ```toml
 [key_contexts.terminal]

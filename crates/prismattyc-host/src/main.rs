@@ -12334,10 +12334,11 @@ fn command_modifier_blocks_text(logical: &Key, modifiers: ModifiersState) -> boo
 
 /// The menu context's cancel key (Escape by default) closes an open context
 /// menu or the Space panel before any other key handling, and before
-/// anything reaches the focused pane or plug-in view; Settings closes the
-/// same way on its own cancel key. It does not depend on the menu having
-/// rows to show, and Escape's default ignores modifiers and every spelling
-/// of the key. `repeat` says the key is held, for bindings conditioned on it.
+/// anything reaches the focused pane or plug-in view. (Settings handles
+/// every key, its own cancel included, before this runs.) It does not
+/// depend on the menu having rows to show, and Escape's default ignores
+/// modifiers and every spelling of the key. `repeat` says the key is held,
+/// for bindings conditioned on it.
 fn escape_dismisses_overlay(
     host: &mut HostState,
     logical: &Key,
@@ -12354,12 +12355,9 @@ fn escape_dismisses_overlay(
             keybind::Facts::default().with(keybind::Fact::Repeat, repeat),
         ) == Some("cancel")
     };
-    let (menu, settings) = (keybind::Context::Menu, keybind::Context::Settings);
+    let menu = keybind::Context::Menu;
     let menu_open = host.context_menu.is_some() || host.space_panel.is_some();
-    let menu_cancel = menu_open && (cancel(menu, logical) || cancel(menu, unmodified));
-    let settings_cancel =
-        host.settings.is_some() && (cancel(settings, logical) || cancel(settings, unmodified));
-    if !(menu_cancel || settings_cancel) {
+    if !(menu_open && (cancel(menu, logical) || cancel(menu, unmodified))) {
         return false;
     }
     close_context_menu(host);

@@ -6721,7 +6721,8 @@ mod tests {
         let pane = runtime.focused_mut();
         pane.log = Some(attach_log::LogPane::from_events_for_test(1, rx));
 
-        let (_, _, more) = pane.drain_log(Some(Instant::now() + Duration::from_millis(8)));
+        // Use the fixed per-pass work cap so scheduling cannot expire the test's budget.
+        let (_, _, more) = pane.drain_log(None);
         assert!(more, "one budgeted pass cannot finish the oversized replay");
         assert_eq!(
             pane.restore_state_seq,
@@ -6733,7 +6734,11 @@ mod tests {
             "restored history lands with the swap, ahead of the replay tail"
         );
         assert!(
-            !visible_text(pane).contains("REPLAY_FINAL_MARKER"),
+            !visible_text(pane)
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+                .contains("REPLAY_FINAL_MARKER"),
             "the replay tail waits for later budgeted passes"
         );
 
@@ -6741,7 +6746,7 @@ mod tests {
         loop {
             passes += 1;
             assert!(passes <= 20, "budgeted passes must make progress");
-            let (_, _, more) = pane.drain_log(Some(Instant::now() + Duration::from_millis(8)));
+            let (_, _, more) = pane.drain_log(None);
             if !more {
                 break;
             }

@@ -1272,6 +1272,12 @@ impl Manager {
             .capabilities
             .iter()
             .any(|capability| capability.name == "pmux:activity/read" && capability.available);
+        // A view gets key actions only when the host offers the interface in
+        // a range the plug-in accepts.
+        let keys_available = prepared_context
+            .capabilities
+            .iter()
+            .any(|capability| capability.name == super::KEYS_CAPABILITY && capability.available);
         let requested = requested.map(|endpoints| -> Result<BTreeMap<String, (usize, String)>> {
             ensure!(!endpoints.is_empty() && endpoints.len() <= 32, "views require 1 to 32 endpoints");
             let mut labels = BTreeSet::new();
@@ -1393,11 +1399,13 @@ impl Manager {
                     reads: 0,
                     last_reads: BTreeMap::new(),
                     keys: match &role {
-                        lifecycle::Role::View(reference) => super::keys::ViewKeys::new(
-                            &selection.package.manifest,
-                            reference.id,
-                            &reference.contribution,
-                        ),
+                        lifecycle::Role::View(reference) if keys_available => {
+                            super::keys::ViewKeys::new(
+                                &selection.package.manifest,
+                                reference.id,
+                                &reference.contribution,
+                            )
+                        }
                         _ => None,
                     },
                 },
@@ -1819,8 +1827,7 @@ impl ActivityProvider for Provider {
 
     fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
         let keys = self.keys.as_ref().filter(|keys| keys.view == view)?;
-        let user = super::keys::user_contexts(&crate::config::prism_config_path());
-        keys.action(user.as_ref(), &key)
+        keys.answer(&crate::config::prism_config_path(), &key)
     }
 
     fn remove_stopped(

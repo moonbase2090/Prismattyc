@@ -325,8 +325,9 @@ default = ["r", "f5"]
 ```
 
 Key actions name only the package's own contributions, once each, with
-keyboard chords (at most 8 per action and 128 per package). Version 1
-manifests load unchanged.
+keyboard chords (at most 8 per action and 128 per package), and one view's
+default chords may not overlap: a manifest where one key press could match
+two of a view's actions is refused. Version 1 manifests load unchanged.
 
 IDs are publisher-qualified, validated identifiers. Paths are relative regular
 files within the verified package. Parsing rejects unknown fields,
@@ -404,9 +405,13 @@ without it keep working. This is a deliberate choice over delivering the
 action as a new frame event: a new case in the frame `event` variant would
 change an existing type, which under the rule above takes `pmux:view` and the
 plug-in API to 3.0.0 and leaves every packaged plug-in incompatible until it
-is rebuilt. A view that wants actions asks; one that does not is untouched. A config entry the keymap refuses for that context
-(an unknown action, a bad chord, two actions on one key) leaves the view with
-no actions rather than silently using its defaults.
+is rebuilt. A view that wants actions asks; one that does not is untouched.
+
+A config the daemon cannot read or parse, or an entry the keymap refuses for
+that context (an unknown action, a bad chord, two actions on one key), leaves
+the view with no actions rather than silently using its defaults; with no
+config at all, the defaults apply. A view gets actions only when the
+interface is negotiated as available for it.
 
 The initial `start` context contains the selected exact versions, admitted
 contributions, resource limits and feature flags. `ready` confirms that context

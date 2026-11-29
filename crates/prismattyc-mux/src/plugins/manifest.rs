@@ -133,6 +133,24 @@ impl Manifest {
                 );
             }
         }
+        // Each view's defaults must bind as the keymap would: two actions one
+        // key press could match would leave the view with no actions.
+        let contributions: BTreeSet<&str> = self
+            .keys
+            .iter()
+            .map(|key| key.contribution.as_str())
+            .collect();
+        for contribution in contributions {
+            let actions: Vec<(String, Vec<String>)> = self
+                .keys
+                .iter()
+                .filter(|key| key.contribution == contribution)
+                .map(|key| (key.action.clone(), key.default.clone()))
+                .collect();
+            let context = prismattyc_keys::plugin_context(&self.id, contribution);
+            prismattyc_keys::plugin_bindings(None, &context, &actions)
+                .map_err(|e| anyhow::anyhow!("key action defaults clash: {e}"))?;
+        }
         Ok(())
     }
 
@@ -428,6 +446,23 @@ description = "Remove the selected session"
             refused(keys.replace("default = [\"r\", \"f5\"]", "default = [\"r\"]\nextra = 1"))
                 .contains("unknown field")
         );
+    }
+
+    #[test]
+    fn key_actions_whose_defaults_collide_are_refused_at_validation() {
+        // Two actions of one view on the same default key would leave the
+        // view with no actions at run time, so the manifest is refused.
+        let colliding = with_keys().replace(
+            "description = \"Remove the selected session\"",
+            "description = \"Remove the selected session\"\ndefault = [\"r\"]",
+        );
+        let error = Manifest::parse(colliding.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("same key"), "{error}");
+        // Without the collision the manifest loads.
+        let other_view = colliding.replace("default = [\"r\", \"f5\"]", "default = [\"f5\"]");
+        assert!(Manifest::parse(other_view.as_bytes()).is_ok());
     }
 
     #[test]

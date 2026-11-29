@@ -58,15 +58,32 @@ impl ViewKeys {
     }
 }
 
-/// The `[key_contexts]` table of the config at `path`, if it has one.
-pub(super) fn user_contexts(path: &Path) -> Option<KeyContexts> {
+impl ViewKeys {
+    /// The action for `key` under the config at `path`, as the daemon asks.
+    /// A config that cannot be read or parsed fails closed: no actions.
+    pub fn answer(&self, path: &Path, key: &frame::Key) -> Option<String> {
+        let user = user_contexts(path).ok()?;
+        self.action(user.as_ref(), key)
+    }
+}
+
+/// The `[key_contexts]` table of the config at `path`: none when there is
+/// no config or it has no such table, and an error when the file cannot be
+/// read or is not a config the keymap can read.
+pub(super) fn user_contexts(path: &Path) -> Result<Option<KeyContexts>, ()> {
     #[derive(serde::Deserialize)]
     struct Tables {
         #[serde(default)]
         key_contexts: Option<KeyContexts>,
     }
-    let text = std::fs::read_to_string(path).ok()?;
-    toml::from_str::<Tables>(&text).ok()?.key_contexts
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    toml::from_str::<Tables>(&text)
+        .map(|tables| tables.key_contexts)
+        .map_err(|_| ())
 }
 
 /// A frame key as the keymap sees it.
@@ -197,7 +214,7 @@ default = ["r", "f5", "shift+tab"]
             "theme = \"x\"\n[key_contexts.\"plugin.org.moonbase.example.main\"]\nrefresh = \"ctrl+r\"\n",
         )
         .unwrap();
-        let user = user_contexts(&path);
+        let user = user_contexts(&path).unwrap();
         assert_eq!(keys.action(user.as_ref(), &r), None);
         assert_eq!(
             keys.action(user.as_ref(), &key(frame::KeyCode::Character('r'), ctrl))
@@ -210,7 +227,32 @@ default = ["r", "f5", "shift+tab"]
             "[key_contexts.\"plugin.org.moonbase.example.main\"]\nteleport = \"t\"\n",
         )
         .unwrap();
-        assert_eq!(keys.action(user_contexts(&path).as_ref(), &r), None);
+        assert_eq!(keys.answer(&path, &r), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_gives_no_actions_and_a_missing_one_the_defaults() {
+        let keys = ViewKeys::new(&manifest(), 7, "main").unwrap();
+        let r = key(frame::KeyCode::Character('r'), 0);
+        let dir = std::env::temp_dir().join(format!("plugin-keys-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        // No config file: the manifest's defaults apply.
+        assert_eq!(keys.answer(&path, &r).as_deref(), Some("refresh"));
+        // A file that is not TOML, or a key_contexts table of the wrong
+        // type, fails closed: no actions at all.
+        for text in [
+            "this is = not [toml",
+            "key_contexts = 5\n",
+            "[key_contexts]\n\"plugin.org.moonbase.example.main\" = 3\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(keys.answer(&path, &r), None, "{text:?}");
+        }
+        // A good file without plug-in entries keeps the defaults.
+        std::fs::write(&path, "theme = \"x\"\n").unwrap();
+        assert_eq!(keys.answer(&path, &r).as_deref(), Some("refresh"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

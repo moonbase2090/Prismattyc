@@ -84,3 +84,4 @@ crates/prismattyc-mux/src/plugins/keys.rs	event	permanent	converts a plug-in fra
 crates/prismattyc-mux/src/plugins/manager.rs	key_action	permanent	passes a view's key to its plug-in key context
 crates/prismattyc-mux/src/plugins/worker.rs	key_action	permanent	carries a view's key to the daemon for pmux:keys/actions
 crates/prismattyc-mux/src/plugins/wire.rs	<item>	permanent	the worker wire carries a view's key for pmux:keys/actions
+crates/prismattyc-mux/src/plugins/keys.rs	answer	permanent	resolves a view's key against its plug-in key context and the user's config

@@ -138,6 +138,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_views_key_and_its_action_cross_the_worker_wire() {
+        use pmux_plugin_api::host::pmux::view::frame;
+        let key = frame::Key {
+            code: frame::KeyCode::Character('p'),
+            modifiers: pmux_plugin_api::modifiers::CONTROL,
+        };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &Response::KeyAction { view: 7, key }).unwrap();
+        let Response::KeyAction {
+            view,
+            key: read_key,
+        } = read(&mut bytes.as_slice()).unwrap()
+        else {
+            panic!("expected a key action question");
+        };
+        assert_eq!((view, read_key), (7, key));
+        let mut answer = Vec::new();
+        write(&mut answer, &Request::KeyAction(Some("ping".into()))).unwrap();
+        assert!(matches!(
+            read(&mut answer.as_slice()).unwrap(),
+            Request::KeyAction(Some(action)) if action == "ping"
+        ));
+    }
+
+    #[test]
     fn legacy_activity_page_crosses_worker_wire_without_session_metadata() {
         let page: ActivityPage = serde_json::from_value(serde_json::json!({
             "epoch":"abc1", "oldest_sequence":1, "current_sequence":1,

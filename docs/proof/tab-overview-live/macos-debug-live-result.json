@@ -4,7 +4,8 @@
   "checks": [
     "open: 5 tab cards (one split) and 2 Space name cards; the current tab is selected and truly rendered; no pane was resized",
     "theme reload with the overview open: the selected card was rendered again, both ways",
-    "live: in 3 s of ticker output, 2 refreshes, 2 frames, 2 ticker card draws (last frame 572 ms); unchanged cards reused",
+    "live: in 3 s of ticker output, 2 refreshes, 2 frames, 2 ticker card draws (last frame 595 ms); unchanged cards reused",
+    "a letter to a hidden tab under the open overview: its card shows the mail",
     "Right moved the selection; the true render moved with it",
     "typing \"lo\" left only the logs card",
     "Enter opened the logs tab",

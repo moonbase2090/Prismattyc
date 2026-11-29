@@ -17,9 +17,9 @@ files):
 
 | Run | Refreshes | Frames | Ticker card draws | Last frame |
 | --- | --- | --- | --- | --- |
-| macOS, release | 24 | 24 | 24 | 28 ms |
-| macOS, debug | 2 | 2 | 2 | 572 ms |
-| Linux, debug | 4 | 4 | 4 | 369 ms |
+| macOS, release | 24 | 23 | 23 | 45 ms |
+| macOS, debug | 2 | 2 | 2 | 595 ms |
+| Linux, debug | 4 | 4 | 4 | 338 ms |
 | macOS, debug, reduced motion | 0 | 1 | 0 | |
 | Linux, debug, reduced motion | 0 | 0 | 0 | |
 
@@ -31,6 +31,8 @@ files):
   draw count stays the same).
 - With reduced motion nothing refreshes. Moving the selection takes a new
   snapshot of every card, once.
+- Card text stays current: a letter sent to the hidden ticker session while
+  the overview is open shows as mail on its card, in both modes.
 
 Every run also passes the slice A checks: one card per tab, name cards for
 other Spaces, no pane resized on open, a theme reload renders the selected card

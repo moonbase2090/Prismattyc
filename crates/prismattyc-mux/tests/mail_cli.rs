@@ -472,14 +472,15 @@ fn watcher_connected_to_daemon(pid: u32, socket: &Path) -> bool {
     }
 }
 
-/// `St` `01` is an established unix socket (`TCP_ESTABLISHED` in `/proc/net/unix`).
-/// A client socket has an empty local path; a different named socket does not count.
+/// `St` `03` is a connected unix socket (`SS_CONNECTED` in `/proc/net/unix`).
+/// `01` is unconnected, including a listener. A client socket has an empty
+/// local path; a different named socket does not count.
 fn unix_socket_is_connected(table: &str, inodes: &[u64], socket: &str) -> bool {
     table.lines().any(|line| {
         let Some((state, inode, path)) = parse_proc_net_unix(line) else {
             return false;
         };
-        state == "01" && inodes.contains(&inode) && (path.is_empty() || path == socket)
+        state == "03" && inodes.contains(&inode) && (path.is_empty() || path == socket)
     })
 }
 
@@ -623,10 +624,11 @@ fn c_path_at(bytes: &[u8], offset: usize, cap: usize) -> &str {
 fn unix_socket_table_ignores_a_socket_that_is_not_connected_to_the_daemon() {
     let table = "\
 Num RefCount Protocol Flags Type St Inode Path
-0000000000000000: 00000002 00000000 00010000 0001 0A 111 /tmp/pmux.sock
-0000000000000000: 00000003 00000000 00000000 0001 07 222
-0000000000000000: 00000003 00000000 00000000 0001 01 333
-0000000000000000: 00000003 00000000 00000000 0001 01 444 /tmp/other.sock
+0000000000000000: 00000002 00000000 00010000 0001 01 111 /tmp/pmux.sock
+0000000000000000: 00000002 00000000 00000000 0001 01 222
+0000000000000000: 00000003 00000000 00000000 0001 03 333
+0000000000000000: 00000003 00000000 00000000 0001 03 444 /tmp/other.sock
+0000000000000000: 00000003 00000000 00000000 0001 03 555 /tmp/pmux.sock
 ";
     assert!(
         !unix_socket_is_connected(table, &[111], "/tmp/pmux.sock"),
@@ -638,10 +640,14 @@ Num RefCount Protocol Flags Type St Inode Path
     );
     assert!(
         unix_socket_is_connected(table, &[333], "/tmp/pmux.sock"),
-        "an established client socket has an empty local path"
+        "a connected client socket has an empty local path"
     );
     assert!(
         !unix_socket_is_connected(table, &[444], "/tmp/pmux.sock"),
         "a different named socket is not this daemon"
+    );
+    assert!(
+        unix_socket_is_connected(table, &[555], "/tmp/pmux.sock"),
+        "a connected socket named this control path counts"
     );
 }

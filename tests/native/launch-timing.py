@@ -7,12 +7,13 @@ data and pmux socket), never the user's session:
 
 - cold:   no pmux server is running when the app starts;
 - warm:   a pmux server is already running when the app starts;
-- second: with the warm app running, `pmux space open NAME --new-window`
-          asks it for a second window.
+- second: with the warm app running, the new-window key (Cmd+N on macOS,
+          bound to Ctrl+Shift+M in the private profile so every platform's
+          key input can press it) opens a second window in the same app.
 
 The app prints launch milestones with PRISMATTYC_LAUNCH_TIMING=1. The drive
-takes its own wall-clock time just before it spawns the app (or asks for the
-second window), so each figure covers everything the user waits for:
+takes its own wall-clock time just before it spawns the app (or presses the
+new-window key), so each figure covers everything the user waits for:
 
 - to_main_ms:   spawn to the app's `main` (process start and loading);
 - to_window_ms: spawn to the window existing and visible;
@@ -21,7 +22,7 @@ second window), so each figure covers everything the user waits for:
 OUT gets result.json (every run and the medians), result.md (a table) and the
 app and server logs.
 
-  launch-timing.py --bins target/release --out DIR [--runs 5]
+  launch-timing.py --bins target/release --out DIR [--runs 5] [--key-relay DIR]
 """
 import argparse
 import importlib.util
@@ -40,7 +41,9 @@ HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location('update_progress_e2e', HERE / 'update-progress-e2e.py')
 _drive = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_drive)
-LineReader, EXE = _drive.LineReader, _drive.EXE
+Keys, LineReader, EXE = _drive.Keys, _drive.LineReader, _drive.EXE
+# (macOS key code, X keysym, Windows virtual key)
+Keys.CODES['m'] = (46, 'm', 0x4D)
 
 PREFIX = 'prismattyc-host: launch: '
 CASES = ('cold', 'warm', 'second')
@@ -63,7 +66,8 @@ class Profile:
         self.config = self.root / 'config.toml'
         self.config.write_text('start_at_login = false\nautomatic_update_checks = false\n'
                                'install_agent_skills = false\n'
-                               + ('[mux]\nshell = "cmd.exe"\n' if os.name == 'nt' else ''))
+                               + ('[mux]\nshell = "cmd.exe"\n' if os.name == 'nt' else '')
+                               + '[keys]\nnew_window = "ctrl+shift+m"\n')
         env = {k: v for k, v in os.environ.items() if not k.startswith(('PMUX', 'PRISMATTYC_', 'XDG_'))}
         env.update(PRISMATTYC_CONFIG=str(self.config), PRISMATTYC_NO_AGENT_SKILLS='1',
                    PRISMATTYC_LAUNCH_TIMING='1', PATH=str(bins) + os.pathsep + env['PATH'])
@@ -124,7 +128,7 @@ def stop(app, reader):
     reader.thread.join(10)
 
 
-def one_run(bins, out, index):
+def one_run(bins, out, index, relay):
     run = {}
     # Cold: no server is running.
     profile = Profile(bins, out)
@@ -140,14 +144,17 @@ def one_run(bins, out, index):
     profile = Profile(bins, out)
     try:
         profile.pmux('up')
-        profile.pmux('space', 'create', 'timing', '--no-attach')
         app, reader, started = launch(profile, out / f'run{index}-warm-host.log')
+        keys = None
         try:
             run['warm'] = milestones(reader, 1, started)
+            keys = Keys(app.pid, relay)
             asked = unix_ms()
-            profile.pmux('space', 'open', 'timing', '--new-window')
+            keys.press('m', ctrl=True, shift=True)
             run['second'] = milestones(reader, 2, asked)
         finally:
+            if keys:
+                keys.close()
             stop(app, reader)
     finally:
         profile.close()
@@ -159,13 +166,14 @@ def main():
     parser.add_argument('--bins', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--runs', type=int, default=5)
+    parser.add_argument('--key-relay', type=Path, help='send keys through a relay (macOS guest)')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     bins = args.bins.resolve()
     runs = []
     for index in range(1, args.runs + 1):
-        runs.append(one_run(bins, out, index))
+        runs.append(one_run(bins, out, index, args.key_relay))
         print(f'run {index}: {json.dumps(runs[-1])}', flush=True)
     medians = {case: {figure: round(statistics.median(run[case][figure] for run in runs), 1)
                       for figure in FIGURES if all(figure in run[case] for run in runs)}

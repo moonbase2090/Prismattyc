@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.3.83] - 2026-11-28
+
+### Added
+
+- On Windows, each new pane's console and program run in their own pane holder, so they can outlive one pmux server. This is the default. `pty_holder = false` in `[mux]` keeps the pane inside the server. **Settings > Multiplexer** calls the switch **Next new pane**.
+
+### Changed
+
+- A pmux server update on Windows hands those holders to the new server, so the programs keep running with their screens. A pane whose holder cannot be reached comes back from the saved workspace. An update that includes a pane without a holder restarts instead.
+- On macOS and Linux, **Save and restart** says the sessions keep running when the new pmux server takes them over. If that hand-over does not work, they come back from the saved configuration and unsaved work inside programs is lost.
+
+### Tests and documentation
+
+- The restore-release worker test waits for the window wake before it checks that flag.
+
 ## [0.3.82] - 2026-11-28
 
 ### Added

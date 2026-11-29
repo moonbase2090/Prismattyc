@@ -1,8 +1,10 @@
-# Proposal: a versioned pmux plug-in system
+# The pmux plug-in system
 
-Status: proposed, for owner review before implementation. The commands,
-manifests and interfaces below do not exist yet. This proposal changes no
-runtime behavior and does not authorize merging the held connector.
+Status: implemented. The plug-in API is version 2.0.0, and the commands,
+manifests and interfaces below exist. `pmux plugin --help` lists the current
+commands. This page started as the design proposal, so some sections still
+explain the reasoning behind the design. It does not authorize merging the
+held connector.
 
 Use portable WebAssembly components with explicit host capabilities. Keep one
 plug-in manager in each existing pmuxd instance. The daemon continues to own
@@ -12,14 +14,12 @@ ambient filesystem, network or process access.
 
 ## What a user does
 
-All examples in this section describe the proposed interface.
-
 ```sh
-pmux plugin search activity
-pmux plugin install org.moonbase.activity-monitor@1.1.0
+pmux plugin discover
+pmux plugin install org.moonbase.activity-monitor
 pmux plugin inspect org.moonbase.activity-monitor
 pmux plugin enable org.moonbase.activity-monitor --allow activity.read:local
-pmux plugin run org.moonbase.activity-monitor:main
+pmux plugin run org.moonbase.activity-monitor
 pmux plugin update org.moonbase.activity-monitor
 pmux plugin disable org.moonbase.activity-monitor
 ```

@@ -400,7 +400,11 @@ actions for that view, as the user rebinds them under
 returns none when no action matches; the view then handles the key itself.
 Views still receive raw keys, so the frame contract is unchanged: like the
 theme interface, adding it changed no existing type, and components built
-without it keep working. A config entry the keymap refuses for that context
+without it keep working. This is a deliberate choice over delivering the
+action as a new frame event: a new case in the frame `event` variant would
+change an existing type, which under the rule above takes `pmux:view` and the
+plug-in API to 3.0.0 and leaves every packaged plug-in incompatible until it
+is rebuilt. A view that wants actions asks; one that does not is untouched. A config entry the keymap refuses for that context
 (an unknown action, a bad chord, two actions on one key) leaves the view with
 no actions rather than silently using its defaults.
 

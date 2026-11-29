@@ -188,18 +188,22 @@ impl Overview {
     /// Handle a key under the default keymap (tests).
     #[cfg(test)]
     pub(super) fn key(&mut self, key: &Key, typed: Option<&str>) -> Verdict {
-        let overlay = crate::keybind::default_overlay_action(
-            crate::keybind::Context::Overview,
-            key,
-            winit::keyboard::ModifiersState::empty(),
-        );
-        self.key_resolved(overlay, typed)
+        use crate::keybind::{default_overlay_action, Context};
+        let none = winit::keyboard::ModifiersState::empty();
+        let overlay = default_overlay_action(Context::Overview, key, none);
+        let text = default_overlay_action(Context::Text, key, none);
+        self.key_resolved((overlay, text), typed)
     }
 
-    /// Handle a key. `overlay` is the overview context's action for it;
-    /// `typed` is the text any other key types into the filter.
-    pub(super) fn key_resolved(&mut self, overlay: Option<&str>, typed: Option<&str>) -> Verdict {
-        match overlay {
+    /// Handle a key. `overlay` and `text` are the overview and text-field
+    /// contexts' actions for it; `typed` is the text any other key types
+    /// into the filter.
+    pub(super) fn key_resolved(
+        &mut self,
+        (overlay, text): (Option<&str>, Option<&str>),
+        typed: Option<&str>,
+    ) -> Verdict {
+        match overlay.or(text) {
             Some("cancel") => return Verdict::Close,
             Some("open") => {
                 return match self.selected_card() {
@@ -510,28 +514,32 @@ pub(super) fn dispatch_key(host: &mut HostState, event: &winit::event::KeyEvent)
     let chord = modifiers.control_key() || modifiers.alt_key() || modifiers.super_key();
     let typed = if chord { None } else { event.text.as_deref() };
     let overlay = overlay_action(host, keybind::Context::Overview, event);
-    apply_action(host, overlay, typed);
+    let text = text_action(host, event);
+    apply_action(host, (overlay, text), typed);
 }
 
 /// Apply one key to the open overview by its overview action: move, open
 /// or close; any other key types `typed` into the filter.
-pub(super) fn apply_action(host: &mut HostState, overlay: Option<&str>, typed: Option<&str>) {
+pub(super) fn apply_action(
+    host: &mut HostState,
+    actions: (Option<&str>, Option<&str>),
+    typed: Option<&str>,
+) {
     let Some(overview) = host.tab_overview.as_mut() else {
         return;
     };
-    let verdict = overview.key_resolved(overlay, typed);
+    let verdict = overview.key_resolved(actions, typed);
     finish(host, verdict);
 }
 
 /// Apply one key under the default keymap (Linux input routing tests).
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn apply_key(host: &mut HostState, key: &Key, typed: Option<&str>) {
-    let overlay = crate::keybind::default_overlay_action(
-        crate::keybind::Context::Overview,
-        key,
-        winit::keyboard::ModifiersState::empty(),
-    );
-    apply_action(host, overlay, typed);
+    use crate::keybind::{default_overlay_action, Context};
+    let none = winit::keyboard::ModifiersState::empty();
+    let overlay = default_overlay_action(Context::Overview, key, none);
+    let text = default_overlay_action(Context::Text, key, none);
+    apply_action(host, (overlay, text), typed);
 }
 
 fn finish(host: &mut HostState, verdict: Verdict) {
@@ -557,7 +565,7 @@ pub(super) fn activate(host: &mut HostState, row: usize) {
         return;
     };
     overview.select_visible(row);
-    let verdict = overview.key_resolved(Some("open"), None);
+    let verdict = overview.key_resolved((Some("open"), None), None);
     finish(host, verdict);
 }
 
@@ -1205,7 +1213,7 @@ mod tests {
         let mut view = overview(&["one", "two", "three"], 0);
         let press = |view: &mut Overview, key: Key, typed: Option<&str>| {
             let overlay = action_in(&keymap, Context::Overview, &key, none);
-            view.key_resolved(overlay, typed)
+            view.key_resolved((overlay, None), typed)
         };
         let start = view.position();
         press(&mut view, Key::Character("l".into()), Some("l"));

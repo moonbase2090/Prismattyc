@@ -242,18 +242,19 @@ impl DirPicker {
     /// Handle a key under the default keymap (tests).
     #[cfg(test)]
     pub(crate) fn key(&mut self, key: &Key, mods: ModifiersState) -> Verdict {
-        let overlay =
-            crate::keybind::default_overlay_action(crate::keybind::Context::DirPicker, key, mods);
-        self.key_resolved(key, mods, overlay)
+        use crate::keybind::{default_overlay_action, Context};
+        let overlay = default_overlay_action(Context::DirPicker, key, mods);
+        let text = default_overlay_action(Context::Text, key, mods);
+        self.key_resolved(key, mods, (overlay, text))
     }
 
-    /// Handle a key. `overlay` is the directory picker context's action for
-    /// it; other keys type into the query.
+    /// Handle a key. `overlay` and `text` are the directory picker and
+    /// text-field contexts' actions for it; other keys type into the query.
     pub(crate) fn key_resolved(
         &mut self,
         key: &Key,
         mods: ModifiersState,
-        overlay: Option<&str>,
+        (overlay, text): (Option<&str>, Option<&str>),
     ) -> Verdict {
         let rows = self.rows();
         match overlay {
@@ -281,15 +282,6 @@ impl DirPicker {
                 }
             }
             Some("parent") if self.query.is_empty() => return self.parent(),
-            Some("delete_back") => {
-                return if self.query.pop().is_some() {
-                    self.selected = 0;
-                    self.scroll = 0;
-                    Verdict::Consumed
-                } else {
-                    self.parent()
-                }
-            }
             Some("down") => return self.step(1, rows.len()),
             Some("up") => return self.step(-1, rows.len()),
             Some("page_down") => return self.step(crate::palette::PAGE_ROWS as isize, rows.len()),
@@ -312,6 +304,15 @@ impl DirPicker {
             }
             Some(_) => return Verdict::Consumed,
             None => {}
+        }
+        if text == Some("delete_back") {
+            return if self.query.pop().is_some() {
+                self.selected = 0;
+                self.scroll = 0;
+                Verdict::Consumed
+            } else {
+                self.parent()
+            };
         }
         // Everything else is typed text. Ctrl and Command never type.
         if mods.control_key() || mods.super_key() {
@@ -500,7 +501,8 @@ pub(super) fn handle_key(host: &mut HostState, event: &winit::event::KeyEvent) -
     }
     let modifiers = host.modifiers;
     let overlay = overlay_action(host, keybind::Context::DirPicker, event);
-    if overlay == Some("paste") {
+    let text = text_action(host, event);
+    if overlay.is_none() && text == Some("paste") {
         if host.clipboard.is_none() {
             host.clipboard = arboard::Clipboard::new().ok();
         }
@@ -523,7 +525,7 @@ pub(super) fn handle_key(host: &mut HostState, event: &winit::event::KeyEvent) -
         .dir_picker
         .as_mut()
         .expect("picker is open")
-        .key_resolved(&typed, modifiers, overlay);
+        .key_resolved(&typed, modifiers, (overlay, text));
     apply(host, verdict);
     true
 }
@@ -541,7 +543,11 @@ pub(super) fn click(host: &mut HostState, x: usize, y: usize) {
         return;
     };
     picker.selected = row;
-    let verdict = picker.key_resolved(&Key::Dead(None), ModifiersState::empty(), Some("open"));
+    let verdict = picker.key_resolved(
+        &Key::Dead(None),
+        ModifiersState::empty(),
+        (Some("open"), None),
+    );
     apply(host, verdict);
 }
 
@@ -612,7 +618,8 @@ mod tests {
         picker.selected = 1;
         let press = |picker: &mut DirPicker, key: Key, mods: ModifiersState| {
             let overlay = action_in(&keymap, Context::DirPicker, &key, mods);
-            picker.key_resolved(&key, mods, overlay)
+            let text = action_in(&keymap, Context::Text, &key, mods);
+            picker.key_resolved(&key, mods, (overlay, text))
         };
         let enter = Key::Named(NamedKey::Enter);
         assert!(matches!(

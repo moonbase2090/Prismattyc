@@ -44,12 +44,18 @@ pub enum Context {
     Splash,
     /// The server card on a stopped pane.
     Card,
+    /// Text fields in overlays: queries, names and values.
+    Text,
+    /// The Transparency dialog.
+    Transparency,
+    /// The walkthrough caption.
+    Caption,
     /// A pane whose session has ended.
     Placeholder,
 }
 
 impl Context {
-    pub const ALL: [Context; 15] = [
+    pub const ALL: [Context; 18] = [
         Context::Terminal,
         Context::MacosMenu,
         Context::Palette,
@@ -65,6 +71,9 @@ impl Context {
         Context::Splash,
         Context::Card,
         Context::Placeholder,
+        Context::Text,
+        Context::Transparency,
+        Context::Caption,
     ];
 
     pub fn name(self) -> &'static str {
@@ -83,6 +92,9 @@ impl Context {
             Context::Restore => "restore",
             Context::Splash => "splash",
             Context::Card => "card",
+            Context::Text => "text",
+            Context::Transparency => "transparency",
+            Context::Caption => "caption",
             Context::Placeholder => "placeholder",
         }
     }
@@ -105,11 +117,14 @@ impl Context {
             Context::DirPicker => "the go-to-directory picker",
             Context::Overview => "the tab overview",
             Context::Find => "find in the terminal",
-            Context::Dialog => "the restart and Transparency dialogs",
+            Context::Dialog => "the restart dialog",
             Context::Prompt => "the session name prompt",
             Context::Restore => "the restore-previous-session prompt",
             Context::Splash => "the splash screen",
             Context::Card => "the server card on a stopped pane",
+            Context::Text => "text fields in overlays: queries, names and values",
+            Context::Transparency => "the Transparency dialog",
+            Context::Caption => "the walkthrough caption",
             Context::Placeholder => "a pane whose session has ended",
         }
     }
@@ -131,6 +146,9 @@ impl Context {
             Context::Restore => RESTORE,
             Context::Splash => SPLASH,
             Context::Card => CARD,
+            Context::Text => TEXT,
+            Context::Transparency => TRANSPARENCY,
+            Context::Caption => CAPTION,
             Context::Placeholder => PLACEHOLDER,
         }
     }
@@ -211,10 +229,12 @@ pub enum Fact {
     SuperHeld,
     /// The palette is waiting for a digit after a collapsed family.
     FamilyCollapsed,
+    /// The key is held down and repeating.
+    Repeat,
 }
 
 impl Fact {
-    pub const ALL: [Fact; 9] = [
+    pub const ALL: [Fact; 10] = [
         Fact::GuestAltScreen,
         Fact::Selection,
         Fact::SelectMode,
@@ -224,6 +244,7 @@ impl Fact {
         Fact::QueryEmpty,
         Fact::SuperHeld,
         Fact::FamilyCollapsed,
+        Fact::Repeat,
     ];
 
     pub fn name(self) -> &'static str {
@@ -237,6 +258,7 @@ impl Fact {
             Fact::QueryEmpty => "query_empty",
             Fact::SuperHeld => "super_held",
             Fact::FamilyCollapsed => "family_collapsed",
+            Fact::Repeat => "repeat",
         }
     }
 
@@ -468,6 +490,28 @@ const fn any(chord: &'static str) -> DefaultBinding {
     with(chord, extra::ANY)
 }
 
+/// An overlay key that any modifier may accompany, under `when`.
+const fn any_when(chord: &'static str, when: &'static str) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Either,
+        when,
+        extra: extra::ANY,
+        mac_only: false,
+    }
+}
+
+/// An overlay key with Shift tolerated, under `when`.
+const fn key_when(chord: &'static str, when: &'static str) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Either,
+        when,
+        extra: extra::SHIFT,
+        mac_only: false,
+    }
+}
+
 /// An overlay key matched by the character it types, under `when`.
 const fn typed(chord: &'static str, extra: Mods, when: &'static str) -> DefaultBinding {
     DefaultBinding {
@@ -679,19 +723,13 @@ pub const PALETTE: &[ContextAction] = &[
     ContextAction {
         name: "filter_next",
         describe: "next filter chip",
-        defaults: &[key("right"), key("ctrl+right")],
+        defaults: &[key_when("right", "!family_collapsed"), key("ctrl+right")],
         tier: Tier::Normal,
     },
     ContextAction {
         name: "filter_prev",
         describe: "previous filter chip",
-        defaults: &[key("left"), key("ctrl+left")],
-        tier: Tier::Normal,
-    },
-    ContextAction {
-        name: "delete_back",
-        describe: "delete the last query character",
-        defaults: &[key("backspace")],
+        defaults: &[key_when("left", "!family_collapsed"), key("ctrl+left")],
         tier: Tier::Normal,
     },
     ContextAction {
@@ -771,12 +809,6 @@ pub const PICKER: &[ContextAction] = &[
         tier: Tier::Normal,
     },
     ContextAction {
-        name: "delete_back",
-        describe: "delete the last query character",
-        defaults: &[key("backspace")],
-        tier: Tier::Normal,
-    },
-    ContextAction {
         name: "cancel",
         describe: "close the picker, or step back from a confirm",
         defaults: &[any("escape")],
@@ -838,7 +870,7 @@ pub const THEME_PICKER: &[ContextAction] = &[
     ContextAction {
         name: "activate",
         describe: "keep the selected theme",
-        defaults: &[any("enter")],
+        defaults: &[any_when("enter", "!repeat")],
         tier: Tier::Normal,
     },
     ContextAction {
@@ -913,21 +945,6 @@ pub const DIR_PICKER: &[ContextAction] = &[
         tier: Tier::Normal,
     },
     ContextAction {
-        name: "delete_back",
-        describe: "delete the last query character, or go to the parent",
-        defaults: &[any("backspace")],
-        tier: Tier::Normal,
-    },
-    ContextAction {
-        name: "paste",
-        describe: "paste into the query",
-        defaults: &[
-            typed("ctrl+v", extra::ANY, ""),
-            typed("super+v", extra::ANY, ""),
-        ],
-        tier: Tier::Normal,
-    },
-    ContextAction {
         name: "toggle_hidden",
         describe: "show or hide hidden directories",
         defaults: &[
@@ -996,12 +1013,6 @@ pub const OVERVIEW: &[ContextAction] = &[
         tier: Tier::Normal,
     },
     ContextAction {
-        name: "delete_back",
-        describe: "delete the last filter character",
-        defaults: &[any("backspace")],
-        tier: Tier::Normal,
-    },
-    ContextAction {
         name: "cancel",
         describe: "close the overview",
         defaults: &[any("escape")],
@@ -1037,12 +1048,6 @@ pub const FIND: &[ContextAction] = &[
         tier: Tier::Normal,
     },
     ContextAction {
-        name: "delete_back",
-        describe: "delete the last query character",
-        defaults: &[with("backspace", extra::SHIFT_SUPER)],
-        tier: Tier::Normal,
-    },
-    ContextAction {
         name: "cancel",
         describe: "close find",
         defaults: &[any("escape")],
@@ -1050,7 +1055,7 @@ pub const FIND: &[ContextAction] = &[
     },
 ];
 
-/// The restart and Transparency dialogs. The defaults reproduce the keys it handled
+/// The restart dialog. The defaults reproduce the keys it handled
 /// before they were bindings.
 pub const DIALOG: &[ContextAction] = &[
     ContextAction {
@@ -1063,30 +1068,6 @@ pub const DIALOG: &[ContextAction] = &[
         name: "down",
         describe: "the choice below",
         defaults: &[any("down"), any("tab")],
-        tier: Tier::Normal,
-    },
-    ContextAction {
-        name: "left",
-        describe: "decrease the value",
-        defaults: &[any("left")],
-        tier: Tier::Normal,
-    },
-    ContextAction {
-        name: "right",
-        describe: "increase the value",
-        defaults: &[any("right")],
-        tier: Tier::Normal,
-    },
-    ContextAction {
-        name: "page_up",
-        describe: "a larger step up",
-        defaults: &[any("pageup")],
-        tier: Tier::Normal,
-    },
-    ContextAction {
-        name: "page_down",
-        describe: "a larger step down",
-        defaults: &[any("pagedown")],
         tier: Tier::Normal,
     },
     ContextAction {
@@ -1104,19 +1085,13 @@ pub const DIALOG: &[ContextAction] = &[
     ContextAction {
         name: "activate",
         describe: "choose",
-        defaults: &[any("enter"), any("space")],
-        tier: Tier::Normal,
-    },
-    ContextAction {
-        name: "delete_back",
-        describe: "delete the last typed character",
-        defaults: &[any("backspace")],
+        defaults: &[any_when("enter", "!repeat"), any("space")],
         tier: Tier::Normal,
     },
     ContextAction {
         name: "cancel",
         describe: "close the dialog",
-        defaults: &[any("escape")],
+        defaults: &[any_when("escape", "!repeat")],
         tier: Tier::Normal,
     },
 ];
@@ -1127,7 +1102,7 @@ pub const PROMPT: &[ContextAction] = &[
     ContextAction {
         name: "submit",
         describe: "press the selected button",
-        defaults: &[any("enter")],
+        defaults: &[any_when("enter", "!repeat")],
         tier: Tier::Normal,
     },
     ContextAction {
@@ -1143,27 +1118,9 @@ pub const PROMPT: &[ContextAction] = &[
         tier: Tier::Normal,
     },
     ContextAction {
-        name: "paste",
-        describe: "paste into the name",
-        defaults: &[
-            typed("ctrl+v", extra::ANY, ""),
-            typed("super+v", extra::ANY, ""),
-        ],
-        tier: Tier::Normal,
-    },
-    ContextAction {
-        name: "select_all",
-        describe: "select the whole name",
-        defaults: &[
-            typed("ctrl+a", extra::ANY, ""),
-            typed("super+a", extra::ANY, ""),
-        ],
-        tier: Tier::Normal,
-    },
-    ContextAction {
         name: "cancel",
         describe: "close the prompt",
-        defaults: &[any("escape")],
+        defaults: &[any_when("escape", "!repeat")],
         tier: Tier::Normal,
     },
 ];
@@ -1272,6 +1229,109 @@ pub const PLACEHOLDER: &[ContextAction] = &[ContextAction {
     tier: Tier::Normal,
 }];
 
+/// Text fields in overlays: queries, names and values. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const TEXT: &[ContextAction] = &[
+    ContextAction {
+        name: "delete_back",
+        describe: "delete the character before the cursor",
+        defaults: &[any("backspace")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "paste",
+        describe: "paste into the field",
+        defaults: &[
+            typed("ctrl+v", extra::ANY, ""),
+            typed("super+v", extra::ANY, ""),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "select_all",
+        describe: "select the whole field",
+        defaults: &[
+            typed("ctrl+a", extra::ANY, ""),
+            typed("super+a", extra::ANY, ""),
+        ],
+        tier: Tier::Normal,
+    },
+];
+
+/// The Transparency dialog. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const TRANSPARENCY: &[ContextAction] = &[
+    ContextAction {
+        name: "up",
+        describe: "the control above",
+        defaults: &[any("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "the control below",
+        defaults: &[any("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "left",
+        describe: "decrease the value",
+        defaults: &[any("left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "right",
+        describe: "increase the value",
+        defaults: &[any("right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_up",
+        describe: "a larger step up",
+        defaults: &[any("pageup")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "page_down",
+        describe: "a larger step down",
+        defaults: &[any("pagedown")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "first",
+        describe: "the first control",
+        defaults: &[any("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "last",
+        describe: "the last control",
+        defaults: &[any("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "activate",
+        describe: "apply",
+        defaults: &[any("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the dialog",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The walkthrough caption. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const CAPTION: &[ContextAction] = &[ContextAction {
+    name: "dismiss",
+    describe: "hide the caption",
+    defaults: &[any("escape")],
+    tier: Tier::Normal,
+}];
+
 /// macOS application menu items that are not global actions.
 pub const MACOS_MENU: &[ContextAction] = &[
     ContextAction {
@@ -1346,7 +1406,32 @@ impl Binding {
     }
 
     pub fn matches(&self, logical: &Logical, physical: Physical, mods: Mods, facts: Facts) -> bool {
+        self.matches_in(logical, physical, mods, facts, false)
+    }
+
+    /// Like [`Binding::matches`]. With `literal_shift`, a character key the
+    /// chord does not name Shift for, typed with a tolerated Shift held,
+    /// must be that character (any case), not its shifted glyph: `1`
+    /// matches `1` typed with Shift on layouts that need it, but not `!`.
+    pub fn matches_in(
+        &self,
+        logical: &Logical,
+        physical: Physical,
+        mods: Mods,
+        facts: Facts,
+        literal_shift: bool,
+    ) -> bool {
         let chord = self.chord;
+        if literal_shift && mods.shift && !chord.shift && self.match_by == MatchBy::Character {
+            if let (crate::KeySpec::Char(want), Logical::Character(text)) = (chord.key, logical) {
+                let mut chars = text.chars();
+                let literal = matches!((chars.next(), chars.next()),
+                    (Some(got), None) if got.to_ascii_lowercase() == want);
+                if !literal {
+                    return false;
+                }
+            }
+        }
         // An unnamed modifier stops the match unless the binding tolerates it.
         if (mods.ctrl && !chord.ctrl && !self.extra.ctrl)
             || (mods.shift && !chord.shift && !self.extra.shift)
@@ -1380,9 +1465,10 @@ impl ContextMaps {
         mods: Mods,
         facts: Facts,
     ) -> Option<&'static str> {
+        let literal_shift = context.is_overlay();
         self.bindings(context)
             .iter()
-            .find(|binding| binding.matches(logical, physical, mods, facts))
+            .find(|binding| binding.matches_in(logical, physical, mods, facts, literal_shift))
             .map(|binding| binding.action)
     }
 
@@ -1994,6 +2080,86 @@ mod tests {
         // The placeholder pane reopened on Enter with Super, not with Shift.
         assert_eq!(resolve(Context::Placeholder, enter, cmd), Some("reopen"));
         assert_eq!(resolve(Context::Placeholder, enter, shift), None);
+    }
+
+    #[test]
+    fn defaults_keep_held_keys_digit_shift_and_dialog_behaviour() {
+        let maps = build(None, false).unwrap();
+        let named = |context, key, mods, facts| {
+            maps.resolve(
+                context,
+                &Logical::Named(key),
+                Physical::Unidentified,
+                mods,
+                facts,
+            )
+        };
+        let typed = |context, text: &str, mods, facts| {
+            maps.resolve(
+                context,
+                &Logical::Character(text.into()),
+                Physical::Unidentified,
+                mods,
+                facts,
+            )
+        };
+        let none = Facts::default();
+        let held = Facts::default().with(Fact::Repeat, true);
+        let shift = Mods {
+            shift: true,
+            ..Mods::NONE
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::NONE
+        };
+        use crate::KeyName::{ArrowRight, Enter, Escape, Space, Tab};
+        // A held Enter or Escape does nothing in the restart dialog and the
+        // session prompt; a held Space still chooses.
+        assert_eq!(
+            named(Context::Dialog, Enter, Mods::NONE, none),
+            Some("activate")
+        );
+        assert_eq!(named(Context::Dialog, Enter, Mods::NONE, held), None);
+        assert_eq!(named(Context::Dialog, Escape, Mods::NONE, held), None);
+        assert_eq!(
+            named(Context::Dialog, Space, Mods::NONE, held),
+            Some("activate")
+        );
+        assert_eq!(named(Context::Prompt, Enter, Mods::NONE, held), None);
+        assert_eq!(named(Context::ThemePicker, Enter, Mods::NONE, held), None);
+        // The Transparency dialog: Tab and Space are not keys of its own.
+        assert_eq!(named(Context::Transparency, Tab, Mods::NONE, none), None);
+        assert_eq!(named(Context::Transparency, Space, Mods::NONE, none), None);
+        assert_eq!(
+            named(Context::Transparency, Enter, Mods::NONE, none),
+            Some("activate")
+        );
+        // Splash digits: 1 typed with Shift (layouts that need it) opens the
+        // topic; Shift+1 typing ! does not.
+        assert_eq!(typed(Context::Splash, "1", shift, none), Some("topic_1"));
+        assert_eq!(typed(Context::Splash, "!", shift, none), None);
+        assert_eq!(typed(Context::Splash, "Q", shift, none), Some("quit"));
+        // The palette waiting for a digit: Right is not a chip key, but
+        // Ctrl+Right still is.
+        let waiting = Facts::default().with(Fact::FamilyCollapsed, true);
+        assert_eq!(
+            named(Context::Palette, ArrowRight, Mods::NONE, waiting),
+            None
+        );
+        assert_eq!(
+            named(Context::Palette, ArrowRight, ctrl, waiting),
+            Some("filter_next")
+        );
+        // Text fields: Backspace with any modifier, paste and select all.
+        assert_eq!(
+            named(Context::Text, crate::KeyName::Backspace, ctrl, none),
+            Some("delete_back")
+        );
+        assert_eq!(typed(Context::Text, "v", ctrl, none), Some("paste"));
+        assert_eq!(typed(Context::Text, "a", ctrl, none), Some("select_all"));
+        // The walkthrough caption hides on Escape, with any modifier.
+        assert_eq!(named(Context::Caption, Escape, ctrl, none), Some("dismiss"));
     }
 
     #[test]

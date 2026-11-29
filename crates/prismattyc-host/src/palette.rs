@@ -449,21 +449,24 @@ impl Palette {
         action: Option<Action>,
         keymap: &KeyMap,
     ) -> PaletteVerdict {
-        let overlay =
-            crate::keybind::default_overlay_action(crate::keybind::Context::Palette, key, mods);
-        self.key_resolved(key, mods, action, overlay, keymap)
+        use crate::keybind::{default_overlay_action, default_overlay_action_with, Context, Fact};
+        let facts = crate::keybind::Facts::default()
+            .with(Fact::FamilyCollapsed, self.awaiting_digit.is_some());
+        let overlay = default_overlay_action_with(Context::Palette, key, mods, facts);
+        let text = default_overlay_action(Context::Text, key, mods);
+        self.key_resolved(key, mods, action, (overlay, text), keymap)
     }
 
     /// Handle one key event. `action` is the global key table's verdict, so
-    /// a user-bound `palette_filter_next` works too; `overlay` is the
-    /// palette context's action for the event.
+    /// a user-bound `palette_filter_next` works too; `overlay` and `text`
+    /// are the palette and text-field contexts' actions for the event.
     #[must_use]
     pub fn key_resolved(
         &mut self,
         key: &Key,
         mods: ModifiersState,
         action: Option<Action>,
-        overlay: Option<&str>,
+        (overlay, text): (Option<&str>, Option<&str>),
         keymap: &KeyMap,
     ) -> PaletteVerdict {
         match action {
@@ -477,6 +480,18 @@ impl Palette {
             }
             _ => {}
         }
+        // The filter chips move even while a family waits for its digit.
+        match overlay {
+            Some("filter_next") => {
+                self.cycle_filter(1);
+                return PaletteVerdict::Consumed;
+            }
+            Some("filter_prev") => {
+                self.cycle_filter(-1);
+                return PaletteVerdict::Consumed;
+            }
+            _ => {}
+        }
         if self.awaiting_digit.is_some() && overlay == Some("cancel") {
             self.awaiting_digit = None;
             return PaletteVerdict::Consumed;
@@ -485,14 +500,6 @@ impl Palette {
             match overlay {
                 Some("cancel") => return PaletteVerdict::Close,
                 Some("run") => return self.activate_selected(keymap),
-                Some("filter_next") => {
-                    self.cycle_filter(1);
-                    return PaletteVerdict::Consumed;
-                }
-                Some("filter_prev") => {
-                    self.cycle_filter(-1);
-                    return PaletteVerdict::Consumed;
-                }
                 Some("up") => return self.move_selection(-1, keymap),
                 Some("down") => return self.move_selection(1, keymap),
                 Some("page_up") => return self.page_selection(-1, keymap),
@@ -506,18 +513,18 @@ impl Palette {
                     self.selected = count.saturating_sub(1);
                     return PaletteVerdict::Consumed;
                 }
-                Some("delete_back") => {
-                    self.query.pop();
-                    self.clamp(keymap);
-                    return PaletteVerdict::Consumed;
-                }
                 _ => {}
             }
         } else if overlay.is_some() {
             return PaletteVerdict::Consumed;
         }
-        // Everything else is typed text. Ctrl, Alt and Super never type.
+        // Everything else edits the query. Ctrl, Alt and Super never do.
         if mods.control_key() || mods.alt_key() || mods.super_key() {
+            return PaletteVerdict::Consumed;
+        }
+        if self.awaiting_digit.is_none() && text == Some("delete_back") {
+            self.query.pop();
+            self.clamp(keymap);
             return PaletteVerdict::Consumed;
         }
         if let Some(family) = self.awaiting_digit {
@@ -1008,9 +1015,10 @@ impl SpacePicker {
         mods: ModifiersState,
         spaces: &[SpacePickerRow],
     ) -> SpacePickerVerdict {
-        let overlay =
-            crate::keybind::default_overlay_action(crate::keybind::Context::Picker, key, mods);
-        self.key_resolved(key, mods, overlay, spaces)
+        use crate::keybind::{default_overlay_action, Context};
+        let overlay = default_overlay_action(Context::Picker, key, mods);
+        let text = default_overlay_action(Context::Text, key, mods);
+        self.key_resolved(key, mods, (overlay, text), spaces)
     }
 
     /// Act on the selected row as its activate key does (a click).
@@ -1019,19 +1027,19 @@ impl SpacePicker {
         self.key_resolved(
             &Key::Dead(None),
             ModifiersState::empty(),
-            Some("activate"),
+            (Some("activate"), None),
             spaces,
         )
     }
 
-    /// Handle one key. `overlay` is the picker context's action for it;
-    /// other keys type into the query.
+    /// Handle one key. `overlay` and `text` are the picker and text-field
+    /// contexts' actions for it; other keys type into the query.
     #[must_use]
     pub fn key_resolved(
         &mut self,
         key: &Key,
         mods: ModifiersState,
-        overlay: Option<&str>,
+        (overlay, text): (Option<&str>, Option<&str>),
         spaces: &[SpacePickerRow],
     ) -> SpacePickerVerdict {
         if let Some(name) = self.confirm.clone() {
@@ -1074,13 +1082,6 @@ impl SpacePicker {
                     }
                 };
             }
-            Some("delete_back") => {
-                self.query.pop();
-                self.selected = self
-                    .selected
-                    .min(self.ranked(spaces).len().saturating_sub(1));
-                return SpacePickerVerdict::Consumed;
-            }
             Some(step @ ("up" | "down")) => {
                 let count = self.ranked(spaces).len();
                 if count > 0 {
@@ -1094,8 +1095,15 @@ impl SpacePicker {
             }
             _ => {}
         }
-        // Everything else is typed text. Ctrl, Alt and Super never type.
+        // Everything else edits the query. Ctrl, Alt and Super never do.
         if mods.control_key() || mods.alt_key() || mods.super_key() {
+            return SpacePickerVerdict::Consumed;
+        }
+        if text == Some("delete_back") {
+            self.query.pop();
+            self.selected = self
+                .selected
+                .min(self.ranked(spaces).len().saturating_sub(1));
             return SpacePickerVerdict::Consumed;
         }
         if let Key::Character(text) = key {
@@ -1230,7 +1238,8 @@ mod tests {
         let mut palette = Palette::default();
         let press = |palette: &mut Palette, key: &Key, mods| {
             let overlay = action_in(&keymap, Context::Palette, key, mods);
-            palette.key_resolved(key, mods, None, overlay, &keymap)
+            let text = action_in(&keymap, Context::Text, key, mods);
+            palette.key_resolved(key, mods, None, (overlay, text), &keymap)
         };
         assert_eq!(press(&mut palette, &j, ctrl), PaletteVerdict::Consumed);
         assert_eq!(palette.selected, 1, "Ctrl+J moves down");
@@ -1252,12 +1261,12 @@ mod tests {
         let mut picker = SpacePicker::new(SpacePickerKind::Open);
         let overlay = action_in(&keymap, Context::Picker, &escape, none);
         assert_eq!(
-            picker.key_resolved(&escape, none, overlay, &[]),
+            picker.key_resolved(&escape, none, (overlay, None), &[]),
             SpacePickerVerdict::Consumed
         );
         let overlay = action_in(&keymap, Context::Picker, &q, ctrl_alt);
         assert_eq!(
-            picker.key_resolved(&q, ctrl_alt, overlay, &[]),
+            picker.key_resolved(&q, ctrl_alt, (overlay, None), &[]),
             SpacePickerVerdict::Close
         );
     }

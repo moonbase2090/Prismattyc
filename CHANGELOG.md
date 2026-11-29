@@ -8,10 +8,6 @@
 - `pmux space add NAME --name N --cwd DIR` starts the new session in `DIR`.
 - The keys inside the command palette, menus, pickers, find, the tab overview, the dialogs and the startup prompts can be rebound in the config under `[key_contexts.<name>]`. The defaults are the keys they used before. See [docs/config.md](docs/config.md#keys-that-act-in-one-part-of-the-app).
 
-### Changed
-
-- In the **Transparency** dialog, Tab moves to the next control and Space chooses, as in the restart dialog. On the splash screen, Shift with 1 to 4 also opens a topic, so the digits work on layouts that need Shift for them.
-
 ### Fixed
 
 - In **Settings > Keybindings**, Escape now cancels key capture and leaves the binding as it was. A key that cannot be bound on its own, such as a plain letter, now says why instead of being ignored. Escape with Ctrl, Alt or Super still binds.

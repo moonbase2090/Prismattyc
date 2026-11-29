@@ -12306,8 +12306,13 @@ fn overlay_action_with(
         &overlay_key(event),
         event.physical_key,
         host.modifiers,
-        facts,
+        facts.with(keybind::Fact::Repeat, event.repeat),
     )
+}
+
+/// The text-field action `event` triggers, from the keymap's text context.
+fn text_action(host: &HostState, event: &winit::event::KeyEvent) -> Option<&'static str> {
+    overlay_action(host, keybind::Context::Text, event)
 }
 
 fn overlay_key(event: &winit::event::KeyEvent) -> Key {
@@ -12325,13 +12330,28 @@ fn command_modifier_blocks_text(logical: &Key, modifiers: ModifiersState) -> boo
         && (modifiers.control_key() || modifiers.alt_key() || modifiers.super_key())
 }
 
-/// Escape closes an open context menu or panel before any other key
-/// handling, and before anything reaches the focused pane or plug-in view.
-/// It does not depend on the menu having rows to show, on a modifier the
-/// host believes is held, or on which key name the platform reports.
+/// The menu context's cancel key (Escape by default) closes an open context
+/// menu or the Space panel before any other key handling, and before
+/// anything reaches the focused pane or plug-in view. It does not depend on
+/// the menu having rows to show, and Escape's default ignores modifiers and
+/// every spelling of the key. Settings still closes on Escape until its keys
+/// move onto the keymap.
 fn escape_dismisses_overlay(host: &mut HostState, logical: &Key, unmodified: &Key) -> bool {
-    let open = host.context_menu.is_some() || host.space_panel.is_some() || host.settings.is_some();
-    if !open || !(palette::is_escape(logical) || palette::is_escape(unmodified)) {
+    let menu_open = host.context_menu.is_some() || host.space_panel.is_some();
+    let cancel = |key: &Key| {
+        keybind::overlay_action(
+            &host.keymap,
+            keybind::Context::Menu,
+            key,
+            PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+            host.modifiers,
+            keybind::Facts::default(),
+        ) == Some("cancel")
+    };
+    let menu_cancel = menu_open && (cancel(logical) || cancel(unmodified));
+    let settings_escape =
+        host.settings.is_some() && (palette::is_escape(logical) || palette::is_escape(unmodified));
+    if !(menu_cancel || settings_escape) {
         return false;
     }
     close_context_menu(host);
@@ -16798,6 +16818,7 @@ fn handle_space_picker_key(
     }
     let logical = overlay_key(event);
     let overlay = overlay_action(host, keybind::Context::Picker, event);
+    let text = text_action(host, event);
     let kind = host
         .space_picker
         .as_ref()
@@ -16808,7 +16829,7 @@ fn handle_space_picker_key(
         .space_picker
         .as_mut()
         .expect("space picker is open")
-        .key_resolved(&logical, host.modifiers, overlay, &spaces);
+        .key_resolved(&logical, host.modifiers, (overlay, text), &spaces);
     apply_space_picker_verdict(host, kind, verdict)
 }
 
@@ -17011,12 +17032,18 @@ fn handle_palette_key(
         event.text.as_deref(),
         host.modifiers,
     );
-    let overlay = overlay_action(host, keybind::Context::Palette, event);
+    let collapsed = host
+        .palette
+        .as_ref()
+        .is_some_and(|palette| palette.awaiting_digit.is_some());
+    let facts = keybind::Facts::default().with(keybind::Fact::FamilyCollapsed, collapsed);
+    let overlay = overlay_action_with(host, keybind::Context::Palette, event, facts);
+    let text = text_action(host, event);
     let result = host
         .palette
         .as_mut()
         .expect("palette is open")
-        .key_resolved(&typed, host.modifiers, action, overlay, &keymap);
+        .key_resolved(&typed, host.modifiers, action, (overlay, text), &keymap);
     finish_palette_result(host, result)
 }
 
@@ -17111,7 +17138,19 @@ fn find_key_while_open(host: &mut HostState, logical: &Key, physical: PhysicalKe
             host.dirty = true;
             return true;
         }
-        Some("delete_back") => {
+        _ => {}
+    }
+    // Everything else edits the query. Ctrl and Alt never do.
+    if !host.modifiers.control_key() && !host.modifiers.alt_key() {
+        let text = keybind::overlay_action(
+            &host.keymap,
+            keybind::Context::Text,
+            logical,
+            physical,
+            host.modifiers,
+            keybind::Facts::default(),
+        );
+        if text == Some("delete_back") {
             host.find.query.pop();
             host.find.last = None;
             host.find.rank = None;
@@ -17125,10 +17164,6 @@ fn find_key_while_open(host: &mut HostState, logical: &Key, physical: PhysicalKe
             host.dirty = true;
             return true;
         }
-        _ => {}
-    }
-    // Everything else types into the query. Ctrl and Alt never type.
-    if !host.modifiers.control_key() && !host.modifiers.alt_key() {
         if let Key::Character(ref text) = logical {
             if text.chars().count() == 1 {
                 if let Some(c) = text.chars().next().filter(|c| !c.is_control()) {
@@ -17320,7 +17355,7 @@ fn handle_theme_picker_key(
         cancel_theme_picker(host);
         return true;
     }
-    if overlay == Some("activate") && !event.repeat {
+    if overlay == Some("activate") {
         let (family, selected) = host
             .theme_picker
             .as_ref()
@@ -17505,7 +17540,9 @@ fn transparency_key_input(
     event: &winit::event::KeyEvent,
 ) -> Option<transparency::Input> {
     use transparency::Input;
-    let input = match overlay_action(host, keybind::Context::Dialog, event) {
+    let actions = overlay_action(host, keybind::Context::Transparency, event)
+        .or_else(|| text_action(host, event));
+    let input = match actions {
         Some("cancel") => Some(Input::Escape),
         Some("up") => Some(Input::Up),
         Some("down") => Some(Input::Down),
@@ -22200,13 +22237,9 @@ impl ApplicationHandler<UserAction> for App {
                     event.logical_key = Key::Named(NamedKey::Escape);
                 }
                 if host.session_prompt.is_some() {
-                    let overlay = overlay_action(host, keybind::Context::Prompt, &event);
-                    session_prompt::dispatch_resolved(
-                        host,
-                        &event.logical_key,
-                        overlay,
-                        event.repeat,
-                    );
+                    let overlay = overlay_action(host, keybind::Context::Prompt, &event)
+                        .or_else(|| text_action(host, &event));
+                    session_prompt::dispatch_resolved(host, &event.logical_key, overlay);
                     return;
                 }
                 // The splash owns all input while it is up, including when a
@@ -22244,7 +22277,7 @@ impl ApplicationHandler<UserAction> for App {
                 }
                 if host.restart_modal.is_some() {
                     let overlay = overlay_action(host, keybind::Context::Dialog, &event);
-                    restart_modal::dispatch_action(host, overlay, event.repeat);
+                    restart_modal::dispatch_action(host, overlay);
                     return;
                 }
                 if tab_overview::is_open(host) {
@@ -22368,7 +22401,7 @@ impl ApplicationHandler<UserAction> for App {
                     host.window.request_redraw();
                     return;
                 }
-                if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                if overlay_action(host, keybind::Context::Caption, &event) == Some("dismiss")
                     && handle_caption_escape(host)
                 {
                     host.window.request_redraw();

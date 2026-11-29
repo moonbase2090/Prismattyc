@@ -689,17 +689,13 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # ]
 # next filter chip.
 # filter_next = [
-#   { chord = "right", extra_modifiers = ["shift"] },
+#   { chord = "right", when = "!family_collapsed", extra_modifiers = ["shift"] },
 #   { chord = "ctrl+right", extra_modifiers = ["shift"] },
 # ]
 # previous filter chip.
 # filter_prev = [
-#   { chord = "left", extra_modifiers = ["shift"] },
+#   { chord = "left", when = "!family_collapsed", extra_modifiers = ["shift"] },
 #   { chord = "ctrl+left", extra_modifiers = ["shift"] },
-# ]
-# delete the last query character.
-# delete_back = [
-#   { chord = "backspace", extra_modifiers = ["shift"] },
 # ]
 # close the palette.
 # cancel = [
@@ -747,10 +743,6 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # open_new_space = [
 #   { chord = "shift+enter", extra_modifiers = false },
 # ]
-# delete the last query character.
-# delete_back = [
-#   { chord = "backspace", extra_modifiers = ["shift"] },
-# ]
 # close the picker, or step back from a confirm.
 # cancel = [
 #   { chord = "escape", extra_modifiers = true },
@@ -790,7 +782,7 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # ]
 # keep the selected theme.
 # activate = [
-#   { chord = "enter", extra_modifiers = true },
+#   { chord = "enter", when = "!repeat", extra_modifiers = true },
 # ]
 # close and restore the previous theme.
 # cancel = [
@@ -838,15 +830,6 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # parent = [
 #   { chord = "left", extra_modifiers = true },
 # ]
-# delete the last query character, or go to the parent.
-# delete_back = [
-#   { chord = "backspace", extra_modifiers = true },
-# ]
-# paste into the query.
-# paste = [
-#   { chord = "ctrl+v", match = "character", extra_modifiers = true },
-#   { chord = "super+v", match = "character", extra_modifiers = true },
-# ]
 # show or hide hidden directories.
 # toggle_hidden = [
 #   { chord = "ctrl+.", match = "character", extra_modifiers = true },
@@ -889,10 +872,6 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # open = [
 #   { chord = "enter", extra_modifiers = true },
 # ]
-# delete the last filter character.
-# delete_back = [
-#   { chord = "backspace", extra_modifiers = true },
-# ]
 # close the overview.
 # cancel = [
 #   { chord = "escape", extra_modifiers = true },
@@ -913,15 +892,11 @@ sidebar_collapse = "ctrl+alt+shift+s"
 #   { chord = "ctrl+shift+c", match = "character", when = "smart_ctrl_c" },
 #   { chord = "ctrl+c", match = "character", when = "smart_ctrl_c && selection" },
 # ]
-# delete the last query character.
-# delete_back = [
-#   { chord = "backspace", extra_modifiers = ["shift", "super"] },
-# ]
 # close find.
 # cancel = [
 #   { chord = "escape", extra_modifiers = true },
 # ]
-# [key_contexts.dialog] the restart and Transparency dialogs
+# [key_contexts.dialog] the restart dialog
 # the choice above.
 # up = [
 #   { chord = "up", extra_modifiers = true },
@@ -930,22 +905,6 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # down = [
 #   { chord = "down", extra_modifiers = true },
 #   { chord = "tab", extra_modifiers = true },
-# ]
-# decrease the value.
-# left = [
-#   { chord = "left", extra_modifiers = true },
-# ]
-# increase the value.
-# right = [
-#   { chord = "right", extra_modifiers = true },
-# ]
-# a larger step up.
-# page_up = [
-#   { chord = "pageup", extra_modifiers = true },
-# ]
-# a larger step down.
-# page_down = [
-#   { chord = "pagedown", extra_modifiers = true },
 # ]
 # the first choice.
 # first = [
@@ -957,21 +916,17 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # ]
 # choose.
 # activate = [
-#   { chord = "enter", extra_modifiers = true },
+#   { chord = "enter", when = "!repeat", extra_modifiers = true },
 #   { chord = "space", extra_modifiers = true },
-# ]
-# delete the last typed character.
-# delete_back = [
-#   { chord = "backspace", extra_modifiers = true },
 # ]
 # close the dialog.
 # cancel = [
-#   { chord = "escape", extra_modifiers = true },
+#   { chord = "escape", when = "!repeat", extra_modifiers = true },
 # ]
 # [key_contexts.prompt] the session name prompt
 # press the selected button.
 # submit = [
-#   { chord = "enter", extra_modifiers = true },
+#   { chord = "enter", when = "!repeat", extra_modifiers = true },
 # ]
 # the next button.
 # next_button = [
@@ -983,19 +938,9 @@ sidebar_collapse = "ctrl+alt+shift+s"
 #   { chord = "shift+tab", extra_modifiers = true },
 #   { chord = "up", extra_modifiers = true },
 # ]
-# paste into the name.
-# paste = [
-#   { chord = "ctrl+v", match = "character", extra_modifiers = true },
-#   { chord = "super+v", match = "character", extra_modifiers = true },
-# ]
-# select the whole name.
-# select_all = [
-#   { chord = "ctrl+a", match = "character", extra_modifiers = true },
-#   { chord = "super+a", match = "character", extra_modifiers = true },
-# ]
 # close the prompt.
 # cancel = [
-#   { chord = "escape", extra_modifiers = true },
+#   { chord = "escape", when = "!repeat", extra_modifiers = true },
 # ]
 # [key_contexts.restore] the restore-previous-session prompt
 # answer with the selected button.
@@ -1060,6 +1005,67 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # reopen the session.
 # reopen = [
 #   { chord = "enter" },
+# ]
+# [key_contexts.text] text fields in overlays: queries, names and values
+# delete the character before the cursor.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = true },
+# ]
+# paste into the field.
+# paste = [
+#   { chord = "ctrl+v", match = "character", extra_modifiers = true },
+#   { chord = "super+v", match = "character", extra_modifiers = true },
+# ]
+# select the whole field.
+# select_all = [
+#   { chord = "ctrl+a", match = "character", extra_modifiers = true },
+#   { chord = "super+a", match = "character", extra_modifiers = true },
+# ]
+# [key_contexts.transparency] the Transparency dialog
+# the control above.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# the control below.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# decrease the value.
+# left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# increase the value.
+# right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# a larger step up.
+# page_up = [
+#   { chord = "pageup", extra_modifiers = true },
+# ]
+# a larger step down.
+# page_down = [
+#   { chord = "pagedown", extra_modifiers = true },
+# ]
+# the first control.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# the last control.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# apply.
+# activate = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# close the dialog.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.caption] the walkthrough caption
+# hide the caption.
+# dismiss = [
+#   { chord = "escape", extra_modifiers = true },
 # ]
 # [[key_sends]] sends up to 16 bytes to the program; only a person edits these.
 # chord = "ctrl+alt+c"
@@ -1486,10 +1492,12 @@ keys, the macOS menu, or the keys of an open overlay. They are bound under
 contexts are `terminal`, `macos_menu`, and one per overlay: `palette`,
 `menu` (context menus and the Space panel), `picker` (the Space, terminal,
 attach and remote pickers), `theme_picker`, `dir_picker`, `overview`,
-`find`, `dialog` (the restart and Transparency dialogs), `prompt` (the
-session name prompt), `restore`, `splash`, `card` (the server card) and
-`placeholder` (a pane whose session ended). The generated template lists
-every action with its defaults.
+`find`, `dialog` (the restart dialog), `transparency`, `prompt` (the session
+name prompt), `restore`, `splash`, `card` (the server card), `placeholder`
+(a pane whose session ended) and `caption` (the walkthrough caption).
+`text` holds the keys every overlay's text field shares: delete back,
+paste and select all. An overlay's own keys come first. The generated
+template lists every action with its defaults.
 
 While an overlay is open it owns the keyboard: its bindings act, and any
 other key types into its search field or does nothing. An overlay's `cancel`
@@ -1521,8 +1529,8 @@ can also say:
   `[keys]`.
 - `when`: a condition built from `guest_alt_screen`, `selection`,
   `select_mode`, `keyboard_select`, `scrolled_back`, `smart_ctrl_c`,
-  `query_empty`, `super_held` and `family_collapsed`, joined with `&&`, each
-  optionally negated with `!`.
+  `query_empty`, `super_held`, `family_collapsed` and `repeat` (the key is
+  held down), joined with `&&`, each optionally negated with `!`.
 - `extra_modifiers`: modifiers the chord does not name that may also be
   held. `true` allows any, `false` none, and a list such as `["shift"]`
   allows exactly those. Without it, Super may be held too, as for every

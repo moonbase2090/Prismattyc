@@ -967,6 +967,28 @@ fn verify_escape_dismisses_overlays(host: &mut HostState) {
     assert!(host.context_menu.is_some() && host.space_panel.is_some());
     close_context_menu(host);
     assert!(!escape_dismisses_overlay(host, &escape, &escape));
+
+    // With the menu's cancel moved to Ctrl+Alt+Q, Escape leaves the pane
+    // menu open and the new key closes it.
+    let saved = std::mem::replace(
+        &mut host.keymap,
+        std::sync::Arc::new(keybind::keymap_from_contexts(
+            "[key_contexts.menu]\ncancel = \"ctrl+alt+q\"\n",
+        )),
+    );
+    let pane = host.mux.focused_id();
+    open_context_menu(host, ContextMenuTarget::Pane(pane));
+    assert!(!escape_dismisses_overlay(host, &escape, &escape));
+    assert!(
+        host.context_menu.is_some(),
+        "Escape no longer closes the menu"
+    );
+    host.modifiers = ModifiersState::CONTROL | ModifiersState::ALT;
+    let q = Key::Character("q".into());
+    assert!(escape_dismisses_overlay(host, &q, &q));
+    assert!(host.context_menu.is_none(), "Ctrl+Alt+Q closes the menu");
+    host.modifiers = ModifiersState::empty();
+    host.keymap = saved;
     let _ = host.emulator.feed(b"\x1b[?1003l\x1b[?1006l");
     host.dirty = false;
 }

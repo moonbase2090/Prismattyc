@@ -38,7 +38,7 @@ crates/prismattyc-host/src/main.rs	is_escape_press	permanent	event normalisation
 crates/prismattyc-host/src/main.rs	is_escape_event	permanent	event normalisation: every spelling of Escape becomes one key
 crates/prismattyc-host/src/main.rs	overlay_key	permanent	event normalisation for overlays (Escape spelling)
 crates/prismattyc-host/src/main.rs	command_modifier_blocks_text	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
-crates/prismattyc-host/src/main.rs	handle_context_menu_key	permanent	Escape always closes a menu, the Space panel or Settings (the cancel guarantee); menu keys resolve through the menu context
+crates/prismattyc-host/src/main.rs	handle_context_menu_key	permanent	passes the event and its unmodified key to the menu context, whose cancel closes menus first
 crates/prismattyc-host/src/main.rs	space_rail_key_decision	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/main.rs	handle_space_rail_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/main.rs	handle_space_name_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
@@ -83,3 +83,4 @@ crates/prismattyc-host/src/palette.rs	key_resolved	permanent	typed query text an
 crates/prismattyc-host/src/main.rs	overlay_action_with	permanent	converts a winit key event for the keymap's overlay contexts
 crates/prismattyc-host/src/main.rs	handle_find_key	permanent	passes the event's physical key to find, which resolves through the find context
 crates/prismattyc-host/src/main.rs	handle_find_key_at	permanent	passes the event's physical key to find, which resolves through the find context
+crates/prismattyc-host/src/main.rs	escape_dismisses_overlay	temporary	menus close through the menu context; Settings still closes on raw Escape until its keys move in slice 1c

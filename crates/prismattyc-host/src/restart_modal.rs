@@ -575,12 +575,10 @@ pub(super) fn take_action(host: &mut HostState) -> Option<update_flow::Action> {
 }
 
 /// Handle the dialog context's `overlay` action for a key.
-pub(super) fn dispatch_action(host: &mut HostState, overlay: Option<&str>, repeat: bool) {
+/// Held Enter and Escape repeat nothing: their bindings need `!repeat`.
+pub(super) fn dispatch_action(host: &mut HostState, overlay: Option<&str>) {
     if let Some(modal) = host.restart_modal.as_mut() {
-        // A held key does not choose or cancel again.
-        if !(repeat && matches!(overlay, Some("activate" | "cancel"))) {
-            modal.act(overlay);
-        }
+        modal.act(overlay);
         if let Some(url) = modal.take_notes_url() {
             open_url(&url);
         }

@@ -81,6 +81,8 @@ pub enum Action {
     NextTab,
     /// Select the tab that was active before this one (PT-127).
     LastTab,
+    /// Show every tab as a live preview and pick one from the keyboard.
+    TabOverview,
     /// 1-based tab index, 1..=9.
     SelectTab(u8),
     MovePanePrevTab,
@@ -222,6 +224,7 @@ impl Action {
             Action::PrevTab,
             Action::NextTab,
             Action::LastTab,
+            Action::TabOverview,
         ];
         all.extend((1..=9).map(Action::SelectTab));
         all.extend([
@@ -326,6 +329,7 @@ impl Action {
             Action::RenamePane => "rename_pane".into(),
             Action::PrevTab => "prev_tab".into(),
             Action::NextTab => "next_tab".into(),
+            Action::TabOverview => "tab_overview".into(),
             Action::SelectTab(n) => format!("select_tab_{n}"),
             Action::MovePanePrevTab => "move_pane_prev_tab".into(),
             Action::MovePaneNextTab => "move_pane_next_tab".into(),
@@ -434,6 +438,7 @@ impl Action {
             }
             Action::PrevTab => "previous tab".into(),
             Action::NextTab => "next tab".into(),
+            Action::TabOverview => "show every tab with a live preview".into(),
             Action::SelectTab(n) => format!("select tab {n}"),
             Action::MovePanePrevTab => "move the focused pane to the previous tab".into(),
             Action::MovePaneNextTab => "move the focused pane to the next tab".into(),
@@ -582,6 +587,7 @@ impl Action {
             | Action::PrevTab
             | Action::NextTab
             | Action::LastTab
+            | Action::TabOverview
             | Action::SelectTab(_)
             | Action::MoveTabLeft
             | Action::MoveTabRight => ActionGroup::Tabs,
@@ -1255,6 +1261,7 @@ pub(crate) fn default_chords(action: Action) -> Vec<&'static str> {
         Action::RenamePane => vec![],
         Action::PrevTab => vec!["ctrl+shift+pageup"],
         Action::NextTab => vec!["ctrl+shift+pagedown"],
+        Action::TabOverview => vec!["ctrl+shift+g"],
         Action::SelectTab(n) => vec![match n {
             1 => "ctrl+shift+1",
             2 => "ctrl+shift+2",

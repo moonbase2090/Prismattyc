@@ -409,6 +409,8 @@ prev_tab = "ctrl+shift+pageup"
 next_tab = "ctrl+shift+pagedown"
 # select the previously active tab.
 # last_tab = []
+# show every tab with a live preview.
+tab_overview = "ctrl+shift+g"
 # select tab 1.
 select_tab_1 = "ctrl+shift+1"
 # select tab 2.
@@ -1377,6 +1379,19 @@ Search by Space, session name, terminal title, or directory. Press Enter to
 switch to the existing terminal. Blank terminals in this window and live
 managed sessions appear together. A closed or moved target shows a message
 instead of creating a replacement session.
+
+### See every tab at once
+
+Press **Ctrl+Shift+G**, or run `tab_overview` from the palette. Every tab
+in this window's Space views appears as a card with a live preview, so you
+can find a tab by its layout before you switch to it. The selected card is a
+scaled-down picture of the tab; the others show each cell as a block of its
+colors. Other Spaces appear as cards with their names and open the Space.
+
+Use the arrow keys to move, type to filter by tab or Space name, and press
+Enter to open the selected card. Escape or Ctrl+Shift+G closes the overview
+and leaves the tab in front unchanged. You can also click a card. Opening the
+overview does not resize any pane, so programs in your tabs do not redraw.
 
 ### Space order and Git tab labels
 

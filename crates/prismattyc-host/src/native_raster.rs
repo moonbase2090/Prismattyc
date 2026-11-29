@@ -51,15 +51,21 @@ fn color(theme: &Theme, encoded: u32, foreground: bool) -> [u8; 3] {
     }
 }
 
-fn colors(paint: &Paint<'_>, cell: &NativeCell, selected: bool) -> ([u8; 3], [u8; 3]) {
-    let mut fg = color(paint.theme, cell.foreground, true);
-    let mut bg = color(paint.theme, cell.background, false);
+/// A cell's foreground and background with inverse and dim applied.
+pub(crate) fn cell_colors(theme: &Theme, cell: &NativeCell) -> ([u8; 3], [u8; 3]) {
+    let mut fg = color(theme, cell.foreground, true);
+    let mut bg = color(theme, cell.background, false);
     if cell.meta & (1 << 7) != 0 {
         std::mem::swap(&mut fg, &mut bg);
     }
     if cell.meta & (1 << 1) != 0 {
         fg = fg.map(|channel| channel / 2);
     }
+    (fg, bg)
+}
+
+fn colors(paint: &Paint<'_>, cell: &NativeCell, selected: bool) -> ([u8; 3], [u8; 3]) {
+    let (mut fg, mut bg) = cell_colors(paint.theme, cell);
     if selected {
         if let (Some(selection_fg), Some(selection_bg)) =
             (paint.theme.selection_fg, paint.theme.selection_bg)

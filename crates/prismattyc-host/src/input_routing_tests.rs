@@ -57,6 +57,7 @@ fn exercise_in_window(full_settings: bool) {
                 verify_transparency(host);
                 verify_rail(host);
                 verify_dispatch(host);
+                verify_tab_overview(host);
                 verify_space_command_completions(host);
                 verify_server_card_pointer(&mut self.app, event_loop, id);
             }
@@ -884,6 +885,159 @@ fn quiet(host: &mut HostState) {
     host.space_picker = None;
     host.session_prompt = None;
     host.terminal_targets = None;
+}
+
+/// The overview opens over the tabs without resizing a pane, lists every tab
+/// and the other Spaces, and Enter brings the chosen tab to the front.
+fn verify_tab_overview(host: &mut HostState) {
+    use keybind::Action as A;
+    quiet(host);
+    host.tab_overview = None;
+    while host.mux.tab_count() < 3 {
+        assert_eq!(dispatch(host, A::NewBlankTab), Dispatch::Handled);
+    }
+    host.space_rail.names = vec!["alpha".into(), "beta".into()];
+    host.space_rail.set_current(Some("alpha".into()));
+    let tabs = host.mux.tab_count();
+    let front = host.mux.selected_tab_index();
+    let rects: Vec<_> = host.mux.rects().collect();
+
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    let status = host
+        .tab_overview
+        .as_ref()
+        .expect("the overview opens")
+        .status();
+    let cards = status["cards"].as_array().unwrap();
+    let kinds: Vec<_> = cards
+        .iter()
+        .map(|card| card["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.iter().filter(|kind| **kind == "tab").count(), tabs);
+    let spaces: Vec<_> = cards
+        .iter()
+        .filter(|card| card["kind"] == "space")
+        .map(|card| card["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        spaces,
+        vec!["beta"],
+        "only Spaces without a live view get name cards"
+    );
+    let selected = status["selected"].as_u64().unwrap() as usize;
+    assert_eq!(selected, front, "the overview opens on the tab in front");
+    assert_eq!(cards[selected]["current"], true);
+    assert_eq!(open_modal(host), Some("tab overview"));
+    assert_eq!(
+        host.mux.rects().collect::<Vec<_>>(),
+        rects,
+        "opening resizes no pane"
+    );
+
+    let size = host.window.inner_size();
+    let (w, h) = (size.width as usize, size.height as usize);
+    let mut frame = vec![0u32; w * h];
+    tab_overview::paint(host, &mut frame, w, h);
+    assert!(frame.iter().any(|px| *px != 0), "the overview paints");
+    assert_eq!(
+        host.mux.rects().collect::<Vec<_>>(),
+        rects,
+        "painting resizes no pane"
+    );
+
+    // A theme change while the overview is open redraws the selected card,
+    // which is a cached true render, in the new theme.
+    let card = host
+        .tab_overview
+        .as_ref()
+        .and_then(|overview| overview.selected_rect())
+        .expect("the selected card was painted");
+    let pixels = |frame: &[u32]| -> Vec<u32> {
+        (card.y..card.y + card.h / 2)
+            .flat_map(|y| frame[y * w + card.x..y * w + card.x + card.w].to_vec())
+            .collect()
+    };
+    let before = pixels(&frame);
+    let prior_theme = host.theme.clone();
+    host.theme = crate::theme::builtins()
+        .iter()
+        .find(|theme| theme.default_bg != prior_theme.default_bg)
+        .expect("a theme with another background")
+        .clone();
+    let mut again = vec![0u32; w * h];
+    tab_overview::paint(host, &mut again, w, h);
+    let after = pixels(&again);
+    let target_bg = raster::pack_argb(raster::OPAQUE_ALPHA, host.theme.default_bg);
+    assert_ne!(before, after, "the selected card follows the theme");
+    assert!(
+        after.contains(&target_bg),
+        "the selected card shows the new theme's background"
+    );
+    host.theme = prior_theme;
+
+    // A config reload that swaps the font file keeps the face name and the
+    // metrics; the selected card is still made again from the new source.
+    let renders = |host: &HostState| {
+        host.tab_overview.as_ref().unwrap().status()["true_renders"]
+            .as_u64()
+            .unwrap()
+    };
+    tab_overview::paint(host, &mut again, w, h);
+    let settled = renders(host);
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        renders(host),
+        settled,
+        "an unchanged repaint reuses the render"
+    );
+    let prior_font = host.font_path.clone();
+    host.font_path = Some(std::path::PathBuf::from(
+        "/nonexistent/same-family-other-file.ttf",
+    ));
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        renders(host),
+        settled + 1,
+        "a new font file renders the card again"
+    );
+    host.font_fallback
+        .push(std::path::PathBuf::from("/nonexistent/fallback.ttf"));
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        renders(host),
+        settled + 2,
+        "new fallback files render the card again"
+    );
+    host.font_fallback.pop();
+    host.font_path = prior_font;
+
+    let target = if front == 0 { 1 } else { 0 };
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
+    if target == 1 {
+        tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    }
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Enter), None);
+    assert!(host.tab_overview.is_none(), "Enter closes the overview");
+    assert_eq!(
+        host.mux.selected_tab_index(),
+        target,
+        "Enter opens the chosen tab"
+    );
+
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Escape), None);
+    assert!(host.tab_overview.is_none());
+    assert_eq!(
+        host.mux.selected_tab_index(),
+        target,
+        "Escape changes nothing"
+    );
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    assert!(host.tab_overview.is_none(), "the action toggles it closed");
+    host.space_rail.names.clear();
+    host.space_rail.set_current(None);
 }
 
 fn dispatch(host: &mut HostState, action: keybind::Action) -> Dispatch {

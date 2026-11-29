@@ -519,7 +519,6 @@ fn a_native_reply_prefix_followed_by_a_real_socket_failure_cannot_issue_a_receip
     struct PrefixSocket {
         socket: UnixStream,
         first: bool,
-        peer_closed: mpsc::Receiver<()>,
     }
     impl Write for PrefixSocket {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -541,9 +540,8 @@ fn a_native_reply_prefix_followed_by_a_real_socket_failure_cannot_issue_a_receip
             }
             if self.first {
                 self.first = false;
-                self.peer_closed
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap();
+                // Fail in the kernel even while a child retains a copy of the peer.
+                self.socket.shutdown(std::net::Shutdown::Write).unwrap();
             }
             Ok(count as usize)
         }
@@ -564,18 +562,9 @@ fn a_native_reply_prefix_followed_by_a_real_socket_failure_cannot_issue_a_receip
         .prepare_offer(std::num::NonZeroU32::new(77).unwrap(), now)
         .unwrap();
     let (sink, peer) = prismattyc_process::fd::socket_pair().unwrap();
-    let (closed_tx, closed_rx) = mpsc::channel();
-    let peer = thread::spawn(move || {
-        let mut socket = UnixStream::from(peer);
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut prefix = [0; 3];
-        socket.read_exact(&mut prefix).unwrap();
-        assert_eq!(&prefix, b"\x1b_P");
-        drop(socket);
-        closed_tx.send(()).unwrap();
-    });
+    // Keep the peer open so the failure cannot depend on closing its last copy.
+    let mut peer = UnixStream::from(peer);
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
     tx.send(ChildWrite::capability(
         crate::native::profile::encode_reply(&offer).unwrap(),
@@ -589,14 +578,15 @@ fn a_native_reply_prefix_followed_by_a_real_socket_failure_cannot_issue_a_receip
         &mut PrefixSocket {
             socket: sink.into(),
             first: true,
-            peer_closed: closed_rx,
         },
         |grant| {
             grant_tx.send(grant).unwrap();
         },
     );
     drop(grant_tx);
-    peer.join().unwrap();
+    let mut prefix = [0; 3];
+    peer.read_exact(&mut prefix).unwrap();
+    assert_eq!(&prefix, b"\x1b_P");
     assert!(matches!(
         grant_rx.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)

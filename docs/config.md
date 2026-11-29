@@ -1197,6 +1197,27 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # cancel = [
 #   { chord = "escape", when = "!repeat", extra_modifiers = true },
 # ]
+# [key_contexts.space_field] a text field in the Space panel
+# save the field.
+# submit = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# close the field.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# delete the last character.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = true },
+# ]
+# select the whole field.
+# select_all = [
+#   { chord = "ctrl+a", match = "character", extra_modifiers = true },
+# ]
+# paste into the field.
+# paste = [
+#   { chord = "ctrl+v", match = "character", extra_modifiers = true },
+# ]
 # [[key_sends]] sends up to 16 bytes to the program; only a person edits these.
 # chord = "ctrl+alt+c"
 # bytes = "\u0003"

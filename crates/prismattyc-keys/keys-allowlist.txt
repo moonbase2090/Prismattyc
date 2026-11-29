@@ -62,8 +62,7 @@ crates/prismattyc-host/src/render_diagnostics.rs	publish_render_status	permanent
 crates/prismattyc-host/src/session_prompt.rs	dispatch_resolved	permanent	typed name text and its modifier gate; prompt keys resolve through the prompt context
 crates/prismattyc-host/src/settings/mod.rs	editor_key	permanent	key capture records the raw key (plain Escape always cancels it) and typed text; Settings and text keys resolve through their contexts
 crates/prismattyc-host/src/settings/mod.rs	handle_key	permanent	passes the event and its typed character to the settings and text contexts
-crates/prismattyc-host/src/space_panel.rs	input_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
-crates/prismattyc-host/src/space_panel.rs	input_key_logical	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
+crates/prismattyc-host/src/space_panel.rs	input_key	permanent	passes the event to the space_field context
 crates/prismattyc-host/src/tab_overview.rs	dispatch_key	permanent	global overview toggle lookup and typed filter text; overview keys resolve through the overview context
 crates/prismattyc-mux/src/bin/pmux-attach.rs	<item>	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
 crates/prismattyc-mux/src/bin/pmux-attach.rs	drain_keys	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
@@ -79,3 +78,4 @@ crates/prismattyc-host/src/main.rs	handle_find_key	permanent	passes the event's 
 crates/prismattyc-host/src/main.rs	handle_find_key_at	permanent	passes the event's physical key to find, which resolves through the find context
 crates/prismattyc-host/src/main.rs	escape_dismisses_overlay	permanent	passes the key to the menu and settings contexts, whose cancel closes them before other handling
 crates/prismattyc-host/src/main.rs	space_rail_key_resolved	permanent	typed name text and the rule that a Ctrl, Alt or Super key leaves the rail; rail keys resolve through the rail context
+crates/prismattyc-host/src/space_panel.rs	input_key_resolved	permanent	typed text and its modifier gate; the field's keys resolve through the space_field context

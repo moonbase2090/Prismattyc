@@ -56,12 +56,14 @@ pub enum Context {
     Rename,
     /// The Settings panel.
     Settings,
+    /// A text field in the Space panel.
+    SpaceField,
     /// A pane whose session has ended.
     Placeholder,
 }
 
 impl Context {
-    pub const ALL: [Context; 21] = [
+    pub const ALL: [Context; 22] = [
         Context::Terminal,
         Context::MacosMenu,
         Context::Palette,
@@ -83,6 +85,7 @@ impl Context {
         Context::Rail,
         Context::Rename,
         Context::Settings,
+        Context::SpaceField,
     ];
 
     pub fn name(self) -> &'static str {
@@ -107,6 +110,7 @@ impl Context {
             Context::Rail => "rail",
             Context::Rename => "rename",
             Context::Settings => "settings",
+            Context::SpaceField => "space_field",
             Context::Placeholder => "placeholder",
         }
     }
@@ -140,6 +144,7 @@ impl Context {
             Context::Rail => "the Space rail and sidebar with keyboard focus",
             Context::Rename => "renaming a tab in place",
             Context::Settings => "the Settings panel",
+            Context::SpaceField => "a text field in the Space panel",
             Context::Placeholder => "a pane whose session has ended",
         }
     }
@@ -167,6 +172,7 @@ impl Context {
             Context::Rail => RAIL,
             Context::Rename => RENAME,
             Context::Settings => SETTINGS,
+            Context::SpaceField => SPACE_FIELD,
             Context::Placeholder => PLACEHOLDER,
         }
     }
@@ -1676,6 +1682,41 @@ pub const SETTINGS: &[ContextAction] = &[
         name: "cancel",
         describe: "back out one level, or close Settings",
         defaults: &[any_when("escape", "!repeat")],
+        tier: Tier::Normal,
+    },
+];
+
+/// A text field in the Space panel. The defaults reproduce the keys it
+/// handled before they were bindings: select all and paste take Ctrl only.
+pub const SPACE_FIELD: &[ContextAction] = &[
+    ContextAction {
+        name: "submit",
+        describe: "save the field",
+        defaults: &[any("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the field",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_back",
+        describe: "delete the last character",
+        defaults: &[any("backspace")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "select_all",
+        describe: "select the whole field",
+        defaults: &[typed("ctrl+a", extra::ANY, "")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "paste",
+        describe: "paste into the field",
+        defaults: &[typed("ctrl+v", extra::ANY, "")],
         tier: Tier::Normal,
     },
 ];

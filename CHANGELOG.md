@@ -2,12 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Go to directory** (**Ctrl+Shift+H**, **Cmd+Shift+G** on macOS) lists the folders around the focused pane's folder. Type to filter, then press Enter for a new tab there or Alt+Enter for a split. See [docs/config.md](docs/config.md#go-to-a-directory).
+- `pmux space add NAME --name N --cwd DIR` starts the new session in `DIR`.
+
 ## [0.3.83] - 2026-11-28
 
 ### Added
 
 - On Windows, each new pane's console and program run in their own pane holder, so they can outlive one pmux server. This is the default. `pty_holder = false` in `[mux]` keeps the pane inside the server. **Settings > Multiplexer** calls the switch **Next new pane**.
-- `pmux dir list` prints the directories in a folder, or in a pane's working directory, as versioned JSON. It is the listing behind the upcoming go-to-directory picker, and it works the same over SSH for remote panes. See [docs/mux-cli.md](docs/mux-cli.md).
+- `pmux dir list` prints the directories in a folder, or in a pane's working directory, as versioned JSON. A folder picker can use it to list folders on the machine that runs a pane, and it works the same over SSH for remote panes. See [docs/mux-cli.md](docs/mux-cli.md).
 
 ### Changed
 

@@ -26,8 +26,9 @@ pub(super) fn enabled() -> bool {
 
 /// What a driver can wait for: the update panel's page and selected row
 /// index, the dialog's state, selection and step, which modal is open,
-/// whether the scrim under it has finished fading in and blurs, and the
-/// status toasts with where to click them.
+/// whether the scrim under it has finished fading in and blurs, the status
+/// toasts with where to click them, and the go-to-directory picker's row
+/// count, selection and listing state.
 pub(super) fn snapshot(host: &HostState) -> serde_json::Value {
     serde_json::json!({
         "panel": space_panel::update_state(host),
@@ -35,6 +36,7 @@ pub(super) fn snapshot(host: &HostState) -> serde_json::Value {
         "modal": open_modal(host),
         "scrim": host.modal_scrim.painted(),
         "toasts": toasts(host),
+        "dir_picker": host.dir_picker.as_ref().map(dir_picker::DirPicker::ui_state),
     })
 }
 

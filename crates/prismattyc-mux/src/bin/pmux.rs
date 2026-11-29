@@ -5437,7 +5437,8 @@ fn cmd_space(paths: &Paths, rest: Vec<String>, file: &prismattyc_mux::MuxSection
     }
 }
 
-const SPACE_ADD_USAGE: &str = "usage: pmux space add NAME [--session S | --name NEW] [--tab TITLE]";
+const SPACE_ADD_USAGE: &str =
+    "usage: pmux space add NAME [--session S | --name NEW [--cwd DIR]] [--tab TITLE]";
 const SPACE_REMOVE_USAGE: &str = "usage: pmux space remove NAME --session S [--kill]";
 
 fn parse_space_session_args(

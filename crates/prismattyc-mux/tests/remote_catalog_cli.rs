@@ -348,6 +348,54 @@ fn dir_list_answers_for_a_pane_a_path_and_bad_requests_as_json() {
 }
 
 #[test]
+fn space_add_starts_a_new_session_in_the_requested_directory() {
+    let f = Fixture::new();
+    let project = f.dir.join("picked");
+    std::fs::create_dir_all(project.join("inside")).unwrap();
+    f.ok(&["space", "create", "work", "--no-attach"]);
+    f.ok(&[
+        "space",
+        "add",
+        "work",
+        "--name",
+        "picked",
+        "--cwd",
+        project.to_str().unwrap(),
+    ]);
+    let snapshot = f.snapshot();
+    let session = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.name == "picked")
+        .expect("the new session runs");
+    let pane = session.windows[0].panes[0].id.to_string();
+    let listing = dir_list(&f, &["--pane", &pane], None);
+    assert_eq!(
+        PathBuf::from(listing["listing"]["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        project.canonicalize().unwrap()
+    );
+    assert_eq!(entry_names(&listing), ["inside"]);
+
+    let relative = f.cli(&["space", "add", "work", "--name", "rel", "--cwd", "relative"]);
+    assert!(!relative.status.success());
+    let existing = f.cli(&[
+        "space",
+        "add",
+        "work",
+        "--session",
+        "picked",
+        "--cwd",
+        project.to_str().unwrap(),
+    ]);
+    assert!(
+        !existing.status.success(),
+        "--cwd only applies to a new session"
+    );
+}
+
+#[test]
 fn catalog_reports_a_stopped_daemon_as_an_error() {
     let mut f = Fixture::new();
     f.stop_daemon();

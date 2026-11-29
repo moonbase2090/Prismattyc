@@ -1036,6 +1036,7 @@ fn fresh_record(
     client: &mut Client,
     space: &str,
     requested: Option<&str>,
+    cwd: Option<PathBuf>,
     allow_mixed_case: bool,
 ) -> Result<prismattyc_mux::SavedSpaceSession> {
     let name = match requested {
@@ -1061,10 +1062,12 @@ fn fresh_record(
     let mut record = prismattyc_mux::stub_space_session(name.clone());
     record.agent = Some(agent);
     record.windows[0].title = name;
-    if let SavedNode::Leaf { cwd, .. } = &mut record.windows[0].root {
-        *cwd = prismattyc_mux::platform::home_dir()
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
+    if let SavedNode::Leaf { cwd: leaf, .. } = &mut record.windows[0].root {
+        *leaf = cwd.or_else(|| {
+            prismattyc_mux::platform::home_dir()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        });
     }
     Ok(record)
 }
@@ -1201,7 +1204,13 @@ pub(super) fn create(paths: &Paths, args: Vec<String>, allow_mixed_case: bool) -
     if path.exists() {
         bail!("Space {name:?} already exists");
     }
-    let record = fresh_record(&mut client, name, requested.as_deref(), allow_mixed_case)?;
+    let record = fresh_record(
+        &mut client,
+        name,
+        requested.as_deref(),
+        None,
+        allow_mixed_case,
+    )?;
     let mut space = from_sessions(&[]);
     identify(&mut space)?;
     prismattyc_mux::space_add_session(&mut space, record.clone(), Some(&record.name))?;
@@ -1233,17 +1242,26 @@ pub(super) fn add(paths: &Paths, args: Vec<String>, allow_mixed_case: bool) -> R
     let mut session = None;
     let mut tab = None;
     let mut requested = None;
+    let mut cwd = None;
     while let Some(arg) = args.next() {
         let value = args.next().context(SPACE_ADD_USAGE)?;
         match arg.as_str() {
             "--session" if session.is_none() => session = Some(value),
             "--tab" if tab.is_none() => tab = Some(value),
             "--name" if requested.is_none() => requested = Some(value),
+            "--cwd" if cwd.is_none() => cwd = Some(PathBuf::from(value)),
             _ => bail!("{SPACE_ADD_USAGE}"),
         }
     }
     if session.is_some() && requested.is_some() {
         bail!("use --session for an existing session or --name for a new one");
+    }
+    if session.is_some() && cwd.is_some() {
+        bail!("--cwd applies to a new session; an existing one keeps its directory");
+    }
+    if let Some(dir) = &cwd {
+        ensure!(dir.is_absolute(), "--cwd must be an absolute directory");
+        ensure!(dir.is_dir(), "--cwd {} is not a directory", dir.display());
     }
     let mut space = prepare_open(&store, &mut client, &name)?;
     let mut from = None;
@@ -1265,7 +1283,13 @@ pub(super) fn add(paths: &Paths, args: Vec<String>, allow_mixed_case: bool) -> R
         }
         from_sessions(&[live]).sessions.remove(0)
     } else {
-        fresh_record(&mut client, &name, requested.as_deref(), allow_mixed_case)?
+        fresh_record(
+            &mut client,
+            &name,
+            requested.as_deref(),
+            cwd,
+            allow_mixed_case,
+        )?
     };
     let exists = take_snapshot(&mut client)?
         .sessions
@@ -1584,7 +1608,7 @@ fn move_pane(
         }
         session.name.clone()
     } else {
-        let mut record = fresh_record(client, &target, None, false)?;
+        let mut record = fresh_record(client, &target, None, None, false)?;
         record.agent = None; // TransferSpacePane carries the source binding.
         if !live_pane.title.is_empty() {
             record.windows[0].title = live_pane.title.clone();

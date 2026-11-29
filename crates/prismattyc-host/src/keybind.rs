@@ -48,6 +48,7 @@ pub enum Action {
     /// Focus the pane that was focused before this one in the tab (PT-127).
     FocusLastPane,
     NewTab,
+    GoToDirectory,
     NewBlankTab,
     NewSessionTab,
     BlankSplitRight,
@@ -201,6 +202,7 @@ impl Action {
             Action::RotatePanesBack,
             Action::FocusLastPane,
             Action::NewTab,
+            Action::GoToDirectory,
             Action::NewBlankTab,
             Action::NewSessionTab,
             Action::BlankSplitRight,
@@ -306,6 +308,7 @@ impl Action {
             Action::FocusLastPane => "focus_last_pane".into(),
             Action::LastTab => "last_tab".into(),
             Action::NewTab => "new_tab".into(),
+            Action::GoToDirectory => "go_to_directory".into(),
             Action::NewBlankTab => "new_blank_tab".into(),
             Action::NewSessionTab => "new_session_tab".into(),
             Action::BlankSplitRight => "blank_split_right".into(),
@@ -411,6 +414,7 @@ impl Action {
             Action::FocusLastPane => "focus the previously focused pane in this tab".into(),
             Action::LastTab => "select the previously active tab".into(),
             Action::NewTab => "new tab".into(),
+            Action::GoToDirectory => "go to directory: open a terminal in a folder you pick".into(),
             Action::NewBlankTab => "new blank terminal tab".into(),
             Action::NewSessionTab => "new automatically named session tab".into(),
             Action::BlankSplitRight => "split right with a blank terminal".into(),
@@ -582,6 +586,7 @@ impl Action {
             | Action::SessionSplitRight
             | Action::SessionSplitDown
             | Action::NewTab
+            | Action::GoToDirectory
             | Action::CloseTab
             | Action::RenameTab
             | Action::PrevTab
@@ -651,6 +656,9 @@ impl Action {
     pub fn note(self) -> Option<&'static str> {
         match self {
             Action::SplitRight | Action::SplitDown => Some("New pane inherits the cwd."),
+            Action::GoToDirectory => Some(
+                "Starts in the focused pane's folder. Enter opens a new tab there, Alt+Enter splits.",
+            ),
             Action::ClosePane => Some("The last pane in a tab closes the tab."),
             Action::Detach => Some("The mux session keeps running; reattach later."),
             Action::ZoomPane => Some("Any split, move, or close leaves zoom."),
@@ -1238,6 +1246,9 @@ pub(crate) fn default_chords(action: Action) -> Vec<&'static str> {
         Action::BarColorNext => vec!["ctrl+shift+b"],
         Action::BarColorPrev => vec![],
         Action::NewTab => vec!["ctrl+shift+t"],
+        // Ctrl+Shift+G is the tab overview. Cmd+Shift+G on macOS matches
+        // the Finder's Go to Folder.
+        Action::GoToDirectory => vec!["ctrl+shift+h", "super+shift+g"],
         Action::NewBlankTab => vec!["ctrl+alt+shift+t"],
         Action::NewSessionTab => vec!["ctrl+alt+shift+n"],
         Action::BlankSplitRight => vec!["ctrl+alt+shift+e"],
@@ -2036,6 +2047,29 @@ mod tests {
             cs
         ));
         assert!(minus.matches(&Key::Character("_".into()), bare, cs));
+    }
+
+    #[test]
+    fn no_two_actions_share_a_default_chord_on_any_platform() {
+        for mac_platform in [false, true] {
+            for macos_shortcuts in [false, true] {
+                let map = KeyMap::from_config_with_platform(None, macos_shortcuts, mac_platform)
+                    .expect("the defaults load");
+                for (index, (action, chord)) in map.bindings.iter().enumerate() {
+                    if let Some((other, _)) = map.bindings[..index]
+                        .iter()
+                        .find(|(other, seen)| seen == chord && other != action)
+                    {
+                        panic!(
+                            "{} and {} share a default chord {chord:?} \
+                             (macOS {mac_platform}, Command shortcuts {macos_shortcuts})",
+                            other.name(),
+                            action.name()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

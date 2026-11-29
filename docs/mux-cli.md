@@ -105,7 +105,7 @@ pmux space catalog       # running spaces as versioned JSON (read-only)
 pmux dir list --path DIR # directories in DIR as versioned JSON (read-only)
 pmux dir list --pane ID [--hidden]  # directories in a pane's working directory
 pmux space rm [NAME...] [--all]  # delete space files (`delete` is an alias)
-pmux space add NAME [--session S] [--tab TITLE]  # fresh or unassigned session
+pmux space add NAME [--session S | --name N [--cwd DIR]] [--tab TITLE]  # fresh or unassigned session
 pmux space move NAME --session S              # transfer session ownership
 pmux space move NAME --session-id ID          # select an exact numeric session ID
 pmux space move NAME --pane P                 # transfer one live pane
@@ -578,7 +578,8 @@ every space file and prints `removed NAME` per file. `--keep NAME`
 is empty. There is no prompt. Live sessions stay. `pmux layout rm NAME`
 does the same for `layouts/NAME.json`. The attach-tabs cache is not
 changed.
-`pmux space add NAME` creates another fresh session. Pass `--session S`
+`pmux space add NAME` creates another fresh session in your home directory,
+or in `DIR` with `--cwd DIR` (an existing absolute directory). Pass `--session S`
 to add a live unassigned session. `--tab TITLE` sets the host tab title.
 Use `pmux space move NAME --session S` for a session already owned by
 another space. Use `--pane P` to transfer one pane.

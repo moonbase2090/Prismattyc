@@ -519,7 +519,7 @@ With neither flag it reads one JSON request from stdin, so callers pass data,
 never shell text:
 
 ```json
-{"version":1,"path":"/home/me/src","hidden":true}
+{"version":1,"path":"/srv/work/src","hidden":true}
 {"version":1,"pane":3}
 ```
 
@@ -530,7 +530,7 @@ and broken links are left out. Entries are sorted by name, and hidden ones
 JSON, and sets `truncated` when entries were left out:
 
 ```json
-{"version":1,"listing":{"path":"/home/me/src","parent":"/home/me",
+{"version":1,"listing":{"path":"/srv/work/src","parent":"/srv/work",
  "entries":[{"name":".git","hidden":true},{"name":"app"},{"name":"vendor","symlink":true}]}}
 ```
 

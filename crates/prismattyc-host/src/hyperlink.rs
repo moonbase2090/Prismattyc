@@ -11,6 +11,7 @@ use std::thread;
 
 use crate::content::Content;
 use prismattyc_core::MAX_HYPERLINK_URI_BYTES;
+#[cfg(test)]
 use winit::keyboard::ModifiersState;
 
 use crate::link_click::{Identity, Target};
@@ -120,19 +121,15 @@ impl DetectedUrl {
     }
 }
 
-/// Linux: Ctrl (no Shift). macOS: Cmd/Super (no Shift). Shift stays host select.
+/// True when a click with `modifiers` opens a link under the default keymap
+/// (tests): Ctrl on Linux and Windows, Cmd on macOS, never with Shift.
+#[cfg(test)]
 pub fn is_open_url_click(modifiers: ModifiersState) -> bool {
-    if modifiers.shift_key() {
-        return false;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        modifiers.super_key() && !modifiers.control_key()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        modifiers.control_key() && !modifiers.super_key()
-    }
+    crate::keybind::pointer_action(
+        crate::keybind::default_keymap(),
+        crate::keybind::KeyName::MouseLeft,
+        modifiers,
+    ) == Some("open_link")
 }
 
 /// Hit + open-modifier owns the gesture. Otherwise text selection / mouse input apply.

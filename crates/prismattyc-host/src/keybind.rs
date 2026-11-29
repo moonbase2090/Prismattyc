@@ -215,6 +215,21 @@ pub fn overlay_action(
     )
 }
 
+/// The pointer gesture a mouse `button` makes with `modifiers`, if any.
+pub fn pointer_action(
+    keymap: &KeyMap,
+    button: KeyName,
+    modifiers: ModifiersState,
+) -> Option<&'static str> {
+    keymap.context_action(
+        Context::Pointer,
+        &Logical::Named(button),
+        Physical::Unidentified,
+        mods(modifiers),
+        Facts::default(),
+    )
+}
+
 /// The default keymap, for tests that drive an overlay by key.
 #[cfg(test)]
 pub fn default_keymap() -> &'static KeyMap {

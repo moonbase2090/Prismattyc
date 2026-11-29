@@ -1218,6 +1218,20 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # paste = [
 #   { chord = "ctrl+v", match = "character", extra_modifiers = true },
 # ]
+# [key_contexts.pointer] mouse gestures
+# the terminal takes the mouse (select, scroll) even when the program reads it; only the modifiers count.
+# take_mouse = [
+#   { chord = "shift+click", extra_modifiers = true },
+# ]
+# open the link under the pointer.
+# open_link = [
+#   { chord = "super+click", extra_modifiers = ["alt"] }, # macOS
+#   { chord = "ctrl+click", extra_modifiers = ["alt"] }, # not macOS
+# ]
+# open the pane's menu.
+# pane_menu = [
+#   { chord = "right_click", extra_modifiers = ["ctrl", "alt", "super"] },
+# ]
 # [[key_sends]] sends up to 16 bytes to the program; only a person edits these.
 # chord = "ctrl+alt+c"
 # bytes = "\u0003"

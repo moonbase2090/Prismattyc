@@ -12286,6 +12286,17 @@ fn is_escape_event(event: &winit::event::KeyEvent) -> bool {
 
 /// The modifier-free key an overlay should act on: Escape is always named as
 /// such, so a platform that reports it as text or under a modifier still closes.
+/// The pointer gesture a mouse `button` makes with the held modifiers.
+fn pointer_gesture(host: &HostState, button: keybind::KeyName) -> Option<&'static str> {
+    keybind::pointer_action(&host.keymap, button, host.modifiers)
+}
+
+/// True when the held modifiers make the terminal take the mouse (select,
+/// scroll) even while the program reads it: Shift by default.
+fn takes_mouse(host: &HostState) -> bool {
+    pointer_gesture(host, keybind::KeyName::MouseLeft) == Some("take_mouse")
+}
+
 /// The action `event` triggers in an overlay `context`, from the keymap.
 fn overlay_action(
     host: &HostState,
@@ -16135,7 +16146,8 @@ fn handle_pane_handle_press(host: &mut HostState, button: MouseButton) -> bool {
         return false;
     }
     if !(matches!(button, MouseButton::Left)
-        || button == MouseButton::Right && !host.modifiers.shift_key())
+        || button == MouseButton::Right
+            && pointer_gesture(host, keybind::KeyName::MouseRight) == Some("pane_menu"))
     {
         return false;
     }
@@ -22661,7 +22673,7 @@ impl ApplicationHandler<UserAction> for App {
                 }
                 let focused = host.mux.focused_id();
                 let app_owns_mouse = host.emulator.mouse_tracking().is_on()
-                    && !host.modifiers.shift_key()
+                    && !takes_mouse(host)
                     && !host.link_click_gesture.selecting_drag();
                 if app_owns_mouse {
                     if let Some((pane, row, col)) =
@@ -22725,7 +22737,7 @@ impl ApplicationHandler<UserAction> for App {
                     host.window.request_redraw();
                     return;
                 }
-                let shift = host.modifiers.shift_key();
+                let shift = takes_mouse(host);
                 let focused_pane = host.mux.focused_id();
                 let pane_id = wheel_target_pane(
                     focused_pane,
@@ -22822,7 +22834,7 @@ impl ApplicationHandler<UserAction> for App {
                 }
                 if state == ElementState::Pressed
                     && button == MouseButton::Right
-                    && !host.modifiers.shift_key()
+                    && pointer_gesture(host, keybind::KeyName::MouseRight) == Some("pane_menu")
                 {
                     match right_click_route(sidebar_pointer_hit(host), host.cursor_cell.is_some()) {
                         RightClickRoute::Sidebar | RightClickRoute::FallThrough => {}
@@ -22862,7 +22874,8 @@ impl ApplicationHandler<UserAction> for App {
                     return;
                 }
                 if state == ElementState::Pressed
-                    && !(button == MouseButton::Right && host.modifiers.shift_key())
+                    && !(button == MouseButton::Right
+                        && pointer_gesture(host, keybind::KeyName::MouseRight) != Some("pane_menu"))
                 {
                     // Sidebar mode routes presses through the tree instead
                     // of the (unpainted, possibly stale) tab strip.
@@ -23024,7 +23037,7 @@ impl ApplicationHandler<UserAction> for App {
                         link_click::Release::Ignore => {}
                     }
                 }
-                let shift = host.modifiers.shift_key();
+                let shift = takes_mouse(host);
                 if state == ElementState::Pressed {
                     if let Some(pane) = host.cursor_cell.map(|(pane, _, _)| pane) {
                         if host.mux.focus(pane) {
@@ -23044,7 +23057,8 @@ impl ApplicationHandler<UserAction> for App {
                 } else {
                     None
                 };
-                let open_gesture = hyperlink::is_open_url_click(host.modifiers);
+                let open_gesture =
+                    pointer_gesture(host, keybind::KeyName::MouseLeft) == Some("open_link");
                 let link_click_allowed = link_click::open_allowed(
                     host.link_click_mode,
                     host.modifiers.is_empty(),

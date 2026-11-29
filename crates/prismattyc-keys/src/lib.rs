@@ -37,6 +37,7 @@ pub enum KeyName {
     Space,
     Insert,
     Paste,
+    ContextMenu,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
@@ -131,6 +132,7 @@ pub enum Code {
     Space,
     Insert,
     Paste,
+    ContextMenu,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
@@ -1066,6 +1068,12 @@ const NAMED: &[(&[&str], KeyName, Option<Code>, &str)] = &[
         "Right",
     ),
     (&["paste"], KeyName::Paste, Some(Code::Paste), "Paste"),
+    (
+        &["contextmenu", "menu"],
+        KeyName::ContextMenu,
+        Some(Code::ContextMenu),
+        "Menu",
+    ),
     (&["home"], KeyName::Home, Some(Code::Home), "Home"),
     (&["end"], KeyName::End, Some(Code::End), "End"),
     (
@@ -1412,6 +1420,7 @@ pub enum KeysValue {
 struct GlobalEntry<'a> {
     text: &'a str,
     match_by: Option<&'a str>,
+    when: Option<&'a str>,
     confirm_reserved: bool,
 }
 
@@ -1426,16 +1435,19 @@ impl KeysValue {
                 ChordEntry::Text(text) => GlobalEntry {
                     text,
                     match_by: None,
+                    when: None,
                     confirm_reserved: false,
                 },
                 ChordEntry::Full {
                     chord,
                     match_by,
+                    when,
                     confirm_reserved,
                     ..
                 } => GlobalEntry {
                     text: chord,
                     match_by: match_by.as_deref(),
+                    when: when.as_deref(),
                     confirm_reserved: confirm_reserved.unwrap_or(false),
                 },
             }
@@ -1444,6 +1456,7 @@ impl KeysValue {
             KeysValue::One(s) => vec![GlobalEntry {
                 text: s,
                 match_by: None,
+                when: None,
                 confirm_reserved: false,
             }],
             KeysValue::Many(v) => v
@@ -1451,6 +1464,7 @@ impl KeysValue {
                 .map(|s| GlobalEntry {
                     text: s,
                     match_by: None,
+                    when: None,
                     confirm_reserved: false,
                 })
                 .collect(),
@@ -1482,6 +1496,18 @@ fn macos_chord(action: Action) -> Option<&'static str> {
 /// Runtime defaults. macOS moves pane focus off Option+Left/Right unless
 /// `[keys]` sets those actions. [`default_chords`] itself stays portable
 /// because the config template is generated from it.
+/// The condition an action's chords carry unless an entry states its own:
+/// copy, select all and line scroll give way to a full-screen program
+/// (vim, less) unless Super is held.
+pub fn default_when(action: Action) -> &'static str {
+    match action {
+        Action::Copy | Action::SelectAll | Action::ScrollLineUp | Action::ScrollLineDown => {
+            "!guest_alt_screen || super_held"
+        }
+        _ => "",
+    }
+}
+
 fn platform_default_chords(action: Action, mac_platform: bool) -> Vec<&'static str> {
     if mac_platform {
         match action {
@@ -1665,6 +1691,8 @@ pub struct KeyMap {
     bindings: Vec<(Action, Chord)>,
     /// How each global binding matches, aligned with `bindings`.
     modes: Vec<MatchBy>,
+    /// When each global binding applies, aligned with `bindings`.
+    whens: Vec<context::When>,
     /// Bindings of every other context.
     contexts: ContextMaps,
     /// `[[key_sends]]`: chords that send bytes to the program.
@@ -1722,10 +1750,12 @@ impl KeyMap {
     ) -> Result<KeyMap, String> {
         let mut bindings: Vec<(Action, Chord)> = Vec::new();
         let mut modes: Vec<MatchBy> = Vec::new();
+        let mut whens: Vec<context::When> = Vec::new();
         let mut user_chords: Vec<(Action, Chord, bool)> = Vec::new();
         for action in Action::all() {
             let name = action.name();
             let user = keys.and_then(|k| k.get(&name));
+            let default_condition = context::When::parse_or_always(default_when(action));
             match user {
                 Some(value) => {
                     for entry in value.entries() {
@@ -1739,9 +1769,15 @@ impl KeyMap {
                                 )
                             })?,
                         };
+                        let when = match entry.when {
+                            None => default_condition,
+                            Some(text) => context::When::parse(text)
+                                .map_err(|e| format!("keys.{name}: {e}"))?,
+                        };
                         if !bindings.contains(&(action, chord)) {
                             bindings.push((action, chord));
                             modes.push(mode);
+                            whens.push(when);
                             user_chords.push((action, chord, entry.confirm_reserved));
                         }
                     }
@@ -1751,6 +1787,7 @@ impl KeyMap {
                         let chord = Chord::parse(text).expect("default chord parses");
                         bindings.push((action, chord));
                         modes.push(MatchBy::Either);
+                        whens.push(default_condition);
                     }
                     if macos_shortcuts {
                         if let Some(text) = macos_chord(action) {
@@ -1758,6 +1795,7 @@ impl KeyMap {
                             if !bindings.contains(&(action, chord)) {
                                 bindings.push((action, chord));
                                 modes.push(MatchBy::Either);
+                                whens.push(default_condition);
                             }
                         }
                     }
@@ -1773,7 +1811,7 @@ impl KeyMap {
                 }
             }
         }
-        let contexts = context::build(key_contexts, mac_platform)?;
+        let contexts = context::build(key_contexts, mac_platform, macos_shortcuts)?;
         let mut warnings = Vec::new();
         let reserved = context::reserved_terminal_chords(&contexts);
         for (action, chord, confirmed) in &user_chords {
@@ -1822,6 +1860,7 @@ impl KeyMap {
         Ok(KeyMap {
             bindings,
             modes,
+            whens,
             contexts,
             sends,
             warnings,
@@ -1931,13 +1970,43 @@ impl KeyMap {
         physical: Physical,
         modifiers: Mods,
     ) -> Option<Action> {
+        self.action_for_key_with(logical, physical, modifiers, Facts::default())
+    }
+
+    /// The global action for a key event whose binding's condition holds
+    /// under `facts`.
+    pub fn action_for_key_with(
+        &self,
+        logical: &Logical,
+        physical: Physical,
+        modifiers: Mods,
+        facts: Facts,
+    ) -> Option<Action> {
         self.bindings
             .iter()
             .zip(&self.modes)
-            .find(|((_, chord), mode)| {
-                chord.matches_by(logical, physical, modifiers, **mode, false)
+            .zip(&self.whens)
+            .find(|(((_, chord), mode), when)| {
+                when.holds(facts) && chord.matches_by(logical, physical, modifiers, **mode, false)
             })
-            .map(|((action, _), _)| *action)
+            .map(|(((action, _), _), _)| *action)
+    }
+
+    /// True when `action` may run under `facts` however it was started (a
+    /// key, the palette, a menu): some chord of it has a condition that
+    /// holds, or, with no chord, its default condition holds.
+    pub fn action_allowed(&self, action: Action, facts: Facts) -> bool {
+        let mut whens = self
+            .bindings
+            .iter()
+            .zip(&self.whens)
+            .filter(|((bound, _), _)| *bound == action)
+            .map(|(_, when)| *when)
+            .peekable();
+        if whens.peek().is_none() {
+            return context::When::parse_or_always(default_when(action)).holds(facts);
+        }
+        whens.any(|when| when.holds(facts))
     }
 
     /// Every (action, chord) pair, in table order.

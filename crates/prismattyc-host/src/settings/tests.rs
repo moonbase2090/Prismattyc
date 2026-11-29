@@ -1814,3 +1814,36 @@ fn settings_width_review_captures() {
         }
     }
 }
+
+#[test]
+fn remapped_settings_keys_act_and_the_old_keys_do_not() {
+    use crate::keybind::{action_in, keymap_from_contexts, Context};
+    let keymap = keymap_from_contexts("[key_contexts.settings]\nright = \"l\"\ncancel = \"q\"\n");
+    let mut fixture = Fixture::new("");
+    let none = ModifiersState::empty();
+    let press = |panel: &mut Panel, key: Key, mods: ModifiersState| {
+        let actions = (
+            action_in(&keymap, Context::Settings, &key, mods),
+            action_in(&keymap, Context::Text, &key, mods),
+        );
+        panel.key_resolved(&key, mods, false, actions)
+    };
+    let start = fixture.panel.section;
+    assert!(!press(&mut fixture.panel, Key::Character("l".into()), none));
+    assert_ne!(fixture.panel.section, start, "L moves to the next section");
+    let moved = fixture.panel.section;
+    assert!(!press(
+        &mut fixture.panel,
+        Key::Named(NamedKey::ArrowRight),
+        none
+    ));
+    assert_eq!(fixture.panel.section, moved, "Right no longer moves");
+    assert!(
+        !press(&mut fixture.panel, Key::Named(NamedKey::Escape), none),
+        "Escape no longer closes Settings"
+    );
+    assert!(
+        press(&mut fixture.panel, Key::Character("q".into()), none),
+        "Q closes it"
+    );
+}

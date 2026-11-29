@@ -11,6 +11,7 @@ The drive then checks, with the app's render status and the received bytes:
 - Ctrl+Alt+M marks (keyboard select on), Shift+Right extends, Escape clears.
 - The find fallback Ctrl+Shift+/ opens find; Escape closes it.
 - Ctrl+Alt+X sends its configured bytes to the program.
+- line_start, moved to Ctrl+Alt+A, sends the shell's Ctrl+A on any platform.
 
 Keys go to the host process (macOS) or its X11 window (Linux, under Xvfb).
 
@@ -27,7 +28,7 @@ import time
 from pathlib import Path
 
 MAC = sys.platform == 'darwin'
-MAC_CODES = {'space': 49, 'm': 46, 'x': 7, 'Right': 124, 'Escape': 53, 'slash': 44}
+MAC_CODES = {'space': 49, 'm': 46, 'x': 7, 'a': 0, 'Right': 124, 'Escape': 53, 'slash': 44}
 MAC_FLAGS = {'shift': 1 << 17, 'ctrl': 1 << 18, 'alt': 1 << 19}
 
 
@@ -47,6 +48,7 @@ def main():
         'splash = false\nstart_at_login = false\nautomatic_update_checks = false\n'
         'install_agent_skills = false\nspace_startup = "fresh"\n'
         '[key_contexts.terminal]\n'
+        'line_start = "ctrl+alt+a"\n'
         'mark = [{ chord = "ctrl+alt+m", when = "!guest_alt_screen" }]\n'
         '[[key_sends]]\nchord = "ctrl+alt+x"\nbytes = "sent-by-chord"\n')
     env = {k: v for k, v in os.environ.items() if not k.startswith(('PMUX', 'PRISMATTYC_', 'XDG_'))}
@@ -148,6 +150,11 @@ def main():
         key('x', ('ctrl', 'alt'))
         wait(lambda: b'sent-by-chord' in got(), 'the key send reaches the program')
         record('Ctrl+Alt+X sends its [[key_sends]] bytes to the program')
+
+        before = len(got())
+        key('a', ('ctrl', 'alt'))
+        wait(lambda: b'\x01' in got()[before:], 'line_start sends Ctrl+A')
+        record('Ctrl+Alt+A, bound to line_start, sends Ctrl+A to the program')
         result['status'] = 'PASS'
     finally:
         (out / 'result.json').write_text(json.dumps(result, indent=2))

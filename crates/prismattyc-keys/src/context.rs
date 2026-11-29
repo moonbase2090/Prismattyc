@@ -50,12 +50,20 @@ pub enum Context {
     Transparency,
     /// The walkthrough caption.
     Caption,
+    /// The Space rail and sidebar with keyboard focus.
+    Rail,
+    /// Renaming a tab in place.
+    Rename,
+    /// The Settings panel.
+    Settings,
+    /// A text field in the Space panel.
+    SpaceField,
     /// A pane whose session has ended.
     Placeholder,
 }
 
 impl Context {
-    pub const ALL: [Context; 18] = [
+    pub const ALL: [Context; 22] = [
         Context::Terminal,
         Context::MacosMenu,
         Context::Palette,
@@ -74,6 +82,10 @@ impl Context {
         Context::Text,
         Context::Transparency,
         Context::Caption,
+        Context::Rail,
+        Context::Rename,
+        Context::Settings,
+        Context::SpaceField,
     ];
 
     pub fn name(self) -> &'static str {
@@ -95,6 +107,10 @@ impl Context {
             Context::Text => "text",
             Context::Transparency => "transparency",
             Context::Caption => "caption",
+            Context::Rail => "rail",
+            Context::Rename => "rename",
+            Context::Settings => "settings",
+            Context::SpaceField => "space_field",
             Context::Placeholder => "placeholder",
         }
     }
@@ -125,6 +141,10 @@ impl Context {
             Context::Text => "text fields in overlays: queries, names and values",
             Context::Transparency => "the Transparency dialog",
             Context::Caption => "the walkthrough caption",
+            Context::Rail => "the Space rail and sidebar with keyboard focus",
+            Context::Rename => "renaming a tab in place",
+            Context::Settings => "the Settings panel",
+            Context::SpaceField => "a text field in the Space panel",
             Context::Placeholder => "a pane whose session has ended",
         }
     }
@@ -149,6 +169,10 @@ impl Context {
             Context::Text => TEXT,
             Context::Transparency => TRANSPARENCY,
             Context::Caption => CAPTION,
+            Context::Rail => RAIL,
+            Context::Rename => RENAME,
+            Context::Settings => SETTINGS,
+            Context::SpaceField => SPACE_FIELD,
             Context::Placeholder => PLACEHOLDER,
         }
     }
@@ -231,10 +255,12 @@ pub enum Fact {
     FamilyCollapsed,
     /// The key is held down and repeating.
     Repeat,
+    /// The Space rail runs top to bottom (left or right of the panes).
+    RailVertical,
 }
 
 impl Fact {
-    pub const ALL: [Fact; 10] = [
+    pub const ALL: [Fact; 11] = [
         Fact::GuestAltScreen,
         Fact::Selection,
         Fact::SelectMode,
@@ -245,6 +271,7 @@ impl Fact {
         Fact::SuperHeld,
         Fact::FamilyCollapsed,
         Fact::Repeat,
+        Fact::RailVertical,
     ];
 
     pub fn name(self) -> &'static str {
@@ -259,6 +286,7 @@ impl Fact {
             Fact::SuperHeld => "super_held",
             Fact::FamilyCollapsed => "family_collapsed",
             Fact::Repeat => "repeat",
+            Fact::RailVertical => "rail_vertical",
         }
     }
 
@@ -290,78 +318,148 @@ impl Facts {
     }
 }
 
-/// A binding's condition: every term must hold. Empty means always.
+/// One alternative of a condition: facts that must hold and facts that
+/// must not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct When {
+struct Term {
     required: u16,
     refused: u16,
 }
 
+impl Term {
+    fn holds(self, facts: Facts) -> bool {
+        facts.0 & self.required == self.required && facts.0 & self.refused == 0
+    }
+
+    fn excludes(self, other: Term) -> bool {
+        self.required & other.refused != 0 || self.refused & other.required != 0
+    }
+}
+
+/// The most `||` alternatives one condition may have.
+const MAX_ALTERNATIVES: usize = 4;
+
+/// A binding's condition: `fact && !fact`, optionally several such
+/// alternatives joined with `||`. Empty means always.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct When {
+    terms: [Term; MAX_ALTERNATIVES],
+    len: u8,
+}
+
+impl Default for When {
+    fn default() -> When {
+        When::ALWAYS
+    }
+}
+
 impl When {
     pub const ALWAYS: When = When {
-        required: 0,
-        refused: 0,
+        terms: [Term {
+            required: 0,
+            refused: 0,
+        }; MAX_ALTERNATIVES],
+        len: 1,
     };
 
-    /// Parse `fact && !fact && …`.
+    fn terms(&self) -> &[Term] {
+        &self.terms[..self.len as usize]
+    }
+
+    /// Parse `fact && !fact && … || fact && …`.
     pub fn parse(text: &str) -> Result<When, String> {
-        let mut when = When::ALWAYS;
-        for term in text.split("&&").map(str::trim) {
-            if term.is_empty() {
-                return Err(format!("{text:?}: empty condition term"));
-            }
-            let (negated, name) = match term.strip_prefix('!') {
-                Some(name) => (true, name.trim()),
-                None => (false, term),
-            };
-            let fact = Fact::from_name(name).ok_or_else(|| {
-                let known: Vec<&str> = Fact::ALL.iter().map(|fact| fact.name()).collect();
-                format!(
-                    "{text:?}: unknown condition {name:?}; known: {}",
-                    known.join(", ")
-                )
-            })?;
-            if negated {
-                when.refused |= fact.bit();
-            } else {
-                when.required |= fact.bit();
+        let alternatives: Vec<&str> = text.split("||").collect();
+        if alternatives.len() > MAX_ALTERNATIVES {
+            return Err(format!(
+                "{text:?}: at most {MAX_ALTERNATIVES} alternatives joined with ||"
+            ));
+        }
+        let mut when = When {
+            len: alternatives.len() as u8,
+            ..When::ALWAYS
+        };
+        for (slot, alternative) in alternatives.into_iter().enumerate() {
+            let term = &mut when.terms[slot];
+            for part in alternative.split("&&").map(str::trim) {
+                if part.is_empty() {
+                    return Err(format!("{text:?}: empty condition term"));
+                }
+                let (negated, name) = match part.strip_prefix('!') {
+                    Some(name) => (true, name.trim()),
+                    None => (false, part),
+                };
+                let fact = Fact::from_name(name).ok_or_else(|| {
+                    let known: Vec<&str> = Fact::ALL.iter().map(|fact| fact.name()).collect();
+                    format!(
+                        "{text:?}: unknown condition {name:?}; known: {}",
+                        known.join(", ")
+                    )
+                })?;
+                if negated {
+                    term.refused |= fact.bit();
+                } else {
+                    term.required |= fact.bit();
+                }
             }
         }
         Ok(when)
     }
 
-    /// True when no facts can satisfy both: one needs a fact the other
-    /// refuses.
+    /// True when no facts can satisfy both: every alternative of one needs
+    /// a fact that every alternative of the other refuses, pair by pair.
     pub fn excludes(self, other: When) -> bool {
-        self.required & other.refused != 0 || self.refused & other.required != 0
+        self.terms()
+            .iter()
+            .all(|a| other.terms().iter().all(|b| a.excludes(*b)))
     }
 
     pub fn holds(self, facts: Facts) -> bool {
-        facts.0 & self.required == self.required && facts.0 & self.refused == 0
+        self.terms().iter().any(|term| term.holds(facts))
     }
 
     pub fn is_always(self) -> bool {
-        self == When::ALWAYS
+        self.terms().iter().any(|term| *term == Term::default())
+    }
+
+    /// True when every fresh key press satisfies the condition, whatever
+    /// the facts: some alternative requires nothing and refuses at most
+    /// `repeat`.
+    pub fn holds_on_every_press(self) -> bool {
+        let repeat = Fact::Repeat.bit();
+        self.terms()
+            .iter()
+            .any(|term| term.required == 0 && term.refused & !repeat == 0)
+    }
+
+    /// Facts that satisfy the condition: its first alternative's required
+    /// facts.
+    pub fn example(self) -> Facts {
+        Facts(self.terms[0].required)
     }
 }
 
 impl fmt::Display for When {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut first = true;
-        for fact in Fact::ALL {
-            let bit = fact.bit();
-            let prefix = if self.required & bit != 0 {
-                ""
-            } else if self.refused & bit != 0 {
-                "!"
-            } else {
-                continue;
-            };
-            if !first {
-                f.write_str(" && ")?;
+        for (index, term) in self.terms().iter().enumerate() {
+            if index > 0 {
+                f.write_str(" || ")?;
             }
-            first = false;
-            write!(f, "{prefix}{}", fact.name())?;
+            let mut first = true;
+            for fact in Fact::ALL {
+                let bit = fact.bit();
+                let prefix = if term.required & bit != 0 {
+                    ""
+                } else if term.refused & bit != 0 {
+                    "!"
+                } else {
+                    continue;
+                };
+                if !first {
+                    f.write_str(" && ")?;
+                }
+                first = false;
+                write!(f, "{prefix}{}", fact.name())?;
+            }
         }
         Ok(())
     }
@@ -387,6 +485,8 @@ pub struct DefaultBinding {
     pub extra: Mods,
     /// Only on macOS.
     pub mac_only: bool,
+    /// Only when `macos_shortcuts` is on.
+    pub shortcuts: bool,
 }
 
 /// Modifiers a binding tolerates beyond its chord.
@@ -444,6 +544,7 @@ const fn bind(chord: &'static str, match_by: MatchBy, when: &'static str) -> Def
         when,
         extra: extra::LEGACY,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -455,6 +556,7 @@ const fn loose(chord: &'static str, match_by: MatchBy, when: &'static str) -> De
         when,
         extra: extra::ANY,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -465,6 +567,24 @@ const fn mac(chord: &'static str) -> DefaultBinding {
         when: "",
         extra: extra::LEGACY,
         mac_only: true,
+        shortcuts: false,
+    }
+}
+
+/// Outside keyboard select mode, or inside a full-screen program, where the
+/// arrows are not selection keys.
+const NOT_SELECTING: &str = "!keyboard_select || guest_alt_screen";
+
+/// A macOS terminal key that edits the shell's line, matched by its
+/// logical key with exactly the modifiers it names.
+const fn mac_edit(chord: &'static str, shortcuts: bool) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Character,
+        when: NOT_SELECTING,
+        extra: Mods::NONE,
+        mac_only: true,
+        shortcuts,
     }
 }
 
@@ -476,6 +596,7 @@ const fn with(chord: &'static str, extra: Mods) -> DefaultBinding {
         when: "",
         extra,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -498,6 +619,37 @@ const fn any_when(chord: &'static str, when: &'static str) -> DefaultBinding {
         when,
         extra: extra::ANY,
         mac_only: false,
+        shortcuts: false,
+    }
+}
+
+/// An overlay key that matches only exactly as written.
+const fn exact(chord: &'static str) -> DefaultBinding {
+    exact_when(chord, "")
+}
+
+/// An overlay key that tolerates exactly the modifiers in `extra`, under
+/// `when`.
+const fn with_when(chord: &'static str, extra: Mods, when: &'static str) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Either,
+        when,
+        extra,
+        mac_only: false,
+        shortcuts: false,
+    }
+}
+
+/// An overlay key that matches only exactly as written, under `when`.
+const fn exact_when(chord: &'static str, when: &'static str) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Either,
+        when,
+        extra: Mods::NONE,
+        mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -509,6 +661,7 @@ const fn key_when(chord: &'static str, when: &'static str) -> DefaultBinding {
         when,
         extra: extra::SHIFT,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -520,6 +673,7 @@ const fn typed(chord: &'static str, extra: Mods, when: &'static str) -> DefaultB
         when,
         extra,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -671,6 +825,36 @@ pub const TERMINAL: &[ContextAction] = &[
         name: "find_slash",
         describe: "open find with / while scrolled back",
         defaults: &[bind("/", Character, "scrolled_back")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "line_start",
+        describe: "send Ctrl+A, the shell's start of line (macOS, with macos_shortcuts)",
+        defaults: &[mac_edit("super+left", true)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "line_end",
+        describe: "send Ctrl+E, the shell's end of line (macOS, with macos_shortcuts)",
+        defaults: &[mac_edit("super+right", true)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "kill_line",
+        describe: "send Ctrl+U, the shell's delete to start of line (macOS, with macos_shortcuts)",
+        defaults: &[mac_edit("super+backspace", true)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "word_left",
+        describe: "send Esc b, the shell's word back (macOS)",
+        defaults: &[mac_edit("alt+left", false)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "word_right",
+        describe: "send Esc f, the shell's word forward (macOS)",
+        defaults: &[mac_edit("alt+right", false)],
         tier: Tier::Normal,
     },
 ];
@@ -1102,7 +1286,7 @@ pub const PROMPT: &[ContextAction] = &[
     ContextAction {
         name: "submit",
         describe: "press the selected button",
-        defaults: &[any_when("enter", "!repeat")],
+        defaults: &[any("enter")],
         tier: Tier::Normal,
     },
     ContextAction {
@@ -1120,7 +1304,7 @@ pub const PROMPT: &[ContextAction] = &[
     ContextAction {
         name: "cancel",
         describe: "close the prompt",
-        defaults: &[any_when("escape", "!repeat")],
+        defaults: &[any("escape")],
         tier: Tier::Normal,
     },
 ];
@@ -1256,6 +1440,36 @@ pub const TEXT: &[ContextAction] = &[
         ],
         tier: Tier::Normal,
     },
+    ContextAction {
+        name: "caret_left",
+        describe: "move the caret left",
+        defaults: &[any("left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "caret_right",
+        describe: "move the caret right",
+        defaults: &[any("right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "line_start",
+        describe: "move the caret to the start",
+        defaults: &[any("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "line_end",
+        describe: "move the caret to the end",
+        defaults: &[any("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_forward",
+        describe: "delete the character after the caret",
+        defaults: &[any("delete")],
+        tier: Tier::Normal,
+    },
 ];
 
 /// The Transparency dialog. The defaults reproduce the keys it handled
@@ -1331,6 +1545,191 @@ pub const CAPTION: &[ContextAction] = &[ContextAction {
     defaults: &[any("escape")],
     tier: Tier::Normal,
 }];
+
+/// The Space rail and sidebar with keyboard focus. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const RAIL: &[ContextAction] = &[
+    ContextAction {
+        name: "prev",
+        describe: "the previous Space",
+        defaults: &[
+            exact_when("left", "!rail_vertical"),
+            exact_when("up", "rail_vertical"),
+            exact("shift+tab"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "next",
+        describe: "the next Space",
+        defaults: &[
+            exact_when("right", "!rail_vertical"),
+            exact_when("down", "rail_vertical"),
+            exact("tab"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "move_prev",
+        describe: "move the Space earlier (space_reorder)",
+        defaults: &[
+            exact_when("shift+left", "!rail_vertical"),
+            exact_when("shift+up", "rail_vertical"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "move_next",
+        describe: "move the Space later (space_reorder)",
+        defaults: &[
+            exact_when("shift+right", "!rail_vertical"),
+            exact_when("shift+down", "rail_vertical"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "first",
+        describe: "the first Space",
+        defaults: &[key("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "last",
+        describe: "the last Space",
+        defaults: &[key("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "open",
+        describe: "open the Space, or commit a rename",
+        defaults: &[key("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "rename",
+        describe: "rename the Space",
+        defaults: &[key("f2")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete",
+        describe: "ask to delete the Space",
+        defaults: &[key("delete")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "menu",
+        describe: "open the Space's menu",
+        defaults: &[exact("shift+f10"), key("contextmenu")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "cancel a rename, or return to the pane",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// Renaming a tab in place. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const RENAME: &[ContextAction] = &[
+    ContextAction {
+        name: "commit",
+        describe: "keep the new name",
+        defaults: &[key("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "keep the old name",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// The Settings panel. The defaults reproduce the keys it handled
+/// before they were bindings. Key capture records raw keys and is not a
+/// binding; Escape on its own always cancels it.
+pub const SETTINGS: &[ContextAction] = &[
+    ContextAction {
+        name: "up",
+        describe: "the row above, or back to the sections",
+        defaults: &[any("up")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "down",
+        describe: "the row below, or into the rows",
+        defaults: &[any("down")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "left",
+        describe: "the previous section, or step the value down",
+        defaults: &[any("left")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "right",
+        describe: "the next section, or step the value up",
+        defaults: &[any("right")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "activate",
+        describe: "change or open the row",
+        defaults: &[with_when("enter", extra::NOT_SHIFT, "!repeat")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "edit",
+        describe: "edit the row's value",
+        defaults: &[any_when("shift+enter", "!repeat")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "back out one level, or close Settings",
+        defaults: &[any_when("escape", "!repeat")],
+        tier: Tier::Normal,
+    },
+];
+
+/// A text field in the Space panel. The defaults reproduce the keys it
+/// handled before they were bindings: select all and paste take Ctrl only.
+pub const SPACE_FIELD: &[ContextAction] = &[
+    ContextAction {
+        name: "submit",
+        describe: "save the field",
+        defaults: &[any("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "close the field",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete_back",
+        describe: "delete the last character",
+        defaults: &[any("backspace")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "select_all",
+        describe: "select the whole field",
+        defaults: &[typed("ctrl+a", extra::ANY, "")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "paste",
+        describe: "paste into the field",
+        defaults: &[typed("ctrl+v", extra::ANY, "")],
+        tier: Tier::Normal,
+    },
+];
 
 /// macOS application menu items that are not global actions.
 pub const MACOS_MENU: &[ContextAction] = &[
@@ -1626,7 +2025,11 @@ fn unknown_modifier(where_: &str, name: &str) -> String {
 
 /// Build every context's bindings: defaults, then `[key_contexts]`, where an
 /// entry replaces that action's defaults and `[]` unbinds it.
-pub fn build(user: Option<&KeyContexts>, mac_platform: bool) -> Result<ContextMaps, String> {
+pub fn build(
+    user: Option<&KeyContexts>,
+    mac_platform: bool,
+    macos_shortcuts: bool,
+) -> Result<ContextMaps, String> {
     if let Some(user) = user {
         for (name, actions) in user {
             let context = Context::from_name(name).ok_or_else(|| {
@@ -1649,22 +2052,26 @@ pub fn build(user: Option<&KeyContexts>, mac_platform: bool) -> Result<ContextMa
         let mut bindings = Vec::new();
         for action in context.actions() {
             match configured.and_then(|actions| actions.get(action.name)) {
-                Some(value) if value.entries().is_empty() && context.keeps_one(action.name) => {
-                    return Err(format!(
-                        "key_contexts.{context}.{}: needs at least one key, so the {} can always be closed",
-                        action.name,
-                        context.describe()
-                    ));
-                }
                 Some(value) => {
+                    let mut always = false;
                     for entry in value.entries() {
                         let (binding, _) = parse_entry(context, action.name, entry)?;
+                        always |= binding.when.holds_on_every_press();
                         bindings.push(binding);
+                    }
+                    if !always && context.keeps_one(action.name) {
+                        return Err(format!(
+                            "key_contexts.{context}.{}: needs a key with no condition (only \"!repeat\" is allowed), so the {} can always be closed",
+                            action.name,
+                            context.describe()
+                        ));
                     }
                 }
                 None => {
                     for default in action.defaults {
-                        if default.mac_only && !mac_platform {
+                        if (default.mac_only && !mac_platform)
+                            || (default.shortcuts && !macos_shortcuts)
+                        {
                             continue;
                         }
                         bindings.push(Binding {
@@ -1745,7 +2152,7 @@ pub fn sends(entries: Option<&[KeySend]>) -> Result<Vec<Send>, String> {
 }
 
 impl When {
-    fn parse_or_always(text: &str) -> When {
+    pub(crate) fn parse_or_always(text: &str) -> When {
         if text.is_empty() {
             When::ALWAYS
         } else {
@@ -1986,14 +2393,14 @@ mod tests {
             logical,
             Physical::Unidentified,
             mods,
-            Facts(binding.when.required),
+            binding.when.example(),
         )
     }
 
     #[test]
     fn every_default_key_reaches_its_action_in_every_context() {
         for mac in [false, true] {
-            let maps = build(None, mac).unwrap();
+            let maps = build(None, mac, mac).unwrap();
             for context in Context::ALL {
                 let bindings = maps.bindings(context);
                 for action in context.actions() {
@@ -2027,7 +2434,7 @@ mod tests {
 
     #[test]
     fn overlay_keys_ignore_exactly_the_modifiers_they_always_ignored() {
-        let maps = build(None, false).unwrap();
+        let maps = build(None, false, false).unwrap();
         let resolve = |context: Context, key: crate::KeyName, mods: Mods| {
             maps.resolve(
                 context,
@@ -2084,7 +2491,7 @@ mod tests {
 
     #[test]
     fn defaults_keep_held_keys_digit_shift_and_dialog_behaviour() {
-        let maps = build(None, false).unwrap();
+        let maps = build(None, false, false).unwrap();
         let named = |context, key, mods, facts| {
             maps.resolve(
                 context,
@@ -2126,7 +2533,11 @@ mod tests {
             named(Context::Dialog, Space, Mods::NONE, held),
             Some("activate")
         );
-        assert_eq!(named(Context::Prompt, Enter, Mods::NONE, held), None);
+        // The session prompt ignores a held submit in its handler.
+        assert_eq!(
+            named(Context::Prompt, Enter, Mods::NONE, held),
+            Some("submit")
+        );
         assert_eq!(named(Context::ThemePicker, Enter, Mods::NONE, held), None);
         // The Transparency dialog: Tab and Space are not keys of its own.
         assert_eq!(named(Context::Transparency, Tab, Mods::NONE, none), None);
@@ -2163,6 +2574,157 @@ mod tests {
     }
 
     #[test]
+    fn conditions_take_alternatives_and_global_keys_honour_them() {
+        let either = When::parse("!guest_alt_screen || super_held").unwrap();
+        let guest = Facts::default().with(Fact::GuestAltScreen, true);
+        assert!(either.holds(Facts::default()));
+        assert!(!either.holds(guest));
+        assert!(either.holds(guest.with(Fact::SuperHeld, true)));
+        assert_eq!(either.to_string(), "!guest_alt_screen || super_held");
+        // Exclusive only when every pair of alternatives is.
+        assert!(!either.excludes(When::parse("guest_alt_screen").unwrap()));
+        assert!(When::parse("selection || scrolled_back")
+            .unwrap()
+            .excludes(When::parse("!selection && !scrolled_back").unwrap()));
+        assert!(
+            When::parse("selection || selection || selection || selection || selection").is_err()
+        );
+
+        // Copy's default chord gives way inside a full-screen program unless
+        // Super is held; an entry with its own condition replaces that.
+        let copy_key = |map: &KeyMap, mods: Mods, facts| {
+            map.action_for_key_with(
+                &Logical::Character("C".into()),
+                Physical::Unidentified,
+                mods,
+                facts,
+            )
+        };
+        let ctrl_shift = Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::NONE
+        };
+        let held_super = Mods {
+            super_key: true,
+            ..ctrl_shift
+        };
+        let defaults = KeyMap::from_config_full(None, None, None, false, false).unwrap();
+        assert_eq!(
+            copy_key(&defaults, ctrl_shift, Facts::default()),
+            Some(crate::Action::Copy)
+        );
+        assert_eq!(copy_key(&defaults, ctrl_shift, guest), None);
+        assert_eq!(
+            copy_key(&defaults, held_super, guest.with(Fact::SuperHeld, true)),
+            Some(crate::Action::Copy)
+        );
+        assert!(!defaults.action_allowed(crate::Action::Copy, guest));
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            "copy".to_string(),
+            KeysValue::Table(ChordEntry::Full {
+                chord: "ctrl+shift+c".into(),
+                match_by: None,
+                when: Some("selection".into()),
+                confirm_reserved: None,
+                extra_modifiers: None,
+            }),
+        );
+        let own = KeyMap::from_config_full(Some(&keys), None, None, false, false).unwrap();
+        let selected = guest.with(Fact::Selection, true);
+        assert_eq!(
+            copy_key(&own, ctrl_shift, selected),
+            Some(crate::Action::Copy)
+        );
+        assert_eq!(copy_key(&own, ctrl_shift, Facts::default()), None);
+    }
+
+    #[test]
+    fn rail_settings_rename_and_field_defaults_keep_their_keys() {
+        let maps = build(None, false, false).unwrap();
+        let named = |context, key, mods, facts| {
+            maps.resolve(
+                context,
+                &Logical::Named(key),
+                Physical::Unidentified,
+                mods,
+                facts,
+            )
+        };
+        let typed = |context, text: &str, mods| {
+            maps.resolve(
+                context,
+                &Logical::Character(text.into()),
+                Physical::Unidentified,
+                mods,
+                Facts::default(),
+            )
+        };
+        use crate::KeyName::{
+            ArrowLeft, ArrowUp, ContextMenu, Delete, Enter, Escape, Home, Tab, F10, F2,
+        };
+        let none = Facts::default();
+        let vertical = none.with(Fact::RailVertical, true);
+        let held = none.with(Fact::Repeat, true);
+        let m = |ctrl, shift, alt, super_key| Mods {
+            ctrl,
+            shift,
+            alt,
+            super_key,
+        };
+        let plain = Mods::NONE;
+        let shift = m(false, true, false, false);
+        let ctrl = m(true, false, false, false);
+        let cmd = m(false, false, false, true);
+        // The rail: arrows follow its orientation, Shift moves the Space,
+        // Ctrl, Alt or Super leave it (no binding), Escape always cancels.
+        assert_eq!(named(Context::Rail, ArrowLeft, plain, none), Some("prev"));
+        assert_eq!(named(Context::Rail, ArrowLeft, plain, vertical), None);
+        assert_eq!(named(Context::Rail, ArrowUp, plain, vertical), Some("prev"));
+        assert_eq!(
+            named(Context::Rail, ArrowLeft, shift, none),
+            Some("move_prev")
+        );
+        assert_eq!(named(Context::Rail, ArrowLeft, ctrl, none), None);
+        assert_eq!(named(Context::Rail, Tab, shift, none), Some("prev"));
+        assert_eq!(named(Context::Rail, Enter, shift, none), Some("open"));
+        assert_eq!(named(Context::Rail, Enter, cmd, none), None);
+        assert_eq!(named(Context::Rail, F10, shift, none), Some("menu"));
+        assert_eq!(named(Context::Rail, F10, plain, none), None);
+        assert_eq!(named(Context::Rail, ContextMenu, plain, none), Some("menu"));
+        assert_eq!(named(Context::Rail, F2, shift, none), Some("rename"));
+        assert_eq!(named(Context::Rail, Escape, ctrl, none), Some("cancel"));
+        // Tab rename.
+        assert_eq!(named(Context::Rename, Enter, shift, none), Some("commit"));
+        assert_eq!(named(Context::Rename, Enter, ctrl, none), None);
+        // Settings: Enter changes, Shift+Enter edits; held Enter or Escape
+        // do nothing; arrows ignore modifiers.
+        assert_eq!(
+            named(Context::Settings, Enter, ctrl, none),
+            Some("activate")
+        );
+        assert_eq!(named(Context::Settings, Enter, shift, none), Some("edit"));
+        assert_eq!(named(Context::Settings, Enter, plain, held), None);
+        assert_eq!(named(Context::Settings, Escape, plain, held), None);
+        assert_eq!(named(Context::Settings, ArrowUp, cmd, none), Some("up"));
+        // Text fields: caret keys ignore modifiers.
+        assert_eq!(named(Context::Text, Home, shift, none), Some("line_start"));
+        assert_eq!(
+            named(Context::Text, Delete, ctrl, none),
+            Some("delete_forward")
+        );
+        // The Space panel field: select all and paste on Ctrl, not Command.
+        assert_eq!(typed(Context::SpaceField, "a", ctrl), Some("select_all"));
+        assert_eq!(typed(Context::SpaceField, "a", cmd), None);
+        assert_eq!(typed(Context::SpaceField, "v", ctrl), Some("paste"));
+        assert_eq!(
+            named(Context::SpaceField, Enter, ctrl, none),
+            Some("submit")
+        );
+    }
+
+    #[test]
     fn an_overlay_cancel_cannot_be_unbound() {
         let mut map = KeyContexts::new();
         map.insert(
@@ -2176,6 +2738,48 @@ mod tests {
             err.contains("palette.cancel") && err.contains("always be closed"),
             "{err}"
         );
+        // A cancel that only works under a condition is refused too; one
+        // that only skips held keys is fine.
+        let conditional = |when: &str| {
+            let mut map = KeyContexts::new();
+            map.insert(
+                "menu".into(),
+                [(
+                    "cancel".to_string(),
+                    ContextValue::One(ChordEntry::Full {
+                        chord: "escape".into(),
+                        match_by: None,
+                        when: Some(when.into()),
+                        confirm_reserved: None,
+                        extra_modifiers: None,
+                    }),
+                )]
+                .into_iter()
+                .collect(),
+            );
+            KeyMap::from_config_full(None, Some(&map), None, false, false)
+        };
+        let err = conditional("guest_alt_screen").unwrap_err();
+        assert!(
+            err.contains("menu.cancel") && err.contains("no condition"),
+            "{err}"
+        );
+        assert!(conditional("guest_alt_screen || selection").is_err());
+        assert!(conditional("!repeat").is_ok());
+        assert!(conditional("guest_alt_screen || !repeat").is_ok());
+        // Every default cancel meets the same rule.
+        let defaults = build(None, true, true).unwrap();
+        for context in Context::ALL.into_iter().filter(|c| c.keeps_one("cancel")) {
+            if context.action("cancel").is_some() {
+                assert!(
+                    defaults
+                        .chords(context, "cancel")
+                        .iter()
+                        .any(|binding| binding.when.holds_on_every_press()),
+                    "{context}"
+                );
+            }
+        }
         // Moving it to another key is fine.
         map.get_mut("palette").unwrap().insert(
             "cancel".into(),

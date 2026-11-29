@@ -1643,21 +1643,35 @@ pub(super) fn activate(host: &mut HostState, index: usize) {
 /// field is crate-private. The event loop calls this; tests call
 /// [`input_key_logical`] with the same logical key.
 pub(super) fn input_key(host: &mut HostState, event: &winit::event::KeyEvent) -> bool {
-    input_key_logical(host, &event.logical_key)
+    let action = crate::overlay_action(host, crate::keybind::Context::SpaceField, event);
+    input_key_resolved(host, &event.logical_key, action)
 }
 
+/// Handle a key under the default keymap (Linux panel tests).
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn input_key_logical(host: &mut HostState, logical_key: &Key) -> bool {
+    let action = crate::keybind::default_overlay_action(
+        crate::keybind::Context::SpaceField,
+        logical_key,
+        host.modifiers,
+    );
+    input_key_resolved(host, logical_key, action)
+}
+
+/// Handle a key in the panel's text field. `action` is the space_field
+/// context's action for it; other keys type.
+fn input_key_resolved(host: &mut HostState, logical_key: &Key, action: Option<&str>) -> bool {
     let Some(panel) = host.space_panel.as_mut() else {
         return false;
     };
     let Some(input) = panel.input.as_mut() else {
         return false;
     };
-    match logical_key {
-        Key::Named(NamedKey::Escape) => {
+    match action {
+        Some("cancel") => {
             panel.input = None;
         }
-        Key::Named(NamedKey::Backspace) => {
+        Some("delete_back") => {
             if input.select_all {
                 input.value.clear();
                 input.select_all = false;
@@ -1665,10 +1679,8 @@ pub(super) fn input_key_logical(host: &mut HostState, logical_key: &Key) -> bool
                 input.value.pop();
             }
         }
-        Key::Character(text) if host.modifiers.control_key() && text.eq_ignore_ascii_case("a") => {
-            input.select_all = true
-        }
-        Key::Character(text) if host.modifiers.control_key() && text.eq_ignore_ascii_case("v") => {
+        Some("select_all") => input.select_all = true,
+        Some("paste") => {
             if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                 if input.select_all {
                     input.value.clear();
@@ -1682,20 +1694,7 @@ pub(super) fn input_key_logical(host: &mut HostState, logical_key: &Key) -> bool
                 }
             }
         }
-        Key::Character(text)
-            if !host.modifiers.control_key()
-                && !host.modifiers.alt_key()
-                && !host.modifiers.super_key() =>
-        {
-            if input.select_all {
-                input.value.clear();
-                input.select_all = false;
-            }
-            if input.value.len() + text.len() <= 4096 && !text.chars().any(char::is_control) {
-                input.value.push_str(text);
-            }
-        }
-        Key::Named(NamedKey::Enter) => {
+        Some("submit") => {
             if panel.pending.is_some() {
                 return true;
             }
@@ -1751,7 +1750,24 @@ pub(super) fn input_key_logical(host: &mut HostState, logical_key: &Key) -> bool
                 _ => {}
             }
         }
-        _ => {}
+        // Everything else types. Ctrl, Alt and Super never do.
+        _ => {
+            if let Key::Character(text) = logical_key {
+                if !host.modifiers.control_key()
+                    && !host.modifiers.alt_key()
+                    && !host.modifiers.super_key()
+                {
+                    if input.select_all {
+                        input.value.clear();
+                        input.select_all = false;
+                    }
+                    if input.value.len() + text.len() <= 4096 && !text.chars().any(char::is_control)
+                    {
+                        input.value.push_str(text);
+                    }
+                }
+            }
+        }
     }
     host.dirty = true;
     host.window.request_redraw();

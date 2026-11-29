@@ -22,6 +22,7 @@ const NAMES: &[(NamedKey, KeyName)] = &[
     (NamedKey::Space, KeyName::Space),
     (NamedKey::Insert, KeyName::Insert),
     (NamedKey::Paste, KeyName::Paste),
+    (NamedKey::ContextMenu, KeyName::ContextMenu),
     (NamedKey::ArrowUp, KeyName::ArrowUp),
     (NamedKey::ArrowDown, KeyName::ArrowDown),
     (NamedKey::ArrowLeft, KeyName::ArrowLeft),
@@ -115,6 +116,7 @@ const CODES: &[(KeyCode, Code)] = &[
     (KeyCode::Space, Code::Space),
     (KeyCode::Insert, Code::Insert),
     (KeyCode::Paste, Code::Paste),
+    (KeyCode::ContextMenu, Code::ContextMenu),
     (KeyCode::ArrowUp, Code::ArrowUp),
     (KeyCode::ArrowDown, Code::ArrowDown),
     (KeyCode::ArrowLeft, Code::ArrowLeft),
@@ -290,6 +292,15 @@ pub trait KeyMapExt {
         physical_key: PhysicalKey,
         modifiers: ModifiersState,
     ) -> Option<Action>;
+
+    /// The action for a key event whose binding's condition holds.
+    fn action_with(
+        &self,
+        key: &Key,
+        physical_key: PhysicalKey,
+        modifiers: ModifiersState,
+        facts: Facts,
+    ) -> Option<Action>;
 }
 
 impl KeyMapExt for KeyMap {
@@ -300,6 +311,21 @@ impl KeyMapExt for KeyMap {
         modifiers: ModifiersState,
     ) -> Option<Action> {
         self.action_for_key(&logical(key), physical(physical_key), mods(modifiers))
+    }
+
+    fn action_with(
+        &self,
+        key: &Key,
+        physical_key: PhysicalKey,
+        modifiers: ModifiersState,
+        facts: Facts,
+    ) -> Option<Action> {
+        self.action_for_key_with(
+            &logical(key),
+            physical(physical_key),
+            mods(modifiers),
+            facts,
+        )
     }
 }
 

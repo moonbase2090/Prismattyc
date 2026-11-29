@@ -240,7 +240,7 @@ fn key_equivalent(chord: Chord) -> Option<(String, NSEventModifierFlags)> {
             crate::keybind::KeyName::ArrowLeft => "\u{f702}".into(),
             crate::keybind::KeyName::ArrowRight => "\u{f703}".into(),
             crate::keybind::KeyName::Insert => "\u{f727}".into(),
-            crate::keybind::KeyName::Paste => return None,
+            crate::keybind::KeyName::Paste | crate::keybind::KeyName::ContextMenu => return None,
             crate::keybind::KeyName::F1 => "\u{f704}".into(),
             crate::keybind::KeyName::F2 => "\u{f705}".into(),
             crate::keybind::KeyName::F3 => "\u{f706}".into(),

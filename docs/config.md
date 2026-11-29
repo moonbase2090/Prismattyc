@@ -633,30 +633,50 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # find_slash = [
 #   { chord = "/", match = "character", when = "scrolled_back" },
 # ]
+# send Ctrl+A, the shell's start of line (macOS, with macos_shortcuts).
+# line_start = [
+#   { chord = "super+left", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS, with macos_shortcuts
+# ]
+# send Ctrl+E, the shell's end of line (macOS, with macos_shortcuts).
+# line_end = [
+#   { chord = "super+right", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS, with macos_shortcuts
+# ]
+# send Ctrl+U, the shell's delete to start of line (macOS, with macos_shortcuts).
+# kill_line = [
+#   { chord = "super+backspace", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS, with macos_shortcuts
+# ]
+# send Esc b, the shell's word back (macOS).
+# word_left = [
+#   { chord = "alt+left", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS
+# ]
+# send Esc f, the shell's word forward (macOS).
+# word_right = [
+#   { chord = "alt+right", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS
+# ]
 # [key_contexts.macos_menu] macOS application menu items
 # Edit > Undo.
 # undo = [
-#   { chord = "super+z" } # macOS,
+#   { chord = "super+z" }, # macOS
 # ]
 # Edit > Redo.
 # redo = [
-#   { chord = "super+shift+z" } # macOS,
+#   { chord = "super+shift+z" }, # macOS
 # ]
 # Edit > Cut.
 # cut = [
-#   { chord = "super+x" } # macOS,
+#   { chord = "super+x" }, # macOS
 # ]
 # Hide Prismattyc.
 # hide = [
-#   { chord = "super+h" } # macOS,
+#   { chord = "super+h" }, # macOS
 # ]
 # Hide Others.
 # hide_others = [
-#   { chord = "super+alt+h" } # macOS,
+#   { chord = "super+alt+h" }, # macOS
 # ]
 # Window > Minimize.
 # minimize = [
-#   { chord = "super+m" } # macOS,
+#   { chord = "super+m" }, # macOS
 # ]
 # [key_contexts.palette] the command palette
 # select the row above.
@@ -926,7 +946,7 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # [key_contexts.prompt] the session name prompt
 # press the selected button.
 # submit = [
-#   { chord = "enter", when = "!repeat", extra_modifiers = true },
+#   { chord = "enter", extra_modifiers = true },
 # ]
 # the next button.
 # next_button = [
@@ -940,7 +960,7 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # ]
 # close the prompt.
 # cancel = [
-#   { chord = "escape", when = "!repeat", extra_modifiers = true },
+#   { chord = "escape", extra_modifiers = true },
 # ]
 # [key_contexts.restore] the restore-previous-session prompt
 # answer with the selected button.
@@ -1021,6 +1041,26 @@ sidebar_collapse = "ctrl+alt+shift+s"
 #   { chord = "ctrl+a", match = "character", extra_modifiers = true },
 #   { chord = "super+a", match = "character", extra_modifiers = true },
 # ]
+# move the caret left.
+# caret_left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# move the caret right.
+# caret_right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# move the caret to the start.
+# line_start = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# move the caret to the end.
+# line_end = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# delete the character after the caret.
+# delete_forward = [
+#   { chord = "delete", extra_modifiers = true },
+# ]
 # [key_contexts.transparency] the Transparency dialog
 # the control above.
 # up = [
@@ -1066,6 +1106,117 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # hide the caption.
 # dismiss = [
 #   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.rail] the Space rail and sidebar with keyboard focus
+# the previous Space.
+# prev = [
+#   { chord = "left", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "up", when = "rail_vertical", extra_modifiers = false },
+#   { chord = "shift+tab", extra_modifiers = false },
+# ]
+# the next Space.
+# next = [
+#   { chord = "right", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "down", when = "rail_vertical", extra_modifiers = false },
+#   { chord = "tab", extra_modifiers = false },
+# ]
+# move the Space earlier (space_reorder).
+# move_prev = [
+#   { chord = "shift+left", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "shift+up", when = "rail_vertical", extra_modifiers = false },
+# ]
+# move the Space later (space_reorder).
+# move_next = [
+#   { chord = "shift+right", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "shift+down", when = "rail_vertical", extra_modifiers = false },
+# ]
+# the first Space.
+# first = [
+#   { chord = "home", extra_modifiers = ["shift"] },
+# ]
+# the last Space.
+# last = [
+#   { chord = "end", extra_modifiers = ["shift"] },
+# ]
+# open the Space, or commit a rename.
+# open = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# rename the Space.
+# rename = [
+#   { chord = "f2", extra_modifiers = ["shift"] },
+# ]
+# ask to delete the Space.
+# delete = [
+#   { chord = "delete", extra_modifiers = ["shift"] },
+# ]
+# open the Space's menu.
+# menu = [
+#   { chord = "shift+f10", extra_modifiers = false },
+#   { chord = "contextmenu", extra_modifiers = ["shift"] },
+# ]
+# cancel a rename, or return to the pane.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.rename] renaming a tab in place
+# keep the new name.
+# commit = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# keep the old name.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.settings] the Settings panel
+# the row above, or back to the sections.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# the row below, or into the rows.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# the previous section, or step the value down.
+# left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# the next section, or step the value up.
+# right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# change or open the row.
+# activate = [
+#   { chord = "enter", when = "!repeat", extra_modifiers = ["ctrl", "alt", "super"] },
+# ]
+# edit the row's value.
+# edit = [
+#   { chord = "shift+enter", when = "!repeat", extra_modifiers = true },
+# ]
+# back out one level, or close Settings.
+# cancel = [
+#   { chord = "escape", when = "!repeat", extra_modifiers = true },
+# ]
+# [key_contexts.space_field] a text field in the Space panel
+# save the field.
+# submit = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# close the field.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# delete the last character.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = true },
+# ]
+# select the whole field.
+# select_all = [
+#   { chord = "ctrl+a", match = "character", extra_modifiers = true },
+# ]
+# paste into the field.
+# paste = [
+#   { chord = "ctrl+v", match = "character", extra_modifiers = true },
 # ]
 # [[key_sends]] sends up to 16 bytes to the program; only a person edits these.
 # chord = "ctrl+alt+c"
@@ -1494,14 +1645,23 @@ contexts are `terminal`, `macos_menu`, and one per overlay: `palette`,
 attach and remote pickers), `theme_picker`, `dir_picker`, `overview`,
 `find`, `dialog` (the restart dialog), `transparency`, `prompt` (the session
 name prompt), `restore`, `splash`, `card` (the server card), `placeholder`
-(a pane whose session ended) and `caption` (the walkthrough caption).
-`text` holds the keys every overlay's text field shares: delete back,
-paste and select all. An overlay's own keys come first. The generated
+(a pane whose session ended), `caption` (the walkthrough caption), `rail`
+(the Space rail or sidebar with keyboard focus), `rename` (renaming a tab),
+`settings` and `space_field` (a text field in the Space panel). `text`
+holds the keys text fields share: delete back and forward, paste, select
+all, and caret moves. An overlay's own keys come first. The generated
 template lists every action with its defaults.
+
+On macOS, `terminal` also has `line_start`, `line_end` and `kill_line`
+(Cmd+Left, Cmd+Right and Cmd+Backspace when `macos_shortcuts` is on) and
+`word_left` and `word_right` (Option+Left and Option+Right). They send the
+shell's own keys: Ctrl+A, Ctrl+E, Ctrl+U, Esc b and Esc f. Bind them on any
+platform to send those bytes.
 
 While an overlay is open it owns the keyboard: its bindings act, and any
 other key types into its search field or does nothing. An overlay's `cancel`
-cannot be left without a key: `cancel = []` is refused.
+always keeps a key that works on every press: `cancel = []`, or a cancel
+whose every key has a `when` other than `"!repeat"`, is refused.
 
 ```toml
 [key_contexts.terminal]
@@ -1529,8 +1689,14 @@ can also say:
   `[keys]`.
 - `when`: a condition built from `guest_alt_screen`, `selection`,
   `select_mode`, `keyboard_select`, `scrolled_back`, `smart_ctrl_c`,
-  `query_empty`, `super_held`, `family_collapsed` and `repeat` (the key is
-  held down), joined with `&&`, each optionally negated with `!`.
+  `query_empty`, `super_held`, `family_collapsed`, `repeat` (the key is
+  held down) and `rail_vertical` (the Space rail runs top to bottom),
+  joined with `&&`, each optionally negated with `!`. Up to four
+  such alternatives may be joined with `||`. `when` works in `[keys]` too:
+  `copy`, `select_all`, `scroll_line_up` and `scroll_line_down` default to
+  `"!guest_alt_screen || super_held"`, so they give way to a full-screen
+  program unless Super is held, and an entry without its own `when` keeps
+  that condition.
 - `extra_modifiers`: modifiers the chord does not name that may also be
   held. `true` allows any, `false` none, and a list such as `["shift"]`
   allows exactly those. Without it, Super may be held too, as for every

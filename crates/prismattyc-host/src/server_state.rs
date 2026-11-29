@@ -372,14 +372,26 @@ pub(crate) enum CardKey {
 }
 
 /// Enter starts the server when the card offers it.
+/// The card's answer to a key under the default keymap (tests).
+#[cfg(test)]
 pub(crate) fn key(state: &ServerState, key: &Key) -> CardKey {
-    match key {
-        Key::Named(NamedKey::Enter)
+    let overlay = crate::keybind::default_overlay_action(
+        crate::keybind::Context::Card,
+        key,
+        winit::keyboard::ModifiersState::empty(),
+    );
+    card_key(state, overlay)
+}
+
+/// The card's answer to the card context's `overlay` action for a key.
+pub(crate) fn card_key(state: &ServerState, overlay: Option<&str>) -> CardKey {
+    match overlay {
+        Some("activate")
             if matches!(state, ServerState::Stopped { .. } | ServerState::Failed(_)) =>
         {
             CardKey::Act(CardAction::Start)
         }
-        Key::Named(NamedKey::Enter) => CardKey::Swallow,
+        Some("activate") => CardKey::Swallow,
         _ => CardKey::Pass,
     }
 }

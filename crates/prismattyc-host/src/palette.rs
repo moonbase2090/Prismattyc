@@ -1212,6 +1212,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remapped_palette_menu_and_picker_keys_act_and_the_old_keys_do_not() {
+        use crate::keybind::{action_in, keymap_from_contexts, Context};
+        let keymap = keymap_from_contexts(
+            "[key_contexts.palette]\ndown = \"ctrl+j\"\ncancel = \"ctrl+alt+q\"\n\
+             [key_contexts.menu]\ndown = \"j\"\n\
+             [key_contexts.picker]\ncancel = \"ctrl+alt+q\"\n",
+        );
+        let none = ModifiersState::empty();
+        let ctrl = ModifiersState::CONTROL;
+        let ctrl_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+        let j = Key::Character("j".into());
+        let q = Key::Character("q".into());
+        let down = Key::Named(NamedKey::ArrowDown);
+        let escape = Key::Named(NamedKey::Escape);
+
+        let mut palette = Palette::default();
+        let press = |palette: &mut Palette, key: &Key, mods| {
+            let overlay = action_in(&keymap, Context::Palette, key, mods);
+            palette.key_resolved(key, mods, None, overlay, &keymap)
+        };
+        assert_eq!(press(&mut palette, &j, ctrl), PaletteVerdict::Consumed);
+        assert_eq!(palette.selected, 1, "Ctrl+J moves down");
+        assert_eq!(press(&mut palette, &down, none), PaletteVerdict::Consumed);
+        assert_eq!(palette.selected, 1, "Down no longer moves");
+        assert_eq!(press(&mut palette, &escape, none), PaletteVerdict::Consumed);
+        assert_eq!(press(&mut palette, &q, ctrl_alt), PaletteVerdict::Close);
+        assert_eq!(press(&mut palette, &j, none), PaletteVerdict::Consumed);
+        assert_eq!(palette.query, "j", "an unbound letter still types");
+
+        let mut menu = ContextMenu::new(ContextMenuKind::Pane);
+        let overlay = action_in(&keymap, Context::Menu, &j, none);
+        assert_eq!(menu.key_resolved(overlay, 3), ContextMenuVerdict::Consumed);
+        assert_eq!(menu.selected, 1, "J moves down the menu");
+        let overlay = action_in(&keymap, Context::Menu, &down, none);
+        assert_eq!(menu.key_resolved(overlay, 3), ContextMenuVerdict::Consumed);
+        assert_eq!(menu.selected, 1, "Down no longer moves");
+
+        let mut picker = SpacePicker::new(SpacePickerKind::Open);
+        let overlay = action_in(&keymap, Context::Picker, &escape, none);
+        assert_eq!(
+            picker.key_resolved(&escape, none, overlay, &[]),
+            SpacePickerVerdict::Consumed
+        );
+        let overlay = action_in(&keymap, Context::Picker, &q, ctrl_alt);
+        assert_eq!(
+            picker.key_resolved(&q, ctrl_alt, overlay, &[]),
+            SpacePickerVerdict::Close
+        );
+    }
+
+    #[test]
     fn every_context_menu_made_is_a_new_opening() {
         let first = ContextMenu::new(ContextMenuKind::Pane);
         let second = ContextMenu::new(ContextMenuKind::Pane);

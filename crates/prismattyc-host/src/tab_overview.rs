@@ -185,26 +185,38 @@ impl Overview {
     }
 
     /// Apply one key. Typing filters; the arrows follow the grid.
+    /// Handle a key under the default keymap (tests).
+    #[cfg(test)]
     pub(super) fn key(&mut self, key: &Key, typed: Option<&str>) -> Verdict {
-        match key {
-            Key::Named(NamedKey::Escape) => return Verdict::Close,
-            Key::Named(NamedKey::Enter) => {
+        let overlay = crate::keybind::default_overlay_action(
+            crate::keybind::Context::Overview,
+            key,
+            winit::keyboard::ModifiersState::empty(),
+        );
+        self.key_resolved(overlay, typed)
+    }
+
+    /// Handle a key. `overlay` is the overview context's action for it;
+    /// `typed` is the text any other key types into the filter.
+    pub(super) fn key_resolved(&mut self, overlay: Option<&str>, typed: Option<&str>) -> Verdict {
+        match overlay {
+            Some("cancel") => return Verdict::Close,
+            Some("open") => {
                 return match self.selected_card() {
                     Some(card) => Verdict::Open(card.target.clone()),
                     None => Verdict::Stay,
                 }
             }
-            Key::Named(NamedKey::ArrowLeft) => self.step(-1),
-            Key::Named(NamedKey::ArrowRight) => self.step(1),
-            Key::Named(NamedKey::ArrowUp) => self.step(-(self.columns.max(1) as isize)),
-            Key::Named(NamedKey::ArrowDown) => self.step(self.columns.max(1) as isize),
-            Key::Named(NamedKey::Home) => self.select_visible(0),
-            Key::Named(NamedKey::End) => {
+            Some("left") => self.step(-1),
+            Some("right") | Some("next") => self.step(1),
+            Some("up") => self.step(-(self.columns.max(1) as isize)),
+            Some("down") => self.step(self.columns.max(1) as isize),
+            Some("first") => self.select_visible(0),
+            Some("last") => {
                 let count = self.visible().len();
                 self.select_visible(count.saturating_sub(1));
             }
-            Key::Named(NamedKey::Tab) => self.step(1),
-            Key::Named(NamedKey::Backspace) => {
+            Some("delete_back") => {
                 let mut filter = self.filter.clone();
                 filter.pop();
                 self.set_filter(filter);
@@ -497,16 +509,29 @@ pub(super) fn dispatch_key(host: &mut HostState, event: &winit::event::KeyEvent)
     // Chords are not typing: Ctrl, Alt and Command never add to the filter.
     let chord = modifiers.control_key() || modifiers.alt_key() || modifiers.super_key();
     let typed = if chord { None } else { event.text.as_deref() };
-    apply_key(host, &event.logical_key, typed);
+    let overlay = overlay_action(host, keybind::Context::Overview, event);
+    apply_action(host, overlay, typed);
 }
 
-/// Apply one key to the open overview: move, filter, open or close.
-pub(super) fn apply_key(host: &mut HostState, key: &Key, typed: Option<&str>) {
+/// Apply one key to the open overview by its overview action: move, open
+/// or close; any other key types `typed` into the filter.
+pub(super) fn apply_action(host: &mut HostState, overlay: Option<&str>, typed: Option<&str>) {
     let Some(overview) = host.tab_overview.as_mut() else {
         return;
     };
-    let verdict = overview.key(key, typed);
+    let verdict = overview.key_resolved(overlay, typed);
     finish(host, verdict);
+}
+
+/// Apply one key under the default keymap (Linux input routing tests).
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn apply_key(host: &mut HostState, key: &Key, typed: Option<&str>) {
+    let overlay = crate::keybind::default_overlay_action(
+        crate::keybind::Context::Overview,
+        key,
+        winit::keyboard::ModifiersState::empty(),
+    );
+    apply_action(host, overlay, typed);
 }
 
 fn finish(host: &mut HostState, verdict: Verdict) {
@@ -532,7 +557,7 @@ pub(super) fn activate(host: &mut HostState, row: usize) {
         return;
     };
     overview.select_visible(row);
-    let verdict = overview.key(&Key::Named(NamedKey::Enter), None);
+    let verdict = overview.key_resolved(Some("open"), None);
     finish(host, verdict);
 }
 
@@ -1170,6 +1195,34 @@ fn paint_overview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remapped_overview_keys_act_and_the_old_keys_do_not() {
+        use crate::keybind::{action_in, keymap_from_contexts, Context};
+        let keymap =
+            keymap_from_contexts("[key_contexts.overview]\nright = \"l\"\ncancel = \"q\"\n");
+        let none = winit::keyboard::ModifiersState::empty();
+        let mut view = overview(&["one", "two", "three"], 0);
+        let press = |view: &mut Overview, key: Key, typed: Option<&str>| {
+            let overlay = action_in(&keymap, Context::Overview, &key, none);
+            view.key_resolved(overlay, typed)
+        };
+        let start = view.position();
+        press(&mut view, Key::Character("l".into()), Some("l"));
+        assert_ne!(view.position(), start, "L moves right");
+        assert_eq!(view.filter, "", "a bound key does not type");
+        let moved = view.position();
+        press(&mut view, Key::Named(NamedKey::ArrowRight), None);
+        assert_eq!(view.position(), moved, "Right no longer moves");
+        assert_eq!(
+            press(&mut view, Key::Named(NamedKey::Escape), None),
+            Verdict::Stay
+        );
+        assert_eq!(
+            press(&mut view, Key::Character("q".into()), Some("q")),
+            Verdict::Close
+        );
+    }
 
     fn card(title: &str, current: bool) -> Card {
         Card {

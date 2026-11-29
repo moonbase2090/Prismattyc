@@ -124,42 +124,53 @@ impl RestorePrompt {
             .flatten()
     }
 
+    /// Handle a key under the default keymap (tests).
+    #[cfg(test)]
     fn key(&mut self, key: &Key) -> Option<bool> {
+        let overlay = crate::keybind::default_overlay_action(
+            crate::keybind::Context::Restore,
+            key,
+            winit::keyboard::ModifiersState::empty(),
+        );
+        self.act(overlay)
+    }
+
+    /// Handle the restore context's `overlay` action for a key. Some(true)
+    /// restores, Some(false) starts fresh.
+    fn act(&mut self, overlay: Option<&str>) -> Option<bool> {
         // Any deliberate navigation cancels the countdown.
         self.automatic_at = None;
         self.held_for_splash = false;
-        match key {
-            Key::Named(NamedKey::Enter) => Some(self.selected == 0),
-            Key::Named(NamedKey::Escape) => Some(false),
-            Key::Named(
-                NamedKey::ArrowUp
-                | NamedKey::ArrowDown
-                | NamedKey::Tab
-                | NamedKey::ArrowLeft
-                | NamedKey::ArrowRight,
-            ) => {
+        match overlay? {
+            "choose" => Some(self.selected == 0),
+            "cancel" | "decline" => Some(false),
+            "accept" => Some(true),
+            "toggle" => {
                 self.selected = 1 - self.selected;
                 None
             }
-            Key::Character(value)
-                if value.eq_ignore_ascii_case("r") || value.eq_ignore_ascii_case("y") =>
-            {
-                Some(true)
-            }
-            Key::Character(value) if value.eq_ignore_ascii_case("n") => Some(false),
             _ => None,
         }
     }
 }
 
+/// Handle a key under the default keymap (Linux window tests).
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn dispatch_key(host: &mut HostState, key: &Key, repeat: bool) {
+    let overlay =
+        crate::keybind::default_overlay_action(keybind::Context::Restore, key, host.modifiers);
+    dispatch_action(host, overlay, repeat);
+}
+
+/// Handle the restore context's `overlay` action for a key.
+pub(super) fn dispatch_action(host: &mut HostState, overlay: Option<&str>, repeat: bool) {
     if repeat {
         return;
     }
     let decision = host
         .restore_prompt
         .as_mut()
-        .and_then(|prompt| prompt.key(key));
+        .and_then(|prompt| prompt.act(overlay));
     if let Some(accept) = decision {
         finish(host, accept);
     }

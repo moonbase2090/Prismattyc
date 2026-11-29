@@ -147,7 +147,7 @@ fn is_ident(b: u8) -> bool {
 }
 
 /// Find hits in one file, naming the innermost enclosing function. Code under
-/// `#[cfg(test)]` is skipped.
+/// `#[cfg(test)]` or `#[cfg(all(test, ...))]` is skipped.
 fn scan_source(file: &str, source: &str) -> Vec<Hit> {
     let code = strip(source);
     let bytes = code.as_bytes();
@@ -167,9 +167,9 @@ fn scan_source(file: &str, source: &str) -> Vec<Hit> {
             i += 1;
             continue;
         }
-        if code[i..].starts_with("#[cfg(test)]") {
+        if code[i..].starts_with("#[cfg(test)]") || code[i..].starts_with("#[cfg(all(test,") {
             pending_test = true;
-            i += "#[cfg(test)]".len();
+            i += code[i..].find(']').map_or(1, |end| end + 1);
             continue;
         }
         if b == b'{' {
@@ -218,7 +218,8 @@ fn scan_source(file: &str, source: &str) -> Vec<Hit> {
             i = end;
             continue;
         }
-        if test_skip.is_none() {
+        // A test-only item's signature is test code too.
+        if test_skip.is_none() && !pending_test {
             for pattern in PATTERNS {
                 if word_start && code[i..].starts_with(pattern) {
                     // A parameter type belongs to the function it declares.
@@ -376,6 +377,10 @@ fn the_scan_finds_each_pattern_and_ignores_comments_strings_and_tests() {
     }
     fixture.push_str("fn quiet() {\n    // NamedKey::Enter in a comment\n    let s = \"KeyCode::KeyA in a string\";\n    let c = '{';\n}\n");
     fixture.push_str("#[cfg(test)]\nmod tests {\n    fn t() { let _ = NamedKey::Enter; }\n}\n");
+    fixture.push_str(
+        "#[cfg(all(test, target_os = \"linux\"))]\nfn linux_only() { let _ = NamedKey::Enter; }\n",
+    );
+    fixture.push_str("#[cfg(test)]\nfn signature_only(key: PhysicalKey) {}\n");
     let hits = scan_source("fixture.rs", &fixture);
     let found: BTreeSet<&str> = hits.iter().map(|hit| hit.pattern).collect();
     assert_eq!(
@@ -392,7 +397,8 @@ fn the_scan_finds_each_pattern_and_ignores_comments_strings_and_tests() {
     }
     assert!(
         hits.iter()
-            .all(|hit| hit.function != "quiet" && hit.function != "t"),
+            .all(|hit| !["quiet", "t", "linux_only", "signature_only"]
+                .contains(&hit.function.as_str())),
         "comments, strings and test code are skipped: {hits:?}"
     );
     // The allowlist logic: an entry for the function lets it through, and

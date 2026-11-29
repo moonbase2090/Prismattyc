@@ -919,6 +919,15 @@ pub const DIR_PICKER: &[ContextAction] = &[
         tier: Tier::Normal,
     },
     ContextAction {
+        name: "paste",
+        describe: "paste into the query",
+        defaults: &[
+            typed("ctrl+v", extra::ANY, ""),
+            typed("super+v", extra::ANY, ""),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
         name: "toggle_hidden",
         describe: "show or hide hidden directories",
         defaults: &[
@@ -1222,25 +1231,25 @@ pub const SPLASH: &[ContextAction] = &[
     ContextAction {
         name: "topic_1",
         describe: "show what's new",
-        defaults: &[typed("1", extra::NOT_SHIFT, "")],
+        defaults: &[typed("1", extra::ANY, "")],
         tier: Tier::Normal,
     },
     ContextAction {
         name: "topic_2",
         describe: "show the docs",
-        defaults: &[typed("2", extra::NOT_SHIFT, "")],
+        defaults: &[typed("2", extra::ANY, "")],
         tier: Tier::Normal,
     },
     ContextAction {
         name: "topic_3",
         describe: "show the changelog",
-        defaults: &[typed("3", extra::NOT_SHIFT, "")],
+        defaults: &[typed("3", extra::ANY, "")],
         tier: Tier::Normal,
     },
     ContextAction {
         name: "topic_4",
         describe: "start the walkthrough",
-        defaults: &[typed("4", extra::NOT_SHIFT, "")],
+        defaults: &[typed("4", extra::ANY, "")],
         tier: Tier::Normal,
     },
 ];
@@ -1872,6 +1881,171 @@ mod tests {
         );
         let err = KeyMap::from_config_full(None, Some(&bad_match), None, false, false).unwrap_err();
         assert!(err.contains("match must be"), "{err}");
+    }
+
+    /// The key event a chord describes, with facts that satisfy `when`.
+    fn event_for(binding: &Binding) -> (Logical, Physical, Mods, Facts) {
+        let chord = binding.chord;
+        let logical = match chord.key {
+            crate::KeySpec::Char(c) => Logical::Character(c.to_string()),
+            crate::KeySpec::Named(name) => Logical::Named(name),
+        };
+        let mods = Mods {
+            ctrl: chord.ctrl,
+            shift: chord.shift,
+            alt: chord.alt,
+            super_key: chord.super_key,
+        };
+        (
+            logical,
+            Physical::Unidentified,
+            mods,
+            Facts(binding.when.required),
+        )
+    }
+
+    #[test]
+    fn every_default_key_reaches_its_action_in_every_context() {
+        for mac in [false, true] {
+            let maps = build(None, mac).unwrap();
+            for context in Context::ALL {
+                let bindings = maps.bindings(context);
+                for action in context.actions() {
+                    let any_mac_only = action.defaults.iter().any(|d| d.mac_only);
+                    if action.defaults.is_empty() || (any_mac_only && !mac) {
+                        continue;
+                    }
+                    let mine: Vec<&Binding> = bindings
+                        .iter()
+                        .filter(|b| b.action == action.name)
+                        .collect();
+                    assert!(
+                        !mine.is_empty(),
+                        "{context}.{} has its defaults",
+                        action.name
+                    );
+                    for binding in mine {
+                        let (logical, physical, mods, facts) = event_for(binding);
+                        assert_eq!(
+                            maps.resolve(context, &logical, physical, mods, facts),
+                            Some(action.name),
+                            "{context}: {} reaches {}",
+                            binding.chord,
+                            action.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_keys_ignore_exactly_the_modifiers_they_always_ignored() {
+        let maps = build(None, false).unwrap();
+        let resolve = |context: Context, key: crate::KeyName, mods: Mods| {
+            maps.resolve(
+                context,
+                &Logical::Named(key),
+                Physical::Unidentified,
+                mods,
+                Facts::default(),
+            )
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::NONE
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::NONE
+        };
+        let cmd = Mods {
+            super_key: true,
+            ..Mods::NONE
+        };
+        let up = crate::KeyName::ArrowUp;
+        // The palette moved with Shift held, but not with Ctrl or Super.
+        assert_eq!(resolve(Context::Palette, up, shift), Some("up"));
+        assert_eq!(resolve(Context::Palette, up, ctrl), None);
+        assert_eq!(resolve(Context::Palette, up, cmd), None);
+        // The theme picker ignored every modifier.
+        assert_eq!(resolve(Context::ThemePicker, up, ctrl), Some("up"));
+        // Escape closed every overlay whatever was held.
+        let all = extra::ANY;
+        for context in Context::ALL
+            .into_iter()
+            .filter(|c| c.action("cancel").is_some())
+        {
+            assert_eq!(
+                resolve(context, crate::KeyName::Escape, all),
+                Some("cancel"),
+                "{context}"
+            );
+        }
+        // Find: Shift turns Enter into the previous match; Ctrl does nothing.
+        let enter = crate::KeyName::Enter;
+        assert_eq!(resolve(Context::Find, enter, Mods::NONE), Some("next"));
+        assert_eq!(resolve(Context::Find, enter, shift), Some("prev"));
+        assert_eq!(resolve(Context::Find, enter, ctrl), None);
+        // The session prompt: Tab moves on, Shift+Tab moves back.
+        let tab = crate::KeyName::Tab;
+        assert_eq!(resolve(Context::Prompt, tab, ctrl), Some("next_button"));
+        assert_eq!(resolve(Context::Prompt, tab, shift), Some("prev_button"));
+        // The placeholder pane reopened on Enter with Super, not with Shift.
+        assert_eq!(resolve(Context::Placeholder, enter, cmd), Some("reopen"));
+        assert_eq!(resolve(Context::Placeholder, enter, shift), None);
+    }
+
+    #[test]
+    fn an_overlay_cancel_cannot_be_unbound() {
+        let mut map = KeyContexts::new();
+        map.insert(
+            "palette".into(),
+            [("cancel".to_string(), ContextValue::Many(vec![]))]
+                .into_iter()
+                .collect(),
+        );
+        let err = KeyMap::from_config_full(None, Some(&map), None, false, false).unwrap_err();
+        assert!(
+            err.contains("palette.cancel") && err.contains("always be closed"),
+            "{err}"
+        );
+        // Moving it to another key is fine.
+        map.get_mut("palette").unwrap().insert(
+            "cancel".into(),
+            ContextValue::One(ChordEntry::Text("ctrl+alt+q".into())),
+        );
+        let keymap = KeyMap::from_config_full(None, Some(&map), None, false, false).unwrap();
+        assert_eq!(
+            keymap.contexts().chords(Context::Palette, "cancel").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn extra_modifiers_take_true_false_or_a_list() {
+        let entry = |extra: ExtraModifiers| ChordEntry::Full {
+            chord: "down".into(),
+            match_by: None,
+            when: None,
+            confirm_reserved: None,
+            extra_modifiers: Some(extra),
+        };
+        let parse =
+            |extra| parse_entry(Context::Palette, "down", &entry(extra)).map(|(b, _)| b.extra);
+        assert_eq!(parse(ExtraModifiers::All(true)).unwrap(), extra::ANY);
+        assert_eq!(parse(ExtraModifiers::All(false)).unwrap(), Mods::NONE);
+        assert_eq!(
+            parse(ExtraModifiers::Named(vec!["shift".into()])).unwrap(),
+            extra::SHIFT
+        );
+        let err = parse(ExtraModifiers::Named(vec!["hyper".into()])).unwrap_err();
+        assert!(err.contains("hyper"), "{err}");
+        // Without the option, Super may be held, as for every chord.
+        let plain = parse_entry(Context::Palette, "down", &ChordEntry::Text("down".into()))
+            .unwrap()
+            .0;
+        assert_eq!(plain.extra, extra::LEGACY);
     }
 
     #[test]

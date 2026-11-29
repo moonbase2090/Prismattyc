@@ -217,14 +217,24 @@ fn verify_find_and_theme_modals(host: &mut HostState) {
     assert!(find_key_try_open(
         host,
         &Key::Character("f".into()),
+        PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
         Some(keybind::Action::Find),
         false,
     ));
     assert!(host.find.active);
     host.modifiers = ModifiersState::empty();
-    assert!(find_key_while_open(host, &Key::Character("z".into())));
+    let unknown = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
+    assert!(find_key_while_open(
+        host,
+        &Key::Character("z".into()),
+        unknown
+    ));
     assert_eq!(host.find.query, "z");
-    assert!(find_key_while_open(host, &Key::Named(NamedKey::Escape)));
+    assert!(find_key_while_open(
+        host,
+        &Key::Named(NamedKey::Escape),
+        unknown
+    ));
     assert!(!host.find.active);
 
     host.theme_picker = None;

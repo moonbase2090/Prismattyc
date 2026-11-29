@@ -239,34 +239,50 @@ impl DirPicker {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
+    /// Handle a key under the default keymap (tests).
+    #[cfg(test)]
     pub(crate) fn key(&mut self, key: &Key, mods: ModifiersState) -> Verdict {
+        let overlay =
+            crate::keybind::default_overlay_action(crate::keybind::Context::DirPicker, key, mods);
+        self.key_resolved(key, mods, overlay)
+    }
+
+    /// Handle a key. `overlay` is the directory picker context's action for
+    /// it; other keys type into the query.
+    pub(crate) fn key_resolved(
+        &mut self,
+        key: &Key,
+        mods: ModifiersState,
+        overlay: Option<&str>,
+    ) -> Verdict {
         let rows = self.rows();
-        let command = mods.control_key() || mods.super_key();
-        match key {
-            Key::Named(NamedKey::Escape) => Verdict::Close,
-            Key::Named(NamedKey::Enter) => {
+        match overlay {
+            Some("cancel") => return Verdict::Close,
+            Some(how @ ("open" | "open_split")) => {
                 let Some(target) = rows.get(self.selected).and_then(|row| self.target(row)) else {
                     return Verdict::Consumed;
                 };
                 if matches!(rows.get(self.selected), Some(Row::Typed(_))) {
                     return Verdict::Navigate(target);
                 }
-                let how = if mods.alt_key() {
+                let how = if how == "open_split" {
                     OpenAs::Split
                 } else {
                     OpenAs::Tab
                 };
-                Verdict::Open(target, how)
+                return Verdict::Open(target, how);
             }
-            Key::Named(NamedKey::Tab | NamedKey::ArrowRight) => match rows.get(self.selected) {
-                Some(Row::Here) | None => Verdict::Consumed,
-                Some(row) => self
-                    .target(row)
-                    .map_or(Verdict::Consumed, Verdict::Navigate),
-            },
-            Key::Named(NamedKey::ArrowLeft) if self.query.is_empty() => self.parent(),
-            Key::Named(NamedKey::Backspace) => {
-                if self.query.pop().is_some() {
+            Some("into") => {
+                return match rows.get(self.selected) {
+                    Some(Row::Here) | None => Verdict::Consumed,
+                    Some(row) => self
+                        .target(row)
+                        .map_or(Verdict::Consumed, Verdict::Navigate),
+                }
+            }
+            Some("parent") if self.query.is_empty() => return self.parent(),
+            Some("delete_back") => {
+                return if self.query.pop().is_some() {
                     self.selected = 0;
                     self.scroll = 0;
                     Verdict::Consumed
@@ -274,44 +290,48 @@ impl DirPicker {
                     self.parent()
                 }
             }
-            Key::Named(NamedKey::ArrowDown) => self.step(1, rows.len()),
-            Key::Named(NamedKey::ArrowUp) => self.step(-1, rows.len()),
-            Key::Named(NamedKey::PageDown) => {
-                self.step(crate::palette::PAGE_ROWS as isize, rows.len())
-            }
-            Key::Named(NamedKey::PageUp) => {
-                self.step(-(crate::palette::PAGE_ROWS as isize), rows.len())
-            }
-            Key::Named(NamedKey::Home) => {
+            Some("down") => return self.step(1, rows.len()),
+            Some("up") => return self.step(-1, rows.len()),
+            Some("page_down") => return self.step(crate::palette::PAGE_ROWS as isize, rows.len()),
+            Some("page_up") => return self.step(-(crate::palette::PAGE_ROWS as isize), rows.len()),
+            Some("first") => {
                 self.selected = 0;
-                Verdict::Consumed
+                return Verdict::Consumed;
             }
-            Key::Named(NamedKey::End) => {
+            Some("last") => {
                 self.selected = rows.len().saturating_sub(1);
-                Verdict::Consumed
+                return Verdict::Consumed;
             }
             // Command+Shift+. shows hidden folders, as in the macOS Finder.
-            Key::Character(text) if command && (text == "." || text == ">") => {
+            Some("toggle_hidden") => {
                 self.hidden = !self.hidden;
-                self.current()
+                return self
+                    .current()
                     .map(Path::to_path_buf)
-                    .map_or(Verdict::Consumed, Verdict::Navigate)
+                    .map_or(Verdict::Consumed, Verdict::Navigate);
             }
-            Key::Character(text) if !command => {
+            Some(_) => return Verdict::Consumed,
+            None => {}
+        }
+        // Everything else is typed text. Ctrl and Command never type.
+        if mods.control_key() || mods.super_key() {
+            return Verdict::Consumed;
+        }
+        match key {
+            Key::Character(text) => {
                 if text.chars().all(|c| !c.is_control()) {
                     self.query.push_str(text);
                     self.selected = 0;
                     self.scroll = 0;
                 }
-                Verdict::Consumed
             }
-            Key::Named(NamedKey::Space) if !command => {
+            Key::Named(NamedKey::Space) => {
                 self.query.push(' ');
                 self.selected = 0;
-                Verdict::Consumed
             }
-            _ => Verdict::Consumed,
+            _ => {}
         }
+        Verdict::Consumed
     }
 
     /// Add pasted text to the query: its first line, without control
@@ -478,24 +498,20 @@ pub(super) fn handle_key(host: &mut HostState, event: &winit::event::KeyEvent) -
     if event.state != winit::event::ElementState::Pressed {
         return true;
     }
-    // Cmd/Ctrl+V, or Ctrl+Shift+V (the paste key), pastes into the query.
     let modifiers = host.modifiers;
-    if modifiers.control_key() || modifiers.super_key() {
-        if let Key::Character(text) = &overlay_key(event) {
-            if text.eq_ignore_ascii_case("v") {
-                if host.clipboard.is_none() {
-                    host.clipboard = arboard::Clipboard::new().ok();
-                }
-                if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
-                    host.dir_picker
-                        .as_mut()
-                        .expect("picker is open")
-                        .paste(&text);
-                    host.window.request_redraw();
-                }
-                return true;
-            }
+    let overlay = overlay_action(host, keybind::Context::DirPicker, event);
+    if overlay == Some("paste") {
+        if host.clipboard.is_none() {
+            host.clipboard = arboard::Clipboard::new().ok();
         }
+        if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+            host.dir_picker
+                .as_mut()
+                .expect("picker is open")
+                .paste(&text);
+            host.window.request_redraw();
+        }
+        return true;
     }
     let typed = palette::typed_character_key(
         &overlay_key(event),
@@ -507,7 +523,7 @@ pub(super) fn handle_key(host: &mut HostState, event: &winit::event::KeyEvent) -
         .dir_picker
         .as_mut()
         .expect("picker is open")
-        .key(&typed, modifiers);
+        .key_resolved(&typed, modifiers, overlay);
     apply(host, verdict);
     true
 }
@@ -525,7 +541,7 @@ pub(super) fn click(host: &mut HostState, x: usize, y: usize) {
         return;
     };
     picker.selected = row;
-    let verdict = picker.key(&Key::Named(NamedKey::Enter), ModifiersState::empty());
+    let verdict = picker.key_resolved(&Key::Dead(None), ModifiersState::empty(), Some("open"));
     apply(host, verdict);
 }
 
@@ -585,6 +601,36 @@ pub(super) const FOOTER: &str =
 mod tests {
     use super::*;
     use prismattyc_mux::dir_list::DirEntry;
+
+    #[test]
+    fn remapped_dir_picker_keys_act_and_the_old_keys_do_not() {
+        use crate::keybind::{action_in, keymap_from_contexts, Context};
+        let keymap = keymap_from_contexts(
+            "[key_contexts.dir_picker]\nopen_split = \"ctrl+enter\"\nopen = \"enter\"\n",
+        );
+        let mut picker = loaded("/work", Some("/"), &["app", "docs"]);
+        picker.selected = 1;
+        let press = |picker: &mut DirPicker, key: Key, mods: ModifiersState| {
+            let overlay = action_in(&keymap, Context::DirPicker, &key, mods);
+            picker.key_resolved(&key, mods, overlay)
+        };
+        let enter = Key::Named(NamedKey::Enter);
+        assert!(matches!(
+            press(&mut picker, enter.clone(), ModifiersState::CONTROL),
+            Verdict::Open(_, OpenAs::Split)
+        ));
+        assert!(
+            matches!(
+                press(&mut picker, enter.clone(), ModifiersState::ALT),
+                Verdict::Consumed
+            ),
+            "Alt+Enter no longer splits"
+        );
+        assert!(matches!(
+            press(&mut picker, enter, ModifiersState::empty()),
+            Verdict::Open(_, OpenAs::Tab)
+        ));
+    }
 
     fn listing(path: &str, parent: Option<&str>, names: &[&str]) -> DirListing {
         DirListing {

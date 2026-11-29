@@ -233,6 +233,36 @@ pub fn default_overlay_action(
     default_overlay_action_with(context, key, modifiers, Facts::default())
 }
 
+/// A keymap built from `[key_contexts]` config text (tests).
+#[cfg(test)]
+pub fn keymap_from_contexts(text: &str) -> KeyMap {
+    #[derive(serde::Deserialize)]
+    struct Tables {
+        key_contexts: KeyContexts,
+    }
+    let tables: Tables = toml::from_str(text).expect("key_contexts parse");
+    KeyMap::from_config_full(None, Some(&tables.key_contexts), None, false, false)
+        .expect("key_contexts are valid")
+}
+
+/// The action `key` triggers in `context` under `keymap` (tests).
+#[cfg(test)]
+pub fn action_in(
+    keymap: &KeyMap,
+    context: Context,
+    key: &Key,
+    modifiers: ModifiersState,
+) -> Option<&'static str> {
+    overlay_action(
+        keymap,
+        context,
+        key,
+        PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+        modifiers,
+        Facts::default(),
+    )
+}
+
 /// Like [`default_overlay_action`], with facts.
 #[cfg(test)]
 pub fn default_overlay_action_with(

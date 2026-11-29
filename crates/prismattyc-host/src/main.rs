@@ -2338,16 +2338,23 @@ fn e2e_dismiss_due(elapsed_ms: u64, deadline_ms: u64) -> bool {
     elapsed_ms >= deadline_ms
 }
 
-/// Apply a splash key. Quit is `SplashApply.quit` from `splash_key_plan`.
-/// Shared by winit `KeyboardInput` and `PRISMATTYC_E2E_DISMISS_SPLASH_MS`.
+/// Apply a splash key under the default keymap (Linux window tests).
+#[cfg(all(test, target_os = "linux"))]
 fn dispatch_splash_key(host: &mut HostState, key: &Key, modifiers: ModifiersState) {
+    let overlay = keybind::default_overlay_action(keybind::Context::Splash, key, modifiers);
+    dispatch_splash_action(host, overlay);
+}
+
+/// Apply a splash action. Quit is `SplashApply.quit` from `splash_key_plan`.
+/// Shared by winit `KeyboardInput` and `PRISMATTYC_E2E_DISMISS_SPLASH_MS`.
+fn dispatch_splash_action(host: &mut HostState, overlay: Option<&str>) {
     let Some(splash_state) = host.splash else {
         return;
     };
     let applied = apply_splash_outcome(
         &mut host.splash,
         splash_state,
-        splash_key_plan(splash::key_action(splash_state.page, key, modifiers)),
+        splash_key_plan(splash::action_for(splash_state.page, overlay)),
     );
     if applied.start_walkthrough {
         start_walkthrough(host);
@@ -2364,7 +2371,7 @@ fn maybe_e2e_dismiss_splash(host: &mut HostState) {
         return;
     }
     host.e2e_dismiss_at = None;
-    dispatch_splash_key(host, &Key::Named(NamedKey::Enter), ModifiersState::empty());
+    dispatch_splash_action(host, Some("dismiss"));
     host.e2e_second_dump_at = Some(Instant::now() + Duration::from_millis(400));
 }
 
@@ -17053,15 +17060,15 @@ fn find_key_on_alt_screen(host: &mut HostState) -> bool {
 fn find_key_try_open(
     host: &mut HostState,
     logical: &Key,
+    physical: PhysicalKey,
     action: Option<keybind::Action>,
     repeat: bool,
 ) -> bool {
-    // The fallback chords and / while scrolled back are terminal bindings;
-    // they match the typed character, so no physical key is needed.
+    // The fallback chords and / while scrolled back are terminal bindings.
     let fallback = terminal_action(
         &host.keymap,
         logical,
-        PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+        physical,
         host.modifiers,
         terminal_facts(host, false),
     );
@@ -17074,43 +17081,54 @@ fn find_key_try_open(
     true
 }
 
-fn find_key_while_open(host: &mut HostState, logical: &Key) -> bool {
-    if matches!(logical, Key::Named(NamedKey::Escape)) {
-        close_find(&mut host.find);
-        host.selection.clear();
-        host.dirty = true;
-        return true;
-    }
-    if host.smart_ctrl_c && is_copy_chord(logical, host.modifiers, host.selection.range().is_some())
-    {
-        let _ = copy_selection_native(host);
-        return true;
-    }
-    let shift = host.modifiers.shift_key();
-    let ctrl = host.modifiers.control_key();
-    let alt = host.modifiers.alt_key();
-    if matches!(logical, Key::Named(NamedKey::Enter | NamedKey::F3)) && !ctrl && !alt {
-        let pane = host.mux.focused_mut();
-        let (content, selection, scroll) = pane.selectable_content();
-        apply_find_step(&mut host.find, selection, scroll, content, shift);
-        host.dirty = true;
-        return true;
-    }
-    if matches!(logical, Key::Named(NamedKey::Backspace)) && !ctrl && !alt {
-        host.find.query.pop();
-        host.find.last = None;
-        host.find.rank = None;
-        if host.find.query.is_empty() {
-            host.mux.focused_mut().selection.clear();
-        } else {
+fn find_key_while_open(host: &mut HostState, logical: &Key, physical: PhysicalKey) -> bool {
+    let facts = keybind::Facts::default()
+        .with(keybind::Fact::SmartCtrlC, host.smart_ctrl_c)
+        .with(keybind::Fact::Selection, host.selection.range().is_some());
+    let overlay = keybind::overlay_action(
+        &host.keymap,
+        keybind::Context::Find,
+        logical,
+        physical,
+        host.modifiers,
+        facts,
+    );
+    match overlay {
+        Some("cancel") => {
+            close_find(&mut host.find);
+            host.selection.clear();
+            host.dirty = true;
+            return true;
+        }
+        Some("copy") => {
+            let _ = copy_selection_native(host);
+            return true;
+        }
+        Some(step @ ("next" | "prev")) => {
             let pane = host.mux.focused_mut();
             let (content, selection, scroll) = pane.selectable_content();
-            apply_find_step(&mut host.find, selection, scroll, content, false);
+            apply_find_step(&mut host.find, selection, scroll, content, step == "prev");
+            host.dirty = true;
+            return true;
         }
-        host.dirty = true;
-        return true;
+        Some("delete_back") => {
+            host.find.query.pop();
+            host.find.last = None;
+            host.find.rank = None;
+            if host.find.query.is_empty() {
+                host.mux.focused_mut().selection.clear();
+            } else {
+                let pane = host.mux.focused_mut();
+                let (content, selection, scroll) = pane.selectable_content();
+                apply_find_step(&mut host.find, selection, scroll, content, false);
+            }
+            host.dirty = true;
+            return true;
+        }
+        _ => {}
     }
-    if !ctrl && !alt {
+    // Everything else types into the query. Ctrl and Alt never type.
+    if !host.modifiers.control_key() && !host.modifiers.alt_key() {
         if let Key::Character(ref text) = logical {
             if text.chars().count() == 1 {
                 if let Some(c) = text.chars().next().filter(|c| !c.is_control()) {
@@ -17129,9 +17147,21 @@ fn find_key_while_open(host: &mut HostState, logical: &Key) -> bool {
     true
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn handle_find_key_logical(
     host: &mut HostState,
     logical: &Key,
+    action: Option<keybind::Action>,
+    repeat: bool,
+) -> bool {
+    let unknown = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
+    handle_find_key_at(host, logical, unknown, action, repeat)
+}
+
+fn handle_find_key_at(
+    host: &mut HostState,
+    logical: &Key,
+    physical: PhysicalKey,
     action: Option<keybind::Action>,
     repeat: bool,
 ) -> bool {
@@ -17139,9 +17169,9 @@ fn handle_find_key_logical(
         return false;
     }
     if !host.find.active {
-        return find_key_try_open(host, logical, action, repeat);
+        return find_key_try_open(host, logical, physical, action, repeat);
     }
-    find_key_while_open(host, logical)
+    find_key_while_open(host, logical, physical)
 }
 
 /// Modal find overlay. While open, keys stay host-owned (no PTY inject).
@@ -17151,7 +17181,13 @@ fn handle_find_key(
     event: &winit::event::KeyEvent,
     action: Option<keybind::Action>,
 ) -> bool {
-    handle_find_key_logical(host, &overlay_key(event), action, event.repeat)
+    handle_find_key_at(
+        host,
+        &overlay_key(event),
+        event.physical_key,
+        action,
+        event.repeat,
+    )
 }
 
 fn cycle_theme_index(selected: Option<usize>, count: usize, forward: bool) -> Option<usize> {
@@ -17279,12 +17315,12 @@ fn handle_theme_picker_key(
         return true;
     }
 
-    let logical = overlay_key(event);
-    if matches!(logical, Key::Named(NamedKey::Escape)) {
+    let overlay = overlay_action(host, keybind::Context::ThemePicker, event);
+    if overlay == Some("cancel") {
         cancel_theme_picker(host);
         return true;
     }
-    if matches!(logical, Key::Named(NamedKey::Enter)) && !event.repeat {
+    if overlay == Some("activate") && !event.repeat {
         let (family, selected) = host
             .theme_picker
             .as_ref()
@@ -17341,7 +17377,7 @@ fn handle_theme_picker_key(
         .and_then(|picker| picker.selected);
     let page = visible_rows.max(1);
 
-    if matches!(logical, Key::Named(NamedKey::ArrowRight)) {
+    if overlay == Some("open_family") {
         if let Some(theme::PickerItem::Family { key, members, .. }) =
             current.and_then(|index| items.get(index))
         {
@@ -17360,7 +17396,7 @@ fn handle_theme_picker_key(
         }
         return true;
     }
-    if matches!(logical, Key::Named(NamedKey::ArrowLeft)) {
+    if overlay == Some("back") {
         if family.is_some() {
             let row = picker_root_row_for_theme(&host.theme.id);
             let picker = host.theme_picker.as_mut().expect("picker is open");
@@ -17373,19 +17409,17 @@ fn handle_theme_picker_key(
         return true;
     }
 
-    let next = match logical {
-        Key::Named(NamedKey::ArrowDown) => cycle_theme_index(current, count, true),
-        Key::Named(NamedKey::ArrowUp) => cycle_theme_index(current, count, false),
-        Key::Named(NamedKey::PageDown) if count > 0 => Some(
+    let next = match overlay {
+        Some("down") => cycle_theme_index(current, count, true),
+        Some("up") => cycle_theme_index(current, count, false),
+        Some("page_down") if count > 0 => Some(
             current
                 .map(|index| index.saturating_add(page).min(count.saturating_sub(1)))
                 .unwrap_or(0),
         ),
-        Key::Named(NamedKey::PageUp) if count > 0 => {
-            Some(current.unwrap_or(0).saturating_sub(page))
-        }
-        Key::Named(NamedKey::Home) if count > 0 => Some(0),
-        Key::Named(NamedKey::End) if count > 0 => Some(count - 1),
+        Some("page_up") if count > 0 => Some(current.unwrap_or(0).saturating_sub(page)),
+        Some("first") if count > 0 => Some(0),
+        Some("last") if count > 0 => Some(count - 1),
         _ => return true,
     };
     if let Some(index) = next {
@@ -17460,26 +17494,33 @@ fn handle_transparency_key(
         }
         return open_transparency(host);
     }
-    if let Some(input) = transparency_key_input(event) {
+    if let Some(input) = transparency_key_input(host, event) {
         apply_transparency_input(host, input);
     }
     true
 }
 
-fn transparency_key_input(event: &winit::event::KeyEvent) -> Option<transparency::Input> {
+fn transparency_key_input(
+    host: &HostState,
+    event: &winit::event::KeyEvent,
+) -> Option<transparency::Input> {
     use transparency::Input;
-    match overlay_key(event) {
-        Key::Named(NamedKey::Escape) => Some(Input::Escape),
-        Key::Named(NamedKey::ArrowUp) => Some(Input::Up),
-        Key::Named(NamedKey::ArrowDown) => Some(Input::Down),
-        Key::Named(NamedKey::ArrowLeft) => Some(Input::Left),
-        Key::Named(NamedKey::ArrowRight) => Some(Input::Right),
-        Key::Named(NamedKey::Enter) => Some(Input::Enter),
-        Key::Named(NamedKey::Backspace) => Some(Input::Backspace),
-        Key::Named(NamedKey::Home) => Some(Input::Home),
-        Key::Named(NamedKey::End) => Some(Input::End),
-        Key::Named(NamedKey::PageUp) => Some(Input::PageUp),
-        Key::Named(NamedKey::PageDown) => Some(Input::PageDown),
+    let input = match overlay_action(host, keybind::Context::Dialog, event) {
+        Some("cancel") => Some(Input::Escape),
+        Some("up") => Some(Input::Up),
+        Some("down") => Some(Input::Down),
+        Some("left") => Some(Input::Left),
+        Some("right") => Some(Input::Right),
+        Some("activate") => Some(Input::Enter),
+        Some("delete_back") => Some(Input::Backspace),
+        Some("first") => Some(Input::Home),
+        Some("last") => Some(Input::End),
+        Some("page_up") => Some(Input::PageUp),
+        Some("page_down") => Some(Input::PageDown),
+        _ => None,
+    };
+    // Any other key types its character.
+    input.or_else(|| match overlay_key(event) {
         Key::Character(text) => text
             .chars()
             .next()
@@ -17491,7 +17532,7 @@ fn transparency_key_input(event: &winit::event::KeyEvent) -> Option<transparency
             .and_then(|text| text.chars().next())
             .filter(|ch| !ch.is_control())
             .map(Input::Char),
-    }
+    })
 }
 
 fn handle_transparency_pointer(host: &mut HostState, event: &WindowEvent) {
@@ -18965,11 +19006,6 @@ fn selection_claims_ctrl_c(selection: &Selection) -> bool {
     range.start_row != range.end_row || range.start_col != range.end_col
 }
 
-fn is_logical_char(logical: &Key, expected: char) -> bool {
-    matches!(logical, Key::Character(text) if text.chars().count() == 1
-        && text.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&expected)))
-}
-
 fn apply_modifier_key_event(modifiers: &mut ModifiersState, logical: &Key, state: ElementState) {
     let pressed = state == ElementState::Pressed;
     let Key::Named(named) = logical else {
@@ -19018,11 +19054,15 @@ fn apply_modifier_physical(
     }
 }
 
+/// True when `logical` copies in find under the default keymap with
+/// smart_ctrl_c on (tests).
+#[cfg(test)]
 fn is_copy_chord(logical: &Key, modifiers: ModifiersState, has_selection: bool) -> bool {
-    if !modifiers.control_key() || modifiers.alt_key() || !is_logical_char(logical, 'c') {
-        return false;
-    }
-    modifiers.shift_key() || has_selection
+    let facts = keybind::Facts::default()
+        .with(keybind::Fact::SmartCtrlC, true)
+        .with(keybind::Fact::Selection, has_selection);
+    keybind::default_overlay_action_with(keybind::Context::Find, logical, modifiers, facts)
+        == Some("copy")
 }
 
 fn extend_selection_keyboard(
@@ -20348,11 +20388,7 @@ fn handle_placeholder_key(host: &mut HostState, event: &winit::event::KeyEvent) 
     if !host.mux.is_placeholder(pane) {
         return false;
     }
-    let enter = matches!(event.logical_key, Key::Named(NamedKey::Enter))
-        && !host.modifiers.control_key()
-        && !host.modifiers.alt_key()
-        && !host.modifiers.shift_key();
-    if !enter {
+    if overlay_action(host, keybind::Context::Placeholder, event) != Some("reopen") {
         return true;
     }
     let Some(id) = host.mux.attach_session_of(pane).map(str::to_string) else {
@@ -22164,21 +22200,34 @@ impl ApplicationHandler<UserAction> for App {
                     event.logical_key = Key::Named(NamedKey::Escape);
                 }
                 if host.session_prompt.is_some() {
-                    session_prompt::dispatch_key(host, &event.logical_key, event.repeat);
+                    let overlay = overlay_action(host, keybind::Context::Prompt, &event);
+                    session_prompt::dispatch_resolved(
+                        host,
+                        &event.logical_key,
+                        overlay,
+                        event.repeat,
+                    );
                     return;
                 }
                 // The splash owns all input while it is up, including when a
                 // restore choice is waiting underneath. Nothing reaches the
                 // session, the mux chords, or the new-window chord.
                 if host.splash.is_some() {
+                    // Digits and letters match the character typed, so they
+                    // work on layouts where digits need Shift.
+                    let overlay = keybind::overlay_action(
+                        &host.keymap,
+                        keybind::Context::Splash,
+                        &event.logical_key,
+                        event.physical_key,
+                        host.modifiers,
+                        keybind::Facts::default(),
+                    );
                     let quit = host.splash.is_some_and(|splash_state| {
-                        splash_key_plan(splash::key_action(
-                            splash_state.page,
-                            &event.logical_key,
-                            host.modifiers,
-                        )) == SplashKeyPlan::Quit
+                        splash_key_plan(splash::action_for(splash_state.page, overlay))
+                            == SplashKeyPlan::Quit
                     });
-                    dispatch_splash_key(host, &event.logical_key, host.modifiers);
+                    dispatch_splash_action(host, overlay);
                     if quit {
                         self.exit_code = 0;
                         event_loop.exit();
@@ -22189,11 +22238,13 @@ impl ApplicationHandler<UserAction> for App {
                     return;
                 }
                 if host.restore_prompt.is_some() {
-                    restore_prompt::dispatch_key(host, &event.logical_key, event.repeat);
+                    let overlay = overlay_action(host, keybind::Context::Restore, &event);
+                    restore_prompt::dispatch_action(host, overlay, event.repeat);
                     return;
                 }
                 if host.restart_modal.is_some() {
-                    restart_modal::dispatch_key(host, &event.logical_key, event.repeat);
+                    let overlay = overlay_action(host, keybind::Context::Dialog, &event);
+                    restart_modal::dispatch_action(host, overlay, event.repeat);
                     return;
                 }
                 if tab_overview::is_open(host) {
@@ -22201,7 +22252,8 @@ impl ApplicationHandler<UserAction> for App {
                     return;
                 }
                 if server_card_accepts_input(host) {
-                    match server_state::key(&host.server, &event.logical_key) {
+                    let overlay = overlay_action(host, keybind::Context::Card, &event);
+                    match server_state::card_key(&host.server, overlay) {
                         server_state::CardKey::Act(action) => {
                             host.server_card_request = Some(action);
                             host.dirty = true;

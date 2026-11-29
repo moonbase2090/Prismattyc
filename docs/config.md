@@ -842,6 +842,11 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # delete_back = [
 #   { chord = "backspace", extra_modifiers = true },
 # ]
+# paste into the query.
+# paste = [
+#   { chord = "ctrl+v", match = "character", extra_modifiers = true },
+#   { chord = "super+v", match = "character", extra_modifiers = true },
+# ]
 # show or hide hidden directories.
 # toggle_hidden = [
 #   { chord = "ctrl+.", match = "character", extra_modifiers = true },
@@ -1032,19 +1037,19 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # ]
 # show what's new.
 # topic_1 = [
-#   { chord = "1", match = "character", extra_modifiers = ["ctrl", "alt", "super"] },
+#   { chord = "1", match = "character", extra_modifiers = true },
 # ]
 # show the docs.
 # topic_2 = [
-#   { chord = "2", match = "character", extra_modifiers = ["ctrl", "alt", "super"] },
+#   { chord = "2", match = "character", extra_modifiers = true },
 # ]
 # show the changelog.
 # topic_3 = [
-#   { chord = "3", match = "character", extra_modifiers = ["ctrl", "alt", "super"] },
+#   { chord = "3", match = "character", extra_modifiers = true },
 # ]
 # start the walkthrough.
 # topic_4 = [
-#   { chord = "4", match = "character", extra_modifiers = ["ctrl", "alt", "super"] },
+#   { chord = "4", match = "character", extra_modifiers = true },
 # ]
 # [key_contexts.card] the server card on a stopped pane
 # start the server.

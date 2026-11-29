@@ -74,7 +74,8 @@ class Profile:
                                + '[keys]\nnew_window = "ctrl+shift+m"\n')
         env = {k: v for k, v in os.environ.items() if not k.startswith(('PMUX', 'PRISMATTYC_', 'XDG_'))}
         env.update(PRISMATTYC_CONFIG=str(self.config), PRISMATTYC_NO_AGENT_SKILLS='1',
-                   PRISMATTYC_LAUNCH_TIMING='1', PATH=str(bins) + os.pathsep + env['PATH'])
+                   PRISMATTYC_LAUNCH_TIMING='1', PRISMATTYC_UI_EVENTS='1',
+                   PATH=str(bins) + os.pathsep + env['PATH'])
         if os.name == 'nt':
             env.update(USERPROFILE=str(self.root / 'home'), LOCALAPPDATA=str(self.root / 'data'),
                        APPDATA=str(self.root / 'config'))

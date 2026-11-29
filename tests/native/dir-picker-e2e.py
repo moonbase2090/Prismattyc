@@ -202,8 +202,9 @@ def main():
         # Reopening the picker gives a change line; the frame just before it
         # shows the new tab after its shell printed its folder.
         keys.press('g', ctrl=True, shift=True)
-        reopened = change(picker(lambda state: True), 'picker open again')
+        reopened = change(lambda ui: ui.get('modal') == 'directory picker', 'picker open again')
         capture('after-open', reopened['seq'] - 1)
+        change(picker(lambda state: True), 'picker listed again')
         keys.press('Escape')
         change(lambda ui: ui.get('modal') is None, 'picker closed by Escape')
         assert sessions() == before | set(new), 'Escape must not open anything'

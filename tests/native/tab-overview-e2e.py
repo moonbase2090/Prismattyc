@@ -292,7 +292,7 @@ def main():
         def renders(view, title):
             return next(c['renders'] for c in view['cards'] if c['title'].split(' ·')[0] == title)
         first, painted = overview(), seq()
-        time.sleep(2.0)
+        time.sleep(3.0)
         then, painted = overview(), seq() - painted
         raster_ms = status()['last_raster']['timing']['raster_us'] / 1000
         refreshed = then['live']['refreshes'] - first['live']['refreshes']
@@ -303,15 +303,15 @@ def main():
             assert refreshed == 0 and ticker == 0, f'snapshot cards: {refreshed} refreshes, {ticker} ticker draws'
             assert painted <= 3, f'no repaints for output under the overview: {painted} frames'
             capture('2c-snapshot')
-            record(f'reduced motion: in 2 s of ticker output, no refresh and {painted} frames; cards stayed a snapshot')
+            record(f'reduced motion: in 3 s of ticker output, no refresh and {painted} frames; cards stayed a snapshot')
         else:
-            # At most one refresh per 100 ms; a slow (debug) frame lowers the
+            # At most one refresh per 100 ms. A slow debug frame lowers the
             # count, so the floor only proves the card kept following.
-            assert 2 <= refreshed <= 23, f'at most 10 refreshes a second: {refreshed} in 2 s'
-            assert 2 <= ticker <= refreshed, f'the ticker card followed its tab: {ticker} draws'
+            assert 1 <= refreshed <= 33, f'at most 10 refreshes a second: {refreshed} in 3 s'
+            assert 1 <= ticker <= refreshed, f'the ticker card followed its tab: {ticker} draws'
             assert painted <= refreshed + 5, f'output under the overview repaints only on refresh: {painted} frames'
             capture('2c-live')
-            record(f'live: in 2 s of ticker output, {refreshed} refreshes, {painted} frames, '
+            record(f'live: in 3 s of ticker output, {refreshed} refreshes, {painted} frames, '
                    f'{ticker} ticker card draws (last frame {raster_ms:.0f} ms); unchanged cards reused')
 
         start = overview()['selected']

@@ -14,7 +14,7 @@ const HELP: &str = "pmux dir list [--path DIR | --pane ID] [--hidden]
 Print the directories in DIR, or in a pane's working directory, as one JSON
 reply. Only directories are listed, sorted by name, up to 2000 of them.
 With no --path or --pane, read one JSON request from stdin, for example
-  {\"version\":1,\"path\":\"/home/me/src\"}
+  {\"version\":1,\"path\":\"/srv/work/src\"}
   {\"version\":1,\"pane\":3,\"hidden\":true}
 A failure is a reply with an error kind and message; the exit status is 0
 whenever a reply was written.";

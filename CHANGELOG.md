@@ -10,6 +10,7 @@
 ### Fixed
 
 - In **Settings > Keybindings**, Escape now cancels key capture and leaves the binding as it was. A key that cannot be bound on its own, such as a plain letter, now says why instead of being ignored. Escape with Ctrl, Alt or Super still binds.
+- In **Settings > Keybindings**, a key with no chord name, such as a media key, is now refused during capture. With a modifier held it used to bind a different chord (Ctrl+Play/Pause became Ctrl+/). Other unbindable keys get a short reason, and a typed space binds as the Space key.
 
 ## [0.3.83] - 2026-11-28
 

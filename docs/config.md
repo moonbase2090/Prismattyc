@@ -553,7 +553,7 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # when = "fact && !fact", extra_modifiers = true, confirm_reserved = true }.
 # An entry replaces that action's defaults; [] unbinds it.
 # [key_contexts.terminal] keys the terminal handles before the program sees them
-# copy the selection instead of sending Ctrl+C (with smart_ctrl_c).
+# interrupt; copies a selection when smart_ctrl_c is on.
 # copy_selection = [
 #   { chord = "ctrl+c", match = "character", when = "selection && smart_ctrl_c && !guest_alt_screen" },
 # ]

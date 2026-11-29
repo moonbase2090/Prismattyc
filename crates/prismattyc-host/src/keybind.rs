@@ -1037,5 +1037,14 @@ mod tests {
             let err = KeyMap::from_config(Some(&one("copy", reserved))).unwrap_err();
             assert!(err.contains("reserved"), "{reserved}: {err}");
         }
+        let err = KeyMap::from_config(Some(&one("copy", "ctrl+c"))).unwrap_err();
+        assert!(
+            err.contains("smart_ctrl_c") && err.contains("interrupt"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("copy with a selection, else interrupt"),
+            "{err}"
+        );
     }
 }

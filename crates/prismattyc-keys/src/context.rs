@@ -318,7 +318,7 @@ const MOTION_ALT: &str = "guest_alt_screen && super_held";
 pub const TERMINAL: &[ContextAction] = &[
     ContextAction {
         name: "copy_selection",
-        describe: "copy the selection instead of sending Ctrl+C (with smart_ctrl_c)",
+        describe: "interrupt; copies a selection when smart_ctrl_c is on",
         defaults: &[bind(
             "ctrl+c",
             Character,

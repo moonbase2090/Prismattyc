@@ -199,14 +199,13 @@ def main():
         await_text(new[0], pane, 'beta')
         record(f'Enter opened session {new[0]} whose pane works in project/beta')
 
-        # Reopening the picker gives a change line; the frame just before it
-        # shows the new tab after its shell printed its folder.
         keys.press('g', ctrl=True, shift=True)
-        reopened = change(lambda ui: ui.get('modal') == 'directory picker', 'picker open again')
-        capture('after-open', reopened['seq'] - 1)
         change(picker(lambda state: True), 'picker listed again')
         keys.press('Escape')
-        change(lambda ui: ui.get('modal') is None, 'picker closed by Escape')
+        # The frame that closes the reopened picker shows the new tab, after
+        # its shell printed its folder, with nothing over it.
+        closed_again = change(lambda ui: ui.get('modal') is None, 'picker closed by Escape')
+        capture('after-open', closed_again['seq'])
         assert sessions() == before | set(new), 'Escape must not open anything'
         record('Escape closes the picker without opening a terminal')
         result['status'] = 'PASS'

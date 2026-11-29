@@ -19,7 +19,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import time
@@ -84,11 +83,21 @@ def exercise(bins, out, scratch, revision):
     def key(name):
         run(["xdotool", "key", "--clearmodifiers", name])
 
-    def click(match):
-        row = wait(lambda: next((row for row in panel().get("rows", [])
-                                 if match(row["label"]) and row["hit"]), None), "a clickable row")
-        x, y = row["hit"]
-        run(["xdotool", "mousemove", "--window", wid, str(x), str(y), "click", "1"])
+    def selected_label():
+        details = panel()
+        rows = details.get("rows", [])
+        index = details.get("selected")
+        return rows[index]["label"] if isinstance(index, int) and index < len(rows) else None
+
+    def select(label):
+        """Move the keyboard selection down to the row named `label`."""
+        for _ in range(len(panel().get("rows", [])) + 1):
+            current = selected_label()
+            if current == label:
+                return
+            key("Down")
+            wait(lambda: selected_label() != current, f"the selection to move past {current!r}")
+        raise AssertionError(f"no row {label!r}: {labels()}")
 
     def capture(name):
         run(["import", "-window", wid, out / f"{name}.png"])
@@ -110,9 +119,11 @@ def exercise(bins, out, scratch, revision):
             for _ in range(2):
                 key("Left")
             wait(lambda: panel().get("title") == "SETTINGS — Keybindings", "Keybindings")
-            click(lambda label: re.match(r"^find(:|$)", label) is not None)
+            select("find")
+            key("Return")
             wait(lambda: ENTRY in labels(), "the find editor")
-            click(lambda label: label == ENTRY)
+            select(ENTRY)
+            key("Return")
             wait(lambda: PROMPT in labels(), "the capture prompt")
             capture("capture-prompt")
             print("PASS Enter on the entry starts capture with an Esc hint")

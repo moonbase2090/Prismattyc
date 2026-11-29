@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+prismattyc-keys = { path = "../prismattyc-keys" }
 prismattyc-process = { path = "../prismattyc-process" }
 schemars = { version = "1", features = ["derive"] }
 anyhow.workspace = true

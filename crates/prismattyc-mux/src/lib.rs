@@ -31,6 +31,7 @@ pub mod host_theme;
 mod ids;
 mod image_paste;
 mod inject_submit;
+pub mod keys_config;
 mod layout;
 mod layout_file;
 mod live;

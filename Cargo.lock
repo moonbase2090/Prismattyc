@@ -3680,6 +3680,7 @@ dependencies = [
  "postcard",
  "prismattyc-core",
  "prismattyc-emulator",
+ "prismattyc-keys",
  "prismattyc-process",
  "prismattyc-winres",
  "rusqlite",

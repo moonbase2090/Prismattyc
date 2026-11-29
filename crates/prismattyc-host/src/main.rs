@@ -9419,11 +9419,8 @@ fn pointer_sidebar_row(host: &HostState) -> Option<sidebar::TreeRow> {
 /// Start a rename for the sidebar row under the pointer, or the focused
 /// space when the sidebar already owns the keyboard. Returns whether F2
 /// was taken from the terminal.
-fn sidebar_f2_rename(host: &mut HostState, logical: &Key, repeat: bool) -> bool {
-    let plain_f2 = matches!(logical, Key::Named(NamedKey::F2))
-        && !host.modifiers.control_key()
-        && !host.modifiers.alt_key()
-        && !host.modifiers.super_key();
+/// `plain_f2` is true when the key is the rail's rename key (F2 by default).
+fn sidebar_f2_rename(host: &mut HostState, plain_f2: bool, repeat: bool) -> bool {
     let pointer_row = pointer_sidebar_row(host);
     let route = sidebar_f2_route(
         sidebar_mode(host),
@@ -10063,17 +10060,14 @@ enum RenameStroke {
     Insert(char),
     Backspace,
     DropSelection,
-    Commit,
-    Cancel,
 }
 
 /// winit 0.30 delivers Space as `NamedKey::Space`, not `Character(" ")`.
 /// Mapping it as `_` dropped spaces (`x y z` → `xyz`).
+/// The typed-text stroke for a key that is not one of the field's bound
+/// keys (commit, cancel, delete back).
 fn rename_stroke_from_logical(logical: &Key) -> Option<RenameStroke> {
     match logical {
-        Key::Named(NamedKey::Enter) => Some(RenameStroke::Commit),
-        Key::Named(NamedKey::Escape) => Some(RenameStroke::Cancel),
-        Key::Named(NamedKey::Backspace) => Some(RenameStroke::Backspace),
         Key::Named(NamedKey::Space) => Some(RenameStroke::Insert(' ')),
         Key::Character(text) => text.chars().next().map(RenameStroke::Insert),
         // Windows IME reports the key as Process and the text as Ime::Commit.
@@ -10083,11 +10077,7 @@ fn rename_stroke_from_logical(logical: &Key) -> Option<RenameStroke> {
     }
 }
 
-fn apply_rename_stroke(
-    buffer: &mut String,
-    selected: &mut bool,
-    stroke: RenameStroke,
-) -> Option<bool> {
+fn apply_rename_stroke(buffer: &mut String, selected: &mut bool, stroke: RenameStroke) {
     match stroke {
         RenameStroke::Insert(ch) => {
             if *selected {
@@ -10097,7 +10087,6 @@ fn apply_rename_stroke(
             if !ch.is_control() && buffer.len() < 64 {
                 buffer.push(ch);
             }
-            None
         }
         RenameStroke::Backspace => {
             if *selected {
@@ -10106,14 +10095,8 @@ fn apply_rename_stroke(
             } else {
                 buffer.pop();
             }
-            None
         }
-        RenameStroke::DropSelection => {
-            *selected = false;
-            None
-        }
-        RenameStroke::Commit => Some(true),
-        RenameStroke::Cancel => Some(false),
+        RenameStroke::DropSelection => *selected = false,
     }
 }
 
@@ -10121,20 +10104,33 @@ fn handle_rename_key(host: &mut HostState, event: &winit::event::KeyEvent) -> bo
     if host.tab_rename.is_none() {
         return false;
     }
+    match overlay_action(host, keybind::Context::Rename, event) {
+        Some("commit") => {
+            commit_tab_rename(host);
+            return true;
+        }
+        Some("cancel") => {
+            cancel_tab_rename(host);
+            return true;
+        }
+        _ => {}
+    }
     if command_modifier_blocks_text(&event.logical_key, host.modifiers) {
         return true;
     }
-    let Some(stroke) = rename_stroke_from_logical(&event.logical_key) else {
+    let stroke = if text_action(host, event) == Some("delete_back") {
+        Some(RenameStroke::Backspace)
+    } else {
+        rename_stroke_from_logical(&event.logical_key)
+    };
+    let Some(stroke) = stroke else {
         return true;
     };
     let Some(edit) = host.tab_rename.as_mut() else {
         return true;
     };
-    match apply_rename_stroke(&mut edit.buffer, &mut edit.selected, stroke) {
-        Some(true) => commit_tab_rename(host),
-        Some(false) => cancel_tab_rename(host),
-        None => host.dirty = true,
-    }
+    apply_rename_stroke(&mut edit.buffer, &mut edit.selected, stroke);
+    host.dirty = true;
     true
 }
 
@@ -12418,55 +12414,63 @@ enum SpaceRailKeyDecision {
     Key(space_rail::RailKey),
 }
 
+/// The rail's answer to a key under the default keymap (tests).
+#[cfg(test)]
 fn space_rail_key_decision(
     active: bool,
     side: space_rail::RailSide,
     modifiers: ModifiersState,
     logical_key: &Key,
 ) -> SpaceRailKeyDecision {
+    use keybind::{default_overlay_action, default_overlay_action_with, Context, Fact, Facts};
+    let facts = Facts::default().with(Fact::RailVertical, !side.horizontal());
+    let rail = default_overlay_action_with(Context::Rail, logical_key, modifiers, facts);
+    let text = default_overlay_action(Context::Text, logical_key, modifiers);
+    space_rail_key_resolved(active, side, modifiers, (rail, text), logical_key)
+}
+
+/// The rail's answer to a key. `rail` and `text` are the rail and
+/// text-field contexts' actions for it. Any other key with Ctrl, Alt or
+/// Super returns focus to the pane; without them it edits a name.
+fn space_rail_key_resolved(
+    active: bool,
+    side: space_rail::RailSide,
+    modifiers: ModifiersState,
+    (rail, text): (Option<&str>, Option<&str>),
+    logical_key: &Key,
+) -> SpaceRailKeyDecision {
     use space_rail::{EditStroke, RailKey};
     if !active {
         return SpaceRailKeyDecision::Unhandled;
     }
-    let escape = matches!(logical_key, Key::Named(NamedKey::Escape));
-    if side == space_rail::RailSide::Off
-        || (!escape && (modifiers.control_key() || modifiers.alt_key() || modifiers.super_key()))
-    {
+    if side == space_rail::RailSide::Off {
         return SpaceRailKeyDecision::Leave;
     }
-    let vertical = !side.horizontal();
-    let key = match logical_key {
-        Key::Named(NamedKey::Enter) => RailKey::Enter,
-        Key::Named(NamedKey::Escape) => RailKey::Escape,
-        Key::Named(NamedKey::Delete) => RailKey::Delete,
-        Key::Named(NamedKey::F2) => RailKey::Rename,
-        Key::Named(NamedKey::ArrowLeft) if !vertical && modifiers.shift_key() => RailKey::MovePrev,
-        Key::Named(NamedKey::ArrowRight) if !vertical && modifiers.shift_key() => RailKey::MoveNext,
-        Key::Named(NamedKey::ArrowUp) if vertical && modifiers.shift_key() => RailKey::MovePrev,
-        Key::Named(NamedKey::ArrowDown) if vertical && modifiers.shift_key() => RailKey::MoveNext,
-        Key::Named(NamedKey::ArrowLeft) if !vertical => RailKey::Prev,
-        Key::Named(NamedKey::ArrowRight) if !vertical => RailKey::Next,
-        Key::Named(NamedKey::ArrowUp) if vertical => RailKey::Prev,
-        Key::Named(NamedKey::ArrowDown) if vertical => RailKey::Next,
-        Key::Named(NamedKey::F10) if modifiers.shift_key() => RailKey::Menu,
-        Key::Named(NamedKey::ContextMenu) => RailKey::Menu,
-        Key::Named(NamedKey::Tab) => {
-            if modifiers.shift_key() {
-                RailKey::Prev
-            } else {
-                RailKey::Next
-            }
+    let key = match rail {
+        Some("prev") => RailKey::Prev,
+        Some("next") => RailKey::Next,
+        Some("move_prev") => RailKey::MovePrev,
+        Some("move_next") => RailKey::MoveNext,
+        Some("first") => RailKey::First,
+        Some("last") => RailKey::Last,
+        Some("open") => RailKey::Enter,
+        Some("cancel") => RailKey::Escape,
+        Some("delete") => RailKey::Delete,
+        Some("rename") => RailKey::Rename,
+        Some("menu") => RailKey::Menu,
+        _ if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() => {
+            return SpaceRailKeyDecision::Leave;
         }
-        Key::Named(NamedKey::Home) => RailKey::First,
-        Key::Named(NamedKey::End) => RailKey::Last,
-        Key::Named(NamedKey::Backspace) => RailKey::Edit(EditStroke::Backspace),
-        Key::Named(NamedKey::Space) => RailKey::Edit(EditStroke::Insert(' ')),
-        Key::Named(NamedKey::Process) | Key::Unidentified(_) => RailKey::Edit(EditStroke::Ignore),
-        Key::Character(text) => match text.chars().next() {
-            Some(ch) => RailKey::Edit(EditStroke::Insert(ch)),
-            None => RailKey::Edit(EditStroke::DropSelection),
-        },
-        _ => RailKey::Edit(EditStroke::DropSelection),
+        _ if text == Some("delete_back") => RailKey::Edit(EditStroke::Backspace),
+        _ => RailKey::Edit(match logical_key {
+            Key::Named(NamedKey::Space) => EditStroke::Insert(' '),
+            Key::Named(NamedKey::Process) | Key::Unidentified(_) => EditStroke::Ignore,
+            Key::Character(text) => match text.chars().next() {
+                Some(ch) => EditStroke::Insert(ch),
+                None => EditStroke::DropSelection,
+            },
+            _ => EditStroke::DropSelection,
+        }),
     };
     SpaceRailKeyDecision::Key(key)
 }
@@ -12500,11 +12504,15 @@ fn handle_space_rail_key(host: &mut HostState, event: &winit::event::KeyEvent) -
     } else {
         geom.rail_side
     };
+    let facts = keybind::Facts::default().with(keybind::Fact::RailVertical, !side.horizontal());
+    let rail = overlay_action_with(host, keybind::Context::Rail, event, facts);
+    let text = text_action(host, event);
     let decision = apply_space_reorder_key_gate(
-        space_rail_key_decision(
+        space_rail_key_resolved(
             host.space_rail.is_active(),
             side,
             host.modifiers,
+            (rail, text),
             &event.logical_key,
         ),
         host.space_reorder_enabled,
@@ -12528,20 +12536,16 @@ fn handle_space_rail_key(host: &mut HostState, event: &winit::event::KeyEvent) -
 /// Name editing owns shortcuts too. Ctrl+A or paste must not dismiss the
 /// dialog and send the following text to a shell.
 fn handle_space_name_key(host: &mut HostState, event: &winit::event::KeyEvent) {
-    if event.repeat
-        && matches!(
-            event.logical_key,
-            Key::Named(NamedKey::Enter | NamedKey::Escape)
-        )
-    {
+    let rail = overlay_action(host, keybind::Context::Rail, event);
+    // A held Enter or Escape does not commit or cancel again.
+    if event.repeat && matches!(rail, Some("open" | "cancel")) {
         return;
     }
-    let escape = matches!(event.logical_key, Key::Named(NamedKey::Escape));
-    if !escape && (host.modifiers.control_key() || host.modifiers.super_key()) {
-        if let Key::Character(text) = &event.logical_key {
-            if text.eq_ignore_ascii_case("a") {
-                host.space_rail.edit.as_mut().unwrap().selected = true;
-            } else if text.eq_ignore_ascii_case("v") {
+    let cancel = rail == Some("cancel");
+    if !cancel && (host.modifiers.control_key() || host.modifiers.super_key()) {
+        match text_action(host, event) {
+            Some("select_all") => host.space_rail.edit.as_mut().unwrap().selected = true,
+            Some("paste") => {
                 if host.clipboard.is_none() {
                     host.clipboard = arboard::Clipboard::new().ok();
                 }
@@ -12553,8 +12557,9 @@ fn handle_space_name_key(host: &mut HostState, event: &winit::event::KeyEvent) {
                     }
                 }
             }
+            _ => {}
         }
-    } else if escape || !host.modifiers.alt_key() {
+    } else if cancel || !host.modifiers.alt_key() {
         handle_space_rail_key(host, event);
     }
     host.dirty = true;
@@ -22265,7 +22270,12 @@ impl ApplicationHandler<UserAction> for App {
                 if host.session_prompt.is_some() {
                     let overlay = overlay_action(host, keybind::Context::Prompt, &event)
                         .or_else(|| text_action(host, &event));
-                    session_prompt::dispatch_resolved(host, &event.logical_key, overlay);
+                    session_prompt::dispatch_resolved(
+                        host,
+                        &event.logical_key,
+                        overlay,
+                        event.repeat,
+                    );
                     return;
                 }
                 // The splash owns all input while it is up, including when a
@@ -22410,7 +22420,9 @@ impl ApplicationHandler<UserAction> for App {
                     host.window.request_redraw();
                     return;
                 }
-                if sidebar_f2_rename(host, &event.logical_key, event.repeat) {
+                let rename_key =
+                    overlay_action(host, keybind::Context::Rail, &event) == Some("rename");
+                if sidebar_f2_rename(host, rename_key, event.repeat) {
                     host.window.request_redraw();
                     return;
                 }
@@ -28089,69 +28101,31 @@ session mail (id 15)
     fn rename_strokes_edit_commit_and_cancel() {
         let mut buf = String::from("tab");
         let mut selected = false;
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Backspace),
-            None
-        );
+        apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Backspace);
         assert_eq!(buf, "ta");
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Insert('x')),
-            None
-        );
+        apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Insert('x'));
         assert_eq!(buf, "tax");
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Commit),
-            Some(true)
-        );
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Cancel),
-            Some(false)
-        );
     }
 
     #[test]
     fn rename_select_all_on_open_type_replaces_enter_keeps_backspace_clears() {
         let mut buf = String::from("old");
         let mut selected = true;
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Insert('x')),
-            None
-        );
+        apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Insert('x'));
         assert_eq!(buf, "x");
         assert!(!selected);
 
         let mut buf = String::from("old");
         let mut selected = true;
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Commit),
-            Some(true)
-        );
-        assert_eq!(buf, "old");
-
-        let mut buf = String::from("old");
-        let mut selected = true;
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Backspace),
-            None
-        );
+        apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Backspace);
         assert_eq!(buf, "");
         assert!(!selected);
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Commit),
-            Some(true)
-        );
 
         let mut buf = String::from("old");
         let mut selected = true;
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::DropSelection),
-            None
-        );
+        apply_rename_stroke(&mut buf, &mut selected, RenameStroke::DropSelection);
         assert!(!selected);
-        assert_eq!(
-            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Insert('x')),
-            None
-        );
+        apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Insert('x'));
         assert_eq!(buf, "oldx");
     }
 
@@ -28164,10 +28138,7 @@ session mail (id 15)
         let mut buf = String::new();
         let mut selected = false;
         for ch in "x y z".chars() {
-            assert_eq!(
-                apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Insert(ch)),
-                None
-            );
+            apply_rename_stroke(&mut buf, &mut selected, RenameStroke::Insert(ch));
         }
         assert_eq!(buf, "x y z");
     }

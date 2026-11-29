@@ -50,12 +50,16 @@ pub enum Context {
     Transparency,
     /// The walkthrough caption.
     Caption,
+    /// The Space rail and sidebar with keyboard focus.
+    Rail,
+    /// Renaming a tab in place.
+    Rename,
     /// A pane whose session has ended.
     Placeholder,
 }
 
 impl Context {
-    pub const ALL: [Context; 18] = [
+    pub const ALL: [Context; 20] = [
         Context::Terminal,
         Context::MacosMenu,
         Context::Palette,
@@ -74,6 +78,8 @@ impl Context {
         Context::Text,
         Context::Transparency,
         Context::Caption,
+        Context::Rail,
+        Context::Rename,
     ];
 
     pub fn name(self) -> &'static str {
@@ -95,6 +101,8 @@ impl Context {
             Context::Text => "text",
             Context::Transparency => "transparency",
             Context::Caption => "caption",
+            Context::Rail => "rail",
+            Context::Rename => "rename",
             Context::Placeholder => "placeholder",
         }
     }
@@ -125,6 +133,8 @@ impl Context {
             Context::Text => "text fields in overlays: queries, names and values",
             Context::Transparency => "the Transparency dialog",
             Context::Caption => "the walkthrough caption",
+            Context::Rail => "the Space rail and sidebar with keyboard focus",
+            Context::Rename => "renaming a tab in place",
             Context::Placeholder => "a pane whose session has ended",
         }
     }
@@ -149,6 +159,8 @@ impl Context {
             Context::Text => TEXT,
             Context::Transparency => TRANSPARENCY,
             Context::Caption => CAPTION,
+            Context::Rail => RAIL,
+            Context::Rename => RENAME,
             Context::Placeholder => PLACEHOLDER,
         }
     }
@@ -231,10 +243,12 @@ pub enum Fact {
     FamilyCollapsed,
     /// The key is held down and repeating.
     Repeat,
+    /// The Space rail runs top to bottom (left or right of the panes).
+    RailVertical,
 }
 
 impl Fact {
-    pub const ALL: [Fact; 10] = [
+    pub const ALL: [Fact; 11] = [
         Fact::GuestAltScreen,
         Fact::Selection,
         Fact::SelectMode,
@@ -245,6 +259,7 @@ impl Fact {
         Fact::SuperHeld,
         Fact::FamilyCollapsed,
         Fact::Repeat,
+        Fact::RailVertical,
     ];
 
     pub fn name(self) -> &'static str {
@@ -259,6 +274,7 @@ impl Fact {
             Fact::SuperHeld => "super_held",
             Fact::FamilyCollapsed => "family_collapsed",
             Fact::Repeat => "repeat",
+            Fact::RailVertical => "rail_vertical",
         }
     }
 
@@ -580,6 +596,23 @@ const fn any_when(chord: &'static str, when: &'static str) -> DefaultBinding {
         match_by: MatchBy::Either,
         when,
         extra: extra::ANY,
+        mac_only: false,
+        shortcuts: false,
+    }
+}
+
+/// An overlay key that matches only exactly as written.
+const fn exact(chord: &'static str) -> DefaultBinding {
+    exact_when(chord, "")
+}
+
+/// An overlay key that matches only exactly as written, under `when`.
+const fn exact_when(chord: &'static str, when: &'static str) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Either,
+        when,
+        extra: Mods::NONE,
         mac_only: false,
         shortcuts: false,
     }
@@ -1218,7 +1251,7 @@ pub const PROMPT: &[ContextAction] = &[
     ContextAction {
         name: "submit",
         describe: "press the selected button",
-        defaults: &[any_when("enter", "!repeat")],
+        defaults: &[any("enter")],
         tier: Tier::Normal,
     },
     ContextAction {
@@ -1236,7 +1269,7 @@ pub const PROMPT: &[ContextAction] = &[
     ContextAction {
         name: "cancel",
         describe: "close the prompt",
-        defaults: &[any_when("escape", "!repeat")],
+        defaults: &[any("escape")],
         tier: Tier::Normal,
     },
 ];
@@ -1447,6 +1480,108 @@ pub const CAPTION: &[ContextAction] = &[ContextAction {
     defaults: &[any("escape")],
     tier: Tier::Normal,
 }];
+
+/// The Space rail and sidebar with keyboard focus. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const RAIL: &[ContextAction] = &[
+    ContextAction {
+        name: "prev",
+        describe: "the previous Space",
+        defaults: &[
+            exact_when("left", "!rail_vertical"),
+            exact_when("up", "rail_vertical"),
+            exact("shift+tab"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "next",
+        describe: "the next Space",
+        defaults: &[
+            exact_when("right", "!rail_vertical"),
+            exact_when("down", "rail_vertical"),
+            exact("tab"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "move_prev",
+        describe: "move the Space earlier (space_reorder)",
+        defaults: &[
+            exact_when("shift+left", "!rail_vertical"),
+            exact_when("shift+up", "rail_vertical"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "move_next",
+        describe: "move the Space later (space_reorder)",
+        defaults: &[
+            exact_when("shift+right", "!rail_vertical"),
+            exact_when("shift+down", "rail_vertical"),
+        ],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "first",
+        describe: "the first Space",
+        defaults: &[key("home")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "last",
+        describe: "the last Space",
+        defaults: &[key("end")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "open",
+        describe: "open the Space, or commit a rename",
+        defaults: &[key("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "rename",
+        describe: "rename the Space",
+        defaults: &[key("f2")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "delete",
+        describe: "ask to delete the Space",
+        defaults: &[key("delete")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "menu",
+        describe: "open the Space's menu",
+        defaults: &[exact("shift+f10"), key("contextmenu")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "cancel a rename, or return to the pane",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
+
+/// Renaming a tab in place. The defaults reproduce the keys it handled
+/// before they were bindings.
+pub const RENAME: &[ContextAction] = &[
+    ContextAction {
+        name: "commit",
+        describe: "keep the new name",
+        defaults: &[key("enter")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "cancel",
+        describe: "keep the old name",
+        defaults: &[any("escape")],
+        tier: Tier::Normal,
+    },
+];
 
 /// macOS application menu items that are not global actions.
 pub const MACOS_MENU: &[ContextAction] = &[
@@ -2248,7 +2383,11 @@ mod tests {
             named(Context::Dialog, Space, Mods::NONE, held),
             Some("activate")
         );
-        assert_eq!(named(Context::Prompt, Enter, Mods::NONE, held), None);
+        // The session prompt ignores a held submit in its handler.
+        assert_eq!(
+            named(Context::Prompt, Enter, Mods::NONE, held),
+            Some("submit")
+        );
         assert_eq!(named(Context::ThemePicker, Enter, Mods::NONE, held), None);
         // The Transparency dialog: Tab and Space are not keys of its own.
         assert_eq!(named(Context::Transparency, Tab, Mods::NONE, none), None);

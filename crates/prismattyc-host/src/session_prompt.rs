@@ -584,17 +584,24 @@ fn finish_choice(host: &mut HostState, accept: bool, blank: bool) {
 /// Handle a key under the default keymap (Linux window tests).
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn dispatch_key(host: &mut HostState, key: &Key, repeat: bool) {
-    use crate::keybind::{default_overlay_action_with, Context, Fact, Facts};
-    let facts = Facts::default().with(Fact::Repeat, repeat);
-    let overlay = default_overlay_action_with(Context::Prompt, key, host.modifiers, facts)
-        .or_else(|| default_overlay_action_with(Context::Text, key, host.modifiers, facts));
-    dispatch_resolved(host, key, overlay);
+    use crate::keybind::{default_overlay_action, Context};
+    let overlay = default_overlay_action(Context::Prompt, key, host.modifiers)
+        .or_else(|| default_overlay_action(Context::Text, key, host.modifiers));
+    dispatch_resolved(host, key, overlay, repeat);
 }
 
 /// Handle a key in the session name prompt. `overlay` is the prompt or
-/// text-field context's action for it; other keys edit the name. Held
-/// Enter and Escape do nothing: their bindings need `!repeat`.
-pub(super) fn dispatch_resolved(host: &mut HostState, key: &Key, overlay: Option<&str>) {
+/// text-field context's action for it; other keys edit the name. A held
+/// submit or cancel key does nothing.
+pub(super) fn dispatch_resolved(
+    host: &mut HostState,
+    key: &Key,
+    overlay: Option<&str>,
+    repeat: bool,
+) {
+    if repeat && matches!(overlay, Some("submit" | "cancel")) {
+        return;
+    }
     match overlay {
         Some("paste") => {
             if host.clipboard.is_none() {
@@ -654,11 +661,7 @@ pub(super) fn dispatch_resolved(host: &mut HostState, key: &Key, overlay: Option
                         }
                     }
                 } else if let Some(stroke) = rename_stroke_from_logical(key) {
-                    // Submit and cancel are the prompt's own keys; a held
-                    // Enter or Escape lands here and does nothing.
-                    if !matches!(stroke, RenameStroke::Commit | RenameStroke::Cancel) {
-                        apply_rename_stroke(&mut prompt.buffer, &mut prompt.selected, stroke);
-                    }
+                    apply_rename_stroke(&mut prompt.buffer, &mut prompt.selected, stroke);
                 }
                 prompt.error = None;
             }

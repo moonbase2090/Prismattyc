@@ -31,17 +31,15 @@ crates/prismattyc-host/src/keys.rs	physical_letter	permanent	byte encoder: physi
 crates/prismattyc-host/src/keys.rs	physical_number_or_operator	permanent	byte encoder: physical-code fallback
 crates/prismattyc-host/src/keys.rs	physical_punctuation	permanent	byte encoder: physical-code fallback
 crates/prismattyc-host/src/main.rs	rasterize_frame	permanent	shows the chord strip while modifiers are held; display only
-crates/prismattyc-host/src/main.rs	sidebar_f2_rename	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
-crates/prismattyc-host/src/main.rs	rename_stroke_from_logical	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
-crates/prismattyc-host/src/main.rs	handle_rename_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
+crates/prismattyc-host/src/main.rs	rename_stroke_from_logical	permanent	typed text: the stroke a key types into a name field; bound keys resolve through the rename, prompt and text contexts
+crates/prismattyc-host/src/main.rs	handle_rename_key	permanent	passes the event to the rename and text contexts; other keys type into the name
 crates/prismattyc-host/src/main.rs	is_escape_press	permanent	event normalisation: every spelling of Escape becomes one key
 crates/prismattyc-host/src/main.rs	is_escape_event	permanent	event normalisation: every spelling of Escape becomes one key
 crates/prismattyc-host/src/main.rs	overlay_key	permanent	event normalisation for overlays (Escape spelling)
-crates/prismattyc-host/src/main.rs	command_modifier_blocks_text	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
+crates/prismattyc-host/src/main.rs	command_modifier_blocks_text	permanent	typing gate: Ctrl, Alt and Super never type into a name field (Escape is exempt so it reaches the field)
 crates/prismattyc-host/src/main.rs	handle_context_menu_key	permanent	passes the event and its unmodified key to the menu context, whose cancel closes menus first
-crates/prismattyc-host/src/main.rs	space_rail_key_decision	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
-crates/prismattyc-host/src/main.rs	handle_space_rail_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
-crates/prismattyc-host/src/main.rs	handle_space_name_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
+crates/prismattyc-host/src/main.rs	handle_space_rail_key	permanent	passes the event to the rail and text contexts
+crates/prismattyc-host/src/main.rs	handle_space_name_key	permanent	typing gate for the Space name field: Ctrl or Super select or paste through the text context, Alt does not type
 crates/prismattyc-host/src/main.rs	handle_pane_handle_press	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/main.rs	handle_palette_key	permanent	passes typed text and the event to the palette context
 crates/prismattyc-host/src/main.rs	find_key_try_open	permanent	passes the event's physical key to the terminal context's find chords
@@ -83,3 +81,4 @@ crates/prismattyc-host/src/main.rs	overlay_action_with	permanent	converts a wini
 crates/prismattyc-host/src/main.rs	handle_find_key	permanent	passes the event's physical key to find, which resolves through the find context
 crates/prismattyc-host/src/main.rs	handle_find_key_at	permanent	passes the event's physical key to find, which resolves through the find context
 crates/prismattyc-host/src/main.rs	escape_dismisses_overlay	temporary	menus close through the menu context; Settings still closes on raw Escape until its keys move in slice 1c
+crates/prismattyc-host/src/main.rs	space_rail_key_resolved	permanent	typed name text and the rule that a Ctrl, Alt or Super key leaves the rail; rail keys resolve through the rail context

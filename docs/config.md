@@ -946,7 +946,7 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # [key_contexts.prompt] the session name prompt
 # press the selected button.
 # submit = [
-#   { chord = "enter", when = "!repeat", extra_modifiers = true },
+#   { chord = "enter", extra_modifiers = true },
 # ]
 # the next button.
 # next_button = [
@@ -960,7 +960,7 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # ]
 # close the prompt.
 # cancel = [
-#   { chord = "escape", when = "!repeat", extra_modifiers = true },
+#   { chord = "escape", extra_modifiers = true },
 # ]
 # [key_contexts.restore] the restore-previous-session prompt
 # answer with the selected button.
@@ -1085,6 +1085,67 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # [key_contexts.caption] the walkthrough caption
 # hide the caption.
 # dismiss = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.rail] the Space rail and sidebar with keyboard focus
+# the previous Space.
+# prev = [
+#   { chord = "left", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "up", when = "rail_vertical", extra_modifiers = false },
+#   { chord = "shift+tab", extra_modifiers = false },
+# ]
+# the next Space.
+# next = [
+#   { chord = "right", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "down", when = "rail_vertical", extra_modifiers = false },
+#   { chord = "tab", extra_modifiers = false },
+# ]
+# move the Space earlier (space_reorder).
+# move_prev = [
+#   { chord = "shift+left", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "shift+up", when = "rail_vertical", extra_modifiers = false },
+# ]
+# move the Space later (space_reorder).
+# move_next = [
+#   { chord = "shift+right", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "shift+down", when = "rail_vertical", extra_modifiers = false },
+# ]
+# the first Space.
+# first = [
+#   { chord = "home", extra_modifiers = ["shift"] },
+# ]
+# the last Space.
+# last = [
+#   { chord = "end", extra_modifiers = ["shift"] },
+# ]
+# open the Space, or commit a rename.
+# open = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# rename the Space.
+# rename = [
+#   { chord = "f2", extra_modifiers = ["shift"] },
+# ]
+# ask to delete the Space.
+# delete = [
+#   { chord = "delete", extra_modifiers = ["shift"] },
+# ]
+# open the Space's menu.
+# menu = [
+#   { chord = "shift+f10", extra_modifiers = false },
+#   { chord = "contextmenu", extra_modifiers = ["shift"] },
+# ]
+# cancel a rename, or return to the pane.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.rename] renaming a tab in place
+# keep the new name.
+# commit = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# keep the old name.
+# cancel = [
 #   { chord = "escape", extra_modifiers = true },
 # ]
 # [[key_sends]] sends up to 16 bytes to the program; only a person edits these.

@@ -37,6 +37,7 @@ pub enum KeyName {
     Space,
     Insert,
     Paste,
+    ContextMenu,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
@@ -131,6 +132,7 @@ pub enum Code {
     Space,
     Insert,
     Paste,
+    ContextMenu,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
@@ -1066,6 +1068,12 @@ const NAMED: &[(&[&str], KeyName, Option<Code>, &str)] = &[
         "Right",
     ),
     (&["paste"], KeyName::Paste, Some(Code::Paste), "Paste"),
+    (
+        &["contextmenu", "menu"],
+        KeyName::ContextMenu,
+        Some(Code::ContextMenu),
+        "Menu",
+    ),
     (&["home"], KeyName::Home, Some(Code::Home), "Home"),
     (&["end"], KeyName::End, Some(Code::End), "End"),
     (

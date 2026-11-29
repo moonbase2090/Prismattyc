@@ -447,6 +447,8 @@ pub struct DefaultBinding {
     pub extra: Mods,
     /// Only on macOS.
     pub mac_only: bool,
+    /// Only when `macos_shortcuts` is on.
+    pub shortcuts: bool,
 }
 
 /// Modifiers a binding tolerates beyond its chord.
@@ -504,6 +506,7 @@ const fn bind(chord: &'static str, match_by: MatchBy, when: &'static str) -> Def
         when,
         extra: extra::LEGACY,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -515,6 +518,7 @@ const fn loose(chord: &'static str, match_by: MatchBy, when: &'static str) -> De
         when,
         extra: extra::ANY,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -525,6 +529,24 @@ const fn mac(chord: &'static str) -> DefaultBinding {
         when: "",
         extra: extra::LEGACY,
         mac_only: true,
+        shortcuts: false,
+    }
+}
+
+/// Outside keyboard select mode, or inside a full-screen program, where the
+/// arrows are not selection keys.
+const NOT_SELECTING: &str = "!keyboard_select || guest_alt_screen";
+
+/// A macOS terminal key that edits the shell's line, matched by its
+/// logical key with exactly the modifiers it names.
+const fn mac_edit(chord: &'static str, shortcuts: bool) -> DefaultBinding {
+    DefaultBinding {
+        chord,
+        match_by: MatchBy::Character,
+        when: NOT_SELECTING,
+        extra: Mods::NONE,
+        mac_only: true,
+        shortcuts,
     }
 }
 
@@ -536,6 +558,7 @@ const fn with(chord: &'static str, extra: Mods) -> DefaultBinding {
         when: "",
         extra,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -558,6 +581,7 @@ const fn any_when(chord: &'static str, when: &'static str) -> DefaultBinding {
         when,
         extra: extra::ANY,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -569,6 +593,7 @@ const fn key_when(chord: &'static str, when: &'static str) -> DefaultBinding {
         when,
         extra: extra::SHIFT,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -580,6 +605,7 @@ const fn typed(chord: &'static str, extra: Mods, when: &'static str) -> DefaultB
         when,
         extra,
         mac_only: false,
+        shortcuts: false,
     }
 }
 
@@ -731,6 +757,36 @@ pub const TERMINAL: &[ContextAction] = &[
         name: "find_slash",
         describe: "open find with / while scrolled back",
         defaults: &[bind("/", Character, "scrolled_back")],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "line_start",
+        describe: "send Ctrl+A, the shell's start of line (macOS, with macos_shortcuts)",
+        defaults: &[mac_edit("super+left", true)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "line_end",
+        describe: "send Ctrl+E, the shell's end of line (macOS, with macos_shortcuts)",
+        defaults: &[mac_edit("super+right", true)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "kill_line",
+        describe: "send Ctrl+U, the shell's delete to start of line (macOS, with macos_shortcuts)",
+        defaults: &[mac_edit("super+backspace", true)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "word_left",
+        describe: "send Esc b, the shell's word back (macOS)",
+        defaults: &[mac_edit("alt+left", false)],
+        tier: Tier::Normal,
+    },
+    ContextAction {
+        name: "word_right",
+        describe: "send Esc f, the shell's word forward (macOS)",
+        defaults: &[mac_edit("alt+right", false)],
         tier: Tier::Normal,
     },
 ];
@@ -1686,7 +1742,11 @@ fn unknown_modifier(where_: &str, name: &str) -> String {
 
 /// Build every context's bindings: defaults, then `[key_contexts]`, where an
 /// entry replaces that action's defaults and `[]` unbinds it.
-pub fn build(user: Option<&KeyContexts>, mac_platform: bool) -> Result<ContextMaps, String> {
+pub fn build(
+    user: Option<&KeyContexts>,
+    mac_platform: bool,
+    macos_shortcuts: bool,
+) -> Result<ContextMaps, String> {
     if let Some(user) = user {
         for (name, actions) in user {
             let context = Context::from_name(name).ok_or_else(|| {
@@ -1724,7 +1784,9 @@ pub fn build(user: Option<&KeyContexts>, mac_platform: bool) -> Result<ContextMa
                 }
                 None => {
                     for default in action.defaults {
-                        if default.mac_only && !mac_platform {
+                        if (default.mac_only && !mac_platform)
+                            || (default.shortcuts && !macos_shortcuts)
+                        {
                             continue;
                         }
                         bindings.push(Binding {
@@ -2053,7 +2115,7 @@ mod tests {
     #[test]
     fn every_default_key_reaches_its_action_in_every_context() {
         for mac in [false, true] {
-            let maps = build(None, mac).unwrap();
+            let maps = build(None, mac, mac).unwrap();
             for context in Context::ALL {
                 let bindings = maps.bindings(context);
                 for action in context.actions() {
@@ -2087,7 +2149,7 @@ mod tests {
 
     #[test]
     fn overlay_keys_ignore_exactly_the_modifiers_they_always_ignored() {
-        let maps = build(None, false).unwrap();
+        let maps = build(None, false, false).unwrap();
         let resolve = |context: Context, key: crate::KeyName, mods: Mods| {
             maps.resolve(
                 context,
@@ -2144,7 +2206,7 @@ mod tests {
 
     #[test]
     fn defaults_keep_held_keys_digit_shift_and_dialog_behaviour() {
-        let maps = build(None, false).unwrap();
+        let maps = build(None, false, false).unwrap();
         let named = |context, key, mods, facts| {
             maps.resolve(
                 context,

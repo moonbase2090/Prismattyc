@@ -1803,7 +1803,7 @@ impl KeyMap {
                 }
             }
         }
-        let contexts = context::build(key_contexts, mac_platform)?;
+        let contexts = context::build(key_contexts, mac_platform, macos_shortcuts)?;
         let mut warnings = Vec::new();
         let reserved = context::reserved_terminal_chords(&contexts);
         for (action, chord, confirmed) in &user_chords {

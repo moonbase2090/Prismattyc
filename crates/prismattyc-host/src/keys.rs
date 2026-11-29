@@ -25,19 +25,15 @@ pub fn encode_key_event(
 
 /// Keyboard modes that change how a key is written to the child PTY.
 ///
-/// `cursor_keys_app` is DECCKM. `mac_line_edit` is true only when the host is
-/// macOS and `macos_shortcuts` is on. `mac_word_jump` is true on macOS.
-/// A matching host chord never reaches the encoder.
+/// `cursor_keys_app` is DECCKM. A matching host chord never reaches the
+/// encoder, nor do the macOS line-edit keys (the keymap's terminal context
+/// sends their bytes).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct KeyModes {
     pub kitty_flags: u16,
     pub modify_other_keys: u8,
     /// DECCKM (`CSI ? 1 h`). Unmodified Home/End/arrows use SS3.
     pub cursor_keys_app: bool,
-    /// Cmd+Left/Right/Backspace are ^A/^E/^U.
-    pub mac_line_edit: bool,
-    /// Option+Left/Right are word jumps (`ESC b` / `ESC f`).
-    pub mac_word_jump: bool,
 }
 
 /// Encode a host key event with the focused child's terminal keyboard modes.
@@ -226,26 +222,6 @@ fn encode_named_with_flags(
     ctrl: bool,
     flags: KeyModes,
 ) -> Option<Vec<u8>> {
-    // Super alone is xterm modifier 9 (1 + 8). Checked before Backspace,
-    // which otherwise ignores modifiers and always sends DEL.
-    if flags.mac_line_edit && mod_param == 9 {
-        match named {
-            NamedKey::ArrowLeft => return Some(vec![0x01]),
-            NamedKey::ArrowRight => return Some(vec![0x05]),
-            NamedKey::Backspace => return Some(vec![0x15]),
-            _ => {}
-        }
-    }
-    // Alt alone is xterm modifier 3. A modifier keeps cursor keys in CSI,
-    // so this replaces `CSI 1 ; 3 D/C` only when the macOS word-jump path
-    // is on. Alt+Up/Down stay CSI (and are usually host focus chords).
-    if flags.mac_word_jump && mod_param == 3 {
-        match named {
-            NamedKey::ArrowLeft => return Some(b"\x1bb".to_vec()),
-            NamedKey::ArrowRight => return Some(b"\x1bf".to_vec()),
-            _ => {}
-        }
-    }
     match named {
         NamedKey::Enter => Some(vec![b'\r']),
         NamedKey::Tab if shift => Some(b"\x1b[Z".to_vec()),
@@ -590,8 +566,6 @@ mod tests {
             kitty_flags: 0,
             modify_other_keys: 0,
             cursor_keys_app: false,
-            mac_line_edit: true,
-            mac_word_jump: true,
         };
         for text in [Some("c"), None] {
             let bytes = encode_key_event_with_modes(
@@ -621,8 +595,6 @@ mod tests {
         key: NamedKey,
         modifiers: ModifiersState,
         cursor_app: bool,
-        mac_line_edit: bool,
-        mac_word_jump: bool,
         kitty_flags: u16,
     ) -> Option<Vec<u8>> {
         encode_key_event_with_modes(
@@ -633,8 +605,6 @@ mod tests {
             KeyModes {
                 kitty_flags,
                 cursor_keys_app: cursor_app,
-                mac_line_edit,
-                mac_word_jump,
                 ..KeyModes::default()
             },
         )
@@ -758,17 +728,17 @@ mod tests {
             (NamedKey::End, &b"\x1b[F"[..], &b"\x1bOF"[..]),
         ] {
             assert_eq!(
-                encode_modes(key, plain, false, false, false, 0).as_deref(),
+                encode_modes(key, plain, false, 0).as_deref(),
                 Some(csi),
                 "DECCKM off {key:?}"
             );
             assert_eq!(
-                encode_modes(key, plain, true, false, false, 0).as_deref(),
+                encode_modes(key, plain, true, 0).as_deref(),
                 Some(ss3),
                 "DECCKM on {key:?}"
             );
             assert_eq!(
-                encode_modes(key, plain, true, false, false, KITTY_DISAMBIGUATE).as_deref(),
+                encode_modes(key, plain, true, KITTY_DISAMBIGUATE).as_deref(),
                 Some(csi),
                 "Kitty disambiguate keeps CSI {key:?}"
             );
@@ -776,20 +746,20 @@ mod tests {
 
         // Modifiers stay CSI `1 ; mod letter` with DECCKM on or off.
         assert_eq!(
-            encode_modes(NamedKey::ArrowUp, mods_ctrl(), true, false, false, 0).as_deref(),
+            encode_modes(NamedKey::ArrowUp, mods_ctrl(), true, 0).as_deref(),
             Some(&b"\x1b[1;5A"[..])
         );
         assert_eq!(
-            encode_modes(NamedKey::Home, mods_shift(), true, false, false, 0).as_deref(),
+            encode_modes(NamedKey::Home, mods_shift(), true, 0).as_deref(),
             Some(&b"\x1b[1;2H"[..])
         );
         assert_eq!(
-            encode_modes(NamedKey::End, mods_shift(), false, false, false, 0).as_deref(),
+            encode_modes(NamedKey::End, mods_shift(), false, 0).as_deref(),
             Some(&b"\x1b[1;2F"[..])
         );
         // PageUp is not a cursor key.
         assert_eq!(
-            encode_modes(NamedKey::PageUp, plain, true, false, false, 0).as_deref(),
+            encode_modes(NamedKey::PageUp, plain, true, 0).as_deref(),
             Some(&b"\x1b[5~"[..])
         );
 
@@ -808,81 +778,48 @@ mod tests {
     }
 
     #[test]
-    fn macos_line_edit_and_word_jump_are_flagged() {
+    fn the_encoder_sends_xterm_forms_for_super_and_alt_arrows() {
         let plain = ModifiersState::empty();
-        // Off: Super+Left stays the xterm CSI form (modifier 9). Backspace
-        // ignores modifiers. Alt+Left stays CSI even under DECCKM.
+        // Super+Left is the xterm CSI form (modifier 9). Backspace ignores
+        // modifiers. Alt+Left stays CSI even under DECCKM. The macOS
+        // line-edit bytes come from the keymap's terminal context instead.
         assert_eq!(
-            encode_modes(NamedKey::ArrowLeft, mods_super(), false, false, false, 0).as_deref(),
+            encode_modes(NamedKey::ArrowLeft, mods_super(), false, 0).as_deref(),
             Some(&b"\x1b[1;9D"[..])
         );
         assert_eq!(
-            encode_modes(NamedKey::ArrowRight, mods_super(), true, false, false, 0).as_deref(),
+            encode_modes(NamedKey::ArrowRight, mods_super(), true, 0).as_deref(),
             Some(&b"\x1b[1;9C"[..])
         );
         assert_eq!(
-            encode_modes(NamedKey::Backspace, mods_super(), false, false, false, 0).as_deref(),
+            encode_modes(NamedKey::Backspace, mods_super(), false, 0).as_deref(),
             Some(&[0x7f][..])
         );
         assert_eq!(
-            encode_modes(NamedKey::ArrowLeft, mods_alt(), true, false, false, 0).as_deref(),
+            encode_modes(NamedKey::ArrowLeft, mods_alt(), true, 0).as_deref(),
             Some(&b"\x1b[1;3D"[..])
         );
         assert_eq!(
-            encode_modes(NamedKey::ArrowRight, mods_alt(), true, false, false, 0).as_deref(),
+            encode_modes(NamedKey::ArrowRight, mods_alt(), true, 0).as_deref(),
             Some(&b"\x1b[1;3C"[..])
         );
 
-        // On: Cmd+Left/Right/Backspace and Option+Left/Right.
+        // Extra modifiers keep the CSI form too.
         assert_eq!(
-            encode_modes(NamedKey::ArrowLeft, mods_super(), false, true, true, 0).as_deref(),
-            Some(&[0x01][..])
-        );
-        assert_eq!(
-            encode_modes(NamedKey::ArrowRight, mods_super(), true, true, true, 0).as_deref(),
-            Some(&[0x05][..])
-        );
-        assert_eq!(
-            encode_modes(NamedKey::Backspace, mods_super(), false, true, true, 0).as_deref(),
-            Some(&[0x15][..])
-        );
-        assert_eq!(
-            encode_modes(NamedKey::ArrowLeft, mods_alt(), true, true, true, 0).as_deref(),
-            Some(&b"\x1bb"[..])
-        );
-        assert_eq!(
-            encode_modes(NamedKey::ArrowRight, mods_alt(), false, false, true, 0).as_deref(),
-            Some(&b"\x1bf"[..])
-        );
-        // Extra modifiers do not take the macOS chords.
-        assert_eq!(
-            encode_modes(
-                NamedKey::ArrowLeft,
-                mods_super_shift(),
-                false,
-                true,
-                true,
-                0
-            )
-            .as_deref(),
+            encode_modes(NamedKey::ArrowLeft, mods_super_shift(), false, 0).as_deref(),
             Some(&b"\x1b[1;10D"[..])
         );
         assert_eq!(
-            encode_modes(NamedKey::ArrowLeft, mods_ctrl_alt(), false, true, true, 0).as_deref(),
+            encode_modes(NamedKey::ArrowLeft, mods_ctrl_alt(), false, 0).as_deref(),
             Some(&b"\x1b[1;7D"[..])
         );
-        // Alt+Up is not a word jump.
+        // Unmodified arrows follow DECCKM.
         assert_eq!(
-            encode_modes(NamedKey::ArrowUp, mods_alt(), false, true, true, 0).as_deref(),
-            Some(&b"\x1b[1;3A"[..])
-        );
-        // Unmodified arrows still follow DECCKM when the macOS flags are on.
-        assert_eq!(
-            encode_modes(NamedKey::ArrowLeft, plain, true, true, true, 0).as_deref(),
+            encode_modes(NamedKey::ArrowLeft, plain, true, 0).as_deref(),
             Some(&b"\x1bOD"[..])
         );
         assert_eq!(
-            encode_modes(NamedKey::Home, plain, false, true, true, 0).as_deref(),
+            encode_modes(NamedKey::Home, plain, false, 0).as_deref(),
             Some(&b"\x1b[H"[..])
         );
     }

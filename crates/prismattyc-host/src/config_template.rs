@@ -733,7 +733,7 @@ fn emit_key_contexts_section(out: &mut String) {
         ));
         for action in context.actions() {
             out.push_str(&format!("# {}.\n", action.describe));
-            let entries: Vec<String> = action
+            let entries: Vec<(String, &str)> = action
                 .defaults
                 .iter()
                 .map(|default| {
@@ -747,16 +747,20 @@ fn emit_key_contexts_section(out: &mut String) {
                     if let Some(extra) = extra_modifiers_text(default.extra) {
                         fields.push(format!("extra_modifiers = {extra}"));
                     }
-                    let mac = if default.mac_only { " # macOS" } else { "" };
-                    format!("{{ {} }}{mac}", fields.join(", "))
+                    let mac = match (default.mac_only, default.shortcuts) {
+                        (true, true) => " # macOS, with macos_shortcuts",
+                        (true, false) => " # macOS",
+                        _ => "",
+                    };
+                    (format!("{{ {} }}", fields.join(", ")), mac)
                 })
                 .collect();
             if entries.is_empty() {
                 out.push_str(&format!("# {} = []\n", action.name));
             } else {
                 out.push_str(&format!("# {} = [\n", action.name));
-                for entry in entries {
-                    out.push_str(&format!("#   {entry},\n"));
+                for (entry, mac) in entries {
+                    out.push_str(&format!("#   {entry},{mac}\n"));
                 }
                 out.push_str("# ]\n");
             }

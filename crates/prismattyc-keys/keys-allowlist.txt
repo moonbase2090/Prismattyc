@@ -22,7 +22,7 @@ crates/prismattyc-host/src/dir_picker.rs	handle_key	permanent	passes typed text 
 crates/prismattyc-host/src/hyperlink.rs	is_open_url_click	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/keybind.rs	*	permanent	converts winit key events into keymap types; binds nothing
 crates/prismattyc-host/src/keys.rs	encode_key_event_with_modes	permanent	byte encoder: translates a key event into the bytes the program receives
-crates/prismattyc-host/src/keys.rs	encode_named_with_flags	temporary	macOS line-edit and word-jump remaps become terminal actions in slice 1c
+crates/prismattyc-host/src/keys.rs	encode_named_with_flags	permanent	byte encoder: translates a named key and its modifiers into the bytes the program receives
 crates/prismattyc-host/src/keys.rs	encode_function_key	permanent	byte encoder: function key bytes
 crates/prismattyc-host/src/keys.rs	is_modifier_only	permanent	classifies modifier-only events so they never reach the program
 crates/prismattyc-host/src/keys.rs	encode_keycode_with_modes	permanent	byte encoder: physical-code fallback bytes

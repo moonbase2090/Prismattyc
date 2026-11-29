@@ -20620,6 +20620,19 @@ fn terminal_facts(host: &HostState, guest_alt: bool) -> keybind::Facts {
         .with(Fact::SuperHeld, host.modifiers.super_key())
 }
 
+/// Bytes a terminal-context line-edit action sends: the shell's own keys for
+/// start and end of line, delete to start, and word back and forward.
+fn line_edit_bytes(action: &str) -> Option<&'static [u8]> {
+    match action {
+        "line_start" => Some(&[0x01]),
+        "line_end" => Some(&[0x05]),
+        "kill_line" => Some(&[0x15]),
+        "word_left" => Some(b"\x1bb"),
+        "word_right" => Some(b"\x1bf"),
+        _ => None,
+    }
+}
+
 /// The terminal-context action bound to this key event, if any.
 fn terminal_action(
     keymap: &keybind::KeyMap,
@@ -22539,6 +22552,19 @@ impl ApplicationHandler<UserAction> for App {
                     host.window.request_redraw();
                     return;
                 }
+                // The macOS line-edit keys send the shell's own bytes.
+                let edit = terminal_action(
+                    &host.keymap,
+                    &event.logical_key,
+                    event.physical_key,
+                    host.modifiers,
+                    terminal_facts(host, guest_alt),
+                );
+                if let Some(bytes) = edit.and_then(line_edit_bytes) {
+                    let _ = host.try_send_bytes(bytes.to_vec());
+                    host.window.request_redraw();
+                    return;
+                }
                 // Named + Character + text + physical fallbacks (see keys.rs).
                 // Space is NamedKey::Space; do not rely on Character(" ") alone.
                 let text = event.text.as_ref().map(|s| s.as_str());
@@ -22551,9 +22577,6 @@ impl ApplicationHandler<UserAction> for App {
                         kitty_flags: host.emulator.keyboard_flags(),
                         modify_other_keys: host.emulator.modify_other_keys(),
                         cursor_keys_app: host.emulator.cursor_keys_app(),
-                        mac_line_edit: cfg!(target_os = "macos")
-                            && self.file_config.macos_shortcuts(),
-                        mac_word_jump: cfg!(target_os = "macos"),
                     },
                 ) {
                     let _ = host.try_send_bytes(bytes);
@@ -27246,6 +27269,42 @@ mod tests {
         );
         assert_eq!(plain, None);
         assert!(!repeated_copy_action_is_consumed(plain, true));
+    }
+
+    #[test]
+    fn macos_line_edit_keys_send_the_shell_bytes_through_the_terminal_context() {
+        let left = Key::Named(NamedKey::ArrowLeft);
+        let right = Key::Named(NamedKey::ArrowRight);
+        let back = Key::Named(NamedKey::Backspace);
+        let up = Key::Named(NamedKey::ArrowUp);
+        let unknown = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
+        let cmd = ModifiersState::SUPER;
+        let opt = ModifiersState::ALT;
+        let bytes = |map: &keybind::KeyMap, key: &Key, mods: ModifiersState, facts| {
+            terminal_action(map, key, unknown, mods, facts).and_then(line_edit_bytes)
+        };
+        let none = keybind::Facts::default();
+        let mac = keybind::KeyMap::from_config_full(None, None, None, true, true).unwrap();
+        assert_eq!(bytes(&mac, &left, cmd, none), Some(&[0x01][..]));
+        assert_eq!(bytes(&mac, &right, cmd, none), Some(&[0x05][..]));
+        assert_eq!(bytes(&mac, &back, cmd, none), Some(&[0x15][..]));
+        assert_eq!(bytes(&mac, &left, opt, none), Some(&b"\x1bb"[..]));
+        assert_eq!(bytes(&mac, &right, opt, none), Some(&b"\x1bf"[..]));
+        // Extra modifiers, Alt+Up and keyboard select mode keep other keys.
+        assert_eq!(bytes(&mac, &left, cmd | ModifiersState::SHIFT, none), None);
+        assert_eq!(
+            bytes(&mac, &left, ModifiersState::CONTROL | opt, none),
+            None
+        );
+        assert_eq!(bytes(&mac, &up, opt, none), None);
+        let selecting = none.with(keybind::Fact::KeyboardSelect, true);
+        assert_eq!(bytes(&mac, &left, cmd, selecting), None);
+        // Without macos_shortcuts only the word jumps remain; off macOS none.
+        let plain_mac = keybind::KeyMap::from_config_full(None, None, None, false, true).unwrap();
+        assert_eq!(bytes(&plain_mac, &left, cmd, none), None);
+        assert_eq!(bytes(&plain_mac, &left, opt, none), Some(&b"\x1bb"[..]));
+        let other = keybind::KeyMap::from_config_full(None, None, None, false, false).unwrap();
+        assert_eq!(bytes(&other, &left, opt, none), None);
     }
 
     #[test]

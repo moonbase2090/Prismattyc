@@ -633,30 +633,50 @@ sidebar_collapse = "ctrl+alt+shift+s"
 # find_slash = [
 #   { chord = "/", match = "character", when = "scrolled_back" },
 # ]
+# send Ctrl+A, the shell's start of line (macOS, with macos_shortcuts).
+# line_start = [
+#   { chord = "super+left", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS, with macos_shortcuts
+# ]
+# send Ctrl+E, the shell's end of line (macOS, with macos_shortcuts).
+# line_end = [
+#   { chord = "super+right", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS, with macos_shortcuts
+# ]
+# send Ctrl+U, the shell's delete to start of line (macOS, with macos_shortcuts).
+# kill_line = [
+#   { chord = "super+backspace", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS, with macos_shortcuts
+# ]
+# send Esc b, the shell's word back (macOS).
+# word_left = [
+#   { chord = "alt+left", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS
+# ]
+# send Esc f, the shell's word forward (macOS).
+# word_right = [
+#   { chord = "alt+right", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS
+# ]
 # [key_contexts.macos_menu] macOS application menu items
 # Edit > Undo.
 # undo = [
-#   { chord = "super+z" } # macOS,
+#   { chord = "super+z" }, # macOS
 # ]
 # Edit > Redo.
 # redo = [
-#   { chord = "super+shift+z" } # macOS,
+#   { chord = "super+shift+z" }, # macOS
 # ]
 # Edit > Cut.
 # cut = [
-#   { chord = "super+x" } # macOS,
+#   { chord = "super+x" }, # macOS
 # ]
 # Hide Prismattyc.
 # hide = [
-#   { chord = "super+h" } # macOS,
+#   { chord = "super+h" }, # macOS
 # ]
 # Hide Others.
 # hide_others = [
-#   { chord = "super+alt+h" } # macOS,
+#   { chord = "super+alt+h" }, # macOS
 # ]
 # Window > Minimize.
 # minimize = [
-#   { chord = "super+m" } # macOS,
+#   { chord = "super+m" }, # macOS
 # ]
 # [key_contexts.palette] the command palette
 # select the row above.

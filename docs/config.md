@@ -1393,6 +1393,12 @@ Enter to open the selected card. Escape or Ctrl+Shift+G closes the overview
 and leaves the tab in front unchanged. You can also click a card. Opening the
 overview does not resize any pane, so programs in your tabs do not redraw.
 
+Cards stay live while the overview is open: when a program writes to a tab,
+its card follows, at most ten times a second, and cards for tabs that did not
+change are not drawn again. With `reduced_motion = true`, or the system's
+reduce motion setting, cards are a snapshot taken when the overview opens and
+again each time the selection moves.
+
 ### Space order and Git tab labels
 
 Spaces appear oldest first. Saving or renaming a Space keeps its position.

@@ -23,8 +23,9 @@ import subprocess
 import tempfile
 import time
 
-PROMPT = "Press a chord to bind · Esc cancels"
-REFUSED = "a needs Ctrl, Alt or Super · Esc cancels"
+CAPTURING = "1: press a chord"
+PROMPT = "Esc cancels. Enter and Escape bind with Ctrl, Alt or Super."
+REFUSED = "a needs Ctrl, Alt or Super. Esc cancels."
 ENTRY = "1: ctrl+shift+f"
 
 
@@ -80,6 +81,11 @@ def exercise(bins, out, scratch, revision):
     def labels():
         return [row["label"] for row in panel().get("rows", [])]
 
+    def capturing(detail):
+        """The capturing row shows `detail` in its detail column."""
+        return any(row["label"] == CAPTURING and row["detail"] == detail
+                   for row in panel().get("rows", []))
+
     def key(name):
         run(["xdotool", "key", "--clearmodifiers", name])
 
@@ -124,17 +130,17 @@ def exercise(bins, out, scratch, revision):
             wait(lambda: ENTRY in labels(), "the find editor")
             select(ENTRY)
             key("Return")
-            wait(lambda: PROMPT in labels(), "the capture prompt")
+            wait(lambda: capturing(PROMPT), "the capture prompt")
             capture("capture-prompt")
             print("PASS Enter on the entry starts capture with an Esc hint")
 
             key("a")
-            wait(lambda: REFUSED in labels(), "the refusal for a plain a")
+            wait(lambda: capturing(REFUSED), "the refusal for a plain a")
             capture("capture-refused")
             print("PASS a plain letter is refused with the reason, and capture continues")
 
             key("Escape")
-            wait(lambda: ENTRY in labels() and PROMPT not in labels() and REFUSED not in labels(),
+            wait(lambda: ENTRY in labels() and CAPTURING not in labels(),
                  "capture cancelled with the old entry")
             capture("capture-cancelled")
             print("PASS Escape cancels capture and the entry is still ctrl+shift+f")

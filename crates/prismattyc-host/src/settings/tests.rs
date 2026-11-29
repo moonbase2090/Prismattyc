@@ -478,27 +478,28 @@ fn saved_find(fixture: &mut Fixture) -> serde_json::Value {
         .clone()
 }
 
-fn row_labels(fixture: &Fixture) -> Vec<String> {
+/// The capturing row as (label, detail), if a binding is waiting for a chord.
+fn capture_row(fixture: &Fixture) -> Option<(String, String)> {
     fixture
         .panel
         .rows()
         .1
         .into_iter()
-        .map(|row| row.name)
-        .collect()
+        .find(|row| row.name.ends_with(": press a chord"))
+        .map(|row| (row.name, row.describe))
 }
 
 #[test]
 fn escape_cancels_binding_capture_and_keeps_the_binding() {
     let mut fixture = Fixture::new("");
     capture_find_binding(&mut fixture);
-    fixture.press(NamedKey::Escape);
-    assert!(
-        !row_labels(&fixture)
-            .iter()
-            .any(|label| label.starts_with("Press a chord")),
-        "Escape must leave capture"
+    assert_eq!(
+        capture_row(&fixture),
+        Some(("1: press a chord".into(), super::CAPTURE_HINT.into())),
+        "capture shows the Esc hint"
     );
+    fixture.press(NamedKey::Escape);
+    assert_eq!(capture_row(&fixture), None, "Escape must leave capture");
     // Capture is over, so this chord does not replace the binding.
     fixture.press_with_modifiers(
         NamedKey::F24,
@@ -517,12 +518,13 @@ fn a_key_without_a_modifier_is_refused_with_the_reason_and_capture_continues() {
     fixture
         .panel
         .key(&Key::Character("a".into()), ModifiersState::empty(), false);
-    let labels = row_labels(&fixture);
-    assert!(
-        labels
-            .iter()
-            .any(|label| label == "a needs Ctrl, Alt or Super · Esc cancels"),
-        "the refused key says why and how to cancel: {labels:?}"
+    assert_eq!(
+        capture_row(&fixture),
+        Some((
+            "1: press a chord".into(),
+            "a needs Ctrl, Alt or Super. Esc cancels.".into()
+        )),
+        "the refused key says why and how to cancel"
     );
     // Still capturing: a real chord binds.
     fixture.press_with_modifiers(NamedKey::F24, ModifiersState::CONTROL | ModifiersState::ALT);

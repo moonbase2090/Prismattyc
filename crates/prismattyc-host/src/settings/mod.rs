@@ -410,18 +410,23 @@ impl Panel {
         if let Focus::Editing(editor) = &self.focus {
             let rows = self.editor_rows(editor).into_iter().enumerate().map(|(index,row)| {
                 let active = matches!(&editor.cursor,EditorFocus::Text{row,..}|EditorFocus::Capture{row,..} if *row==index);
-                let label = match &editor.cursor {
+                let (label, detail) = match &editor.cursor {
                     EditorFocus::Text{row:active_row,text,caret,..} if *active_row==index => {
                         let mut text:Vec<_>=text.chars().collect(); text.insert((*caret).min(text.len()), '│');
-                        format!("{}: {}",row_label(&row.command,&row.label),text.into_iter().collect::<String>())
+                        (format!("{}: {}",row_label(&row.command,&row.label),text.into_iter().collect::<String>()), row.detail)
                     }
-                    EditorFocus::Capture{row:active_row,refused} if *active_row==index=>match refused {
-                        Some(reason)=>format!("{reason} · Esc cancels"),
-                        None=>"Press a chord to bind · Esc cancels".into(),
-                    },
-                    _=>row.label,
+                    // The label column is narrow; the instruction and any
+                    // refusal go in the wider detail column.
+                    EditorFocus::Capture{row:active_row,refused} if *active_row==index=>(
+                        format!("{}: press a chord", row_label(&row.command,&row.label)),
+                        match refused {
+                            Some(reason)=>format!("{reason}. Esc cancels."),
+                            None=>CAPTURE_HINT.into(),
+                        },
+                    ),
+                    _=>(row.label,row.detail),
                 };
-                PaletteRow::plain(label,row.detail,if active {"Editing"}else{"Enter"}.into())
+                PaletteRow::plain(label,detail,if active {"Editing"}else{"Enter"}.into())
             }).collect();
             let notice = if self.notice.is_empty() {
                 "↑/↓ rows · ←/→ value · Enter edit · Escape cancel"
@@ -1008,6 +1013,9 @@ fn cycle_choice(choices: &[String], current: Option<&toml::Value>, right: bool) 
     };
     choices[next].clone().into()
 }
+/// The detail shown while a binding waits for a chord.
+const CAPTURE_HINT: &str = "Esc cancels. Enter and Escape bind with Ctrl, Alt or Super.";
+
 fn row_label<'a>(_command: &Command, label: &'a str) -> &'a str {
     label.split(':').next().unwrap_or(label)
 }

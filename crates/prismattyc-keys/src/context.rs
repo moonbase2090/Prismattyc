@@ -216,6 +216,12 @@ impl When {
         Ok(when)
     }
 
+    /// True when no facts can satisfy both: one needs a fact the other
+    /// refuses.
+    pub fn excludes(self, other: When) -> bool {
+        self.required & other.refused != 0 || self.refused & other.required != 0
+    }
+
     pub fn holds(self, facts: Facts) -> bool {
         facts.0 & self.required == self.required && facts.0 & self.refused == 0
     }
@@ -504,6 +510,27 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// True when one key event could match both bindings: the same key,
+    /// modifier needs that do not contradict, and conditions that are not
+    /// mutually exclusive. Resolution would otherwise pick one silently.
+    pub fn overlaps(&self, other: &Binding) -> bool {
+        if self.chord.key != other.chord.key {
+            return false;
+        }
+        // A named modifier must be held. An unnamed one must be absent,
+        // unless extra modifiers are allowed. Super is never refused.
+        let compatible = |a_named: bool, a_loose: bool, b_named: bool, b_loose: bool| {
+            // One needs the modifier held while the other needs it absent.
+            let conflict = (a_named && !b_named && !b_loose) || (b_named && !a_named && !a_loose);
+            !conflict
+        };
+        let (a, b) = (&self.chord, &other.chord);
+        let mods_ok = compatible(a.ctrl, self.extra_mods, b.ctrl, other.extra_mods)
+            && compatible(a.shift, self.extra_mods, b.shift, other.extra_mods)
+            && compatible(a.alt, self.extra_mods, b.alt, other.extra_mods);
+        mods_ok && !self.when.excludes(other.when)
+    }
+
     pub fn matches(&self, logical: &Logical, physical: Physical, mods: Mods, facts: Facts) -> bool {
         self.when.holds(facts)
             && self
@@ -708,14 +735,26 @@ pub fn build(user: Option<&KeyContexts>, mac_platform: bool) -> Result<ContextMa
             }
         }
         for (i, binding) in bindings.iter().enumerate() {
-            if let Some(other) = bindings[i + 1..].iter().find(|other| {
-                other.chord == binding.chord
-                    && other.when == binding.when
-                    && other.action != binding.action
-            }) {
+            if let Some(other) = bindings[i + 1..]
+                .iter()
+                .find(|other| other.action != binding.action && binding.overlaps(other))
+            {
+                let when = |w: When| {
+                    if w.is_always() {
+                        "always".to_string()
+                    } else {
+                        w.to_string()
+                    }
+                };
                 return Err(format!(
-                    "key_contexts.{context}: {} and {} are both bound to {}",
-                    binding.action, other.action, binding.chord
+                    "key_contexts.{context}: {} ({} when {}) and {} ({} when {}) can match the same key; \
+                     make their conditions exclusive, so one needs a fact the other refuses",
+                    binding.action,
+                    binding.chord,
+                    when(binding.when),
+                    other.action,
+                    other.chord,
+                    when(other.when)
                 ));
             }
         }
@@ -983,6 +1022,61 @@ mod tests {
         );
         let err = KeyMap::from_config_full(None, Some(&bad_match), None, false, false).unwrap_err();
         assert!(err.contains("match must be"), "{err}");
+    }
+
+    #[test]
+    fn overlapping_bindings_for_different_actions_are_refused() {
+        let full = |chord: &str, when: Option<&str>, extra: bool| ChordEntry::Full {
+            chord: chord.into(),
+            match_by: None,
+            when: when.map(str::to_string),
+            confirm_reserved: None,
+            extra_modifiers: extra.then_some(true),
+        };
+        let pair = |a: ChordEntry, b: ChordEntry| {
+            let mut map = KeyContexts::new();
+            map.insert(
+                "terminal".into(),
+                [
+                    ("find_slash".to_string(), ContextValue::One(a)),
+                    ("mark".to_string(), ContextValue::One(b)),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            KeyMap::from_config_full(None, Some(&map), None, false, false)
+        };
+        // Always vs only with a selection: both match when there is one.
+        let err = pair(
+            full("ctrl+m", None, false),
+            full("ctrl+m", Some("selection"), false),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("can match the same key") && err.contains("find_slash"),
+            "{err}"
+        );
+        // Partly overlapping conditions are refused too.
+        assert!(pair(
+            full("ctrl+m", Some("selection"), false),
+            full("ctrl+m", Some("scrolled_back"), false)
+        )
+        .is_err());
+        // Exclusive conditions are fine.
+        assert!(pair(
+            full("ctrl+m", Some("selection"), false),
+            full("ctrl+m", Some("!selection"), false)
+        )
+        .is_ok());
+        // A binding that allows extra modifiers overlaps a stricter chord.
+        assert!(pair(full("ctrl+m", None, false), full("m", None, true)).is_err());
+        // Contradicting modifiers never overlap.
+        assert!(pair(full("ctrl+m", None, false), full("m", None, false)).is_ok());
+        assert!(pair(full("ctrl+m", None, false), full("alt+m", None, false)).is_ok());
+        // Different keys never overlap.
+        assert!(pair(full("ctrl+m", None, false), full("ctrl+n", None, false)).is_ok());
+        // Every default context map passes the check.
+        assert!(KeyMap::from_config_full(None, None, None, true, true).is_ok());
     }
 
     #[test]

@@ -1108,6 +1108,10 @@ can also say:
 - `extra_modifiers = true`: the binding still matches when modifiers it does
   not name are also held.
 
+Two actions in one context cannot share a key that one key press could match
+both ways. The config is refused unless their conditions exclude each other,
+meaning one needs a fact the other negates.
+
 Programs in the terminal rely on some keys: Ctrl+C, Ctrl+Space, Ctrl+2,
 Shift+Insert and the find fallbacks. Binding one of them to an action in
 `[keys]` is refused unless the entry says so on purpose, as in

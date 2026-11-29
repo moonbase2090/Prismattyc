@@ -314,6 +314,19 @@ impl DirPicker {
         }
     }
 
+    /// Add pasted text to the query: its first line, without control
+    /// characters, so a pasted path goes where a typed one would.
+    pub(crate) fn paste(&mut self, text: &str) {
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        self.query.extend(line.chars().filter(|c| !c.is_control()));
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
     fn parent(&self) -> Verdict {
         self.listing
             .as_ref()
@@ -465,13 +478,31 @@ pub(super) fn handle_key(host: &mut HostState, event: &winit::event::KeyEvent) -
     if event.state != winit::event::ElementState::Pressed {
         return true;
     }
+    // Cmd/Ctrl+V, or Ctrl+Shift+V (the paste key), pastes into the query.
+    let modifiers = host.modifiers;
+    if modifiers.control_key() || modifiers.super_key() {
+        if let Key::Character(text) = &overlay_key(event) {
+            if text.eq_ignore_ascii_case("v") {
+                if host.clipboard.is_none() {
+                    host.clipboard = arboard::Clipboard::new().ok();
+                }
+                if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                    host.dir_picker
+                        .as_mut()
+                        .expect("picker is open")
+                        .paste(&text);
+                    host.window.request_redraw();
+                }
+                return true;
+            }
+        }
+    }
     let typed = palette::typed_character_key(
         &overlay_key(event),
         &event.logical_key,
         event.text.as_deref(),
         host.modifiers,
     );
-    let modifiers = host.modifiers;
     let verdict = host
         .dir_picker
         .as_mut()
@@ -742,6 +773,19 @@ mod tests {
         assert_eq!(
             picker.status().as_deref(),
             Some("/locked: permission denied")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pasted_path_is_its_first_line_and_goes_there() {
+        let mut picker = loaded("/w", Some("/"), &["a"]);
+        picker.paste("  /tmp\u{7}\nsecond line\n");
+        assert_eq!(picker.query, "/tmp");
+        assert_eq!(picker.rows(), [Row::Typed(PathBuf::from("/tmp"))]);
+        assert_eq!(
+            picker.key(&key(NamedKey::Enter), ModifiersState::empty()),
+            Verdict::Navigate(PathBuf::from("/tmp"))
         );
     }
 

@@ -1390,6 +1390,8 @@ program's own folder.
 - **Tab** or **Right** opens a folder in the list. **Backspace** on an empty
   query or **Left** goes up a level.
 - **Cmd+Shift+.** (Ctrl+Shift+. elsewhere) shows or hides hidden folders.
+- **Cmd+V** or **Ctrl+V** (and Ctrl+Shift+V) pastes the clipboard's first line
+  into the query, so a pasted path goes to that folder.
 - **Esc** closes the list.
 
 The new terminal is opened the way a new tab or split is: a managed session

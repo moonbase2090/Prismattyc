@@ -2,16 +2,31 @@
 
 ## [Unreleased]
 
+## [0.3.84] - 2026-11-29
+
 ### Added
 
 - **Go to directory** (**Ctrl+Shift+H**, **Cmd+Shift+G** on macOS) lists the folders around the focused pane's folder. Type to filter, then press Enter for a new tab there or Alt+Enter for a split. See [docs/config.md](docs/config.md#go-to-a-directory).
 - `pmux space add NAME --name N --cwd DIR` starts the new session in `DIR`.
 - The keys inside the command palette, menus, pickers, find, the tab overview, the dialogs and the startup prompts can be rebound in the config under `[key_contexts.<name>]`. The defaults are the keys they used before. See [docs/config.md](docs/config.md#keys-that-act-in-one-part-of-the-app).
+- The terminal's own keys (selection marking, smart Ctrl+C copy, the Shift+Insert paste fallback, the find fallbacks and `/` while scrolled back) can be rebound under `[key_contexts.terminal]`, and the macOS Undo, Redo, Cut, Hide, Hide Others and Minimize shortcuts under `[key_contexts.macos_menu]`. `[[key_sends]]` binds a chord that sends up to 16 fixed bytes to the program.
+
+### Changed
+
+- A reserved terminal key, such as Ctrl+C, can now be bound in `[keys]` by writing `{ chord = "ctrl+c", confirm_reserved = true }`. The app prints a warning, and the terminal no longer gets that key. Without `confirm_reserved` the binding is refused, and the message says what the key does: Ctrl+C interrupts, and copies a selection only when `smart_ctrl_c` is on.
+- While the tab overview is open, its cards stay live without repainting the window on every byte of output. Cards refresh at most every 100 ms, and the selected card's preview at most every 250 ms. With reduced motion, the cards are a snapshot taken when the overview opens or the selection moves.
 
 ### Fixed
 
 - In **Settings > Keybindings**, Escape now cancels key capture and leaves the binding as it was. A key that cannot be bound on its own, such as a plain letter, now says why instead of being ignored. Escape with Ctrl, Alt or Super still binds.
 - In **Settings > Keybindings**, a key with no chord name, such as a media key, is now refused during capture. With a modifier held it used to bind a different chord (Ctrl+Play/Pause became Ctrl+/). Other unbindable keys get a short reason, and a typed space binds as the Space key.
+- When creating or opening a Space fails, for example because a session name is taken, the message shows the reason pmux gave even on a busy machine. It sometimes showed only the exit status.
+
+### Tests and documentation
+
+- `PRISMATTYC_LAUNCH_TIMING=1` makes the app print when it starts, when each window appears and when each window shows its first frame. `tests/native/launch-timing.py` uses it to measure launch time with and without a running pmux server, and for a second window.
+- The restore replay test, the mail daemon-exit test and the native socket failure fixture no longer depend on timing.
+- The keyboard-flag and plug-in system documentation was corrected.
 
 ## [0.3.83] - 2026-11-28
 

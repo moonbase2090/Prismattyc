@@ -305,8 +305,31 @@ input_schema = "schemas/poll-input.json"
 output_schema = "schemas/poll-output.json"
 ```
 
+Manifest version 2 adds key actions: keys a view or command offers, which the
+user can rebind like the app's own keys. Each names its contribution, an
+action name, a description and default chords in the keymap's chord syntax.
+A manifest with key actions requires `pmux:keys/actions`:
+
+```toml
+manifest_version = 2
+# ...
+[requires]
+"pmux:view/frame" = ">=2.0.0, <3.0.0"
+"pmux:keys/actions" = ">=1.0.0, <2.0.0"
+
+[[keys]]
+contribution = "main"
+action = "refresh"
+description = "Reload the list"
+default = ["r", "f5"]
+```
+
+Key actions name only the package's own contributions, once each, with
+keyboard chords (at most 8 per action and 128 per package). Version 1
+manifests load unchanged.
+
 IDs are publisher-qualified, validated identifiers. Paths are relative regular
-files within the verified package. Parsing rejects unknown required fields,
+files within the verified package. Parsing rejects unknown fields,
 duplicate contributions, unsupported kinds, path traversal, links/reparse
 entries, oversized files and invalid schemas. Install validates component
 imports/exports statically without instantiating it. Assets reach a component
@@ -333,9 +356,9 @@ Keep these versions separate:
 
 | Version | Meaning |
 | --- | --- |
-| Manifest version | Package metadata grammar, initially 1. |
+| Manifest version | Package metadata grammar: 1, and 2, which adds key actions. |
 | Plug-in API | Component lifecycle/event/reply contract, now `pmux:plugin@2.0.0`. |
-| Capability version | Each typed host contract: activity read, frame view, theme colors and tool call. Frame view is at 2.0.0; theme colors is at 1.0.0. |
+| Capability version | Each typed host contract: activity read, frame view, theme colors, key actions and tool call. Frame view is at 2.0.0; theme colors and key actions are at 1.0.0. |
 | Activity schema | Existing metadata record schema 1. |
 | Query JSON schema | Connector/CLI result contract, initially the held connector's schema 1. |
 | Core protocol and package release | Existing control protocol and independently versioned app/plug-in releases. Neither implies component compatibility. |
@@ -369,6 +392,17 @@ existing type, so components built without it keep working; a package that
 requires it is incompatible with cores that do not offer it. The activity
 monitor requires it and follows the host's theme unless
 `pmux plugin run --theme dark|light` picks a palette.
+
+`pmux:keys/actions@1.0.0` tells a view which of its own key actions a key it
+received triggers. `action-for(view, key)` answers from the manifest's key
+actions for that view, as the user rebinds them under
+`[key_contexts."plugin.<plug-in id>.<view>"]` in the shared config, and
+returns none when no action matches; the view then handles the key itself.
+Views still receive raw keys, so the frame contract is unchanged: like the
+theme interface, adding it changed no existing type, and components built
+without it keep working. A config entry the keymap refuses for that context
+(an unknown action, a bad chord, two actions on one key) leaves the view with
+no actions rather than silently using its defaults.
 
 The initial `start` context contains the selected exact versions, admitted
 contributions, resource limits and feature flags. `ready` confirms that context

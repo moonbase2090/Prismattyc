@@ -34,32 +34,100 @@ pub struct GpuPresent {
     upload_order: UploadOrder,
 }
 
+/// A wgpu instance, adapter and device made on a thread before the first
+/// window exists, so its GPU present only has to make a surface.
+struct Warm {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+static WARM: std::sync::Mutex<Option<std::thread::JoinHandle<Option<Warm>>>> =
+    std::sync::Mutex::new(None);
+
+/// Start making the GPU instance, adapter and device on a thread. The first
+/// window's [`GpuPresent::try_init`] takes them.
+pub fn start_warmup() {
+    let thread = std::thread::Builder::new()
+        .name("warmup-gpu".into())
+        .spawn(|| {
+            let instance = new_instance();
+            let adapter = request_adapter(&instance, None).ok()?;
+            let (device, queue) = request_device(&adapter).ok()?;
+            Some(Warm {
+                instance,
+                adapter,
+                device,
+                queue,
+            })
+        });
+    if let (Ok(thread), Ok(mut warm)) = (thread, WARM.lock()) {
+        *warm = Some(thread);
+    }
+}
+
+fn take_warm() -> Option<Warm> {
+    let thread = WARM.lock().ok()?.take()?;
+    thread.join().ok().flatten()
+}
+
+fn new_instance() -> wgpu::Instance {
+    wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        ..Default::default()
+    })
+}
+
+fn request_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter> {
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: surface,
+        force_fallback_adapter: false,
+    }))
+    .context("no wgpu adapter (Vulkan/GL)")
+}
+
+fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)> {
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("prismattyc-host"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        memory_hints: wgpu::MemoryHints::default(),
+        trace: wgpu::Trace::Off,
+    }))
+    .map_err(|e| anyhow!("wgpu device: {e}"))
+}
+
 impl GpuPresent {
     pub fn try_init(window: Arc<Window>) -> Result<Self> {
         let started = Instant::now();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            ..Default::default()
+        // Use the warmed device when its adapter can present to this window.
+        let warmed = take_warm().and_then(|warm| {
+            let surface = warm.instance.create_surface(window.clone()).ok()?;
+            warm.adapter.is_surface_supported(&surface).then_some((
+                surface,
+                warm.adapter,
+                warm.device,
+                warm.queue,
+            ))
         });
-        let surface = instance
-            .create_surface(window.clone())
-            .map_err(|e| anyhow!("wgpu surface: {e}"))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .context("no wgpu adapter (Vulkan/GL)")?;
-
+        let (surface, adapter, device, queue) = match warmed {
+            Some(warmed) => warmed,
+            None => {
+                let instance = new_instance();
+                let surface = instance
+                    .create_surface(window.clone())
+                    .map_err(|e| anyhow!("wgpu surface: {e}"))?;
+                let adapter = request_adapter(&instance, Some(&surface))?;
+                let (device, queue) = request_device(&adapter)?;
+                (surface, adapter, device, queue)
+            }
+        };
         let info = adapter.get_info();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("prismattyc-host"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::default(),
-            trace: wgpu::Trace::Off,
-        }))
-        .map_err(|e| anyhow!("wgpu device: {e}"))?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = pick_present_format(&caps.formats)

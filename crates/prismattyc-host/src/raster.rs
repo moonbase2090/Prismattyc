@@ -7,7 +7,7 @@ pub(crate) mod native_raster;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fontdue::{Font, FontSettings};
 use prismattyc_core::splash::{
@@ -359,7 +359,8 @@ fn close_glyph_ink_right<'a>(
 /// Loaded monospace face + optional symbol fallbacks + cell metrics.
 pub struct FontMetrics {
     /// The eager primary face. Fallback outlines live in `lazy_fonts`.
-    fonts: Vec<Font>,
+    /// Parsed faces, shared through the process-wide parse cache.
+    fonts: Vec<Arc<Font>>,
     /// Ordered candidates. Parse outlines only after a cmap match.
     lazy_fonts: Vec<LazyFont>,
     /// Raw bytes and collection index for the primary face. The same face is
@@ -416,7 +417,7 @@ impl FontMetrics {
             .saturating_add(1);
         let baseline = line.ascent;
         let mut metrics = Self {
-            fonts: vec![font],
+            fonts: vec![Arc::new(font)],
             lazy_fonts: Vec::new(),
             primary_bytes: FontBytes::Baked(BAKED_MONO),
             primary_index: 0,
@@ -458,7 +459,7 @@ impl FontMetrics {
             let Some(data) = source.read() else {
                 continue;
             };
-            match Font::from_bytes(data.as_ref(), FontSettings::default()) {
+            match source.parse(data.as_ref()) {
                 Ok(font) => {
                     primary_bytes = Some(data);
                     names.push(name);
@@ -555,7 +556,7 @@ impl FontMetrics {
     }
 
     fn outline_fonts(&self, ch: char) -> impl Iterator<Item = &Font> {
-        self.fonts.iter().chain(
+        self.fonts.iter().map(|font| &**font).chain(
             self.lazy_fonts
                 .iter()
                 .filter_map(move |font| font.for_char(ch)),
@@ -569,7 +570,7 @@ impl FontMetrics {
         CLOSE_GLYPH_CANDIDATES
             .into_iter()
             .find(|&ch| {
-                close_glyph_ink_right(self.fonts.iter(), self.px, ch)
+                close_glyph_ink_right(self.fonts.iter().map(|font| &**font), self.px, ch)
                     .is_some_and(|right| right <= box_w)
             })
             .or_else(|| {
@@ -983,6 +984,70 @@ const BAKED_SYMBOLS: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols2-Re
 const BAKED_SYMBOLS_NAME: &str = "<bundled NotoSansSymbols2-Regular.ttf>";
 
 /// A face to load: an on-disk path, or a font baked into the binary.
+/// A parsed face's key: its source name, and a hash of a file's bytes (so a
+/// file replaced on disk parses again) or a bundled face's fixed address.
+type ParsedKey = (String, u64);
+
+type ParsedSlot = Arc<OnceLock<Result<Arc<Font>, String>>>;
+
+/// Parsed faces shared by every window in this process. Fontdue indexes every
+/// glyph while it parses, so the startup warmup and each window parse a face
+/// once and later loads share it. A load that finds a parse in progress waits
+/// for it instead of parsing again.
+fn parsed_faces() -> &'static Mutex<HashMap<ParsedKey, ParsedSlot>> {
+    static FACES: OnceLock<Mutex<HashMap<ParsedKey, ParsedSlot>>> = OnceLock::new();
+    FACES.get_or_init(Default::default)
+}
+
+fn parsed_key(name: &str, data: &[u8]) -> ParsedKey {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    (name.to_string(), hasher.finish())
+}
+
+/// A bundled face never changes, so its address keys it without hashing
+/// megabytes on the launch path.
+fn baked_key(name: &str, bytes: &'static [u8]) -> ParsedKey {
+    (name.to_string(), bytes.as_ptr() as u64)
+}
+
+/// The bundled mono face, parsed once for the terminal and the chrome.
+pub(crate) fn parse_baked_mono() -> Option<Arc<Font>> {
+    parse_keyed(baked_key(BAKED_MONO_NAME, BAKED_MONO), BAKED_MONO).ok()
+}
+
+fn parse_shared(name: &str, data: &[u8]) -> Result<Arc<Font>, String> {
+    parse_keyed(parsed_key(name, data), data)
+}
+
+fn parse_keyed(key: ParsedKey, data: &[u8]) -> Result<Arc<Font>, String> {
+    let parse = || {
+        Font::from_bytes(data, FontSettings::default())
+            .map(Arc::new)
+            .map_err(str::to_string)
+    };
+    let Ok(mut faces) = parsed_faces().lock() else {
+        return parse();
+    };
+    let slot = Arc::clone(faces.entry(key).or_default());
+    drop(faces);
+    slot.get_or_init(parse).clone()
+}
+
+/// Parse the face the first window's [`FontMetrics::load_with`] will use,
+/// the first loadable one in the same chain, into the shared cache.
+pub(crate) fn warm_terminal_font(primary: Option<&Path>, extra_fallbacks: &[PathBuf]) {
+    for source in font_chain(primary, extra_fallbacks) {
+        let Some(data) = source.read() else {
+            continue;
+        };
+        if source.parse(data.as_ref()).is_ok() {
+            return;
+        }
+    }
+}
+
 enum FontSource {
     Path(PathBuf),
     PreparedPath {
@@ -996,6 +1061,14 @@ enum FontSource {
 }
 
 impl FontSource {
+    /// Parse this source's `data` through the shared cache.
+    fn parse(&self, data: &[u8]) -> Result<Arc<Font>, String> {
+        match self {
+            Self::Baked { name, bytes } => parse_keyed(baked_key(name, bytes), data),
+            _ => parse_shared(&self.name(), data),
+        }
+    }
+
     fn name(&self) -> String {
         match self {
             Self::Path(path) | Self::PreparedPath { path, .. } => path.display().to_string(),
@@ -8089,6 +8162,31 @@ pub use crate::pixel_alpha::premultiply_in_place;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_faces_are_keyed_by_bytes_not_only_by_name() {
+        let mono = parse_shared("replaced-on-disk.ttf", BAKED_MONO).unwrap();
+        let fallback = parse_shared("replaced-on-disk.ttf", BAKED_FALLBACK).unwrap();
+        assert_ne!(mono.glyph_count(), fallback.glyph_count());
+        let again = parse_shared("replaced-on-disk.ttf", BAKED_MONO).unwrap();
+        assert_eq!(again.glyph_count(), mono.glyph_count());
+    }
+
+    #[test]
+    fn warming_parses_the_configured_primary_into_the_shared_cache() {
+        let path = std::env::temp_dir().join(format!("warm-primary-{}.ttf", std::process::id()));
+        std::fs::write(&path, BAKED_FALLBACK).unwrap();
+        let key = parsed_key(&path.display().to_string(), BAKED_FALLBACK);
+        assert!(!parsed_faces().lock().unwrap().contains_key(&key));
+        warm_terminal_font(Some(&path), &[]);
+        let slot = parsed_faces().lock().unwrap().get(&key).cloned();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            slot.and_then(|slot| slot.get().cloned())
+                .is_some_and(|parsed| parsed.is_ok()),
+            "the warmup must leave the parsed primary for the first window"
+        );
+    }
     use prismattyc_core::Screen;
     use std::sync::Arc;
 

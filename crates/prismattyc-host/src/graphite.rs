@@ -201,7 +201,7 @@ struct Glyph {
 struct ChromeFont {
     regular: Font,
     semibold: Font,
-    mono: Font,
+    mono: std::sync::Arc<Font>,
     cache: Mutex<HashMap<(Face, char, u32), Arc<Glyph>>>,
 }
 
@@ -211,10 +211,31 @@ fn chrome_font() -> Option<&'static ChromeFont> {
     static FONT: OnceLock<Option<ChromeFont>> = OnceLock::new();
     FONT.get_or_init(|| {
         let load = |bytes: &[u8]| Font::from_bytes(bytes, FontSettings::default()).ok();
+        // Fontdue indexes every glyph while it parses, so parse the three
+        // faces at once. A face whose thread cannot start parses here.
+        let (regular, semibold, mono) = std::thread::scope(|scope| {
+            let semibold = std::thread::Builder::new()
+                .name("chrome-font".into())
+                .spawn_scoped(scope, move || load(PLEX_SEMIBOLD));
+            // The bundled mono face is shared with the terminal font.
+            let mono = std::thread::Builder::new()
+                .name("chrome-font".into())
+                .spawn_scoped(scope, crate::raster::parse_baked_mono);
+            let regular = load(PLEX_REGULAR);
+            let semibold = match semibold {
+                Ok(thread) => thread.join().ok().flatten(),
+                Err(_) => load(PLEX_SEMIBOLD),
+            };
+            let mono = match mono {
+                Ok(thread) => thread.join().ok().flatten(),
+                Err(_) => crate::raster::parse_baked_mono(),
+            };
+            (regular, semibold, mono)
+        });
         Some(ChromeFont {
-            regular: load(PLEX_REGULAR)?,
-            semibold: load(PLEX_SEMIBOLD)?,
-            mono: load(crate::raster::BAKED_MONO)?,
+            regular: regular?,
+            semibold: semibold?,
+            mono: mono?,
             cache: Mutex::new(HashMap::new()),
         })
     })

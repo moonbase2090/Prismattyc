@@ -6,6 +6,11 @@
 
 - **Go to directory** (**Ctrl+Shift+H**, **Cmd+Shift+G** on macOS) lists the folders around the focused pane's folder. Type to filter, then press Enter for a new tab there or Alt+Enter for a split. See [docs/config.md](docs/config.md#go-to-a-directory).
 - `pmux space add NAME --name N --cwd DIR` starts the new session in `DIR`.
+- The keys inside the command palette, menus, pickers, find, the tab overview, the dialogs and the startup prompts can be rebound in the config under `[key_contexts.<name>]`. The defaults are the keys they used before. See [docs/config.md](docs/config.md#keys-that-act-in-one-part-of-the-app).
+
+### Changed
+
+- In the **Transparency** dialog, Tab moves to the next control and Space chooses, as in the restart dialog. On the splash screen, Shift with 1 to 4 also opens a topic, so the digits work on layouts that need Shift for them.
 
 ### Fixed
 

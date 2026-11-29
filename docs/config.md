@@ -1481,9 +1481,19 @@ with no active chord as `(unbound)`.
 ### Keys that act in one part of the app
 
 Some keys only act in one part of the app, such as the terminal's selection
-keys or the macOS menu. They are bound under `[key_contexts.<context>]`, so
-their names never clash with `[keys]`. The contexts are `terminal` and
-`macos_menu`; the generated template lists every action with its defaults.
+keys, the macOS menu, or the keys of an open overlay. They are bound under
+`[key_contexts.<context>]`, so their names never clash with `[keys]`. The
+contexts are `terminal`, `macos_menu`, and one per overlay: `palette`,
+`menu` (context menus and the Space panel), `picker` (the Space, terminal,
+attach and remote pickers), `theme_picker`, `dir_picker`, `overview`,
+`find`, `dialog` (the restart and Transparency dialogs), `prompt` (the
+session name prompt), `restore`, `splash`, `card` (the server card) and
+`placeholder` (a pane whose session ended). The generated template lists
+every action with its defaults.
+
+While an overlay is open it owns the keyboard: its bindings act, and any
+other key types into its search field or does nothing. An overlay's `cancel`
+cannot be left without a key: `cancel = []` is refused.
 
 ```toml
 [key_contexts.terminal]
@@ -1495,6 +1505,11 @@ paste_fallback = []
 
 [key_contexts.macos_menu]
 minimize = "super+alt+m"
+
+[key_contexts.palette]
+# Ctrl+J and Ctrl+K move through the palette, as well as the arrows.
+down = ["down", "ctrl+j"]
+up = ["up", "ctrl+k"]
 ```
 
 A context binding may be a plain or Shift-only key. Written as a table, it
@@ -1508,8 +1523,10 @@ can also say:
   `select_mode`, `keyboard_select`, `scrolled_back`, `smart_ctrl_c`,
   `query_empty`, `super_held` and `family_collapsed`, joined with `&&`, each
   optionally negated with `!`.
-- `extra_modifiers = true`: the binding still matches when modifiers it does
-  not name are also held.
+- `extra_modifiers`: modifiers the chord does not name that may also be
+  held. `true` allows any, `false` none, and a list such as `["shift"]`
+  allows exactly those. Without it, Super may be held too, as for every
+  chord.
 
 Two actions in one context cannot share a key that one key press could match
 both ways. The config is refused unless their conditions exclude each other,

@@ -40,7 +40,7 @@ pub(in super::super) fn run(paths: &Paths, args: Vec<String>) -> Result<()> {
             })?;
         (space, record, false)
     } else {
-        let mut record = fresh_record(&mut client, NAME, Some(NAME), true)?;
+        let mut record = fresh_record(&mut client, NAME, Some(NAME), None, true)?;
         if let SavedNode::Leaf { command: saved, .. } = &mut record.windows[0].root {
             *saved = Some(command.clone());
         }

@@ -7,7 +7,8 @@ data and pmux socket), never the user's session:
 
 - cold:   no pmux server is running when the app starts;
 - warm:   a pmux server is already running when the app starts;
-- second: with the warm app running, the new-window key (Cmd+N on macOS,
+- second: with the warm app running (and the launch prompt that asks
+          whether to restore saved sessions closed with Escape), the new-window key (Cmd+N on macOS,
           bound to Ctrl+Shift+M in the private profile so every platform's
           key input can press it) opens a second window in the same app.
 
@@ -48,6 +49,7 @@ Keys, LineReader, EXE = _drive.Keys, _drive.LineReader, _drive.EXE
 Keys.CODES['m'] = (46, 'm', 0x4D)
 
 PREFIX = 'prismattyc-host: launch: '
+UI = 'prismattyc-host: ui: '
 CASES = ('cold', 'warm', 'second')
 FIGURES = ('to_main_ms', 'to_window_ms', 'to_frame_ms')
 
@@ -105,14 +107,16 @@ def launch(profile, log):
     started = unix_ms()
     app = subprocess.Popen([str(profile.bins / ('prismattyc-host' + EXE))], env=profile.env, cwd=profile.root,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
-    return app, LineReader(app, log, lambda line: line.startswith(PREFIX)), started
+    keep = lambda line: line.startswith((PREFIX, UI))
+    return app, LineReader(app, log, keep), started
 
 
 def milestones(reader, window, started, timeout=120):
     """Wait for `window`'s milestones and return the figures from `started`."""
     seen = {}
     while 'first_frame' not in seen:
-        line = reader.await_line(lambda line: True, f'launch milestones for window {window}', timeout)
+        line = reader.await_line(lambda line: line.startswith(PREFIX),
+                                 f'launch milestones for window {window}', timeout)
         event = json.loads(line[len(PREFIX):])
         if event['phase'] == 'main' or event['window'] == window:
             seen[event['phase']] = event['unix_ms']
@@ -120,6 +124,29 @@ def milestones(reader, window, started, timeout=120):
     if 'main' in seen:
         figures['to_main_ms'] = seen['main'] - started
     return figures
+
+
+def modal(reader, timeout=30):
+    """The modal the app last reported, from its UI change lines. The first
+    line follows the first frame, so wait until there is one."""
+    deadline = time.monotonic() + timeout
+    while not any(line.startswith(UI) for line in reader.kept):
+        assert time.monotonic() < deadline, 'no UI change line from the app'
+        time.sleep(0.02)
+    for line in reversed(reader.kept):
+        if line.startswith(UI):
+            return json.loads(line[len(UI):])['ui'].get('modal')
+    return None
+
+
+def dismiss_modal(reader, keys):
+    """A launch with saved sessions asks whether to restore them, and that
+    prompt takes keys. Close it with Escape before the new-window key."""
+    if modal(reader) is None:
+        return
+    keys.press('Escape')
+    reader.await_line(lambda line: line.startswith(UI) and json.loads(line[len(UI):])['ui'].get('modal') is None,
+                      'the launch prompt closed', 30)
 
 
 def stop(app, reader):
@@ -154,6 +181,8 @@ def one_run(bins, out, index, relay):
         try:
             run['warm'] = milestones(reader, 1, started)
             keys = Keys(app.pid, relay)
+            run['warm_prompt'] = modal(reader)
+            dismiss_modal(reader, keys)
             asked = unix_ms()
             keys.press('m', ctrl=True, shift=True)
             run['second'] = milestones(reader, 2, asked)

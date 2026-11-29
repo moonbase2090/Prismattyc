@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Go to directory** (**Ctrl+Shift+G**, **Cmd+Shift+G** on macOS) lists the folders around the focused pane's folder. Type to filter, then press Enter for a new tab there or Alt+Enter for a split. See [docs/config.md](docs/config.md#go-to-a-directory).
+- **Go to directory** (**Ctrl+Shift+H**, **Cmd+Shift+G** on macOS) lists the folders around the focused pane's folder. Type to filter, then press Enter for a new tab there or Alt+Enter for a split. See [docs/config.md](docs/config.md#go-to-a-directory).
 - `pmux space add NAME --name N --cwd DIR` starts the new session in `DIR`.
 
 ### Added

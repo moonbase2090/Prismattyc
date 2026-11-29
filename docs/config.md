@@ -364,7 +364,7 @@ bar_color_next = "ctrl+shift+b"
 # new tab.
 new_tab = "ctrl+shift+t"
 # go to directory: open a terminal in a folder you pick.
-go_to_directory = ["ctrl+shift+g", "super+shift+g"]
+go_to_directory = ["ctrl+shift+h", "super+shift+g"]
 # new blank terminal tab.
 new_blank_tab = "ctrl+alt+shift+t"
 # new automatically named session tab.
@@ -1376,7 +1376,7 @@ Turning the setting off removes this window's saved blank terminal layout.
 
 ### Go to a directory
 
-`go_to_directory` (**Ctrl+Shift+G**, or **Cmd+Shift+G** on macOS, and in the
+`go_to_directory` (**Ctrl+Shift+H**, or **Cmd+Shift+G** on macOS, and in the
 palette) opens a list of folders, starting in the focused pane's folder. For
 a pane run by the pmux server, the server reports that folder. For a blank
 terminal it is the folder the shell last reported (OSC 7), else the

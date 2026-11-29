@@ -6,7 +6,7 @@ The drive starts a private daemon and one session, `work`, whose shell
 starts in PROJECT. PROJECT holds the folders `alpha`, `beta` (with
 `beta/inner`) and `.hidden`, and a file. It opens the app on `work`, then:
 
-1. presses Ctrl+Shift+G and waits for the listing of PROJECT: four rows
+1. presses Ctrl+Shift+H and waits for the listing of PROJECT: four rows
    (`.`, `..`, `alpha/`, `beta/`), the hidden folder and the file left out;
 2. types `b` and waits for one row (`beta/`);
 3. presses Tab and waits for the listing of `beta`: three rows, one level
@@ -43,7 +43,7 @@ Keys, LineReader, EXE = _drive.Keys, _drive.LineReader, _drive.EXE
 
 UI = 'prismattyc-host: ui: '
 # Each name maps to (macOS key code, X keysym, Windows virtual key).
-Keys.CODES.update({'g': (5, 'g', 0x47), 'b': (11, 'b', 0x42), 'e': (14, 'e', 0x45), 'Tab': (48, 'Tab', 0x09)})
+Keys.CODES.update({'h': (4, 'h', 0x48), 'b': (11, 'b', 0x42), 'e': (14, 'e', 0x45), 'Tab': (48, 'Tab', 0x09)})
 WINDOW_CELLS = '112x34'
 
 
@@ -169,11 +169,11 @@ def main():
         change(lambda ui: ui.get('modal') is None, 'first presented frame')
         keys = Keys(host.pid, args.key_relay)
 
-        keys.press('g', ctrl=True, shift=True)
+        keys.press('h', ctrl=True, shift=True)
         opened = change(picker(lambda state: state['rows'] == 4), 'listing of the project')
         capture('picker-open', opened['seq'])
         depth = opened['ui']['dir_picker']['depth']
-        record('Ctrl+Shift+G lists the pane folder: ., .., alpha/, beta/ (no hidden folder, no file)')
+        record('Ctrl+Shift+H lists the pane folder: ., .., alpha/, beta/ (no hidden folder, no file)')
 
         keys.press('b')
         filtered = change(picker(lambda state: state['rows'] == 1), 'filtered to beta')
@@ -199,7 +199,7 @@ def main():
         await_text(new[0], pane, 'beta')
         record(f'Enter opened session {new[0]} whose pane works in project/beta')
 
-        keys.press('g', ctrl=True, shift=True)
+        keys.press('h', ctrl=True, shift=True)
         change(picker(lambda state: True), 'picker listed again')
         keys.press('Escape')
         # The frame that closes the reopened picker shows the new tab, after

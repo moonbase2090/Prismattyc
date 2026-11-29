@@ -1246,8 +1246,9 @@ pub(crate) fn default_chords(action: Action) -> Vec<&'static str> {
         Action::BarColorNext => vec!["ctrl+shift+b"],
         Action::BarColorPrev => vec![],
         Action::NewTab => vec!["ctrl+shift+t"],
-        // Cmd+Shift+G on macOS, as in the Finder's Go to Folder.
-        Action::GoToDirectory => vec!["ctrl+shift+g", "super+shift+g"],
+        // Ctrl+Shift+G is the tab overview. Cmd+Shift+G on macOS matches
+        // the Finder's Go to Folder.
+        Action::GoToDirectory => vec!["ctrl+shift+h", "super+shift+g"],
         Action::NewBlankTab => vec!["ctrl+alt+shift+t"],
         Action::NewSessionTab => vec!["ctrl+alt+shift+n"],
         Action::BlankSplitRight => vec!["ctrl+alt+shift+e"],
@@ -2046,6 +2047,29 @@ mod tests {
             cs
         ));
         assert!(minus.matches(&Key::Character("_".into()), bare, cs));
+    }
+
+    #[test]
+    fn no_two_actions_share_a_default_chord_on_any_platform() {
+        for mac_platform in [false, true] {
+            for macos_shortcuts in [false, true] {
+                let map = KeyMap::from_config_with_platform(None, macos_shortcuts, mac_platform)
+                    .expect("the defaults load");
+                for (index, (action, chord)) in map.bindings.iter().enumerate() {
+                    if let Some((other, _)) = map.bindings[..index]
+                        .iter()
+                        .find(|(other, seen)| seen == chord && other != action)
+                    {
+                        panic!(
+                            "{} and {} share a default chord {chord:?} \
+                             (macOS {mac_platform}, Command shortcuts {macos_shortcuts})",
+                            other.name(),
+                            action.name()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

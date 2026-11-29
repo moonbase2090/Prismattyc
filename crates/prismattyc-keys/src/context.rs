@@ -1873,6 +1873,21 @@ impl Binding {
         mods_ok && !self.when.excludes(other.when)
     }
 
+    /// True when `mods` hold every modifier the chord names and no other
+    /// the binding does not tolerate.
+    pub fn modifiers_match(&self, mods: Mods) -> bool {
+        let chord = self.chord;
+        // (named by the chord, held now, tolerated when unnamed)
+        [
+            (chord.ctrl, mods.ctrl, self.extra.ctrl),
+            (chord.shift, mods.shift, self.extra.shift),
+            (chord.alt, mods.alt, self.extra.alt),
+            (chord.super_key, mods.super_key, self.extra.super_key),
+        ]
+        .into_iter()
+        .all(|(named, held, extra)| if named { held } else { !held || extra })
+    }
+
     pub fn matches(&self, logical: &Logical, physical: Physical, mods: Mods, facts: Facts) -> bool {
         self.matches_in(logical, physical, mods, facts, false)
     }
@@ -1938,6 +1953,15 @@ impl ContextMaps {
             .iter()
             .find(|binding| binding.matches_in(logical, physical, mods, facts, literal_shift))
             .map(|binding| binding.action)
+    }
+
+    /// True when the held modifiers satisfy some binding of `action`,
+    /// whatever its key: for modifier gestures, where the key does not
+    /// matter.
+    pub fn modifiers_hold(&self, context: Context, action: &str, mods: Mods, facts: Facts) -> bool {
+        self.chords(context, action)
+            .into_iter()
+            .any(|binding| binding.when.holds(facts) && binding.modifiers_match(mods))
     }
 
     /// Bindings of one action.

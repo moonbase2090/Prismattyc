@@ -230,6 +230,17 @@ pub fn pointer_action(
     )
 }
 
+/// True when `modifiers` make the terminal take the mouse under `keymap`:
+/// the pointer context's take_mouse, whose key does not matter.
+pub fn takes_mouse(keymap: &KeyMap, modifiers: ModifiersState) -> bool {
+    keymap.context_modifiers_hold(
+        Context::Pointer,
+        "take_mouse",
+        mods(modifiers),
+        Facts::default(),
+    )
+}
+
 /// The default keymap, for tests that drive an overlay by key.
 #[cfg(test)]
 pub fn default_keymap() -> &'static KeyMap {
@@ -360,6 +371,36 @@ impl ChordExt for Chord {
 
 #[cfg(test)]
 mod tests {
+    /// take_mouse counts only its modifiers, whichever button its chord
+    /// names: the wheel, drags and every button follow it.
+    #[test]
+    fn take_mouse_follows_its_modifiers_whatever_button_it_names() {
+        use winit::keyboard::ModifiersState as M;
+        let defaults = super::default_keymap();
+        assert!(super::takes_mouse(defaults, M::SHIFT));
+        assert!(super::takes_mouse(defaults, M::SHIFT | M::CONTROL));
+        assert!(!super::takes_mouse(defaults, M::empty()));
+        assert!(!super::takes_mouse(defaults, M::ALT));
+        // Bound on the middle button, Alt alone takes the mouse, for any
+        // button or the wheel, and Shift no longer does.
+        let middle_alt = super::keymap_from_contexts(
+            "[key_contexts.pointer]\ntake_mouse = \"alt+middle_click\"\n",
+        );
+        assert!(super::takes_mouse(&middle_alt, M::ALT));
+        assert!(!super::takes_mouse(&middle_alt, M::SHIFT));
+        assert!(
+            !super::takes_mouse(&middle_alt, M::ALT | M::SHIFT),
+            "Shift is not tolerated"
+        );
+        let middle = super::keymap_from_contexts(
+            "[key_contexts.pointer]\ntake_mouse = { chord = \"middle_click\", extra_modifiers = true }\n",
+        );
+        assert!(
+            super::takes_mouse(&middle, M::empty()),
+            "no modifier needed"
+        );
+    }
+
     /// Issue #395: with `macos_shortcuts = true`, Command+C and Command+V on a
     /// macOS platform must resolve to copy and paste, not fall through to text.
     #[test]

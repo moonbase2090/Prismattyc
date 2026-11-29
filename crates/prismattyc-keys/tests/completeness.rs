@@ -68,7 +68,7 @@ fn handlers(context: Context) -> &'static [(&'static str, &'static str)] {
         ],
         Context::SpaceField => &[("space_panel.rs", "input_key_resolved")],
         Context::Pointer => &[
-            ("main.rs", "takes_mouse"),
+            ("keybind.rs", "takes_mouse"),
             ("main.rs", "handle_pane_handle_press"),
             ("main.rs", "window_event"),
         ],

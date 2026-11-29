@@ -12336,7 +12336,7 @@ fn pointer_gesture(host: &HostState, button: keybind::KeyName) -> Option<&'stati
 /// True when the held modifiers make the terminal take the mouse (select,
 /// scroll) even while the program reads it: Shift by default.
 fn takes_mouse(host: &HostState) -> bool {
-    pointer_gesture(host, keybind::KeyName::MouseLeft) == Some("take_mouse")
+    keybind::takes_mouse(&host.keymap, host.modifiers)
 }
 
 /// The action `event` triggers in an overlay `context`, from the keymap.

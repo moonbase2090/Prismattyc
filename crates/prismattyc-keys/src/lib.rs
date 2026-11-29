@@ -1919,6 +1919,19 @@ impl KeyMap {
             .resolve(context, logical, physical, modifiers, facts)
     }
 
+    /// True when the held modifiers satisfy some binding of a context
+    /// action, whatever its key (modifier gestures such as take_mouse).
+    pub fn context_modifiers_hold(
+        &self,
+        context: Context,
+        action: &str,
+        modifiers: Mods,
+        facts: Facts,
+    ) -> bool {
+        self.contexts
+            .modifiers_hold(context, action, modifiers, facts)
+    }
+
     /// Bytes a `[[key_sends]]` chord sends for this key event.
     pub fn send_for_key(
         &self,

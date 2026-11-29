@@ -191,6 +191,14 @@ pub struct Mods {
 }
 
 impl Mods {
+    /// No modifiers.
+    pub const NONE: Mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: false,
+        super_key: false,
+    };
+
     pub fn control_key(self) -> bool {
         self.ctrl
     }

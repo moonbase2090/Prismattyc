@@ -945,13 +945,19 @@ fn verify_escape_dismisses_overlays(host: &mut HostState) {
     ] {
         host.modifiers = mods;
         show(host, "team-a", None, Choice::None);
-        assert!(escape_dismisses_overlay(host, &escape, &escape), "{mods:?}");
+        assert!(
+            escape_dismisses_overlay(host, &escape, &escape, false),
+            "{mods:?}"
+        );
         assert!(host.context_menu.is_none() && host.space_panel.is_none());
 
         let pane = host.mux.focused_id();
         open_context_menu(host, ContextMenuTarget::Pane(pane));
         assert!(host.context_menu.is_some());
-        assert!(escape_dismisses_overlay(host, &escape, &escape), "{mods:?}");
+        assert!(
+            escape_dismisses_overlay(host, &escape, &escape, false),
+            "{mods:?}"
+        );
         assert!(
             host.context_menu.is_none(),
             "the pane menu closed on {mods:?}"
@@ -963,10 +969,46 @@ fn verify_escape_dismisses_overlays(host: &mut HostState) {
     host.modifiers = ModifiersState::empty();
     show(host, "team-a", None, Choice::None);
     let enter = Key::Named(NamedKey::Enter);
-    assert!(!escape_dismisses_overlay(host, &enter, &enter));
+    assert!(!escape_dismisses_overlay(host, &enter, &enter, false));
     assert!(host.context_menu.is_some() && host.space_panel.is_some());
     close_context_menu(host);
-    assert!(!escape_dismisses_overlay(host, &escape, &escape));
+    assert!(!escape_dismisses_overlay(host, &escape, &escape, false));
+
+    // With the menu's cancel moved to Ctrl+Alt+Q, Escape leaves the pane
+    // menu open and the new key closes it.
+    let saved = std::mem::replace(
+        &mut host.keymap,
+        std::sync::Arc::new(keybind::keymap_from_contexts(
+            "[key_contexts.menu]\ncancel = \"ctrl+alt+q\"\n",
+        )),
+    );
+    let pane = host.mux.focused_id();
+    open_context_menu(host, ContextMenuTarget::Pane(pane));
+    assert!(!escape_dismisses_overlay(host, &escape, &escape, false));
+    assert!(
+        host.context_menu.is_some(),
+        "Escape no longer closes the menu"
+    );
+    host.modifiers = ModifiersState::CONTROL | ModifiersState::ALT;
+    let q = Key::Character("q".into());
+    assert!(escape_dismisses_overlay(host, &q, &q, false));
+    assert!(host.context_menu.is_none(), "Ctrl+Alt+Q closes the menu");
+
+    // A cancel that ignores held keys: a repeated Ctrl+Alt+Q leaves the
+    // menu open, a fresh press closes it.
+    host.keymap = std::sync::Arc::new(keybind::keymap_from_contexts(
+        "[key_contexts.menu]\ncancel = { chord = \"ctrl+alt+q\", when = \"!repeat\" }\n",
+    ));
+    open_context_menu(host, ContextMenuTarget::Pane(pane));
+    assert!(!escape_dismisses_overlay(host, &q, &q, true));
+    assert!(
+        host.context_menu.is_some(),
+        "a held key does not close the menu"
+    );
+    assert!(escape_dismisses_overlay(host, &q, &q, false));
+    assert!(host.context_menu.is_none());
+    host.modifiers = ModifiersState::empty();
+    host.keymap = saved;
     let _ = host.emulator.feed(b"\x1b[?1003l\x1b[?1006l");
     host.dirty = false;
 }

@@ -18,12 +18,9 @@ crates/prismattyc/src/main.rs	encode_key_kitty_disambiguate	permanent	byte encod
 crates/prismattyc/src/main.rs	encode_key_kitty_report_all	permanent	byte encoder of the terminal program
 crates/prismattyc/src/main.rs	encode_key_kitty_functional_or_u	permanent	byte encoder of the terminal program
 crates/prismattyc/src/splash.rs	key_action	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
-crates/prismattyc-host/src/dir_picker.rs	key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/dir_picker.rs	handle_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/dir_picker.rs	click	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
+crates/prismattyc-host/src/dir_picker.rs	handle_key	permanent	passes typed text and the event to the dir_picker context
 crates/prismattyc-host/src/hyperlink.rs	is_open_url_click	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/keybind.rs	*	permanent	converts winit key events into keymap types; binds nothing
-crates/prismattyc-host/src/keys.rs	encode_key_event	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
 crates/prismattyc-host/src/keys.rs	encode_key_event_with_modes	permanent	byte encoder: translates a key event into the bytes the program receives
 crates/prismattyc-host/src/keys.rs	encode_named_with_flags	temporary	macOS line-edit and word-jump remaps become terminal actions in slice 1c
 crates/prismattyc-host/src/keys.rs	encode_function_key	permanent	byte encoder: function key bytes
@@ -33,8 +30,6 @@ crates/prismattyc-host/src/keys.rs	physical_named_key	permanent	byte encoder: ph
 crates/prismattyc-host/src/keys.rs	physical_letter	permanent	byte encoder: physical-code fallback
 crates/prismattyc-host/src/keys.rs	physical_number_or_operator	permanent	byte encoder: physical-code fallback
 crates/prismattyc-host/src/keys.rs	physical_punctuation	permanent	byte encoder: physical-code fallback
-crates/prismattyc-host/src/main.rs	maybe_e2e_dismiss_splash	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/main.rs	dispatch_overlay_activate	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
 crates/prismattyc-host/src/main.rs	rasterize_frame	permanent	shows the chord strip while modifiers are held; display only
 crates/prismattyc-host/src/main.rs	sidebar_f2_rename	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/main.rs	rename_stroke_from_logical	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
@@ -43,43 +38,31 @@ crates/prismattyc-host/src/main.rs	is_escape_press	permanent	event normalisation
 crates/prismattyc-host/src/main.rs	is_escape_event	permanent	event normalisation: every spelling of Escape becomes one key
 crates/prismattyc-host/src/main.rs	overlay_key	permanent	event normalisation for overlays (Escape spelling)
 crates/prismattyc-host/src/main.rs	command_modifier_blocks_text	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
-crates/prismattyc-host/src/main.rs	handle_context_menu_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
+crates/prismattyc-host/src/main.rs	handle_context_menu_key	permanent	passes the event and its unmodified key to the menu context, whose cancel closes menus first
 crates/prismattyc-host/src/main.rs	space_rail_key_decision	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/main.rs	handle_space_rail_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/main.rs	handle_space_name_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/main.rs	handle_pane_handle_press	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
-crates/prismattyc-host/src/main.rs	handle_palette_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/main.rs	find_key_try_open	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/main.rs	find_key_while_open	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/main.rs	handle_theme_picker_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/main.rs	transparency_key_input	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
+crates/prismattyc-host/src/main.rs	handle_palette_key	permanent	passes typed text and the event to the palette context
+crates/prismattyc-host/src/main.rs	find_key_try_open	permanent	passes the event's physical key to the terminal context's find chords
+crates/prismattyc-host/src/main.rs	find_key_while_open	permanent	typed query text and its modifier gate; find keys resolve through the find context
+crates/prismattyc-host/src/main.rs	transparency_key_input	permanent	typed digits; Transparency keys resolve through the dialog context
 crates/prismattyc-host/src/main.rs	event_action	permanent	the keymap dispatch itself: hands the event to the keymap
-crates/prismattyc-host/src/main.rs	event_action_from_keys	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
+crates/prismattyc-host/src/main.rs	event_action_from_keys	permanent	converts a key event for the global keymap lookup
 crates/prismattyc-host/src/main.rs	action_blocked_by_guest_alt	temporary	global actions gain when-conditions in slice 1c
-crates/prismattyc-host/src/main.rs	is_logical_char	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
 crates/prismattyc-host/src/main.rs	apply_modifier_key_event	permanent	event normalisation: folds modifier keys into modifier state
 crates/prismattyc-host/src/main.rs	apply_modifier_physical	permanent	event normalisation: folds modifier keys into modifier state
-crates/prismattyc-host/src/main.rs	is_copy_chord	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
 crates/prismattyc-host/src/main.rs	extend_selection_keyboard	permanent	moves the selection by a motion; matches no key events
-crates/prismattyc-host/src/main.rs	handle_placeholder_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
 crates/prismattyc-host/src/main.rs	terminal_facts	permanent	computes condition facts for terminal bindings; matches no keys
 crates/prismattyc-host/src/main.rs	terminal_action	permanent	the keymap dispatch for the terminal context
 crates/prismattyc-host/src/main.rs	extend_motion	permanent	maps a terminal action to a selection motion; matches no key events
-crates/prismattyc-host/src/main.rs	default_terminal_action	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/main.rs	is_paste_fallback	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/main.rs	handle_selection_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
+crates/prismattyc-host/src/main.rs	handle_selection_key	permanent	passes the event's physical key to the terminal context
 crates/prismattyc-host/src/main.rs	clear_guest_alt_selection_for_key	permanent	classifies modifier-only events so a selection survives them
-crates/prismattyc-host/src/main.rs	window_event	temporary	the key and pointer routing chain moves onto the context stack in slices 1b and 1c
-crates/prismattyc-host/src/palette.rs	is_escape	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/palette.rs	key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/palette.rs	typed_character_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/palette.rs	pointer	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
+crates/prismattyc-host/src/main.rs	window_event	temporary	the key and pointer routing chain moves onto the context stack in slice 1c
+crates/prismattyc-host/src/palette.rs	is_escape	permanent	event normalisation: Escape delivered as its control character
+crates/prismattyc-host/src/palette.rs	typed_character_key	permanent	chooses the typed character for query text
 crates/prismattyc-host/src/render_diagnostics.rs	publish_render_status	permanent	reports modifier state in render status; display only
-crates/prismattyc-host/src/restart_modal.rs	key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/restart_modal.rs	dispatch_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/restore_prompt.rs	key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/server_state.rs	key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/session_prompt.rs	dispatch_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
+crates/prismattyc-host/src/session_prompt.rs	dispatch_resolved	permanent	typed name text and its modifier gate; prompt keys resolve through the prompt context
 crates/prismattyc-host/src/settings/mod.rs	activate	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/settings/mod.rs	input_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/settings/mod.rs	key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
@@ -87,10 +70,7 @@ crates/prismattyc-host/src/settings/mod.rs	editor_key	temporary	not yet a keymap
 crates/prismattyc-host/src/settings/mod.rs	handle_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/space_panel.rs	input_key	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
 crates/prismattyc-host/src/space_panel.rs	input_key_logical	temporary	not yet a keymap context; Settings, rail, inline edits and gestures move in slice 1c
-crates/prismattyc-host/src/splash.rs	key_action	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/tab_overview.rs	key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/tab_overview.rs	dispatch_key	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
-crates/prismattyc-host/src/tab_overview.rs	activate	temporary	not yet a keymap context; dialogs, pickers, palette, overview, dir picker and find move in slice 1b
+crates/prismattyc-host/src/tab_overview.rs	dispatch_key	permanent	global overview toggle lookup and typed filter text; overview keys resolve through the overview context
 crates/prismattyc-mux/src/bin/pmux-attach.rs	<item>	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
 crates/prismattyc-mux/src/bin/pmux-attach.rs	drain_keys	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
 crates/prismattyc-mux/src/bin/pmux-attach.rs	attach_key_bytes	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
@@ -98,3 +78,9 @@ crates/prismattyc-mux/src/bin/pmux-attach.rs	route_enter_scroll	temporary	not ye
 crates/prismattyc-mux/src/bin/pmux.rs	read_play_key	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
 crates/prismattyc-mux/src/plugins/input.rs	key	permanent	converts terminal key events into plug-in frame keys
 crates/prismattyc-mux/src/plugins/presenter.rs	drive	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc-host/src/dir_picker.rs	key_resolved	permanent	typed query text and its modifier gate; the picker's keys resolve through the dir_picker context
+crates/prismattyc-host/src/palette.rs	key_resolved	permanent	typed query text and its modifier gate; palette and picker keys resolve through their contexts
+crates/prismattyc-host/src/main.rs	overlay_action_with	permanent	converts a winit key event for the keymap's overlay contexts
+crates/prismattyc-host/src/main.rs	handle_find_key	permanent	passes the event's physical key to find, which resolves through the find context
+crates/prismattyc-host/src/main.rs	handle_find_key_at	permanent	passes the event's physical key to find, which resolves through the find context
+crates/prismattyc-host/src/main.rs	escape_dismisses_overlay	temporary	menus close through the menu context; Settings still closes on raw Escape until its keys move in slice 1c

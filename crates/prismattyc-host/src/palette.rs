@@ -439,14 +439,34 @@ impl Palette {
         PaletteView { recent, matches }
     }
 
-    /// Handle one logical key event. `action` is the key table's verdict
-    /// for the event, so a user-bound `palette_filter_next` works too.
+    /// Handle one key event under the default keymap (tests).
+    #[cfg(test)]
     #[must_use]
     pub fn key(
         &mut self,
         key: &Key,
         mods: ModifiersState,
         action: Option<Action>,
+        keymap: &KeyMap,
+    ) -> PaletteVerdict {
+        use crate::keybind::{default_overlay_action, default_overlay_action_with, Context, Fact};
+        let facts = crate::keybind::Facts::default()
+            .with(Fact::FamilyCollapsed, self.awaiting_digit.is_some());
+        let overlay = default_overlay_action_with(Context::Palette, key, mods, facts);
+        let text = default_overlay_action(Context::Text, key, mods);
+        self.key_resolved(key, mods, action, (overlay, text), keymap)
+    }
+
+    /// Handle one key event. `action` is the global key table's verdict, so
+    /// a user-bound `palette_filter_next` works too; `overlay` and `text`
+    /// are the palette and text-field contexts' actions for the event.
+    #[must_use]
+    pub fn key_resolved(
+        &mut self,
+        key: &Key,
+        mods: ModifiersState,
+        action: Option<Action>,
+        (overlay, text): (Option<&str>, Option<&str>),
         keymap: &KeyMap,
     ) -> PaletteVerdict {
         match action {
@@ -460,97 +480,74 @@ impl Palette {
             }
             _ => {}
         }
-        // Escape is exempt from the modifier gates: a held or stuck modifier
-        // must not make the palette impossible to dismiss.
-        let escape = is_escape(key);
-        let key = &if escape {
-            Key::Named(NamedKey::Escape)
-        } else {
-            key.clone()
-        };
-        if !escape && mods.control_key() && !mods.alt_key() && !mods.super_key() {
-            match key {
-                Key::Named(NamedKey::ArrowRight) => self.cycle_filter(1),
-                Key::Named(NamedKey::ArrowLeft) => self.cycle_filter(-1),
-                _ => {}
+        // The filter chips move even while a family waits for its digit.
+        match overlay {
+            Some("filter_next") => {
+                self.cycle_filter(1);
+                return PaletteVerdict::Consumed;
             }
+            Some("filter_prev") => {
+                self.cycle_filter(-1);
+                return PaletteVerdict::Consumed;
+            }
+            _ => {}
+        }
+        if self.awaiting_digit.is_some() && overlay == Some("cancel") {
+            self.awaiting_digit = None;
             return PaletteVerdict::Consumed;
         }
-        if !escape && (mods.alt_key() || mods.super_key()) {
-            return PaletteVerdict::Consumed;
-        }
-
-        if let Some(family) = self.awaiting_digit {
-            return match key {
-                Key::Named(NamedKey::Escape) => {
-                    self.awaiting_digit = None;
-                    PaletteVerdict::Consumed
-                }
-                Key::Character(text) => match text.chars().find_map(|c| family.digit_action(c)) {
-                    Some(action) => {
-                        self.awaiting_digit = None;
-                        PaletteVerdict::Run(action)
-                    }
-                    None => PaletteVerdict::Consumed,
-                },
-                _ => PaletteVerdict::Consumed,
-            };
-        }
-
-        match key {
-            Key::Character(text) => {
-                let mut appended = false;
-                for character in text.chars().filter(|character| !character.is_control()) {
-                    self.query.push(character);
-                    appended = true;
-                }
-                if appended {
+        if self.awaiting_digit.is_none() {
+            match overlay {
+                Some("cancel") => return PaletteVerdict::Close,
+                Some("run") => return self.activate_selected(keymap),
+                Some("up") => return self.move_selection(-1, keymap),
+                Some("down") => return self.move_selection(1, keymap),
+                Some("page_up") => return self.page_selection(-1, keymap),
+                Some("page_down") => return self.page_selection(1, keymap),
+                Some("first") => {
                     self.selected = 0;
-                    self.scroll = 0;
-                    self.wheel_remainder_milli_px = 0;
+                    return PaletteVerdict::Consumed;
                 }
-                PaletteVerdict::Consumed
-            }
-            Key::Named(named) => match named {
-                NamedKey::Backspace => {
-                    self.query.pop();
-                    self.clamp(keymap);
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::Space => {
-                    self.query.push(' ');
-                    self.selected = 0;
-                    self.scroll = 0;
-                    self.wheel_remainder_milli_px = 0;
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::Escape => PaletteVerdict::Close,
-                NamedKey::Enter => self.activate_selected(keymap),
-                NamedKey::ArrowLeft => {
-                    self.cycle_filter(-1);
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::ArrowRight => {
-                    self.cycle_filter(1);
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::ArrowUp => self.move_selection(-1, keymap),
-                NamedKey::ArrowDown => self.move_selection(1, keymap),
-                NamedKey::PageUp => self.page_selection(-1, keymap),
-                NamedKey::PageDown => self.page_selection(1, keymap),
-                NamedKey::Home => {
-                    self.selected = 0;
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::End => {
+                Some("last") => {
                     let count = self.view(keymap).len();
                     self.selected = count.saturating_sub(1);
-                    PaletteVerdict::Consumed
+                    return PaletteVerdict::Consumed;
                 }
-                _ => PaletteVerdict::Consumed,
-            },
-            _ => PaletteVerdict::Consumed,
+                _ => {}
+            }
+        } else if overlay.is_some() {
+            return PaletteVerdict::Consumed;
         }
+        // Everything else edits the query. Ctrl, Alt and Super never do.
+        if mods.control_key() || mods.alt_key() || mods.super_key() {
+            return PaletteVerdict::Consumed;
+        }
+        if self.awaiting_digit.is_none() && text == Some("delete_back") {
+            self.query.pop();
+            self.clamp(keymap);
+            return PaletteVerdict::Consumed;
+        }
+        if let Some(family) = self.awaiting_digit {
+            if let Key::Character(text) = key {
+                if let Some(action) = text.chars().find_map(|c| family.digit_action(c)) {
+                    self.awaiting_digit = None;
+                    return PaletteVerdict::Run(action);
+                }
+            }
+            return PaletteVerdict::Consumed;
+        }
+        let typed: Option<String> = match key {
+            Key::Character(text) => Some(text.chars().filter(|c| !c.is_control()).collect()),
+            Key::Named(NamedKey::Space) => Some(" ".into()),
+            _ => None,
+        };
+        if let Some(typed) = typed.filter(|typed| !typed.is_empty()) {
+            self.query.push_str(&typed);
+            self.selected = 0;
+            self.scroll = 0;
+            self.wheel_remainder_milli_px = 0;
+        }
+        PaletteVerdict::Consumed
     }
 
     /// Handle the selected row as Enter does, including collapsed action families.
@@ -834,38 +831,48 @@ impl ContextMenu {
         }
     }
 
+    /// Handle one key under the default keymap (tests).
+    #[cfg(test)]
     #[must_use]
     pub fn key(&mut self, key: &Key, mods: ModifiersState, row_count: usize) -> ContextMenuVerdict {
-        // Escape always dismisses: a held modifier or an empty menu must not
-        // trap the user in an overlay.
-        if is_escape(key) {
+        let overlay =
+            crate::keybind::default_overlay_action(crate::keybind::Context::Menu, key, mods);
+        self.key_resolved(overlay, row_count)
+    }
+
+    /// Handle one key. `overlay` is the menu context's action for it; any
+    /// other key is swallowed while the menu is open.
+    #[must_use]
+    pub fn key_resolved(&mut self, overlay: Option<&str>, row_count: usize) -> ContextMenuVerdict {
+        // Cancel always dismisses: an empty menu must not trap the user.
+        if overlay == Some("cancel") {
             return ContextMenuVerdict::Close;
         }
-        if mods.control_key() || mods.alt_key() || mods.super_key() || row_count == 0 {
+        if row_count == 0 {
             return ContextMenuVerdict::Consumed;
         }
-        match key {
-            Key::Named(NamedKey::Home) => {
+        match overlay {
+            Some("first") => {
                 self.confirm = None;
                 self.selected = 0;
                 ContextMenuVerdict::Consumed
             }
-            Key::Named(NamedKey::End) => {
+            Some("last") => {
                 self.confirm = None;
                 self.selected = row_count - 1;
                 ContextMenuVerdict::Consumed
             }
-            Key::Named(NamedKey::ArrowUp) => {
+            Some("up") => {
                 self.confirm = None;
                 self.selected = (self.selected + row_count - 1) % row_count;
                 ContextMenuVerdict::Consumed
             }
-            Key::Named(NamedKey::ArrowDown) => {
+            Some("down") => {
                 self.confirm = None;
                 self.selected = (self.selected + 1) % row_count;
                 ContextMenuVerdict::Consumed
             }
-            Key::Named(NamedKey::Enter) => {
+            Some("activate") => {
                 if self.confirm == Some(self.selected) {
                     // Activation reads this flag before it closes the menu.
                     ContextMenuVerdict::Confirm(self.selected)
@@ -927,20 +934,12 @@ impl SpacePicker {
                 // A second click on the armed delete row confirms it. A click
                 // on a different row arms that row instead.
                 if self.confirm.is_some() && self.selected == index {
-                    return self.key(
-                        &Key::Named(NamedKey::Enter),
-                        ModifiersState::empty(),
-                        spaces,
-                    );
+                    return self.activate_selected(spaces);
                 }
                 self.confirm = None;
                 self.selected = index;
                 self.query_focused = true;
-                self.key(
-                    &Key::Named(NamedKey::Enter),
-                    ModifiersState::empty(),
-                    spaces,
-                )
+                self.activate_selected(spaces)
             }
         }
     }
@@ -1007,6 +1006,8 @@ impl SpacePicker {
         ranked.into_iter().map(|(_, _, space)| space).collect()
     }
 
+    /// Handle one key under the default keymap (tests).
+    #[cfg(test)]
     #[must_use]
     pub fn key(
         &mut self,
@@ -1014,87 +1015,105 @@ impl SpacePicker {
         mods: ModifiersState,
         spaces: &[SpacePickerRow],
     ) -> SpacePickerVerdict {
-        let escape = is_escape(key);
-        let key = &if escape {
-            Key::Named(NamedKey::Escape)
-        } else {
-            key.clone()
-        };
-        if !escape && (mods.control_key() || mods.alt_key() || mods.super_key()) {
-            return SpacePickerVerdict::Consumed;
-        }
+        use crate::keybind::{default_overlay_action, Context};
+        let overlay = default_overlay_action(Context::Picker, key, mods);
+        let text = default_overlay_action(Context::Text, key, mods);
+        self.key_resolved(key, mods, (overlay, text), spaces)
+    }
+
+    /// Act on the selected row as its activate key does (a click).
+    #[must_use]
+    pub fn activate_selected(&mut self, spaces: &[SpacePickerRow]) -> SpacePickerVerdict {
+        self.key_resolved(
+            &Key::Dead(None),
+            ModifiersState::empty(),
+            (Some("activate"), None),
+            spaces,
+        )
+    }
+
+    /// Handle one key. `overlay` and `text` are the picker and text-field
+    /// contexts' actions for it; other keys type into the query.
+    #[must_use]
+    pub fn key_resolved(
+        &mut self,
+        key: &Key,
+        mods: ModifiersState,
+        (overlay, text): (Option<&str>, Option<&str>),
+        spaces: &[SpacePickerRow],
+    ) -> SpacePickerVerdict {
         if let Some(name) = self.confirm.clone() {
-            return match key {
-                Key::Named(NamedKey::Escape) => {
+            return match overlay {
+                Some("cancel") => {
                     self.confirm = None;
                     SpacePickerVerdict::Consumed
                 }
-                Key::Named(NamedKey::Enter) if self.kind == SpacePickerKind::Delete => {
+                Some("activate" | "open_new_space") if self.kind == SpacePickerKind::Delete => {
                     self.confirm = None;
                     self.status = Some(format!("deleted {name}"));
                     SpacePickerVerdict::Deleted(name)
                 }
-                Key::Named(NamedKey::Enter) => {
+                Some("activate" | "open_new_space") => {
                     self.confirm = None;
                     SpacePickerVerdict::Confirmed(name)
                 }
                 _ => SpacePickerVerdict::Consumed,
             };
         }
-        match key {
-            Key::Character(text) => {
-                for character in text.chars().filter(|character| !character.is_control()) {
-                    self.query.push(character);
-                }
-                self.selected = 0;
-                self.scroll = 0;
-                SpacePickerVerdict::Consumed
+        match overlay {
+            Some("cancel") => return SpacePickerVerdict::Close,
+            Some(action @ ("activate" | "open_new_space")) => {
+                let Some(row) = self.ranked(spaces).get(self.selected).copied() else {
+                    return SpacePickerVerdict::Consumed;
+                };
+                return match self.kind {
+                    SpacePickerKind::Attach if action == "open_new_space" => {
+                        SpacePickerVerdict::OpenNewSpace(row.name.clone())
+                    }
+                    SpacePickerKind::Open | SpacePickerKind::Remote | SpacePickerKind::Attach => {
+                        SpacePickerVerdict::Open(row.name.clone())
+                    }
+                    SpacePickerKind::MovePane | SpacePickerKind::MoveSession => {
+                        SpacePickerVerdict::Move(row.name.clone())
+                    }
+                    SpacePickerKind::Delete => {
+                        self.confirm = Some(row.name.clone());
+                        SpacePickerVerdict::Consumed
+                    }
+                };
             }
-            Key::Named(named) => match named {
-                NamedKey::Backspace => {
-                    self.query.pop();
-                    self.selected = self
-                        .selected
-                        .min(self.ranked(spaces).len().saturating_sub(1));
-                    SpacePickerVerdict::Consumed
-                }
-                NamedKey::Escape => SpacePickerVerdict::Close,
-                NamedKey::Enter => {
-                    let Some(row) = self.ranked(spaces).get(self.selected).copied() else {
-                        return SpacePickerVerdict::Consumed;
-                    };
-                    match self.kind {
-                        SpacePickerKind::Attach if mods.shift_key() => {
-                            SpacePickerVerdict::OpenNewSpace(row.name.clone())
-                        }
-                        SpacePickerKind::Open
-                        | SpacePickerKind::Remote
-                        | SpacePickerKind::Attach => SpacePickerVerdict::Open(row.name.clone()),
-                        SpacePickerKind::MovePane | SpacePickerKind::MoveSession => {
-                            SpacePickerVerdict::Move(row.name.clone())
-                        }
-                        SpacePickerKind::Delete => {
-                            self.confirm = Some(row.name.clone());
-                            SpacePickerVerdict::Consumed
-                        }
-                    }
-                }
-                NamedKey::ArrowUp | NamedKey::ArrowDown => {
-                    let count = self.ranked(spaces).len();
-                    if count == 0 {
-                        return SpacePickerVerdict::Consumed;
-                    }
-                    if matches!(named, NamedKey::ArrowUp) {
-                        self.selected = (self.selected + count - 1) % count;
+            Some(step @ ("up" | "down")) => {
+                let count = self.ranked(spaces).len();
+                if count > 0 {
+                    self.selected = if step == "up" {
+                        (self.selected + count - 1) % count
                     } else {
-                        self.selected = (self.selected + 1) % count;
-                    }
-                    SpacePickerVerdict::Consumed
+                        (self.selected + 1) % count
+                    };
                 }
-                _ => SpacePickerVerdict::Consumed,
-            },
-            _ => SpacePickerVerdict::Consumed,
+                return SpacePickerVerdict::Consumed;
+            }
+            _ => {}
         }
+        // Everything else edits the query. Ctrl, Alt and Super never do.
+        if mods.control_key() || mods.alt_key() || mods.super_key() {
+            return SpacePickerVerdict::Consumed;
+        }
+        if text == Some("delete_back") {
+            self.query.pop();
+            self.selected = self
+                .selected
+                .min(self.ranked(spaces).len().saturating_sub(1));
+            return SpacePickerVerdict::Consumed;
+        }
+        if let Key::Character(text) = key {
+            for character in text.chars().filter(|character| !character.is_control()) {
+                self.query.push(character);
+            }
+            self.selected = 0;
+            self.scroll = 0;
+        }
+        SpacePickerVerdict::Consumed
     }
 }
 
@@ -1199,6 +1218,58 @@ fn folded(text: &str) -> Vec<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remapped_palette_menu_and_picker_keys_act_and_the_old_keys_do_not() {
+        use crate::keybind::{action_in, keymap_from_contexts, Context};
+        let keymap = keymap_from_contexts(
+            "[key_contexts.palette]\ndown = \"ctrl+j\"\ncancel = \"ctrl+alt+q\"\n\
+             [key_contexts.menu]\ndown = \"j\"\n\
+             [key_contexts.picker]\ncancel = \"ctrl+alt+q\"\n",
+        );
+        let none = ModifiersState::empty();
+        let ctrl = ModifiersState::CONTROL;
+        let ctrl_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+        let j = Key::Character("j".into());
+        let q = Key::Character("q".into());
+        let down = Key::Named(NamedKey::ArrowDown);
+        let escape = Key::Named(NamedKey::Escape);
+
+        let mut palette = Palette::default();
+        let press = |palette: &mut Palette, key: &Key, mods| {
+            let overlay = action_in(&keymap, Context::Palette, key, mods);
+            let text = action_in(&keymap, Context::Text, key, mods);
+            palette.key_resolved(key, mods, None, (overlay, text), &keymap)
+        };
+        assert_eq!(press(&mut palette, &j, ctrl), PaletteVerdict::Consumed);
+        assert_eq!(palette.selected, 1, "Ctrl+J moves down");
+        assert_eq!(press(&mut palette, &down, none), PaletteVerdict::Consumed);
+        assert_eq!(palette.selected, 1, "Down no longer moves");
+        assert_eq!(press(&mut palette, &escape, none), PaletteVerdict::Consumed);
+        assert_eq!(press(&mut palette, &q, ctrl_alt), PaletteVerdict::Close);
+        assert_eq!(press(&mut palette, &j, none), PaletteVerdict::Consumed);
+        assert_eq!(palette.query, "j", "an unbound letter still types");
+
+        let mut menu = ContextMenu::new(ContextMenuKind::Pane);
+        let overlay = action_in(&keymap, Context::Menu, &j, none);
+        assert_eq!(menu.key_resolved(overlay, 3), ContextMenuVerdict::Consumed);
+        assert_eq!(menu.selected, 1, "J moves down the menu");
+        let overlay = action_in(&keymap, Context::Menu, &down, none);
+        assert_eq!(menu.key_resolved(overlay, 3), ContextMenuVerdict::Consumed);
+        assert_eq!(menu.selected, 1, "Down no longer moves");
+
+        let mut picker = SpacePicker::new(SpacePickerKind::Open);
+        let overlay = action_in(&keymap, Context::Picker, &escape, none);
+        assert_eq!(
+            picker.key_resolved(&escape, none, (overlay, None), &[]),
+            SpacePickerVerdict::Consumed
+        );
+        let overlay = action_in(&keymap, Context::Picker, &q, ctrl_alt);
+        assert_eq!(
+            picker.key_resolved(&q, ctrl_alt, (overlay, None), &[]),
+            SpacePickerVerdict::Close
+        );
+    }
 
     #[test]
     fn every_context_menu_made_is_a_new_opening() {

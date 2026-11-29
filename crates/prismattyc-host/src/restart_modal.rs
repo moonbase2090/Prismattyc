@@ -297,9 +297,24 @@ impl RestartModal {
         }
     }
 
+    /// Handle a key under the default keymap (tests).
+    #[cfg(test)]
     fn key(&mut self, key: &Key) {
+        let overlay = crate::keybind::default_overlay_action(
+            crate::keybind::Context::Dialog,
+            key,
+            winit::keyboard::ModifiersState::empty(),
+        );
+        self.act(overlay);
+    }
+
+    /// Handle the dialog context's `overlay` action for a key.
+    fn act(&mut self, overlay: Option<&str>) {
+        let Some(action) = overlay else {
+            return;
+        };
         if self.finished() {
-            if let Key::Named(NamedKey::Enter | NamedKey::Space | NamedKey::Escape) = key {
+            if matches!(action, "activate" | "cancel") {
                 self.dismissed = true;
             }
             return;
@@ -308,28 +323,22 @@ impl RestartModal {
             if self.failure().is_none() {
                 return;
             }
-            match key {
-                Key::Named(NamedKey::ArrowUp | NamedKey::Home) => self.selected = 0,
-                Key::Named(NamedKey::ArrowDown | NamedKey::Tab | NamedKey::End) => {
-                    self.selected = 1
-                }
-                Key::Named(NamedKey::Enter | NamedKey::Space) => self.activate(self.selected),
-                Key::Named(NamedKey::Escape) => self.dismissed = true,
+            match action {
+                "up" | "first" => self.selected = 0,
+                "down" | "last" => self.selected = 1,
+                "activate" => self.activate(self.selected),
+                "cancel" => self.dismissed = true,
                 _ => {}
             }
             return;
         }
-        match key {
-            Key::Named(NamedKey::ArrowUp) => self.selected = self.selected.saturating_sub(1),
-            Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => {
-                self.selected = (self.selected + 1).min(self.last());
-            }
-            Key::Named(NamedKey::Home) => self.selected = 0,
-            Key::Named(NamedKey::End) => self.selected = self.last(),
-            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
-                self.activate(self.selected)
-            }
-            Key::Named(NamedKey::Escape) => self.chosen = Some(update_flow::Action::Cancel),
+        match action {
+            "up" => self.selected = self.selected.saturating_sub(1),
+            "down" => self.selected = (self.selected + 1).min(self.last()),
+            "first" => self.selected = 0,
+            "last" => self.selected = self.last(),
+            "activate" => self.activate(self.selected),
+            "cancel" => self.chosen = Some(update_flow::Action::Cancel),
             _ => {}
         }
     }
@@ -565,11 +574,11 @@ pub(super) fn take_action(host: &mut HostState) -> Option<update_flow::Action> {
     host.restart_modal.as_mut()?.chosen.take()
 }
 
-pub(super) fn dispatch_key(host: &mut HostState, key: &Key, repeat: bool) {
+/// Handle the dialog context's `overlay` action for a key.
+/// Held Enter and Escape repeat nothing: their bindings need `!repeat`.
+pub(super) fn dispatch_action(host: &mut HostState, overlay: Option<&str>) {
     if let Some(modal) = host.restart_modal.as_mut() {
-        if !(repeat && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape))) {
-            modal.key(key);
-        }
+        modal.act(overlay);
         if let Some(url) = modal.take_notes_url() {
             open_url(&url);
         }

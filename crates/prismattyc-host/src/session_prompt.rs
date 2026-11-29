@@ -581,53 +581,70 @@ fn finish_choice(host: &mut HostState, accept: bool, blank: bool) {
     host.window.request_redraw();
 }
 
+/// Handle a key under the default keymap (Linux window tests).
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn dispatch_key(host: &mut HostState, key: &Key, repeat: bool) {
-    if repeat && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
-        return;
-    }
-    if matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("v"))
-        && (host.modifiers.control_key() || host.modifiers.super_key())
-    {
-        if host.clipboard.is_none() {
-            host.clipboard = arboard::Clipboard::new().ok();
-        }
-        if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
-            let prompt = host.session_prompt.as_mut().unwrap();
-            for ch in text.trim().chars() {
-                apply_rename_stroke(
-                    &mut prompt.buffer,
-                    &mut prompt.selected,
-                    RenameStroke::Insert(ch),
-                );
+    use crate::keybind::{default_overlay_action_with, Context, Fact, Facts};
+    let facts = Facts::default().with(Fact::Repeat, repeat);
+    let overlay = default_overlay_action_with(Context::Prompt, key, host.modifiers, facts)
+        .or_else(|| default_overlay_action_with(Context::Text, key, host.modifiers, facts));
+    dispatch_resolved(host, key, overlay);
+}
+
+/// Handle a key in the session name prompt. `overlay` is the prompt or
+/// text-field context's action for it; other keys edit the name. Held
+/// Enter and Escape do nothing: their bindings need `!repeat`.
+pub(super) fn dispatch_resolved(host: &mut HostState, key: &Key, overlay: Option<&str>) {
+    match overlay {
+        Some("paste") => {
+            if host.clipboard.is_none() {
+                host.clipboard = arboard::Clipboard::new().ok();
             }
-            prompt.error = None;
+            if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                let prompt = host.session_prompt.as_mut().unwrap();
+                for ch in text.trim().chars() {
+                    apply_rename_stroke(
+                        &mut prompt.buffer,
+                        &mut prompt.selected,
+                        RenameStroke::Insert(ch),
+                    );
+                }
+                prompt.error = None;
+            }
         }
-        host.dirty = true;
-        host.window.request_redraw();
-        return;
-    }
-    match key {
-        Key::Named(NamedKey::Enter) => {
+        Some("submit") => {
             let index = host.session_prompt.as_ref().map_or(0, |p| p.button);
             activate(host, index);
         }
-        Key::Named(NamedKey::Tab | NamedKey::ArrowUp | NamedKey::ArrowDown) => {
+        Some(step @ ("next_button" | "prev_button")) => {
             if let Some(prompt) = host.session_prompt.as_mut() {
                 let count = button_count(prompt);
-                let backwards = matches!(key, Key::Named(NamedKey::ArrowUp))
-                    || (matches!(key, Key::Named(NamedKey::Tab)) && host.modifiers.shift_key());
-                prompt.button = (prompt.button + if backwards { count - 1 } else { 1 }) % count;
+                let back = step == "prev_button";
+                prompt.button = (prompt.button + if back { count - 1 } else { 1 }) % count;
             }
         }
-        Key::Named(NamedKey::Escape) => finish(host, false),
+        Some("cancel") => finish(host, false),
+        Some("select_all") => {
+            if let Some(prompt) = host.session_prompt.as_mut() {
+                prompt.selected = true;
+                prompt.error = None;
+            }
+        }
+        Some("delete_back") => {
+            if let Some(prompt) = host.session_prompt.as_mut() {
+                apply_rename_stroke(
+                    &mut prompt.buffer,
+                    &mut prompt.selected,
+                    RenameStroke::Backspace,
+                );
+                prompt.error = None;
+            }
+        }
         _ => {
             if let Some(prompt) = host.session_prompt.as_mut() {
+                let command = host.modifiers.control_key() || host.modifiers.super_key();
                 if let Key::Character(text) = key {
-                    if (host.modifiers.control_key() || host.modifiers.super_key())
-                        && text.eq_ignore_ascii_case("a")
-                    {
-                        prompt.selected = true;
-                    } else if !host.modifiers.control_key() && !host.modifiers.super_key() {
+                    if !command {
                         for ch in text.chars() {
                             apply_rename_stroke(
                                 &mut prompt.buffer,
@@ -637,7 +654,11 @@ pub(super) fn dispatch_key(host: &mut HostState, key: &Key, repeat: bool) {
                         }
                     }
                 } else if let Some(stroke) = rename_stroke_from_logical(key) {
-                    apply_rename_stroke(&mut prompt.buffer, &mut prompt.selected, stroke);
+                    // Submit and cancel are the prompt's own keys; a held
+                    // Enter or Escape lands here and does nothing.
+                    if !matches!(stroke, RenameStroke::Commit | RenameStroke::Cancel) {
+                        apply_rename_stroke(&mut prompt.buffer, &mut prompt.selected, stroke);
+                    }
                 }
                 prompt.error = None;
             }

@@ -1119,6 +1119,36 @@ const SPELLED: &[(&str, char)] = &[
     ("plus", '+'),
 ];
 
+/// The chord for a key pressed during capture in Settings, or a short reason
+/// it cannot be bound. The reason stays short so the Esc hint beside it is
+/// not cut off. A typed space binds the Space key.
+pub fn capture_chord(
+    key: KeySpec,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    super_key: bool,
+) -> Result<Chord, String> {
+    let key = match key {
+        KeySpec::Char(' ') => KeySpec::Named(KeyName::Space),
+        other => other,
+    };
+    let chord = Chord {
+        ctrl,
+        shift,
+        alt,
+        super_key,
+        key,
+    };
+    if !(ctrl || alt || super_key) {
+        return Err(format!("{chord} needs Ctrl, Alt or Super"));
+    }
+    Chord::parse(&chord.to_string()).map_err(|_| format!("{chord} can't be bound"))
+}
+
+/// The refusal for a key the keymap has no name for (a media key, say).
+pub const UNNAMED_KEY: &str = "This key can't be bound";
+
 fn named_entry(
     key: KeyName,
 ) -> Option<&'static (&'static [&'static str], KeyName, Option<Code>, &'static str)> {

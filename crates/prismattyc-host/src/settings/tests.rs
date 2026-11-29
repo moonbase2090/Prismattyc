@@ -512,6 +512,52 @@ fn escape_cancels_binding_capture_and_keeps_the_binding() {
 }
 
 #[test]
+fn keys_that_cannot_be_bound_are_refused_briefly_and_never_bind_another_chord() {
+    let cases = [
+        // No table entry: it once round-tripped through "ctrl+?" into ctrl+/.
+        (
+            Key::Named(NamedKey::MediaPlayPause),
+            "This key can't be bound. Esc cancels.",
+        ),
+        (
+            Key::Character("é".into()),
+            "ctrl+é can't be bound. Esc cancels.",
+        ),
+    ];
+    for (key, detail) in cases {
+        let mut fixture = Fixture::new("");
+        capture_find_binding(&mut fixture);
+        fixture.panel.key(&key, ModifiersState::CONTROL, false);
+        assert_eq!(
+            capture_row(&fixture),
+            Some(("1: press a chord".into(), detail.into())),
+            "{key:?}"
+        );
+        fixture.press(NamedKey::Escape);
+        assert_eq!(
+            saved_find(&mut fixture),
+            serde_json::json!(["ctrl+shift+f"]),
+            "{key:?} must not change the binding"
+        );
+    }
+}
+
+#[test]
+fn a_typed_space_binds_as_the_space_key() {
+    let mut fixture = Fixture::new("");
+    capture_find_binding(&mut fixture);
+    fixture.panel.key(
+        &Key::Character(" ".into()),
+        ModifiersState::CONTROL | ModifiersState::ALT,
+        false,
+    );
+    assert_eq!(
+        saved_find(&mut fixture),
+        serde_json::json!(["ctrl+alt+space"])
+    );
+}
+
+#[test]
 fn a_key_without_a_modifier_is_refused_with_the_reason_and_capture_continues() {
     let mut fixture = Fixture::new("");
     capture_find_binding(&mut fixture);

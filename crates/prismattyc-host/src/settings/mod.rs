@@ -1241,30 +1241,33 @@ impl Panel {
                     Key::Character(text) if text.chars().count() == 1 => {
                         Some(crate::keybind::KeySpec::Char(text.chars().next().unwrap()))
                     }
-                    Key::Named(named) => {
-                        crate::keybind::key_name(*named).map(crate::keybind::KeySpec::Named)
-                    }
+                    Key::Named(named) => match crate::keybind::key_name(*named) {
+                        Some(name) => Some(crate::keybind::KeySpec::Named(name)),
+                        None if !crate::keys::is_modifier_only(*named) => {
+                            // A key with no chord name is refused rather than
+                            // bound as some other key.
+                            editor.cursor = EditorFocus::Capture {
+                                row,
+                                refused: Some(crate::keybind::UNNAMED_KEY.to_string()),
+                            };
+                            return;
+                        }
+                        None => None,
+                    },
                     _ => None,
                 };
                 if let Some(spec) = spec {
-                    let chord = crate::keybind::Chord {
-                        ctrl: mods.control_key(),
-                        shift: mods.shift_key(),
-                        alt: mods.alt_key(),
-                        super_key: mods.super_key(),
-                        key: spec,
-                    };
-                    let parsed = crate::keybind::Chord::parse(&chord.to_string());
+                    let parsed = crate::keybind::capture_chord(
+                        spec,
+                        mods.control_key(),
+                        mods.shift_key(),
+                        mods.alt_key(),
+                        mods.super_key(),
+                    );
                     if let Err(reason) = &parsed {
-                        // Short enough that the Esc hint stays on screen.
-                        let refused = if chord.ctrl || chord.alt || chord.super_key {
-                            reason.clone()
-                        } else {
-                            format!("{chord} needs Ctrl, Alt or Super")
-                        };
                         editor.cursor = EditorFocus::Capture {
                             row,
-                            refused: Some(refused),
+                            refused: Some(reason.clone()),
                         };
                     }
                     if let Ok(chord) = parsed {

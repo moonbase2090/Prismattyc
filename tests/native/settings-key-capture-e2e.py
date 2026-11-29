@@ -8,6 +8,7 @@ It captures three frames:
 
 - capture-prompt.png: the capture prompt, with its Esc hint;
 - capture-refused.png: after a plain `a`, the reason it was refused;
+- capture-unbindable.png: after Ctrl+Play/Pause, which has no chord name;
 - capture-cancelled.png: after Escape, the entry shows ctrl+shift+f again.
 
 It then closes the editor and checks the config file is unchanged.
@@ -26,6 +27,7 @@ import time
 CAPTURING = "1: press a chord"
 PROMPT = "Esc cancels. Enter and Escape bind with Ctrl, Alt or Super."
 REFUSED = "a needs Ctrl, Alt or Super. Esc cancels."
+UNBINDABLE = "This key can't be bound. Esc cancels."
 ENTRY = "1: ctrl+shift+f"
 
 
@@ -138,6 +140,13 @@ def exercise(bins, out, scratch, revision):
             wait(lambda: capturing(REFUSED), "the refusal for a plain a")
             capture("capture-refused")
             print("PASS a plain letter is refused with the reason, and capture continues")
+
+            # A media key has no chord name; it must be refused, not bound as
+            # another chord.
+            key("ctrl+XF86AudioPlay")
+            wait(lambda: capturing(UNBINDABLE), "the refusal for Ctrl+Play/Pause")
+            capture("capture-unbindable")
+            print("PASS Ctrl+Play/Pause is refused, not bound as another chord")
 
             key("Escape")
             wait(lambda: ENTRY in labels() and CAPTURING not in labels(),

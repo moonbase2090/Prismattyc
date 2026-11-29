@@ -7,7 +7,7 @@ pub(crate) mod native_raster;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use fontdue::{Font, FontSettings};
 use prismattyc_core::splash::{
@@ -988,12 +988,19 @@ const BAKED_SYMBOLS_NAME: &str = "<bundled NotoSansSymbols2-Regular.ttf>";
 /// file replaced on disk parses again) or a bundled face's fixed address.
 type ParsedKey = (String, u64);
 
-type ParsedSlot = Arc<OnceLock<Result<Arc<Font>, String>>>;
+/// One face's parse: unset while it runs, then a weak handle to the face (or
+/// why it failed). The cache never keeps a face alive by itself.
+type ParsedSlot = Arc<OnceLock<Result<Weak<Font>, String>>>;
 
 /// Parsed faces shared by every window in this process. Fontdue indexes every
 /// glyph while it parses, so the startup warmup and each window parse a face
 /// once and later loads share it. A load that finds a parse in progress waits
 /// for it instead of parsing again.
+///
+/// Entries hold faces weakly: a face lives as long as a window, the chrome or
+/// the startup warmup holds it. Each lookup first drops entries whose face is
+/// gone and failed parses, so a reloaded config or a font file replaced on
+/// disk does not keep superseded faces resident.
 fn parsed_faces() -> &'static Mutex<HashMap<ParsedKey, ParsedSlot>> {
     static FACES: OnceLock<Mutex<HashMap<ParsedKey, ParsedSlot>>> = OnceLock::new();
     FACES.get_or_init(Default::default)
@@ -1027,25 +1034,62 @@ fn parse_keyed(key: ParsedKey, data: &[u8]) -> Result<Arc<Font>, String> {
             .map(Arc::new)
             .map_err(str::to_string)
     };
-    let Ok(mut faces) = parsed_faces().lock() else {
-        return parse();
-    };
-    let slot = Arc::clone(faces.entry(key).or_default());
-    drop(faces);
-    slot.get_or_init(parse).clone()
+    loop {
+        let Ok(mut faces) = parsed_faces().lock() else {
+            return parse();
+        };
+        faces.retain(|_, slot| {
+            slot.get()
+                .is_none_or(|parsed| parsed.as_ref().is_ok_and(|face| face.strong_count() > 0))
+        });
+        let slot = Arc::clone(faces.entry(key.clone()).or_default());
+        drop(faces);
+        let mut parsed_here = None;
+        let result = slot.get_or_init(|| {
+            parse().map(|face| {
+                let weak = Arc::downgrade(&face);
+                parsed_here = Some(face);
+                weak
+            })
+        });
+        if let Some(face) = parsed_here {
+            return Ok(face);
+        }
+        match result {
+            Err(error) => return Err(error.clone()),
+            Ok(face) => {
+                if let Some(face) = face.upgrade() {
+                    return Ok(face);
+                }
+            }
+        }
+        // The face was released after its entry was read. Drop that entry
+        // (unless another load replaced it already) and parse again.
+        if let Ok(mut faces) = parsed_faces().lock() {
+            if faces
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                faces.remove(&key);
+            }
+        }
+    }
 }
 
 /// Parse the face the first window's [`FontMetrics::load_with`] will use,
-/// the first loadable one in the same chain, into the shared cache.
-pub(crate) fn warm_terminal_font(primary: Option<&Path>, extra_fallbacks: &[PathBuf]) {
-    for source in font_chain(primary, extra_fallbacks) {
-        let Some(data) = source.read() else {
-            continue;
-        };
-        if source.parse(data.as_ref()).is_ok() {
-            return;
-        }
-    }
+/// the first loadable one in the same chain, into the shared cache. The
+/// caller keeps the face alive until that window has loaded it.
+pub(crate) fn warm_terminal_font(
+    primary: Option<&Path>,
+    extra_fallbacks: &[PathBuf],
+) -> Option<Arc<Font>> {
+    font_chain(primary, extra_fallbacks)
+        .into_iter()
+        .find_map(|source| {
+            source
+                .read()
+                .and_then(|data| source.parse(data.as_ref()).ok())
+        })
 }
 
 enum FontSource {
@@ -8178,14 +8222,37 @@ mod tests {
         std::fs::write(&path, BAKED_FALLBACK).unwrap();
         let key = parsed_key(&path.display().to_string(), BAKED_FALLBACK);
         assert!(!parsed_faces().lock().unwrap().contains_key(&key));
-        warm_terminal_font(Some(&path), &[]);
-        let slot = parsed_faces().lock().unwrap().get(&key).cloned();
+        let warmed = warm_terminal_font(Some(&path), &[]).expect("the primary parses");
+        let window = FontMetrics::load_with(16.0, Some(&path), &[]).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(
-            slot.and_then(|slot| slot.get().cloned())
-                .is_some_and(|parsed| parsed.is_ok()),
-            "the warmup must leave the parsed primary for the first window"
+            Arc::ptr_eq(&window.fonts[0], &warmed),
+            "the first window must take the warmed face, not parse its own"
         );
+    }
+
+    #[test]
+    fn a_superseded_font_revision_is_released_from_the_cache() {
+        let name = format!("revised-{}.ttf", std::process::id());
+        let old = parse_shared(&name, BAKED_MONO).unwrap();
+        let old_key = parsed_key(&name, BAKED_MONO);
+        let old_weak = Arc::downgrade(&old);
+        // The file is replaced on disk and a reload parses the new bytes.
+        let new = parse_shared(&name, BAKED_FALLBACK).unwrap();
+        drop(old);
+        assert!(
+            old_weak.upgrade().is_none(),
+            "the cache must not keep a face no window holds"
+        );
+        let _ = parse_shared(&name, BAKED_FALLBACK).unwrap();
+        assert!(
+            !parsed_faces().lock().unwrap().contains_key(&old_key),
+            "a lookup must drop the released revision's entry"
+        );
+        assert!(Arc::ptr_eq(
+            &new,
+            &parse_shared(&name, BAKED_FALLBACK).unwrap()
+        ));
     }
     use prismattyc_core::Screen;
     use std::sync::Arc;

@@ -6,7 +6,9 @@
 //!   is a `OnceLock`, so a caller that needs them before the thread finishes
 //!   waits for that parse instead of starting a second one.
 //! - The terminal font the first window will use is parsed on a thread into
-//!   the shared cache that `FontMetrics::load_with` reads.
+//!   the shared cache that `FontMetrics::load_with` reads. The warmup keeps
+//!   that face alive until the first window has opened, since the cache
+//!   holds faces only weakly.
 //! - With the GPU present selected (`--gpu` in a `gpu` build), the wgpu
 //!   instance, adapter and device are made on a thread; the first window's
 //!   GPU present takes them and only makes its surface.
@@ -16,6 +18,7 @@
 //! If a thread cannot be spawned, the same work runs inline where it used to.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use anyhow::Result;
@@ -24,6 +27,7 @@ use anyhow::Result;
 #[derive(Default)]
 pub(super) struct Warmup {
     pmuxd: Option<JoinHandle<Result<()>>>,
+    terminal_font: Option<JoinHandle<Option<Arc<fontdue::Font>>>>,
 }
 
 impl Warmup {
@@ -54,19 +58,29 @@ impl Warmup {
         let _ = gpu;
         // Nothing waits on this thread: a window that loads first parses the
         // face itself, or waits for this parse if it is already running.
-        let _ = std::thread::Builder::new()
+        let terminal_font = std::thread::Builder::new()
             .name("warmup-terminal-font".into())
             .spawn(move || {
                 let (primary, fallbacks) = terminal_font;
-                crate::raster::warm_terminal_font(primary.as_deref(), &fallbacks);
-            });
+                crate::raster::warm_terminal_font(primary.as_deref(), &fallbacks)
+            })
+            .ok();
         let pmuxd = socket.and_then(|socket| {
             std::thread::Builder::new()
                 .name("warmup-pmuxd".into())
                 .spawn(move || crate::daemon_startup::ensure_pmuxd_started(&pmux, &socket))
                 .ok()
         });
-        Self { pmuxd }
+        Self {
+            pmuxd,
+            terminal_font,
+        }
+    }
+
+    /// Stop holding the warmed terminal face once the first window has
+    /// loaded it; windows keep their own handles. Never waits.
+    pub(super) fn release_terminal_font(&mut self) {
+        self.terminal_font = None;
     }
 
     /// The pmux server start's result: the thread's, or the start run now

@@ -21776,6 +21776,7 @@ impl ApplicationHandler<UserAction> for App {
             restore_prompt::sync_login_registration();
         }
         if restart::resume(self, event_loop) {
+            self.warmup.release_terminal_font();
             return;
         }
         let (reopened, unopened) = update_flow::open_saved_windows(self, event_loop);
@@ -21786,6 +21787,8 @@ impl ApplicationHandler<UserAction> for App {
                 event_loop.exit();
             }
         }
+        // The first windows have their terminal faces now.
+        self.warmup.release_terminal_font();
         update_flow::resume(self, &unopened);
     }
 

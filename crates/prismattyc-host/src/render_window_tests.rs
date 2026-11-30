@@ -504,6 +504,7 @@ fn paint_in_real_window(restore_only: bool) {
             verify_background(host);
             verify_alt_screen_partial_and_scrollback(host);
             verify_pane_damage_and_chrome(host);
+            verify_modal_backdrop_revision(host);
             verify_render_guards(host);
             verify_caption_click(host);
             verify_decision_handlers(host);
@@ -2072,6 +2073,36 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
         thread::sleep(Duration::from_millis(70));
     }
     host.tab_strip_mode = prior_tab_strip_mode;
+}
+
+/// The modal scrim learns of a change under it from the frame's damage, not
+/// by reading pixels: an unchanged frame keeps the backdrop revision, and pane
+/// output under an open modal moves it, so the blur is built again.
+fn verify_modal_backdrop_revision(host: &mut HostState) {
+    host.palette = Some(Palette::default());
+    host.reduced_motion = true;
+    let _ = frame(host);
+    let _ = frame(host);
+    let settled = host.backdrop_revision;
+    let _ = frame(host);
+    assert_eq!(
+        host.backdrop_revision, settled,
+        "a frame with nothing new under the palette keeps the revision"
+    );
+    let _ = host
+        .emulator
+        .feed(b"\x1b[2;1Hpane output under the palette");
+    let _ = frame(host);
+    assert_ne!(
+        host.backdrop_revision, settled,
+        "pane output under the palette changes the revision"
+    );
+    let changed = host.backdrop_revision;
+    let _ = frame(host);
+    assert_eq!(host.backdrop_revision, changed, "and settles again");
+    host.palette = None;
+    host.reduced_motion = false;
+    let _ = frame(host);
 }
 
 fn verify_render_guards(host: &mut HostState) {

@@ -693,8 +693,12 @@ def restart_falls_back(f):
 def restart_hand_off_timeout(f):
     """A hand-over that never answers fails closed within its deadline and restores the sessions."""
     f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
+    # The exec'd server hangs in place: the same process, named pmuxd with the
+    # same arguments, holding the panes and the instance lock, never answering.
+    hang = 'import os, sys; os.execv(sys.executable, ["pmuxd", "-c", "import time; time.sleep(600)"] + sys.argv[1:])'
     hangs = stand_in(f, "pmuxd-hangs",
-                     'case " $* " in *" --handoff-fd "*) exec sleep 600;; esac\nexec "$REAL" "$@"\n')
+                     f'case " $* " in *" --handoff-fd "*) exec python3 -c \'{hang}\' "$@";; esac\n'
+                     'exec "$REAL" "$@"\n')
     f.env["PMUX_SERVER"] = str(hangs)
     f.env["PMUX_HANDOFF_WAIT_MS"] = "2000"
     f.daemon()

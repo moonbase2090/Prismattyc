@@ -475,13 +475,15 @@ fn restart_plans_and_cooperative_components() {
 
     let server_socket = socket_path(&root);
     let server = start_server(&server_socket, &root);
-    let deferred = ok(&pmux(
+    // Running sessions are handed to the new server, not left behind.
+    let planned = ok(&pmux(
         &server_socket,
         &root,
         &[],
         &["restart", "--daemon", "--plan"],
     ));
-    assert!(deferred.contains("\"daemon_deferred\":true"), "{deferred}");
+    assert!(planned.contains("\"daemon_deferred\":false"), "{planned}");
+    assert!(planned.contains("\"hands_off_sessions\":true"), "{planned}");
 
     let scheduled = ok(&pmux(
         &server_socket,

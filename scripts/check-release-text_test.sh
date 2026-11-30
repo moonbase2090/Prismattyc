@@ -179,6 +179,43 @@ if grep -F -q "ZZZTOKEN" "$work/review-hashes.out"; then
   exit 1
 fi
 
+# The hash is taken without a CRLF line's carriage return.
+clean_tree "$work/reviewed-crlf"
+printf '%s\r\n' "$reviewed_line" >>"$work/reviewed-crlf/CHANGELOG.md"
+assert_clean "$work/reviewed-crlf"
+
+# An entry binds to the line text, not the file it was reviewed in: the release
+# workflow also scans the generated notes, which repeat changelog lines.
+printf '%s\n' "$reviewed_line" >"$work/release-notes.md"
+clean_tree "$work/reviewed-extra"
+code=0
+"${checker[@]}" --root "$work/reviewed-extra" --extra "$work/release-notes.md" >"$work/reviewed-extra.out" 2>&1 || code=$?
+if [[ "$code" -ne 0 || -s "$work/reviewed-extra.out" ]]; then
+  echo "a reviewed changelog line must pass in the generated release notes" >&2
+  cat "$work/reviewed-extra.out" >&2
+  exit 1
+fi
+
+# Only the full digest matches: one differing character does not.
+digest="$(sha256_of "$reviewed_line")"
+last="${digest: -1}"
+if [[ "$last" == 0 ]]; then other=1; else other=0; fi
+printf '%s%s  CHANGELOG.md\n' "${digest%?}" "$other" >"$RELEASE_TEXT_REVIEWED"
+clean_tree "$work/reviewed-near-miss"
+printf '%s\n' "$reviewed_line" >>"$work/reviewed-near-miss/CHANGELOG.md"
+assert_hit "$work/reviewed-near-miss" "ZZZTOKEN"
+
+# A shortened digest is refused rather than matched as a prefix.
+printf '%s  CHANGELOG.md\n' "${digest:0:16}" >"$RELEASE_TEXT_REVIEWED"
+clean_tree "$work/reviewed-short"
+printf '%s\n' "$reviewed_line" >>"$work/reviewed-short/CHANGELOG.md"
+code=0
+"${checker[@]}" --root "$work/reviewed-short" >/dev/null 2>"$work/reviewed-short.err" || code=$?
+if [[ "$code" -ne 2 ]] || ! grep -F -q "invalid reviewed-line entry" "$work/reviewed-short.err"; then
+  echo "a shortened digest must be refused" >&2
+  exit 1
+fi
+
 printf 'not-a-digest  CHANGELOG.md\n' >"$RELEASE_TEXT_REVIEWED"
 clean_tree "$work/bad-reviewed"
 code=0

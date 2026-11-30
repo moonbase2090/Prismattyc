@@ -5,10 +5,12 @@
 # A denylist term can also be ordinary product vocabulary. A text line that a
 # maintainer reviewed is listed by the SHA-256 of its exact text in
 # .config/release-text-reviewed.txt (RELEASE_TEXT_REVIEWED overrides the path),
-# so no term is ever written down. A reviewed line passes the denylist only:
-# generic patterns still apply, artifacts are never exempt, and editing the line
-# changes its hash, so it is checked again. --review-hashes prints the hash and
-# file:line of each denylist hit that is not reviewed yet, for that review.
+# so no term is ever written down. The hash covers the text, not the file, so a
+# reviewed changelog line also passes in the generated release notes. A reviewed
+# line passes the denylist only: generic patterns still apply, artifacts are
+# never exempt, and editing the line changes its hash, so it is checked again.
+# --review-hashes prints the hash and file:line of each denylist hit that is not
+# reviewed yet, for that review.
 set -euo pipefail
 
 usage() {

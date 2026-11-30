@@ -2069,6 +2069,9 @@ enum PresentBackend {
         surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
         /// True when softbuffer presents through native Wayland.
         wayland: bool,
+        /// Last presented frame. Wayland's back buffer stays age 0, so a
+        /// partial paint copies this in before drawing dirty rows.
+        retained: Vec<u32>,
         // Inject one error through App::paint without replacing its backend.
         #[cfg(test)]
         fail_paint: bool,
@@ -2098,7 +2101,10 @@ fn backend_supports_partial_raster(backend: PartialRasterBackend) -> bool {
     match backend {
         #[cfg(target_os = "macos")]
         PartialRasterBackend::Mac => true,
-        PartialRasterBackend::Softbuffer { wayland } => !wayland,
+        // Wayland softbuffer keeps two buffers and reports age 0 on the one
+        // being drawn. The paint path copies the retained frame into that
+        // buffer, so partial raster is valid there too.
+        PartialRasterBackend::Softbuffer { wayland: _ } => true,
         #[cfg(target_os = "linux")]
         PartialRasterBackend::WaylandShm => true,
         #[cfg(feature = "gpu")]
@@ -2397,6 +2403,16 @@ fn maybe_e2e_dismiss_splash(host: &mut HostState) {
     host.e2e_second_dump_at = Some(Instant::now() + Duration::from_millis(400));
 }
 
+/// Wayland softbuffer reports age 0 for the buffer being drawn. A retained
+/// copy of the previous frame makes that buffer match age 1.
+fn restored_buffer_age(reported: u8, retained_matches: bool) -> u8 {
+    if retained_matches && reported != 1 {
+        1
+    } else {
+        reported
+    }
+}
+
 fn softbuffer_partial_raster_allowed(backend_allowed: bool, age: u8, alpha_visual: bool) -> bool {
     // Translucent X11 buffers already contain premultiplied pixels. Repaint
     // them before conversion so retained pixels do not darken each frame.
@@ -2413,6 +2429,7 @@ impl PresentBackend {
             _context: context,
             surface,
             wayland,
+            retained: Vec::new(),
             #[cfg(test)]
             fail_paint: false,
         })
@@ -2507,6 +2524,8 @@ impl PresentBackend {
             Self::Probe => unreachable!("probe backend cannot paint"),
             Self::Softbuffer {
                 surface,
+                wayland,
+                retained,
                 #[cfg(test)]
                 fail_paint,
                 ..
@@ -2528,12 +2547,20 @@ impl PresentBackend {
                 // Only age 1 contains the immediately preceding frame. Core
                 // Graphics returns a new zeroed buffer (age 0) every time;
                 // older buffers also need a full repaint without damage history.
-                let partial_allowed = softbuffer_partial_raster_allowed(
-                    partial_allowed,
-                    buffer.age(),
-                    host.alpha_visual,
-                );
-                let _damage = rasterize_frame(host, &mut buffer, width, height, partial_allowed);
+                // Wayland softbuffer's drawn buffer stays age 0, so restore
+                // the retained frame and treat it as age 1.
+                let reported = buffer.age();
+                let age = restored_buffer_age(reported, *wayland && retained.len() == buffer.len());
+                if age != reported {
+                    buffer[..].copy_from_slice(retained);
+                }
+                let partial_allowed =
+                    softbuffer_partial_raster_allowed(partial_allowed, age, host.alpha_visual);
+                let damage = rasterize_frame(host, &mut buffer, width, height, partial_allowed);
+                if *wayland {
+                    retained.clear();
+                    retained.extend_from_slice(&buffer);
+                }
                 if host.render_timer.shows_osd() {
                     rasterize_render_timer(
                         &mut buffer,
@@ -2564,9 +2591,49 @@ impl PresentBackend {
                 if host.alpha_visual {
                     premultiply_in_place(&mut buffer);
                 }
-                buffer
-                    .present()
-                    .map_err(|e| anyhow::anyhow!("present: {e}"))?;
+                match &damage {
+                    frame_damage::FrameDamage::Rects(rects) if !rects.is_empty() => {
+                        let mut posted = Vec::new();
+                        for rect in rects {
+                            let Ok(x) = u32::try_from(rect.x) else {
+                                continue;
+                            };
+                            let Ok(y) = u32::try_from(rect.y) else {
+                                continue;
+                            };
+                            let Some(rect_w) =
+                                NonZeroU32::new(u32::try_from(rect.width).unwrap_or(0))
+                            else {
+                                continue;
+                            };
+                            let Some(rect_h) =
+                                NonZeroU32::new(u32::try_from(rect.height).unwrap_or(0))
+                            else {
+                                continue;
+                            };
+                            posted.push(softbuffer::Rect {
+                                x,
+                                y,
+                                width: rect_w,
+                                height: rect_h,
+                            });
+                        }
+                        if posted.is_empty() {
+                            buffer
+                                .present()
+                                .map_err(|e| anyhow::anyhow!("present: {e}"))?;
+                        } else {
+                            buffer
+                                .present_with_damage(&posted)
+                                .map_err(|e| anyhow::anyhow!("present: {e}"))?;
+                        }
+                    }
+                    _ => {
+                        buffer
+                            .present()
+                            .map_err(|e| anyhow::anyhow!("present: {e}"))?;
+                    }
+                }
                 host.render_frame.present = Some(present_timing::PresentTiming {
                     backend: "softbuffer",
                     ..Default::default()
@@ -2615,10 +2682,10 @@ impl PresentBackend {
                 let damage =
                     rasterize_frame(host, gpu.pixels_mut(), width, height, partial_allowed);
                 host.capture_gpu_panes = false;
-                gpu.set_panes(
-                    std::mem::take(&mut host.gpu_panes),
-                    matches!(damage, frame_damage::FrameDamage::Full),
-                );
+                gpu.set_chrome_damage(&damage);
+                // The retained pane texture survives a full chrome frame.
+                // Resize sets the reset bit itself.
+                gpu.set_panes(std::mem::take(&mut host.gpu_panes), false);
                 if host.render_timer.shows_osd() {
                     rasterize_render_timer(
                         gpu.pixels_mut(),
@@ -24106,6 +24173,24 @@ mod tests {
     }
 
     #[test]
+    fn wayland_retained_frame_counts_as_the_previous_frame() {
+        assert_eq!(restored_buffer_age(0, true), 1);
+        assert_eq!(restored_buffer_age(2, true), 1);
+        assert_eq!(restored_buffer_age(1, true), 1);
+        assert_eq!(restored_buffer_age(0, false), 0);
+        assert!(softbuffer_partial_raster_allowed(
+            true,
+            restored_buffer_age(0, true),
+            false
+        ));
+        assert!(!softbuffer_partial_raster_allowed(
+            true,
+            restored_buffer_age(0, false),
+            false
+        ));
+    }
+
+    #[test]
     fn softbuffer_partial_raster_requires_the_previous_frame() {
         assert!(!softbuffer_partial_raster_allowed(true, 0, false));
         assert!(softbuffer_partial_raster_allowed(true, 1, false));
@@ -24913,13 +24998,13 @@ mod tests {
                 false,
             ),
             (
-                "unsupported without OSD",
+                "wayland without OSD",
                 PartialRasterBackend::Softbuffer { wayland: true },
                 config::RenderTimer::Off,
-                false,
+                true,
             ),
             (
-                "unsupported with OSD",
+                "wayland with OSD",
                 PartialRasterBackend::Softbuffer { wayland: true },
                 config::RenderTimer::Osd,
                 false,
@@ -26010,7 +26095,7 @@ mod tests {
         assert!(backend_supports_partial_raster(
             PartialRasterBackend::Softbuffer { wayland: false }
         ));
-        assert!(!backend_supports_partial_raster(
+        assert!(backend_supports_partial_raster(
             PartialRasterBackend::Softbuffer { wayland: true }
         ));
         #[cfg(target_os = "linux")]

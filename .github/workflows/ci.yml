@@ -437,6 +437,9 @@ jobs:
       - name: Test GPU adapter enumeration without hardware
         run: cargo test -p prismattyc-host --features noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
 
+      - name: GPU frame bench
+        run: cargo test -p prismattyc-host --bin prismattyc-host bench_pane_frame_against_the_cpu_rasterizer -- --nocapture
+
       - name: Update and restart end to end
         run: |
           cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
@@ -500,6 +503,9 @@ jobs:
 
       - name: Test GPU adapter enumeration without hardware
         run: cargo test -p prismattyc-host --features noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+
+      - name: GPU frame bench
+        run: cargo test -p prismattyc-host --bin prismattyc-host bench_pane_frame_against_the_cpu_rasterizer -- --nocapture
 
   # Classic host transport rows T2/T3/T6: capability messages never reach
   # the grid through tmux or a nested host. Not a light-stage gate.

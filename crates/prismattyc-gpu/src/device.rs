@@ -78,7 +78,9 @@ fn open(backends: wgpu::Backends, fallback: bool) -> Result<GpuDevice> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)> {
-    let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+    let mut limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+    limits.min_subgroup_size = 0;
+    limits.max_subgroup_size = 0;
     pollster::block_on(adapter.request_device(&descriptor(&limits)))
         .map_err(|error| anyhow!("device: {error}"))
 }

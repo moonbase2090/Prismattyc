@@ -36,7 +36,17 @@ repaint chrome. Only the changed area of each damage rectangle is uploaded.
 A window background image keeps the CPU cell
 rasterizer for that frame.
 
-The host tries hardware Vulkan, Metal or DX12, then hardware GL. A software adapter can run the GPU pipeline when available. The platform CPU presenter handles fallback, transparency and blur. On native Wayland it updates damaged regions in shared memory. For one launch, set `PRISMATTYC_RENDERER=gpu` or `PRISMATTYC_RENDERER=cpu`.
+The host tries hardware Vulkan, Metal or DX12, then hardware GL. The device
+asks for no optional features, no subgroups, and no memory-budget extension.
+Atlas glyphs are uploaded with `write_texture` into an optimal-tiled image.
+The surface format and present mode come from what the surface reports.
+Pipelines are created at startup. A frame uploads dirty rows only and does
+not read the image back. A software adapter can run the GPU pipeline when one
+exists. The platform CPU presenter handles fallback, transparency and blur.
+On native Wayland the shared-memory path updates damaged regions. Softbuffer
+on Wayland copies the previous frame into the back buffer, then posts the
+dirty rectangles. For one launch, set `PRISMATTYC_RENDERER=gpu` or
+`PRISMATTYC_RENDERER=cpu`.
 
 ```bash
 cargo run -p prismattyc-host --locked

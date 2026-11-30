@@ -280,6 +280,11 @@ legacy endpoint import, no grant or helper execution during import, bounded
 catch-up, endpoint removal, helper cleanup, failed readiness, and durable disable.
 Do not use fixture guest bytes for production packaging.
 
+On macOS and Linux this run never reads the live plug-in catalog: a stand-in
+`curl` first on the private daemon's PATH serves an empty published catalog to
+the one-step update, which then reports the fixture's readiness failure. On
+Windows it prints `SKIP one-step update` and runs the rest.
+
 To isolate compatibility with a legacy remote page that omits session metadata,
 reuse the verified production bundle:
 

@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
 # Fail when public release text contains private infrastructure markers.
 # Output is file:line only. Matched text and denylist terms are not printed.
+#
+# A denylist term can also be ordinary product vocabulary. A text line that a
+# maintainer reviewed is listed by the SHA-256 of its exact text in
+# .config/release-text-reviewed.txt (RELEASE_TEXT_REVIEWED overrides the path),
+# so no term is ever written down. A reviewed line passes the denylist only:
+# generic patterns still apply, artifacts are never exempt, and editing the line
+# changes its hash, so it is checked again. --review-hashes prints the hash and
+# file:line of each denylist hit that is not reviewed yet, for that review.
 set -euo pipefail
 
 usage() {
-  echo "usage: check-release-text.sh [--root DIR] [--extra FILE] [--artifact PATH]" >&2
+  echo "usage: check-release-text.sh [--root DIR] [--extra FILE] [--artifact PATH] [--review-hashes]" >&2
 }
 
 root=""
 extras=()
 artifacts=()
+review_hashes=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root)
@@ -23,6 +32,10 @@ while [[ $# -gt 0 ]]; do
     --artifact)
       artifacts+=("${2:-}")
       shift 2
+      ;;
+    --review-hashes)
+      review_hashes=1
+      shift
       ;;
     -h | --help)
       usage
@@ -63,12 +76,37 @@ report_line() {
   fail=1
 }
 
+line_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -d' ' -f1
+  else
+    printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1
+  fi
+}
+
+# A denylist hit on a reviewed line is not reported. With --review-hashes an
+# unreviewed hit prints its hash beside file:line instead of failing.
+report_denylist_line() {
+  local file="$1" lineno="$2" text="$3" digest
+  text="${text%$'\r'}"
+  digest="$(line_sha256 "$text")"
+  if [[ -n "$reviewed" ]] && grep -F -x -q -- "$digest" <<<"$reviewed"; then
+    return 0
+  fi
+  if [[ "$review_hashes" -eq 1 ]]; then
+    printf '%s  %s:%s\n' "$digest" "$file" "$lineno" >>"$hits"
+    return 0
+  fi
+  report_line "$file" "$lineno"
+}
+
 scan_pattern() {
   local file="$1"
   local pattern="$2"
   local out code=0
   local grep_flags=-nEIi
-  if [[ "${3:-}" == --case-sensitive ]]; then
+  local mode="${3:-}"
+  if [[ "$mode" == --case-sensitive ]]; then
     grep_flags=-nEI
   fi
   out="$(grep "$grep_flags" -- "$pattern" "$file" 2>/dev/null)" || code=$?
@@ -85,7 +123,11 @@ scan_pattern() {
     [[ -n "$hit" ]] || continue
     lineno="${hit%%:*}"
     if [[ "$lineno" =~ ^[0-9]+$ ]]; then
-      report_line "$file" "$lineno"
+      if [[ "$mode" == --reviewable ]]; then
+        report_denylist_line "$file" "$lineno" "${hit#*:}"
+      else
+        report_line "$file" "$lineno"
+      fi
     fi
   done <<<"$out"
 }
@@ -160,7 +202,7 @@ scan_text_file() {
   scan_emails "$file"
   if [[ "${#denylist[@]}" -gt 0 ]]; then
     for pattern in "${denylist[@]}"; do
-      scan_pattern "$file" "$pattern"
+      scan_pattern "$file" "$pattern" --reviewable
     done
   fi
 }
@@ -183,6 +225,23 @@ load_denylist() {
       denylist+=("$line")
     done <<<"${RELEASE_DENYLIST}"
   fi
+}
+
+load_reviewed() {
+  reviewed=""
+  local file="${RELEASE_TEXT_REVIEWED:-$(cd "$(dirname "$0")/.." && pwd)/.config/release-text-reviewed.txt}"
+  [[ -f "$file" ]] || return 0
+  local line digest
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -n "$line" && "$line" != \#* ]] || continue
+    digest="${line%% *}"
+    if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "check-release-text: invalid reviewed-line entry" >&2
+      exit 2
+    fi
+    reviewed+="$digest"$'\n'
+  done <"$file"
 }
 
 collect_text_files() {
@@ -516,6 +575,7 @@ scan_artifact_path() {
 }
 
 load_denylist
+load_reviewed
 collect_text_files
 for path in "${text_files[@]-}"; do
   scan_text_file "$path"

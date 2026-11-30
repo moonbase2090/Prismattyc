@@ -132,6 +132,63 @@ fi
 unset RELEASE_DENYLIST
 rm -f "$out" "$err"
 
+# A reviewed line passes the denylist by the hash of its exact text.
+sha256_of() {
+  python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$1"
+}
+reviewed_line='marker ZZZTOKEN in the notes'
+export RELEASE_TEXT_REVIEWED="$work/reviewed.txt"
+printf '# reviewed\n%s  CHANGELOG.md\n%s  README.md\n' \
+  "$(sha256_of "$reviewed_line")" "$(sha256_of 'ZZZTOKEN beside /Users/someone')" >"$RELEASE_TEXT_REVIEWED"
+export RELEASE_DENYLIST="ZZZTOKEN"
+
+clean_tree "$work/reviewed"
+printf '%s\n' "$reviewed_line" >>"$work/reviewed/CHANGELOG.md"
+assert_clean "$work/reviewed"
+
+clean_tree "$work/reviewed-edited"
+printf '%s, edited\n' "$reviewed_line" >>"$work/reviewed-edited/CHANGELOG.md"
+assert_hit "$work/reviewed-edited" "ZZZTOKEN"
+
+clean_tree "$work/reviewed-generic"
+printf 'ZZZTOKEN beside /Users/someone\n' >>"$work/reviewed-generic/README.md"
+assert_hit "$work/reviewed-generic" "/Users/someone"
+
+clean_tree "$work/reviewed-artifact"
+printf '%s\n' "$reviewed_line" >"$work/reviewed-artifact.txt"
+code=0
+"${checker[@]}" --root "$work/reviewed-artifact" --artifact "$work/reviewed-artifact.txt" >"$work/reviewed-artifact.out" 2>&1 || code=$?
+if [[ "$code" -eq 0 ]] || ! grep -F -q "reviewed-artifact.txt:" "$work/reviewed-artifact.out"; then
+  echo "a reviewed line must not exempt an artifact" >&2
+  cat "$work/reviewed-artifact.out" >&2
+  exit 1
+fi
+
+clean_tree "$work/review-hashes"
+printf 'another ZZZTOKEN line\n' >>"$work/review-hashes/docs/sample.md"
+code=0
+"${checker[@]}" --root "$work/review-hashes" --review-hashes >"$work/review-hashes.out" 2>&1 || code=$?
+expected="$(sha256_of 'another ZZZTOKEN line')  $work/review-hashes/docs/sample.md:3"
+if [[ "$code" -ne 0 || "$(cat "$work/review-hashes.out")" != "$expected" ]]; then
+  echo "--review-hashes must print the hash and file:line of an unreviewed hit" >&2
+  cat "$work/review-hashes.out" >&2
+  exit 1
+fi
+if grep -F -q "ZZZTOKEN" "$work/review-hashes.out"; then
+  echo "--review-hashes printed the matched text" >&2
+  exit 1
+fi
+
+printf 'not-a-digest  CHANGELOG.md\n' >"$RELEASE_TEXT_REVIEWED"
+clean_tree "$work/bad-reviewed"
+code=0
+"${checker[@]}" --root "$work/bad-reviewed" >/dev/null 2>"$work/bad-reviewed.err" || code=$?
+if [[ "$code" -ne 2 ]] || ! grep -F -q "invalid reviewed-line entry" "$work/bad-reviewed.err"; then
+  echo "an invalid reviewed-line entry must stop the check" >&2
+  exit 1
+fi
+unset RELEASE_DENYLIST RELEASE_TEXT_REVIEWED
+
 artifact="$work/artifact.bin"
 printf 'prefix\0DESKTOP-ZZZZ9999\0suffix\n' >"$artifact"
 clean_tree "$work/bin"

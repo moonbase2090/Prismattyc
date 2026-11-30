@@ -37,7 +37,7 @@ mod layout;
 mod layout_file;
 mod live;
 pub mod login;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "logind"))]
 pub mod logind_inhibit;
 pub mod mail_liveness;
 pub mod mailbox;

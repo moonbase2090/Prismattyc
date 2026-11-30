@@ -473,7 +473,7 @@ fn main() -> Result<()> {
         }
     }
     // Held until the save below is written, then released at once.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "logind"))]
     let shutdown_inhibitor = {
         let on_notice = std::sync::Arc::clone(&on_notice);
         match prismattyc_mux::logind_inhibit::start(move || on_notice("the system shutdown")) {
@@ -507,7 +507,7 @@ fn main() -> Result<()> {
         // The layout is saved; the system need not wait any longer. Pane
         // scrollback is written as the server is dropped below, which logind
         // and Windows bound anyway.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "logind"))]
         drop(shutdown_inhibitor);
         #[cfg(windows)]
         prismattyc_mux::session_end::saved();

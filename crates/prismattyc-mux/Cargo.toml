@@ -49,10 +49,16 @@ arboard = { version = "3.6", default-features = false, features = [
 ] }
 # The systemd-logind shutdown inhibitor. Already in the tree through the
 # host's accessibility stack; the same runtime, plus the blocking API.
-zbus = { version = "5.16", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { version = "5.16", default-features = false, features = ["async-io", "blocking-api"], optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 arboard = "3.6"
+
+[features]
+# The systemd-logind shutdown inhibitor in pmuxd (Linux). On by default; the
+# activity-monitor tool, which only uses the library, leaves it out.
+default = ["logind"]
+logind = ["dep:zbus"]
 
 [dev-dependencies]
 wit-component = "=0.239.0"

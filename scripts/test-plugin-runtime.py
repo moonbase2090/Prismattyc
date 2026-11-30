@@ -25,6 +25,7 @@ from native_control import control_socket
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN = "org.moonbase.runtime-fixture"
+REPOSITORY = "moonbase2090/Prismattyc"
 
 
 def private_windows_directory(path):
@@ -179,6 +180,41 @@ class Connection:
         return self.request("plugin", plugin_api="2.0.0", operation={"operation": operation, **fields})
 
 
+def offline_catalog(runtime, env):
+    """Serve catalog refresh from an empty published catalog, offline.
+
+    A source build bundles packages whose versions may also be published with
+    other bytes, and the live listing changes with every release, so the update
+    proof must not read the real catalog. The daemon finds this curl first on
+    its PATH; every URL it was asked for is logged, and any other URL fails."""
+    directory = runtime / "offline-bin"
+    directory.mkdir()
+    requests = runtime / "catalog-requests.log"
+    tag = "pmux-plugins-v1.0.0"
+    catalog = b'{"version":1,"packages":[]}'
+    asset = f"https://github.com/{REPOSITORY}/releases/download/{tag}/pmux-plugins.json"
+    release = [{"tag_name": tag, "draft": False, "prerelease": True, "immutable": True, "assets": [
+        {"name": "pmux-plugins.json", "size": len(catalog), "digest": "sha256:" + hashlib.sha256(catalog).hexdigest(), "browser_download_url": asset}]}]
+    curl = directory / "curl"
+    curl.write_text(f"""#!{sys.executable}
+import sys
+url = sys.argv[-1]
+with open({str(requests)!r}, "a") as log:
+    log.write(url + "\\n")
+if url.startswith({f"https://api.github.com/repos/{REPOSITORY}/releases?"!r}):
+    sys.stdout.write({json.dumps(release)!r})
+elif url == {asset!r}:
+    sys.stdout.write({catalog.decode()!r})
+else:
+    sys.stderr.write("curl: the offline catalog has no " + url + "\\n")
+    sys.exit(22)
+""")
+    curl.chmod(0o755)
+    env.pop("GITHUB_TOKEN", None)
+    env["PATH"] = os.pathsep.join([str(directory), env.get("PATH", "")])
+    return requests
+
+
 def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=None):
     # Short socket paths also work with macOS's sockaddr_un limit.
     runtime = Path(tempfile.mkdtemp(prefix="pmux-plug-")).resolve()
@@ -202,6 +238,9 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
     if feature != "production":
         # These proofs drive explicit install and enable from an empty store.
         env["PRISMATTYC_DEFAULT_PLUGINS"] = "0"
+    catalog_requests = None
+    if feature == "all" and os.name != "nt":
+        catalog_requests = offline_catalog(runtime, env)
     suffix = ".exe" if os.name == "nt" else ""
     pmux = bins / f"pmux{suffix}"
     pmuxd = bins / f"pmuxd{suffix}"
@@ -936,7 +975,7 @@ sys.stdin.readline()
             time.sleep(0.05)
         raise AssertionError("feed setting did not apply live")
 
-    def remote_proof(query_only=False):
+    def remote_proof(query_only=False, expected_seats=()):
         fixture = runtime / "endpoint-fixture.py"
         fixture.write_text('''import json, os, sys, time
 from pathlib import Path
@@ -993,7 +1032,7 @@ else:
         assert result.returncode == 0, result.stderr
         local_seats = json.loads(result.stdout)
         assert local_seats["retained_history_only"] is False, local_seats
-        assert [seat["seat"] for seat in local_seats["seats"]] == ["fixture-seat"], local_seats
+        assert [seat["seat"] for seat in local_seats["seats"]] == list(expected_seats), local_seats
         arguments = [json.loads(line) for line in query_log.read_text().splitlines()]
         assert arguments and all(args == ["activity","poll","--limit","256","--host-label","remote-query"] or args == ["activity","poll","--limit","256","--host-label","remote-query","--cursor","abc1:256"] or args == ["activity","poll","--limit","256","--host-label","remote-query","--cursor","abc1:300"] for args in arguments), arguments
         cli("endpoint","remove","remote-tail")
@@ -1353,7 +1392,8 @@ else:
         cli("install", connector)
         cli("enable", connector, "--allow", "activity.read:local")
         connector_exports = connection.plugin("exports", allowlist=[connector])["response"]["reply"]["tools"]
-        assert sorted(export["name"] for export in connector_exports) == ["pmux_activity_hosts", "pmux_activity_poll", "pmux_activity_recent", "pmux_activity_seats"]
+        connector_names = sorted(export["name"] for export in connector_exports)
+        assert connector_names == ["pmux_activity_hosts", "pmux_activity_poll", "pmux_activity_recent", "pmux_activity_seats", "pmux_activity_wait"], connector_names
 
         def query(name, arguments=None):
             handle = next(export["handle"] for export in connector_exports if export["name"] == f"pmux_activity_{name}")
@@ -1403,12 +1443,17 @@ else:
         cli("enable", PLUGIN, "--allow", "activity.read:local")
         assert cli("inspect", PLUGIN)["state"]["selected"]["version"] == "1.0.0"
         assert tool("counter") == {"counter": 5}
-        # One-step update: 1.0.1 is installed but does not fit this release, so
-        # the update says so by name and leaves the running version alone.
-        outcome = next(item for item in cli("update", PLUGIN) if item["id"] == PLUGIN)
-        assert outcome["from"] == "1.0.0" and outcome["to"] == "1.0.1", outcome
-        assert outcome["result"]["status"] == "failed" and "does not fit this release" in outcome["result"]["detail"], outcome
-        assert cli("inspect", PLUGIN)["state"]["selected"]["version"] == "1.0.0"
+        # One-step update: 1.0.1 installs but refuses readiness, so the update
+        # reports the failure and leaves the running version alone.
+        if catalog_requests is None:
+            print("SKIP one-step update: Windows has no offline catalog stand-in", flush=True)
+        else:
+            outcome = next(item for item in cli("update", PLUGIN) if item["id"] == PLUGIN)
+            assert outcome["from"] == "1.0.0" and outcome["to"] == "1.0.1", outcome
+            assert outcome["result"] == {"status": "failed", "detail": "plug-in worker failed: component did not confirm its negotiated API"}, outcome
+            assert cli("inspect", PLUGIN)["state"]["selected"]["version"] == "1.0.0"
+            requested = catalog_requests.read_text().splitlines()
+            assert len(requested) == 2 and requested[0].startswith("https://api.github.com/") and requested[1].endswith("/pmux-plugins.json"), requested
         assert "valid scopes: activity.read:local, activity.manage:local" in cli("enable", PLUGIN, "--allow", "activity.read:nowhere", succeeds=False)
         assert daemon.poll() is None and daemon.pid == pid
         assert connection.request("snapshot")["response"]["snapshot"]["sessions"] == baseline

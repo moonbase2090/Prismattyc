@@ -460,6 +460,14 @@ fn resize_needs_send(last_sent: Option<LocalWinsize>, size: LocalWinsize) -> boo
     last_sent != Some(size)
 }
 
+/// A client that only watches a pane another client drives (`lease_held`)
+/// must not change the pane's size: the status line takes a row, so its grid is
+/// shorter than the pane the lease holder sees. It sends its size once it
+/// holds the lease, or when the user asks to fit.
+fn may_send_resize(lease_held_by_other: bool, fit: bool) -> bool {
+    fit || !lease_held_by_other
+}
+
 const SUBSCRIBE_TIMEOUT_MS: u32 = 2_000;
 const SUBSCRIBE_READ_TIMEOUT: Duration = Duration::from_millis(7_000);
 static READ_FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -3758,6 +3766,7 @@ fn apply_local_winsize(
     last_sent: &mut Option<LocalWinsize>,
     previous: &mut Option<PaintFrame>,
     scroll: &mut ScrollState,
+    lease_held: bool,
 ) {
     let observed = local_winsize();
     apply_observed_winsize(last_size, previous, scroll, observed);
@@ -3770,7 +3779,7 @@ fn apply_local_winsize(
     }
     scroll.rows = grid.rows;
     scroll.cols = grid.cols;
-    if !resize_needs_send(*last_sent, grid) {
+    if !may_send_resize(lease_held, false) || !resize_needs_send(*last_sent, grid) {
         return;
     }
     if keep_request_ok(
@@ -4038,7 +4047,7 @@ fn run_interactive(
             return Ok((AttachEnd::ChildExited, session_name, *pane_id));
         }
         scroll.apply_frame_flags(&frame);
-        if let Some(size) = last_size {
+        if let Some(size) = last_size.filter(|_| may_send_resize(lease_held, opts.fit)) {
             let grid = content_grid(size, scroll.status_rows);
             if keep_request_ok(
                 "Resize",
@@ -4388,6 +4397,7 @@ fn run_interactive(
             &mut last_sent,
             &mut previous,
             &mut scroll,
+            lease_held,
         );
 
         let poll_all = poll_fallback || log_wake.is_none();
@@ -5866,16 +5876,17 @@ mod tests {
         copy_cell_selected, copy_search_rank, copy_selection_text, dirty_line_indices, drain_keys,
         flush_pending_write, handle_idle_escape, handle_input, host_nested_scrollbar_thumb,
         host_route_session_after_resolve, idle_forward_escape, keep_request_ok, mail_letter_cells,
-        mail_letter_overlay_bytes, maybe_idle_release_lease, normalize_winsize, paint_bytes,
-        pane_session_id, parse_focus_border_rgb, refresh_space_identity, request_err_line,
-        resize_needs_send, resolve_space_label, route_attach_key, route_leave_scroll,
-        run_drain_probe, scroll_copy_suffix, should_host_route_cli, space_attach_identity,
-        space_stamp_due, spaces_dir_stamp, status_line_rows, target_session_name,
-        try_host_route_after_resolve, viewport_hint, wheel_wants_child_view, AttachChrome,
-        AttachKey, Cli, Client, CopyPoint, CopySearch, CopySearchDir, InjectedWinsize, InputCtx,
-        InputLoop, InputRoute, InputView, LocalWinsize, LogPaintWake, NavKey, PaintFrame,
-        ScrollState, SessionSwitch, DEFAULT_TOAST_FOCUS_RGB, DETACH_PREFIX, LEASE_IDLE,
-        MAIL_CELL_COLS, MAIL_LETTER_RGB, REQUEST_ERRS, SPACE_STAMP_INTERVAL, WHEEL_LINES,
+        mail_letter_overlay_bytes, may_send_resize, maybe_idle_release_lease, normalize_winsize,
+        paint_bytes, pane_session_id, parse_focus_border_rgb, refresh_space_identity,
+        request_err_line, resize_needs_send, resolve_space_label, route_attach_key,
+        route_leave_scroll, run_drain_probe, scroll_copy_suffix, should_host_route_cli,
+        space_attach_identity, space_stamp_due, spaces_dir_stamp, status_line_rows,
+        target_session_name, try_host_route_after_resolve, viewport_hint, wheel_wants_child_view,
+        AttachChrome, AttachKey, Cli, Client, CopyPoint, CopySearch, CopySearchDir,
+        InjectedWinsize, InputCtx, InputLoop, InputRoute, InputView, LocalWinsize, LogPaintWake,
+        NavKey, PaintFrame, ScrollState, SessionSwitch, DEFAULT_TOAST_FOCUS_RGB, DETACH_PREFIX,
+        LEASE_IDLE, MAIL_CELL_COLS, MAIL_LETTER_RGB, REQUEST_ERRS, SPACE_STAMP_INTERVAL,
+        WHEEL_LINES,
     };
     use prismattyc_mux::should_host_route_seat;
     use std::{
@@ -8965,6 +8976,20 @@ mod tests {
     }
 
     #[test]
+    fn a_client_watching_a_pane_another_client_drives_does_not_send_a_size() {
+        assert!(!may_send_resize(true, false), "a watcher must not resize");
+        assert!(
+            may_send_resize(true, true),
+            "fit is the user's explicit ask"
+        );
+        assert!(
+            may_send_resize(false, false),
+            "the lease holder or an idle pane resizes"
+        );
+        assert!(may_send_resize(false, true));
+    }
+
+    #[test]
     fn apply_local_winsize_clears_previous_when_ioctl_differs() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let mut client = Client {
@@ -8991,6 +9016,7 @@ mod tests {
             &mut last_sent,
             &mut previous,
             &mut scroll,
+            false,
         );
         assert!(
             previous.is_none(),

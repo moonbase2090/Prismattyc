@@ -6110,15 +6110,24 @@ impl MuxRuntime {
     }
 
     /// Every split of the active window as a draggable divider, in
-    /// depth-first order. Empty when zoomed or single-pane.
+    /// depth-first order. Empty when zoomed or single-pane. A floating pane
+    /// leaves the tile, so only the splits between the tiled panes that remain
+    /// are listed; a click under the floating pane is not theirs (see
+    /// [`Self::divider_at`]).
     pub(crate) fn dividers(&self) -> Vec<Divider> {
-        if self.zoomed.is_some() || self.floated_here().is_some() {
+        if self.zoomed.is_some() {
             return Vec::new();
         }
         let Some(window) = self.domain.window(self.active_window()) else {
             return Vec::new();
         };
-        let rects: HashMap<PaneId, CellRect> = self.rects.iter().copied().collect();
+        let floated = self.floated_here();
+        let rects: HashMap<PaneId, CellRect> = self
+            .rects
+            .iter()
+            .copied()
+            .filter(|(pane, _)| Some(*pane) != floated)
+            .collect();
         let mut out = Vec::new();
         collect_dividers(&window.layout, &rects, &mut Vec::new(), &mut out);
         out

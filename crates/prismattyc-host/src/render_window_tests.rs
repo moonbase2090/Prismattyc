@@ -3451,10 +3451,10 @@ fn a_floating_pane_covers_the_tiled_heading_under_it() {
                 .map(|(_, rect)| rect)
                 .unwrap();
             let (fx, fy, fw, fh) = geom.pane_slot_px(float_rect);
-            let (_, fcy, fcw, fch) = geom.pane_content_px(float_rect);
+            let (_, fcy, _, fch) = geom.pane_content_px(float_rect);
             let (tx, ty, tw, _) = geom.pane_slot_px(tile_rect);
-            let overlap = (fx.max(tx)..fx.saturating_add(fw).min(tx.saturating_add(tw)))
-                .filter(|x| {
+            let overlap =
+                (fx.max(tx)..fx.saturating_add(fw).min(tx.saturating_add(tw))).find(|x| {
                     let y = ty + header / 2;
                     *x >= fx
                         && *x < fx + fw
@@ -3462,8 +3462,7 @@ fn a_floating_pane_covers_the_tiled_heading_under_it() {
                         && y < fcy + fch
                         && y >= ty
                         && y < ty + header
-                })
-                .next();
+                });
             let Some(x) = overlap else {
                 panic!(
                     "float slot {fx},{fy} {fw}x{fh} content y {fcy} did not cover tile heading at {tx},{ty} header {header}"

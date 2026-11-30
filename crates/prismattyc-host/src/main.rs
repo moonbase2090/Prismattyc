@@ -6902,6 +6902,17 @@ impl GraphiteChromePass {
     }
 }
 
+/// What one pass of [`paint_retained_graphite_panes`] needs besides the host,
+/// the buffer and the geometry.
+#[derive(Clone, Copy)]
+struct GraphitePaneFrame {
+    frame_now: Instant,
+    cycle_progress: Option<f32>,
+    focused: PaneId,
+    /// Which layer this pass paints: tiles first, then the floating pane.
+    floating_layer: bool,
+}
+
 /// Capture the Graphite slots this frame is re-stroking, then stroke them.
 ///
 /// The hairline and focus ring blend. A second stroke on the retained buffer
@@ -6920,12 +6931,15 @@ fn paint_retained_graphite_panes(
     buffer: &mut [u32],
     width: usize,
     geom: mux::HostGeom,
-    frame_now: Instant,
-    cycle_progress: Option<f32>,
-    focused: PaneId,
-    floating_layer: bool,
+    frame: GraphitePaneFrame,
     pass: &mut GraphiteChromePass,
 ) {
+    let GraphitePaneFrame {
+        frame_now,
+        cycle_progress,
+        focused,
+        floating_layer,
+    } = frame;
     if !geom.chrome.graphite {
         return;
     }
@@ -8112,10 +8126,12 @@ fn rasterize_frame(
             buffer,
             width as usize,
             geom,
-            frame_now,
-            cycle_progress,
-            focused,
-            floating_layer,
+            GraphitePaneFrame {
+                frame_now,
+                cycle_progress,
+                focused,
+                floating_layer,
+            },
             &mut chrome_pass,
         );
     }

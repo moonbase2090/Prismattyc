@@ -749,6 +749,87 @@ fn verify_restore_keeps_float(app: &mut App, event_loop: &ActiveEventLoop) {
     app.windows.clear();
 }
 
+/// The splash covers the restore card, and a click does not answer it.
+fn restore_card_is_hidden_while_the_splash_is_up(host: &mut HostState) {
+    host.splash.as_mut().expect("splash").animated = false;
+    let covered = frame(host);
+    let prompt = host.restore_prompt.take();
+    let splash_only = frame(host);
+    host.restore_prompt = prompt;
+    assert_eq!(
+        covered, splash_only,
+        "the restore card must not paint over the splash"
+    );
+    let device_id = winit::event::DeviceId::dummy();
+    host.pointer_px = Some((8.0, 8.0));
+    assert!(!restore_prompt::handle_pointer(
+        host,
+        &WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        }
+    ));
+    assert!(host.restore_prompt.is_some());
+}
+
+/// After the splash leaves, the first painted frame accepts Start fresh.
+fn click_start_fresh_on_the_first_frame(
+    app: &mut App,
+    event_loop: &ActiveEventLoop,
+    path: &std::path::Path,
+    saved: &attach_tabs::AttachTabsFile,
+) {
+    app.windows.clear();
+    let id = app.open_window(event_loop, false).unwrap();
+    {
+        let host = app.windows.get_mut(&id).unwrap();
+        assert!(host.splash.is_some() && host.restore_prompt.is_some());
+        restore_card_is_hidden_while_the_splash_is_up(host);
+        restore_prompt::test_expire_countdown(host);
+        host.splash = None;
+        let _first = frame(host);
+        let layout = host
+            .palette_layout
+            .clone()
+            .expect("the card is on the first frame after the splash");
+        assert!(
+            layout.panel_h < host.font.cell_h * crate::raster::PALETTE_FIXED_HEIGHT_CELLS,
+            "the prompt is {}px, the fixed card is {}px",
+            layout.panel_h,
+            host.font.cell_h * crate::raster::PALETTE_FIXED_HEIGHT_CELLS
+        );
+        let size = host.window.inner_size();
+        assert!(layout.panel_x > 0 && layout.panel_y > 0);
+        assert!(layout.panel_x + layout.panel_w < size.width as usize);
+        assert!(layout.panel_y + layout.panel_h < size.height as usize);
+        let row = layout
+            .rows
+            .iter()
+            .find(|row| row.global == 1)
+            .expect("Start fresh");
+        let x = layout.panel_x + layout.panel_w / 2;
+        let y = row.y + layout.geom.row_pitch_px / 2;
+        assert_eq!(palette_hit(&layout, x, y), Some(1));
+        host.pointer_px = Some((x as f64, y as f64));
+        let device_id = winit::event::DeviceId::dummy();
+        assert!(restore_prompt::handle_pointer(
+            host,
+            &WindowEvent::MouseInput {
+                device_id,
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+            }
+        ));
+        assert!(
+            host.restore_prompt.is_none(),
+            "Start fresh answers on the first frame"
+        );
+    }
+    app.windows.clear();
+    attach_tabs::persist_if_changed(path, &mut None, saved.clone()).unwrap();
+}
+
 /// Exercise the first-window cache boundary, not just the prompt's key map.
 fn verify_startup_restore(app: &mut App, event_loop: &ActiveEventLoop) {
     app.windows.clear();
@@ -801,6 +882,7 @@ fn verify_startup_restore(app: &mut App, event_loop: &ActiveEventLoop) {
             host.splash.is_some(),
             "a saved workspace still shows the splash"
         );
+        restore_card_is_hidden_while_the_splash_is_up(host);
         // The choice underneath is what the rest of this fixture drives.
         host.splash = None;
         assert_eq!(host.mux.pane_count(), 1);
@@ -933,6 +1015,7 @@ fn verify_startup_restore(app: &mut App, event_loop: &ActiveEventLoop) {
     assert_eq!(written.tabs[written.active_tab].title, "Locally renamed");
     assert_ne!(written, updated);
     attach_tabs::persist_if_changed(&path, &mut None, saved.clone()).unwrap();
+    click_start_fresh_on_the_first_frame(app, event_loop, &path, &saved);
 
     // Simulate another cold launch against the same intact saved layout.
     app.windows.clear();

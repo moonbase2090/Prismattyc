@@ -473,13 +473,15 @@ def crash_restore_login_off(f):
             "login_restore": "disabled", "result": "PASS"}
 
 
-def stale_save_set_aside(f, read_only=False, archived=False):
+def stale_save_set_aside(f, read_only=False, archived=False, fail_first_fresh=False):
     """A crash of a daemon that never kept the workspace current does not restore an old Save and stop.
 
     With read_only the workspace directory cannot be changed, so the old file
     cannot be moved aside: the next daemon must still start without it. With
     archived the old session is also in a saved Space, which a daemon with no
-    workspace would otherwise import: a fresh start must skip that too.
+    workspace would otherwise import: a fresh start must skip that too. With
+    fail_first_fresh the first fresh server exits before its first checkpoint,
+    and the retry must still start fresh.
     """
     login_off(f)
     first = f.daemon()
@@ -493,6 +495,15 @@ def stale_save_set_aside(f, read_only=False, archived=False):
     # nor checkpoints, so the saved workspace is now out of date.
     second = f.daemon()
     f.cli("new", "--no-attach", "current", "--", "/bin/sh", "-c", "exec sleep 120")
+    failed_once = f.root / "fresh-failed"
+    if fail_first_fresh:
+        f.env["FRESH_FAILED"] = str(failed_once)
+        f.env["PMUX_SERVER"] = str(stand_in(f, "pmuxd-fail-first-fresh", (
+            'if [ "$PRISMATTYC_SUPERVISED" = fresh ] && [ ! -f "$FRESH_FAILED" ]; then\n'
+            '  : > "$FRESH_FAILED"\n'
+            '  exit 19\n'
+            'fi\n'
+            'exec "$REAL" "$@"\n')))
     assert "already running" in f.cli("up"), "pmux up adopts the running daemon"
     wait_for(lambda: any("login supervise" in line for line in subprocess.run(
         ["ps", "-axo", "command="], text=True, capture_output=True).stdout.splitlines()
@@ -503,7 +514,8 @@ def stale_save_set_aside(f, read_only=False, archived=False):
     try:
         os.kill(second.pid, signal.SIGKILL)
         pidfile = f.socket.with_suffix(".pid")
-        wait_for(lambda: int(pidfile.read_text()) != second.pid and f.snapshot(), "crash restart")
+        wait_for(lambda: int(pidfile.read_text()) != second.pid and f.snapshot()
+                 and (failed_once.exists() or not fail_first_fresh), "crash restart", timeout=40)
         names = {s["name"] for s in f.snapshot()}
     finally:
         workspace_dir.chmod(0o700)
@@ -515,7 +527,8 @@ def stale_save_set_aside(f, read_only=False, archived=False):
     else:
         assert len(kept) == 1 and "old" in kept[0].read_text(), kept
     f.cli("stop")
-    case = "stale-save-read-only" if read_only else "stale-save-archived-space" if archived else "stale-save-set-aside"
+    case = ("stale-save-read-only" if read_only else "stale-save-fresh-retry" if fail_first_fresh
+            else "stale-save-archived-space" if archived else "stale-save-set-aside")
     return {"case": case,
             "sessions_after": sorted(names), "set_aside": len(kept) == 1, "result": "PASS"}
 
@@ -814,13 +827,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -835,6 +848,7 @@ def main():
                           "stale-save-set-aside": lambda: stale_save_set_aside(fixture),
                           "stale-save-read-only": lambda: stale_save_set_aside(fixture, read_only=True),
                           "stale-save-archived-space": lambda: stale_save_set_aside(fixture, archived=True),
+                          "stale-save-fresh-retry": lambda: stale_save_set_aside(fixture, archived=True, fail_first_fresh=True),
                           "migration": lambda: migration(fixture, args.host),
                           "corrupt": lambda: corrupt_checkpoint(fixture), "service": lambda: service(fixture),
                           "live-update": lambda: live_update(fixture),

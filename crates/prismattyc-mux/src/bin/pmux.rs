@@ -4362,7 +4362,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
                 prismattyc_mux::workspace::SUPERVISED_ENV,
                 // Fresh even when moving the old workspace aside failed: the
                 // daemon must not restore it either way.
-                if std::mem::take(&mut fresh) {
+                if fresh {
                     prismattyc_mux::workspace::SUPERVISED_FRESH
                 } else {
                     prismattyc_mux::workspace::SUPERVISED
@@ -4372,6 +4372,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         let started = Instant::now();
+        let spawned_at = std::time::SystemTime::now();
         // spawn_detached keeps the caller's console handles private. detach
         // plus spawn still inherits them, and a new pmuxd on each retry looks
         // like a restart loop.
@@ -4387,6 +4388,12 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             }
             std::thread::sleep(Duration::from_millis(500));
         };
+        // A fresh start stays required until a fresh daemon has written a
+        // current workspace: one that failed before its first checkpoint
+        // leaves the old files, which the next attempt must not restore.
+        if fresh && prismattyc_mux::workspace::written_since(&paths.socket, spawned_at) {
+            fresh = false;
+        }
         // A daemon that lost the start to another one, or handed its
         // sessions to a new process, leaves a live server to watch. Only the
         // live-update successor (a clean exit) carries this supervisor's mark.

@@ -654,6 +654,13 @@ pub struct Checkpointer {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Whether the saved workspace was written at or after `since`.
+pub fn written_since(socket: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::metadata(path(socket))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| modified >= since)
+}
+
 /// Move the saved workspace out of the way so the next start does not
 /// restore it, and keep it beside the checkpoint for the user. Returns where
 /// it went, or `None` when there was none.

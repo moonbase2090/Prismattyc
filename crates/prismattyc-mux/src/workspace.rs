@@ -654,20 +654,119 @@ pub struct Checkpointer {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Whether the saved workspace was written at or after `since`.
+pub fn written_since(socket: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::metadata(path(socket))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| modified >= since)
+}
+
+/// Move the saved workspace out of the way so the next start does not
+/// restore it, and keep it beside the checkpoint for the user. Returns where
+/// it went, or `None` when there was none.
+pub fn set_aside(socket: &Path) -> Result<Option<PathBuf>> {
+    let current = path(socket);
+    if !current.is_file() {
+        return Ok(None);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let kept = current.with_file_name(format!("workspace-set-aside-{stamp}.json"));
+    std::fs::rename(&current, &kept)?;
+    Ok(Some(kept))
+}
+
+/// Set by the supervisor on the daemon it starts. The daemon takes it out of
+/// its own environment at once, so pane programs and servers started from a
+/// pane never inherit it, and puts it back only for a live update's successor.
+pub const SUPERVISED_ENV: &str = "PRISMATTYC_SUPERVISED";
+/// [`SUPERVISED_ENV`] for a daemon that keeps and restores its workspace.
+pub const SUPERVISED: &str = "1";
+/// [`SUPERVISED_ENV`] for a daemon that must start without the saved
+/// workspace: the one before it never kept that workspace current.
+pub const SUPERVISED_FRESH: &str = "fresh";
+
+/// How the supervisor started this daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supervised {
+    /// Not by a supervisor.
+    No,
+    /// Checkpoints whatever start at login says and restores at start.
+    Yes,
+    /// Checkpoints, but starts fresh: the saved workspace is out of date.
+    Fresh,
+}
+
+impl Supervised {
+    pub fn checkpoints(self) -> bool {
+        self != Self::No
+    }
+
+    /// Whether this daemon restores the saved workspace at start, given what
+    /// it was asked for. A fresh start never restores, whatever else says so.
+    pub fn restores(self, asked: bool, login_enabled: bool) -> bool {
+        match self {
+            Self::Fresh => false,
+            Self::Yes => true,
+            Self::No => asked || login_enabled,
+        }
+    }
+
+    fn parse(value: Option<&std::ffi::OsStr>) -> Self {
+        match value.and_then(std::ffi::OsStr::to_str) {
+            Some(SUPERVISED) => Self::Yes,
+            Some(SUPERVISED_FRESH) => Self::Fresh,
+            _ => Self::No,
+        }
+    }
+}
+
+/// How the supervisor started this daemon. Clears the mark from the
+/// environment; call once, before anything is spawned.
+pub fn take_supervised_mark() -> Supervised {
+    let mark = Supervised::parse(std::env::var_os(SUPERVISED_ENV).as_deref());
+    std::env::remove_var(SUPERVISED_ENV);
+    mark
+}
+
+/// Hand the mark to a live update's successor, which inherits this
+/// process's environment. The successor takes over running panes and does not
+/// restore, so it only needs to keep checkpointing.
+pub fn restore_supervised_mark(mark: Supervised) {
+    if mark.checkpoints() {
+        std::env::set_var(SUPERVISED_ENV, SUPERVISED);
+    }
+}
+
 impl Checkpointer {
-    pub fn start(plane: Arc<Mutex<ControlPlane>>, socket: PathBuf) -> Result<Self> {
+    /// Checkpoint once a second, and once right away. A daemon its supervisor
+    /// started always checkpoints, so a crash restart can bring its sessions
+    /// back; otherwise only while start at login and restore workspace is on.
+    pub fn start(
+        plane: Arc<Mutex<ControlPlane>>,
+        socket: PathBuf,
+        supervised: Supervised,
+    ) -> Result<Self> {
         let (stop, receiver) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("pmux-workspace".into())
             .spawn(move || {
                 let mut previous = String::new();
+                // The first pass runs at once: a crash in the first second
+                // must not leave an older saved workspace to be restored.
+                let mut first = true;
                 loop {
-                    let done = !matches!(
-                        receiver.recv_timeout(Duration::from_secs(1)),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                    );
+                    let done = if std::mem::take(&mut first) {
+                        false
+                    } else {
+                        !matches!(
+                            receiver.recv_timeout(Duration::from_secs(1)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        )
+                    };
                     let result = (|| -> Result<()> {
-                        if !crate::login::enabled(&socket)? {
+                        if !supervised.checkpoints() && !crate::login::enabled(&socket)? {
                             return Ok(());
                         }
                         let mut saved = plane
@@ -712,6 +811,25 @@ impl Drop for Checkpointer {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_start_never_restores_and_still_checkpoints() {
+        use std::ffi::OsStr;
+        assert_eq!(Supervised::parse(Some(OsStr::new("1"))), Supervised::Yes);
+        assert_eq!(
+            Supervised::parse(Some(OsStr::new("fresh"))),
+            Supervised::Fresh
+        );
+        assert_eq!(Supervised::parse(Some(OsStr::new("yes"))), Supervised::No);
+        assert_eq!(Supervised::parse(None), Supervised::No);
+        for (asked, login) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(!Supervised::Fresh.restores(asked, login), "{asked} {login}");
+            assert!(Supervised::Yes.restores(asked, login));
+            assert_eq!(Supervised::No.restores(asked, login), asked || login);
+        }
+        assert!(Supervised::Fresh.checkpoints() && Supervised::Yes.checkpoints());
+        assert!(!Supervised::No.checkpoints());
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

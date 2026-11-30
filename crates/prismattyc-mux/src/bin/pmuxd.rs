@@ -182,6 +182,10 @@ MovePane can change session without respawn.
 }
 
 fn main() -> Result<()> {
+    // launchd on macOS leaves a soft open-file limit of 256. Raise it before
+    // any pane is spawned so one more pane cannot exhaust the process.
+    #[cfg(unix)]
+    prismattyc_mux::raise_nofile_limit();
     // A pane holder: own one pane's pseudoconsole and program (Windows).
     if std::env::args().nth(1).as_deref() == Some("--pty-holder") {
         #[cfg(windows)]
@@ -222,6 +226,8 @@ fn main() -> Result<()> {
         return prismattyc_mux::supervisor::run_internal_send().map_err(anyhow::Error::msg);
     }
     prismattyc_mux::release_update::forward_installed("pmuxd")?;
+    // Before any pane is spawned, so no program inherits the mark.
+    let supervised = prismattyc_mux::workspace::take_supervised_mark();
 
     let cli = Cli::parse(std::env::args().skip(1))?;
     let home = prismattyc_mux::platform::home_dir().map(PathBuf::from);
@@ -320,7 +326,10 @@ fn main() -> Result<()> {
         std::fs::remove_file(&stopped_path)?;
     }
     let login_enabled = prismattyc_mux::login::initialize_default(&cli.socket)?;
-    let restore = (cli.restore_workspace || login_enabled) && adopted.is_none();
+    // A supervised daemon keeps its workspace checkpointed, so it starts from
+    // that workspace too, as a daemon with login restore on always has. A
+    // plain start must never overwrite a saved workspace it did not restore.
+    let restore = supervised.restores(cli.restore_workspace, login_enabled) && adopted.is_none();
     let handed_off = adopted.is_some();
     let saved = if restore {
         match prismattyc_mux::workspace::load(&cli.socket)? {
@@ -428,8 +437,11 @@ fn main() -> Result<()> {
     prismattyc_mux::workspace::Workspace::resume_panes(&server.plane(), &deferred_resumes)?;
     // Off the startup path; a failure is logged and the daemon keeps running.
     server.seed_default_plugins();
-    let checkpoint =
-        prismattyc_mux::workspace::Checkpointer::start(server.plane(), cli.socket.clone())?;
+    let checkpoint = prismattyc_mux::workspace::Checkpointer::start(
+        server.plane(),
+        cli.socket.clone(),
+        supervised,
+    )?;
     let space_autosave =
         prismattyc_mux::space_autosave::Worker::start(server.plane(), cli.socket.clone())?;
     // [mux] experimental_activity applies live: no restart, sessions untouched.
@@ -460,6 +472,7 @@ fn main() -> Result<()> {
     #[cfg(unix)]
     if handing_over {
         if let Some((prepared, listener)) = server.finish_for_handoff() {
+            prismattyc_mux::workspace::restore_supervised_mark(supervised);
             let error = prismattyc_mux::handoff::exec(
                 prepared,
                 listener,
@@ -477,6 +490,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if handing_over {
         if let Some(prepared) = server.finish_for_handoff() {
+            prismattyc_mux::workspace::restore_supervised_mark(supervised);
             if let Err(error) = prismattyc_mux::handoff::start_successor(
                 prepared,
                 &cli.socket,

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.87] - 2026-11-30
+
 ### Added
 
 - The activity monitor's footer, keys panel, command picker and removal prompt show the keys you bound: moving `quit` to `z` makes the footer read `z quit`. Keys you did not rebind keep their usual labels. Plug-in views get this from the new `pmux:keys/bindings` interface. The activity monitor package is now 1.6.0 and needs a core that offers that interface.

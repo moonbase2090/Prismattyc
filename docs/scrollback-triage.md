@@ -60,7 +60,7 @@ snapshot/transcript feature.
 
 ## Current Prismattyc session: alternate-screen input owns the wheel
 
-On 2026-09-26, after the host reopened, the active `prismattyc-1` pane reported
+On 2026-09-26, after the host reopened, the active agent pane reported
 `alt_active: true`, host `view_scroll: 0`, and a successful recent raster
 presentation. A read-only mux snapshot also reported `alt_active: true`,
 `max_view_scroll: 0`, and child mouse tracking enabled. At the time of capture,
@@ -75,13 +75,13 @@ that the alternate screen did not retain.
 
 ## Confirmed code defect: wheel over an unfocused split used focused-pane state
 
-On 2026-09-26, live diagnostics showed Scorecard-1 on the primary screen with
-5,691 history rows and mouse tracking off. Scorecard-2 was focused, on the
+On 2026-09-26, live diagnostics showed split A on the primary screen with
+5,691 history rows and mouse tracking off. Split B was focused, on the
 alternate screen, with mouse tracking on. Both host offsets were zero. The
 older wheel handler built its routing decision from the focused pane, even
 when the pointer was over the other split. In this state, a wheel over
-Scorecard-1 could be treated as input for Scorecard-2 and consumed instead of
-scrolling Scorecard-1. This is a confirmed code defect; the old incident's
+split A could be treated as input for split B and consumed instead of
+scrolling split A. This is a confirmed code defect; the old incident's
 pointer position was not recorded, so it is a strong explanation rather than
 proof of that particular gesture.
 
@@ -90,7 +90,7 @@ mouse mode, screen mode, and scroll offset. Host scrolling updates that pane
 without changing keyboard focus. If the pane owns mouse-wheel input, the event
 goes to that pane's child instead of the focused sibling.
 
-Scorecard-2 remains a separate alternate-screen case. Its captured mux snapshot
+Split B remains a separate alternate-screen case. Its captured mux snapshot
 had no retained history rows and reported mouse tracking on, so Prismattyc sent
 wheel input to the TUI. The host fix above makes future top-of-screen scrolls
 available through Shift+wheel; it cannot restore rows that scrolled before the

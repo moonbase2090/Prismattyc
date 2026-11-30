@@ -11,7 +11,12 @@
 
 ### Fixed
 
+- `pmux plugin update`, `pmux plugin discover --refresh` and the one-step plug-in update work again. They stopped with "no usable release" once the list of published releases grew past 4 MiB. The plug-in catalog is now looked up a page of 30 releases at a time, and a reply that is too large is reported as too large.
 - A stopped plug-in manager releases its journal lock right away, so the next one starts even while a process launched at that moment still shares the lock file. Before, it could fail with "another manager owns this plug-in journal".
+
+### Tests and documentation
+
+- The full plug-in runtime proof no longer reads the live plug-in catalog: on macOS and Linux a stand-in serves an empty published catalog to the one-step update, and Windows skips that step. It also expects the activity connector's wait tool.
 
 ## [0.3.85] - 2026-11-29
 

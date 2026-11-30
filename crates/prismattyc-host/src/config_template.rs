@@ -93,7 +93,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey {
         name: "renderer",
         group: ConfigGroup::Appearance,
-        doc: "Terminal pane renderer. gpu draws cells on the GPU and falls back to softbuffer; cpu keeps the CPU rasterizer (default). Startup only",
+        doc: "Terminal pane renderer. cpu uses the platform presenter (default). gpu draws opaque windows with a glyph atlas. Startup only",
         range: "gpu|cpu",
         value: ConfigValue::String("cpu"),
     },

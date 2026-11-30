@@ -204,11 +204,11 @@ fn apply_ligatures(
 ) {
     let cols = source.screen.columns();
     let mut metadata = Vec::with_capacity(cols);
-    for col in 0..cols {
+    for (col, grapheme) in graphemes.iter().enumerate().take(cols) {
         let cell = source.screen.view_cell(scroll, row, col);
         let covered =
             raster::image_covers_cell(source.images, source.scrolled_lines, scroll, row, col);
-        let ch_draw = graphemes[col].chars().next().unwrap_or(cell.character);
+        let ch_draw = grapheme.chars().next().unwrap_or(cell.character);
         metadata.push(raster::RunCell {
             style: cell.style,
             selected: source.selection.is_some_and(|range| {
@@ -242,8 +242,8 @@ fn apply_ligatures(
         else {
             continue;
         };
-        for col in run.start..run.start + run.len {
-            paints[col].glyphs.clear();
+        for cell in &mut paints[run.start..run.start + run.len] {
+            cell.glyphs.clear();
         }
         for (local, ink) in inks {
             let col = run.start + local;

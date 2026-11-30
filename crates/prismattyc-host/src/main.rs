@@ -535,7 +535,7 @@ struct Cli {
     /// or `PRISMATTYC_ALT_SCREEN_SCROLLBACK=1`; config
     /// `alt_screen_scrollback = true`; default off).
     alt_screen_scrollback: bool,
-    /// Opt-in GPU present. Softbuffer stays the default.
+    /// Opt-in GPU present for opaque windows.
     gpu: bool,
     /// Mux sessions to attach (`prismattyc-mux attach --all`).
     /// `session` is the opaque id passed to `prismattyc-mux attach --session-id`.
@@ -932,11 +932,7 @@ fn want_gpu_panes(cli_gpu: bool, config: &config::ConfigFile, env: Option<&str>)
     match env.map(str::trim) {
         Some("cpu") => false,
         Some("gpu") => true,
-        _ => match config.renderer {
-            Some(config::RendererMode::Gpu) => true,
-            Some(config::RendererMode::Cpu) => false,
-            None => cli_gpu,
-        },
+        _ => cli_gpu || matches!(config.renderer, Some(config::RendererMode::Gpu)),
     }
 }
 
@@ -1021,8 +1017,8 @@ Native sessions: --experimental-native or PRISMATTYC_EXPERIMENTAL_NATIVE=1
 Alt scrollback:  --alt-screen-scrollback or PRISMATTYC_ALT_SCREEN_SCROLLBACK=1
                  (or config alt_screen_scrollback = true). Default off:
                  full-screen TUIs keep the classic live-only view.
-GPU panes:       on by default (Vulkan, Metal, or DX12, then GL, then softbuffer).
-                 renderer = \"cpu\" or PRISMATTYC_RENDERER=cpu keeps the CPU rasterizer.
+GPU panes:       opt in with --gpu on opaque windows, or set renderer = \"gpu\".
+                 PRISMATTYC_RENDERER=cpu or gpu overrides that choice for one launch.
 Launch splash:   shown on the first window, including when sessions are
                  already running; --no-splash, PRISMATTYC_NO_SPLASH=1, or
                  config splash = false opts out. An explicit PROGRAM skips
@@ -2058,9 +2054,7 @@ fn rail_oriented_space_menu(host: &HostState) -> bool {
 /// Core Animation layer. Other platforms default to softbuffer;
 /// on native Wayland with transparency configured, our own `wl_shm`
 /// ARGB8888 path (PT-118) takes over because softbuffer presents XRGB
-/// there. The GPU pane renderer is on by default and falls back to
-/// softbuffer when no adapter or device can be created. `renderer = "cpu"`
-/// keeps this CPU path.
+/// there. Opaque windows can opt into the glyph atlas and fall back here.
 enum PresentBackend {
     #[cfg(target_os = "macos")]
     Mac(Box<mac_present::MacPresent>),
@@ -23941,7 +23935,8 @@ mod tests {
         assert!(want_gpu_panes(false, &gpu, None));
         assert!(!want_gpu_panes(true, &gpu, Some("cpu")));
         let cpu = toml::from_str("renderer = 'cpu'").unwrap();
-        assert!(!want_gpu_panes(true, &cpu, None));
+        assert!(want_gpu_panes(true, &cpu, None));
+        assert!(!want_gpu_panes(false, &cpu, None));
         assert!(want_gpu_panes(false, &cpu, Some("gpu")));
     }
 

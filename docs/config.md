@@ -84,7 +84,7 @@ settings_panel = false
 # theme = "prismattyc-dark"
 # Render timings and counters. off|osd|log|both.
 render_timer = "off"
-# Terminal pane renderer. gpu draws cells on the GPU and falls back to softbuffer; cpu keeps the CPU rasterizer (default). Startup only. gpu|cpu.
+# Terminal pane renderer. cpu uses the platform presenter (default). gpu draws opaque windows with a glyph atlas. Startup only. gpu|cpu.
 renderer = "cpu"
 # macOS present backend; startup only, ignored on other platforms, unknown values warn and use tiles. tiles|iosurface.
 macos_present = "tiles"

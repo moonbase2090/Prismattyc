@@ -88,4 +88,45 @@ impl Terminal {
     pub fn take_bell(&mut self) -> bool {
         self.0.take_bell()
     }
+
+    /// Positive scrolls up into history. Returns whether the view moved.
+    pub fn scroll_view(&mut self, lines: i32) -> bool {
+        self.0.scroll_view(lines)
+    }
+
+    pub fn scroll_to_bottom(&mut self) -> bool {
+        self.0.scroll_to_bottom()
+    }
+
+    pub fn view_offset(&self) -> usize {
+        self.0.view_offset()
+    }
+
+    pub fn select_start(&mut self, row: usize, column: usize) {
+        self.0.select_start(row, column);
+    }
+
+    pub fn select_extend(&mut self, row: usize, column: usize) {
+        self.0.select_extend(row, column);
+    }
+
+    pub fn select_word(&mut self, row: usize, column: usize) -> bool {
+        self.0.select_word(row, column)
+    }
+
+    pub fn select_line(&mut self, row: usize) {
+        self.0.select_line(row);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.0.clear_selection();
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.0.has_selection()
+    }
+
+    pub fn selection_text(&self) -> String {
+        self.0.selection_text()
+    }
 }

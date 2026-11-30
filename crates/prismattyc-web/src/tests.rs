@@ -148,3 +148,148 @@ fn resize_changes_the_grid_and_title_and_bell_are_taken_once() {
     assert!(terminal.take_bell());
     assert!(!terminal.take_bell());
 }
+
+fn lines(terminal: &mut PageTerminal, from: u32, to: u32) {
+    for i in from..=to {
+        terminal.feed(format!("line {i}\r\n").as_bytes());
+    }
+}
+
+#[test]
+fn scrolling_back_shows_history_hides_the_cursor_and_returns_to_live() {
+    let mut terminal = PageTerminal::new(20, 3, 100);
+    lines(&mut terminal, 1, 10);
+    let _ = terminal.take_dirty_rows();
+    assert!(terminal.row_runs(0).0.starts_with("line 9"));
+    assert!(terminal.scroll_view(2));
+    assert_eq!(
+        terminal.take_dirty_rows(),
+        vec![0, 1, 2],
+        "a moved view redraws every row"
+    );
+    assert!(terminal.row_runs(0).0.starts_with("line 7"));
+    assert!(!terminal.cursor().visible, "no cursor while scrolled back");
+    assert!(terminal.scroll_to_bottom());
+    assert!(terminal.row_runs(0).0.starts_with("line 9"));
+    assert!(terminal.cursor().visible);
+    assert!(!terminal.scroll_view(-1), "already at the live bottom");
+}
+
+#[test]
+fn scrolling_stops_at_the_oldest_history_line() {
+    let mut terminal = PageTerminal::new(20, 3, 100);
+    lines(&mut terminal, 1, 5);
+    assert!(terminal.scroll_view(1000));
+    assert_eq!(terminal.view_offset(), 3, "history holds lines 1 to 3");
+    assert!(terminal.row_runs(0).0.starts_with("line 1"));
+}
+
+#[test]
+fn a_scrolled_back_view_stays_on_its_lines_while_output_arrives() {
+    let mut terminal = PageTerminal::new(20, 3, 100);
+    lines(&mut terminal, 1, 10);
+    terminal.scroll_view(4);
+    let before = terminal.row_runs(0).0;
+    lines(&mut terminal, 11, 12);
+    assert_eq!(terminal.row_runs(0).0, before);
+    assert_eq!(terminal.view_offset(), 6);
+}
+
+#[test]
+fn a_selection_across_lines_copies_text_and_marks_its_cells() {
+    let mut terminal = PageTerminal::new(20, 4, 100);
+    terminal.feed(b"alpha beta\r\ngamma delta\r\n");
+    terminal.select_start(0, 6);
+    terminal.select_extend(1, 4);
+    assert_eq!(terminal.selection_text(), "beta\ngamma");
+    let (_, row0) = runs(&terminal, 0);
+    let selected: Vec<_> = row0
+        .iter()
+        .filter(|r| r[7] & FLAG_SELECTED != 0)
+        .map(|r| (r[2], r[3]))
+        .collect();
+    assert_eq!(selected, vec![(6, 4)], "columns 6 to 9 of the first row");
+    terminal.clear_selection();
+    assert!(!terminal.has_selection());
+    assert_eq!(terminal.selection_text(), "");
+}
+
+#[test]
+fn word_and_line_selection_pick_whole_units() {
+    let mut terminal = PageTerminal::new(20, 3, 100);
+    terminal.feed(b"cargo build --release");
+    assert!(terminal.select_word(0, 2));
+    assert_eq!(terminal.selection_text(), "cargo");
+    terminal.select_line(0);
+    assert_eq!(
+        terminal.selection_text(),
+        "cargo build --releas",
+        "the 20-column row"
+    );
+}
+
+#[test]
+fn a_selection_keeps_its_text_when_the_view_scrolls() {
+    let mut terminal = PageTerminal::new(20, 3, 100);
+    lines(&mut terminal, 1, 10);
+    terminal.select_start(0, 0);
+    terminal.select_extend(0, 5);
+    assert_eq!(terminal.selection_text(), "line 9");
+    terminal.scroll_view(3);
+    assert_eq!(terminal.selection_text(), "line 9");
+    lines(&mut terminal, 11, 12);
+    assert_eq!(
+        terminal.selection_text(),
+        "line 9",
+        "new output does not move it"
+    );
+}
+
+#[test]
+fn a_selection_whose_lines_leave_a_full_history_is_cleared() {
+    let mut terminal = PageTerminal::new(20, 2, 3);
+    lines(&mut terminal, 1, 6);
+    // History holds lines 3 to 5; select line 4, one above the oldest.
+    terminal.scroll_view(2);
+    terminal.select_start(0, 0);
+    terminal.select_extend(0, 5);
+    let first = terminal.selection_text();
+    assert_eq!(first, "line 4");
+    lines(&mut terminal, 7, 7);
+    assert_eq!(
+        terminal.selection_text(),
+        first,
+        "one line dropped: the selection moves with its text"
+    );
+    lines(&mut terminal, 8, 12);
+    assert!(!terminal.has_selection(), "its line left the history");
+}
+
+#[test]
+fn selected_cells_match_the_native_selection_rule() {
+    let mut terminal = PageTerminal::new(16, 5, 100);
+    terminal.feed("one two\r\n\r\n   indented  \r\nwide \u{6f22}\u{5b57} end\r\nlast".as_bytes());
+    let cases = [
+        ((0, 4), (3, 6)),
+        ((0, 2), (0, 9)),
+        ((1, 0), (4, 2)),
+        ((3, 3), (2, 1)),
+    ];
+    for (start, end) in cases {
+        terminal.select_start(start.0, start.1);
+        terminal.select_extend(end.0, end.1);
+        let range = terminal.selection.expect("selection").normalized();
+        let screen = terminal.emulator.screen();
+        for row in 0..terminal.rows() {
+            let span = terminal.selected_span(row);
+            for col in 0..terminal.columns() {
+                let native = screen.selection_covers_abs_at_view(0, range, row, col);
+                let ours = span.is_some_and(|(a, b)| (a..=b).contains(&col));
+                assert_eq!(
+                    ours, native,
+                    "start {start:?} end {end:?} row {row} col {col}"
+                );
+            }
+        }
+    }
+}

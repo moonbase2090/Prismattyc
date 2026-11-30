@@ -6,7 +6,7 @@
 //! runs, so it is the same emulator as the native app and tests run natively.
 //! The `wasm_bindgen` surface is in [`wasm`] (wasm32 only).
 
-use prismattyc_core::{Color, Style, UnderlineStyle};
+use prismattyc_core::{CellRange, Color, Style, UnderlineStyle};
 use prismattyc_emulator::{CursorShape, Emulator};
 
 #[cfg(target_arch = "wasm32")]
@@ -20,6 +20,8 @@ pub const FLAG_BOLD: u32 = 1;
 pub const FLAG_ITALIC: u32 = 1 << 1;
 /// The run is one double-width glyph covering two columns.
 pub const FLAG_WIDE: u32 = 1 << 2;
+/// The cell is inside the selection.
+pub const FLAG_SELECTED: u32 = 1 << 6;
 /// Underline style in bits 3..=5: 0 none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed.
 pub const UNDERLINE_SHIFT: u32 = 3;
 
@@ -149,6 +151,12 @@ fn reserve_history_memory(columns: usize, rows: usize, scrollback: usize) {
 pub struct PageTerminal {
     emulator: Emulator,
     palette: Palette,
+    /// Lines scrolled up from the live bottom; 0 is the live grid.
+    view_offset: usize,
+    /// Selection in absolute history rows (scrollback then the grid).
+    selection: Option<CellRange>,
+    /// Every visible row must be redrawn (view moved, selection changed).
+    all_dirty: bool,
 }
 
 impl PageTerminal {
@@ -158,11 +166,135 @@ impl PageTerminal {
         Self {
             emulator: Emulator::new(columns.max(1), rows.max(1), scrollback),
             palette: Palette::default(),
+            view_offset: 0,
+            selection: None,
+            all_dirty: false,
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        let screen = self.emulator.screen();
+        let (scrolled, history) = (screen.scrolled_lines(), screen.max_view_scroll());
         self.emulator.feed(bytes);
+        let screen = self.emulator.screen();
+        let lines = screen.scrolled_lines().saturating_sub(scrolled) as usize;
+        if lines == 0 {
+            return;
+        }
+        // Lines that fell off the top of a full history shift absolute rows down.
+        let dropped = lines.saturating_sub(screen.max_view_scroll().saturating_sub(history));
+        if self.view_offset > 0 {
+            // Keep a scrolled-back view on the same lines.
+            self.view_offset = (self.view_offset + lines).min(screen.max_view_scroll());
+            self.all_dirty = true;
+        }
+        if let Some(range) = self.selection.as_mut() {
+            if dropped > range.start_row.min(range.end_row) {
+                self.selection = None;
+            } else {
+                range.start_row -= dropped;
+                range.end_row -= dropped;
+            }
+            self.all_dirty = true;
+        }
+    }
+
+    /// Scroll the view by `lines` (positive is up, into history). Returns
+    /// whether the view moved.
+    pub fn scroll_view(&mut self, lines: i32) -> bool {
+        let max = self.emulator.screen().max_view_scroll() as i64;
+        let next = (self.view_offset as i64 + i64::from(lines)).clamp(0, max) as usize;
+        let moved = next != self.view_offset;
+        if moved {
+            self.view_offset = next;
+            self.all_dirty = true;
+        }
+        moved
+    }
+
+    pub fn scroll_to_bottom(&mut self) -> bool {
+        self.scroll_view(i32::MIN)
+    }
+
+    pub fn view_offset(&self) -> usize {
+        self.view_offset
+    }
+
+    fn abs_row(&self, view_row: usize) -> usize {
+        self.emulator
+            .screen()
+            .abs_row_at_view(self.view_offset, view_row)
+    }
+
+    /// Start a selection at a visible cell.
+    pub fn select_start(&mut self, row: usize, column: usize) {
+        let row = self.abs_row(row);
+        self.selection = Some(CellRange {
+            start_row: row,
+            start_col: column,
+            end_row: row,
+            end_col: column,
+        });
+        self.all_dirty = true;
+    }
+
+    /// Move the selection's free end to a visible cell.
+    pub fn select_extend(&mut self, row: usize, column: usize) {
+        let row = self.abs_row(row);
+        if let Some(range) = self.selection.as_mut() {
+            range.end_row = row;
+            range.end_col = column;
+            self.all_dirty = true;
+        }
+    }
+
+    /// Select the word under a visible cell (double click).
+    pub fn select_word(&mut self, row: usize, column: usize) -> bool {
+        let Some(range) = self
+            .emulator
+            .screen()
+            .word_range_at_view(self.view_offset, row, column)
+        else {
+            return false;
+        };
+        let (start_row, end_row) = (self.abs_row(range.start_row), self.abs_row(range.end_row));
+        self.selection = Some(CellRange {
+            start_row,
+            end_row,
+            ..range
+        });
+        self.all_dirty = true;
+        true
+    }
+
+    /// Select a whole visible line (triple click).
+    pub fn select_line(&mut self, row: usize) {
+        let abs = self.abs_row(row);
+        let last = self.columns().saturating_sub(1);
+        self.selection = Some(CellRange {
+            start_row: abs,
+            start_col: 0,
+            end_row: abs,
+            end_col: last,
+        });
+        self.all_dirty = true;
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.selection.take().is_some() {
+            self.all_dirty = true;
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    /// The selected text, lines joined with newlines and trailing spaces trimmed.
+    pub fn selection_text(&self) -> String {
+        self.selection
+            .map(|range| self.emulator.screen().extract_text_abs(range.normalized()))
+            .unwrap_or_default()
     }
 
     pub fn resize(&mut self, columns: usize, rows: usize) {
@@ -182,9 +314,14 @@ impl PageTerminal {
     }
 
     /// Rows changed since the last call, ascending. Clears the damage.
+    /// While scrolled back or after the view or selection changed, every row.
     pub fn take_dirty_rows(&mut self) -> Vec<u32> {
         let damage = self.emulator.take_damage();
         let rows = self.rows();
+        if self.all_dirty || (self.view_offset > 0 && damage.dirty_row_count() > 0) {
+            self.all_dirty = false;
+            return (0..rows as u32).collect();
+        }
         damage
             .dirty_rows()
             .filter(|&row| row < rows)
@@ -197,19 +334,23 @@ impl PageTerminal {
     /// Each run is [`RUN_STRIDE`] u32s: text start and length in UTF-16 code
     /// units (what `String.prototype.substr` takes), first column, column
     /// count, foreground, background and underline color as 0xRRGGBBAA, and
-    /// flags ([`FLAG_BOLD`], [`FLAG_ITALIC`], [`FLAG_WIDE`], underline style).
-    /// A run of cells with one style shares a run; a wide glyph gets its own.
+    /// flags ([`FLAG_BOLD`], [`FLAG_ITALIC`], [`FLAG_WIDE`], [`FLAG_SELECTED`],
+    /// underline style). A run of cells with one style shares a run; a wide
+    /// glyph gets its own. Rows follow the scrolled view.
     pub fn row_runs(&self, row: usize) -> (String, Vec<u32>) {
         let mut text = String::new();
         let mut runs: Vec<u32> = Vec::new();
-        let Some(cells) = self.emulator.screen().view_row(row) else {
+        let screen = self.emulator.screen();
+        if row >= self.rows() {
             return (text, runs);
-        };
+        }
+        let span = self.selected_span(row);
         let mut utf16 = 0u32;
         let mut column = 0u32;
         let mut glyph = String::new();
         let mut previous_wide = false;
-        for cell in cells {
+        for col in 0..self.columns() {
+            let cell = screen.view_cell(self.view_offset, row, col);
             if cell.wide_cont {
                 // The lead cell already counted both columns.
                 continue;
@@ -222,7 +363,8 @@ impl PageTerminal {
             }
             let wide = cell.display_width() > 1;
             let (fg, bg, underline) = self.palette.colors(&cell.style);
-            let flag = flags(&cell.style, wide);
+            let selected = span.is_some_and(|(first, last)| (first..=last).contains(&col));
+            let flag = flags(&cell.style, wide) | if selected { FLAG_SELECTED } else { 0 };
             let width = if wide { 2 } else { 1 };
             let units = glyph.encode_utf16().count() as u32;
             let len = runs.len();
@@ -244,12 +386,48 @@ impl PageTerminal {
         (text, runs)
     }
 
+    /// Selected columns of a visible row, computed once per row. Same rule
+    /// as the native app (`Screen::selection_covers_abs_at_view`): a one-row
+    /// selection is geometric; in a multi-row one each line's span stops at
+    /// its last non-space cell, and an all-space line keeps its full span.
+    fn selected_span(&self, row: usize) -> Option<(usize, usize)> {
+        let range = self.selection?.normalized();
+        let abs = self.abs_row(row);
+        if abs < range.start_row || abs > range.end_row {
+            return None;
+        }
+        let last = self.columns().checked_sub(1)?;
+        let first = if abs == range.start_row {
+            range.start_col
+        } else {
+            0
+        };
+        let end = if abs == range.end_row {
+            range.end_col
+        } else {
+            last
+        };
+        if first > last || first > end {
+            return None;
+        }
+        let end = end.min(last);
+        if range.start_row == range.end_row {
+            return Some((first, end));
+        }
+        let screen = self.emulator.screen();
+        let content = (first..=end).rev().find(|&col| {
+            let cell = screen.view_cell(self.view_offset, row, col);
+            !cell.wide_cont && !matches!(cell.character, ' ' | '\0')
+        });
+        Some((first, content.unwrap_or(end)))
+    }
+
     pub fn cursor(&self) -> CursorState {
         let position = self.emulator.screen().cursor();
         CursorState {
             row: position.row,
             column: position.column,
-            visible: self.emulator.cursor_visible(),
+            visible: self.emulator.cursor_visible() && self.view_offset == 0,
             shape: match self.emulator.cursor_shape() {
                 CursorShape::Block => 0,
                 CursorShape::Underline => 1,

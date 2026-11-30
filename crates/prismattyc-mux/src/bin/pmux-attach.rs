@@ -1953,7 +1953,7 @@ fn copy_search_rank(scroll: &ScrollState) -> Option<(usize, usize)> {
     Some((i.map(|i| i.saturating_add(1)).unwrap_or(0), n))
 }
 
-fn append_copy_search(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState) {
+fn append_copy_search(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState, origin: u32) {
     if !scroll.copy_mode || scroll.search.needle().is_empty() {
         return;
     }
@@ -1982,9 +1982,19 @@ fn append_copy_search(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollStat
             }
             let text = cells.get(col as usize).map(String::as_str).unwrap_or(" ");
             if inverse {
-                let _ = write!(out, "\x1b[{};{}H\x1b[7m", view.row + 1, col + 1);
+                let _ = write!(
+                    out,
+                    "\x1b[{};{}H\x1b[7m",
+                    view.row.saturating_add(origin.max(1)),
+                    col + 1
+                );
             } else {
-                let _ = write!(out, "\x1b[{};{}H\x1b[4m", view.row + 1, col + 1);
+                let _ = write!(
+                    out,
+                    "\x1b[{};{}H\x1b[4m",
+                    view.row.saturating_add(origin.max(1)),
+                    col + 1
+                );
             }
             out.extend_from_slice(text.as_bytes());
             out.extend_from_slice(b"\x1b[0m");
@@ -1992,7 +2002,7 @@ fn append_copy_search(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollStat
     }
 }
 
-fn append_copy_selection(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState) {
+fn append_copy_selection(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState, origin: u32) {
     if !scroll.copy_mode || !scroll.copy_selecting || scroll.copy_anchor.is_none() {
         return;
     }
@@ -2011,14 +2021,32 @@ fn append_copy_selection(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollS
                 continue;
             }
             let text = cells.get(col as usize).map(String::as_str).unwrap_or(" ");
-            let _ = write!(out, "\x1b[{};{}H\x1b[7m", row + 1, col + 1);
+            let _ = write!(
+                out,
+                "\x1b[{};{}H\x1b[7m",
+                row.saturating_add(origin.max(1)),
+                col + 1
+            );
             out.extend_from_slice(text.as_bytes());
             out.extend_from_slice(b"\x1b[0m");
         }
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn paint_bytes(prev: Option<&PaintFrame>, next: &PaintFrame, clipboard: Option<&str>) -> Vec<u8> {
+    paint_placed(prev, next, clipboard, 1)
+}
+
+/// `origin` is the 1-based terminal row of content row 0. It is 1 when no
+/// status line is reserved, and 2 when the status line owns terminal row 1.
+fn paint_placed(
+    prev: Option<&PaintFrame>,
+    next: &PaintFrame,
+    clipboard: Option<&str>,
+    origin: u32,
+) -> Vec<u8> {
+    let origin = origin.max(1);
     let mut out = Vec::new();
     if let Some(text) = clipboard {
         if let Some(osc) = prismattyc_core::encode_osc52_clipboard(text) {
@@ -2033,7 +2061,11 @@ fn paint_bytes(prev: Option<&PaintFrame>, next: &PaintFrame, clipboard: Option<&
             // terminal. Restored with the alt screen on detach.
             // EL first: after writing `cols` cells the cursor sits on
             // the last column, so a trailing EL would erase it.
-            out.extend_from_slice(b"\x1b[?1049h\x1b[?7l\x1b[H");
+            if origin == 1 {
+                out.extend_from_slice(b"\x1b[?1049h\x1b[?7l\x1b[H");
+            } else {
+                let _ = write!(out, "\x1b[?1049h\x1b[?7l\x1b[{origin};1H");
+            }
             for (index, runs) in next.runs.iter().enumerate() {
                 out.extend_from_slice(b"\x1b[K");
                 write_runs(&mut out, runs);
@@ -2044,18 +2076,61 @@ fn paint_bytes(prev: Option<&PaintFrame>, next: &PaintFrame, clipboard: Option<&
         }
         Some(rows) => {
             for index in rows {
-                let _ = write!(out, "\x1b[{};1H", index + 1);
+                let _ = write!(out, "\x1b[{};1H", index as u32 + origin);
                 out.extend_from_slice(b"\x1b[K");
                 write_runs(&mut out, &next.runs[index]);
             }
         }
     }
-    append_caret(&mut out, next);
+    append_caret(&mut out, next, origin);
     out
 }
 
 fn truncate_cols(text: &str, max_cols: usize) -> String {
     text.chars().take(max_cols).collect()
+}
+
+/// Rows above the terminal grid for the space/session line, a pane status,
+/// or the live chips. The PTY is this many rows shorter, and grid row 0 is
+/// drawn on the next terminal row. A viewport hint does not change the size:
+/// it only appears while the pane and the grid already disagree.
+fn status_line_rows(chrome: AttachChrome<'_>) -> u32 {
+    let drawn = chrome.identity.is_some_and(|text| !text.is_empty())
+        || chrome.pane_status.is_some_and(|text| !text.is_empty())
+        || !chrome.chips().is_empty();
+    u32::from(drawn)
+}
+
+/// Terminal size with the status line removed. The result is the PTY size
+/// and the visible grid. A one-row terminal cannot give a row away.
+fn content_grid(term: LocalWinsize, status_rows: u32) -> LocalWinsize {
+    let reserve = status_rows.min(term.rows.saturating_sub(1));
+    LocalWinsize {
+        rows: term.rows - reserve,
+        ..term
+    }
+}
+
+/// 1-based terminal row where content row 0 is drawn.
+fn content_origin(status_rows: u32) -> u32 {
+    1 + status_rows
+}
+
+fn attach_status_rows(
+    identity: Option<&str>,
+    pane_status: Option<&str>,
+    sync_input: bool,
+    lease_held: bool,
+    read_only: bool,
+) -> u32 {
+    status_line_rows(AttachChrome {
+        sync_input,
+        lease_held,
+        read_only,
+        pane_status,
+        identity,
+        ..Default::default()
+    })
 }
 
 fn fit_status_line(prefix: &str, status: Option<&str>, cols: usize) -> String {
@@ -2173,11 +2248,11 @@ fn append_live_chrome(out: &mut Vec<u8>, cols: u32, chrome: AttachChrome<'_>) {
     }
 }
 
-fn append_caret(out: &mut Vec<u8>, next: &PaintFrame) {
+fn append_caret(out: &mut Vec<u8>, next: &PaintFrame, origin: u32) {
     let _ = write!(
         out,
         "\x1b[{};{}H",
-        next.content.cursor_row.saturating_add(1),
+        next.content.cursor_row.saturating_add(origin.max(1)),
         next.content.cursor_col.saturating_add(1)
     );
     if let Some(shape) = next.content.cursor_shape {
@@ -2188,7 +2263,7 @@ fn append_caret(out: &mut Vec<u8>, next: &PaintFrame) {
     }
 }
 
-fn append_copy_cursor(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState) {
+fn append_copy_cursor(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState, origin: u32) {
     if !scroll.copy_mode {
         return;
     }
@@ -2199,7 +2274,12 @@ fn append_copy_cursor(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollStat
         .copy_cursor
         .col
         .min(frame.content.cols.saturating_sub(1));
-    let _ = write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
+    let _ = write!(
+        out,
+        "\x1b[{};{}H\x1b[?25h",
+        row.saturating_add(origin.max(1)),
+        col + 1
+    );
 }
 
 /// Mail letter. Amber is allowed (needs-you). Attach has no
@@ -2312,7 +2392,7 @@ fn mail_title_osc(session_name: Option<&str>, label: Option<&str>, depth: u32) -
     }
 }
 
-fn append_mail_overlay(out: &mut Vec<u8>, next: &PaintFrame, mail_depth: u32) {
+fn append_mail_overlay(out: &mut Vec<u8>, next: &PaintFrame, mail_depth: u32, origin: u32) {
     if mail_depth == 0
         || next.content.cols < MAIL_CELL_COLS as u32
         || next.content.rows < MAIL_CELL_ROWS as u32
@@ -2320,7 +2400,7 @@ fn append_mail_overlay(out: &mut Vec<u8>, next: &PaintFrame, mail_depth: u32) {
         return;
     }
     out.extend_from_slice(&mail_letter_overlay_bytes());
-    append_caret(out, next);
+    append_caret(out, next, origin);
 }
 
 /// Host-owned attach toast. Paints on alt too: app viewport overlays do not.
@@ -2329,6 +2409,7 @@ fn append_attach_toast(
     next: &PaintFrame,
     toast: Option<&PaneOverlay>,
     terminal_cols: u32,
+    origin: u32,
 ) {
     let Some(overlay) = toast else {
         return;
@@ -2346,8 +2427,8 @@ fn append_attach_toast(
             cell_i = cell_i.saturating_add(usize::from(overlay.cols));
             continue;
         }
-        let row = absolute as u32;
-        if row >= next.content.rows {
+        let row = (absolute as u32).saturating_add(origin.saturating_sub(1));
+        if row.saturating_sub(origin.saturating_sub(1)) >= next.content.rows {
             break;
         }
         for col_offset in 0..overlay.cols {
@@ -2368,7 +2449,7 @@ fn append_attach_toast(
             out.extend_from_slice(b"\x1b[0m");
         }
     }
-    append_caret(out, next);
+    append_caret(out, next, origin);
 }
 
 /// Nested copy-mode chip text.
@@ -2435,6 +2516,7 @@ fn host_nested_scrollbar_thumb(rows: usize, offset: u32, max: u32) -> (usize, us
 fn append_host_nested_scroll_chrome(
     bytes: &mut Vec<u8>,
     rows: u32,
+    origin: u32,
     cols: usize,
     offset: u32,
     max: u32,
@@ -2443,6 +2525,7 @@ fn append_host_nested_scroll_chrome(
     chip_suffix: &str,
 ) {
     let rows_usize = rows as usize;
+    let shift = origin.saturating_sub(1) as usize;
     let (thumb_start, thumb_len) = host_nested_scrollbar_thumb(rows_usize, offset, max);
     let bar_col = cols.max(1);
     bytes.extend_from_slice(b"\x1b[?25l");
@@ -2452,7 +2535,8 @@ fn append_host_nested_scroll_chrome(
         } else {
             '│'
         };
-        let _ = write!(bytes, "\x1b[{row};{bar_col}H\x1b[0m{glyph}");
+        let term_row = row + shift;
+        let _ = write!(bytes, "\x1b[{term_row};{bar_col}H\x1b[0m{glyph}");
     }
     let mut chip = format!(
         "{}{}",
@@ -2467,9 +2551,10 @@ fn append_host_nested_scroll_chrome(
     let chip_cols = line.chars().count().min(cols.saturating_sub(1)).max(1);
     let chip_col = cols.saturating_sub(chip_cols);
     let chip_col = chip_col.max(1);
+    let chip_row = rows_usize + shift;
     let _ = write!(
         bytes,
-        "\x1b[{rows};{chip_col}H\x1b[7m{line}\x1b[27m\x1b[?25l"
+        "\x1b[{chip_row};{chip_col}H\x1b[7m{line}\x1b[27m\x1b[?25l"
     );
 }
 
@@ -2485,25 +2570,28 @@ fn compose_paint_with_terminal_cols(
     terminal_cols: u32,
     chrome: AttachChrome<'_>,
 ) -> Vec<u8> {
-    let mut bytes = paint_bytes(prev, next, scroll.pending_clipboard.as_deref());
+    let origin = content_origin(status_line_rows(chrome));
+    let mut bytes = paint_placed(prev, next, scroll.pending_clipboard.as_deref(), origin);
     if scroll.copy_mode {
         bytes.extend_from_slice(b"\x1b[?25l");
     }
-    append_copy_search(&mut bytes, next, scroll);
-    append_copy_selection(&mut bytes, next, scroll);
-    append_mail_overlay(&mut bytes, next, mail_depth);
-    append_attach_toast(&mut bytes, next, toast, terminal_cols);
+    append_copy_search(&mut bytes, next, scroll, origin);
+    append_copy_selection(&mut bytes, next, scroll, origin);
+    append_mail_overlay(&mut bytes, next, mail_depth, origin);
+    append_attach_toast(&mut bytes, next, toast, terminal_cols, origin);
     let chip = chrome.chip_suffix();
     let status = chrome.pane_status.filter(|text| !text.is_empty());
     let cols = next.content.cols as usize;
     if scroll.active {
         if let Some(max) = scroll.max {
-            let row = next.content.rows.max(1);
+            let content_rows = next.content.rows.max(1);
+            let row = content_rows.saturating_add(origin.saturating_sub(1));
             let suffix = scroll_copy_suffix(scroll);
             if chrome.host_nested {
                 append_host_nested_scroll_chrome(
                     &mut bytes,
-                    row,
+                    content_rows,
+                    origin,
                     cols,
                     scroll.offset,
                     max,
@@ -2522,12 +2610,12 @@ fn compose_paint_with_terminal_cols(
         || chrome.viewport_hint.is_some()
         || chrome.identity.is_some()
     {
-        // Corner overlay. Do not CSI-K the last guest row; restore the caret
-        // the same way mail-letter paint does.
+        // The status line owns terminal row 1. Content was drawn under it.
+        // Do not CSI-K a guest row; restore the caret on the grid.
         append_live_chrome(&mut bytes, next.content.cols, chrome);
-        append_caret(&mut bytes, next);
+        append_caret(&mut bytes, next, origin);
     }
-    append_copy_cursor(&mut bytes, next, scroll);
+    append_copy_cursor(&mut bytes, next, scroll, origin);
     // Re-emit on first paint, on a mail change, and while a label is set
     // (a status or title can change without a mail event; the OSC is a few
     // bytes on a local PTY).
@@ -2581,9 +2669,19 @@ fn paint(
     let hint_owned;
     let clipped;
     let toast_rebuilt;
+    let reserve = status_line_rows(chrome);
     let (chrome, toast) = if let Some((cols, rows)) = term {
-        hint_owned = viewport_hint(next.content.cols, next.content.rows, cols, rows);
-        clipped = clip_frame_to_terminal(next.clone(), cols, rows);
+        let grid = content_grid(
+            LocalWinsize {
+                cols,
+                rows,
+                cell_width_px: 0,
+                cell_height_px: 0,
+            },
+            reserve,
+        );
+        hint_owned = viewport_hint(next.content.cols, next.content.rows, grid.cols, grid.rows);
+        clipped = clip_frame_to_terminal(next.clone(), grid.cols, grid.rows);
         toast_rebuilt = toast.map(|overlay| attach_toast_overlay(&overlay.text, cols));
         (
             AttachChrome {
@@ -2924,6 +3022,9 @@ struct ScrollState {
     max: Option<u32>,
     rows: u32,
     cols: u32,
+    /// Rows reserved above the grid for the status line. The PTY uses
+    /// `rows`, which is already the visible grid.
+    status_rows: u32,
     /// `None` until the first `ReadPaneStyled` that reports the field.
     child_mouse: Option<bool>,
     child_sgr: bool,
@@ -3658,12 +3759,18 @@ fn apply_local_winsize(
     previous: &mut Option<PaintFrame>,
     scroll: &mut ScrollState,
 ) {
-    let size = local_winsize();
-    apply_observed_winsize(last_size, previous, scroll, size);
-    let Some(size) = size else {
+    let observed = local_winsize();
+    apply_observed_winsize(last_size, previous, scroll, observed);
+    let Some(observed) = observed else {
         return;
     };
-    if !resize_needs_send(*last_sent, size) {
+    let grid = content_grid(observed, scroll.status_rows);
+    if scroll.rows != grid.rows || scroll.cols != grid.cols {
+        *previous = None;
+    }
+    scroll.rows = grid.rows;
+    scroll.cols = grid.cols;
+    if !resize_needs_send(*last_sent, grid) {
         return;
     }
     if keep_request_ok(
@@ -3671,12 +3778,12 @@ fn apply_local_winsize(
         pane_id,
         session,
         client.request(|request_id| {
-            resize_request(request_id, window_id, size, client_id, false, false)
+            resize_request(request_id, window_id, grid, client_id, false, false)
         }),
     )
     .is_some()
     {
-        *last_sent = Some(size);
+        *last_sent = Some(grid);
     }
 }
 
@@ -3910,8 +4017,19 @@ fn run_interactive(
     let mut pending_utf8 = Vec::new();
     let mut held_notice = None;
     let mut last_outer_full: Option<bool> = None;
+    let initial_status_rows = attach_status_rows(
+        identity.as_deref(),
+        pane_status.as_deref(),
+        sync_input,
+        lease_held,
+        read_only,
+    );
     let mut scroll = ScrollState {
-        rows: last_size.map(|size| size.rows).unwrap_or(24),
+        rows: last_size
+            .map(|size| content_grid(size, initial_status_rows).rows)
+            .unwrap_or(24),
+        cols: last_size.map(|size| size.cols).unwrap_or(80),
+        status_rows: initial_status_rows,
         ..ScrollState::default()
     };
     let mut previous = {
@@ -3921,17 +4039,18 @@ fn run_interactive(
         }
         scroll.apply_frame_flags(&frame);
         if let Some(size) = last_size {
+            let grid = content_grid(size, scroll.status_rows);
             if keep_request_ok(
                 "Resize",
                 *pane_id,
                 session_name.as_deref(),
                 client.request(|request_id| {
-                    resize_request(request_id, window_id, size, client_id, opts.fit, false)
+                    resize_request(request_id, window_id, grid, client_id, opts.fit, false)
                 }),
             )
             .is_some()
             {
-                last_sent = Some(size);
+                last_sent = Some(grid);
             }
         }
         sync_outer_mouse(
@@ -4155,19 +4274,20 @@ fn run_interactive(
                     // repaint even when the server revision is unchanged.
                     if !was_controller && controller {
                         if let Some(size) = last_size {
+                            let grid = content_grid(size, scroll.status_rows);
                             if keep_request_ok(
                                 "Resize",
                                 *pane_id,
                                 session_name.as_deref(),
                                 client.request(|request_id| {
                                     resize_request(
-                                        request_id, window_id, size, client_id, false, false,
+                                        request_id, window_id, grid, client_id, false, false,
                                     )
                                 }),
                             )
                             .is_some()
                             {
-                                last_sent = Some(size);
+                                last_sent = Some(grid);
                             }
                         }
                     }
@@ -4217,18 +4337,6 @@ fn run_interactive(
             &mut last_typed,
         );
 
-        apply_local_winsize(
-            client,
-            client_id,
-            *pane_id,
-            window_id,
-            session_name.as_deref(),
-            &mut last_size,
-            &mut last_sent,
-            &mut previous,
-            &mut scroll,
-        );
-
         let event_changed = drain_events(
             client,
             *pane_id,
@@ -4262,6 +4370,24 @@ fn run_interactive(
             &mut cycle_names,
             &mut identity,
             &mut previous,
+        );
+        scroll.status_rows = attach_status_rows(
+            identity.as_deref(),
+            pane_status.as_deref(),
+            sync_input,
+            lease_held,
+            read_only,
+        );
+        apply_local_winsize(
+            client,
+            client_id,
+            *pane_id,
+            window_id,
+            session_name.as_deref(),
+            &mut last_size,
+            &mut last_sent,
+            &mut previous,
+            &mut scroll,
         );
 
         let poll_all = poll_fallback || log_wake.is_none();
@@ -5105,12 +5231,13 @@ fn apply_fit(ctx: &mut InputCtx<'_>) {
     let Some(size) = local_winsize() else {
         return;
     };
+    let grid = content_grid(size, ctx.scroll.status_rows);
     let _ = keep_request_ok(
         "Resize",
         ctx.pane_id,
         ctx.session,
         ctx.client.request(|request_id| {
-            resize_request(request_id, ctx.window_id, size, ctx.client_id, true, false)
+            resize_request(request_id, ctx.window_id, grid, ctx.client_id, true, false)
         }),
     );
 }
@@ -5735,20 +5862,20 @@ mod tests {
         apply_resolved_space, apply_scroll_nav_route, apply_search_prompt_route,
         apply_session_route, apply_wheel_route, attach_identity_line, attach_is_dump_or_write,
         attach_toast_overlay, attach_toast_text, attach_wants_interactive, attention_osc_bytes,
-        cell_px_from_window, clip_frame_to_terminal, compose_paint, copy_cell_selected,
-        copy_search_rank, copy_selection_text, dirty_line_indices, drain_keys, flush_pending_write,
-        handle_idle_escape, handle_input, host_nested_scrollbar_thumb,
+        cell_px_from_window, clip_frame_to_terminal, compose_paint, content_grid, content_origin,
+        copy_cell_selected, copy_search_rank, copy_selection_text, dirty_line_indices, drain_keys,
+        flush_pending_write, handle_idle_escape, handle_input, host_nested_scrollbar_thumb,
         host_route_session_after_resolve, idle_forward_escape, keep_request_ok, mail_letter_cells,
         mail_letter_overlay_bytes, maybe_idle_release_lease, normalize_winsize, paint_bytes,
         pane_session_id, parse_focus_border_rgb, refresh_space_identity, request_err_line,
         resize_needs_send, resolve_space_label, route_attach_key, route_leave_scroll,
         run_drain_probe, scroll_copy_suffix, should_host_route_cli, space_attach_identity,
-        space_stamp_due, spaces_dir_stamp, target_session_name, try_host_route_after_resolve,
-        viewport_hint, wheel_wants_child_view, AttachChrome, AttachKey, Cli, Client, CopyPoint,
-        CopySearch, CopySearchDir, InjectedWinsize, InputCtx, InputLoop, InputRoute, InputView,
-        LocalWinsize, LogPaintWake, NavKey, PaintFrame, ScrollState, SessionSwitch,
-        DEFAULT_TOAST_FOCUS_RGB, DETACH_PREFIX, LEASE_IDLE, MAIL_CELL_COLS, MAIL_LETTER_RGB,
-        REQUEST_ERRS, SPACE_STAMP_INTERVAL, WHEEL_LINES,
+        space_stamp_due, spaces_dir_stamp, status_line_rows, target_session_name,
+        try_host_route_after_resolve, viewport_hint, wheel_wants_child_view, AttachChrome,
+        AttachKey, Cli, Client, CopyPoint, CopySearch, CopySearchDir, InjectedWinsize, InputCtx,
+        InputLoop, InputRoute, InputView, LocalWinsize, LogPaintWake, NavKey, PaintFrame,
+        ScrollState, SessionSwitch, DEFAULT_TOAST_FOCUS_RGB, DETACH_PREFIX, LEASE_IDLE,
+        MAIL_CELL_COLS, MAIL_LETTER_RGB, REQUEST_ERRS, SPACE_STAMP_INTERVAL, WHEEL_LINES,
     };
     use prismattyc_mux::should_host_route_seat;
     use std::{
@@ -9327,6 +9454,116 @@ mod tests {
     }
 
     #[test]
+    fn status_line_sits_above_the_grid_and_the_pty_matches_it() {
+        let term = LocalWinsize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        };
+        let label = "space default · session welcome (1/3)";
+        let chrome = AttachChrome {
+            identity: Some(label),
+            ..Default::default()
+        };
+        assert_eq!(status_line_rows(chrome), 1);
+        let grid = content_grid(term, status_line_rows(chrome));
+        assert_eq!(
+            (grid.cols, grid.rows),
+            (80, 23),
+            "the PTY size is the visible grid, one row shorter than the terminal"
+        );
+        assert_eq!(content_grid(term, 0).rows, term.rows);
+        assert_eq!(
+            content_origin(0),
+            1,
+            "a terminal with no status line draws row 0 on terminal row 1"
+        );
+        assert_eq!(content_origin(1), 2);
+
+        let mut lines = vec!["first-row-prompt".to_string()];
+        lines.resize(grid.rows as usize, String::new());
+        let next = PaintFrame::from_plain(PaneContent {
+            pane_id: 1,
+            revision: 1,
+            cols: grid.cols,
+            rows: grid.rows,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            alt_active: false,
+            child_alive: true,
+            child_pid: None,
+            lines,
+            cursor_shape: None,
+        });
+        let out = String::from_utf8(compose_paint(
+            None,
+            &next,
+            &ScrollState::default(),
+            0,
+            None,
+            Some("welcome"),
+            None,
+            chrome,
+        ))
+        .unwrap();
+        assert!(
+            out.contains(label),
+            "the status line is still drawn: {out:?}"
+        );
+        let placed = out
+            .find("\u{1b}[2;1H")
+            .expect("content is addressed to terminal row 2");
+        assert!(
+            out[placed..].contains("first-row-prompt"),
+            "the terminal's first row starts under the status line: {out:?}"
+        );
+        let status = out
+            .find("\u{1b}[1;1H\u{1b}[0mspace default · session welcome (1/3)")
+            .expect("the status line is drawn on terminal row 1");
+        let after_status = &out[status..];
+        let back_to_grid = after_status
+            .find("\u{1b}[2;1H")
+            .expect("the cursor returns to the grid");
+        assert!(
+            !after_status[..back_to_grid].contains("first-row-prompt"),
+            "the status line must not own the first terminal row: {out:?}"
+        );
+        let cursor_at = out.rfind("\x1b[?25h").expect("cursor is shown");
+        let before = &out[..cursor_at];
+        let cup = before.rfind("\x1b[").expect("cursor address");
+        assert!(
+            before[cup..].starts_with("\x1b[2;1H"),
+            "the cursor sits on the grid, not on the status line: {}",
+            &before[cup..]
+        );
+
+        // A plain attach has no status row, so the grid keeps the terminal.
+        let plain = AttachChrome::default();
+        assert_eq!(status_line_rows(plain), 0);
+        let plain_out = String::from_utf8(compose_paint(
+            None,
+            &frame(1, &["first-row-prompt"]),
+            &ScrollState::default(),
+            0,
+            None,
+            None,
+            None,
+            plain,
+        ))
+        .unwrap();
+        assert!(
+            plain_out.contains("\u{1b}[H") && plain_out.contains("first-row-prompt"),
+            "without a status line, row 0 stays on terminal row 1: {plain_out:?}"
+        );
+        assert!(
+            !plain_out.contains("\u{1b}[2;1H"),
+            "without a status line the grid is not shifted: {plain_out:?}"
+        );
+    }
+
+    #[test]
     fn compose_paint_shows_space_session_identity() {
         let next = frame(1, &["hello", "world"]);
         let out = String::from_utf8(compose_paint(
@@ -9883,7 +10120,10 @@ mod tests {
         ))
         .unwrap();
         assert!(out.contains("build ok 20 chars..."), "{out:?}");
-        let last_row_clear = format!("\x1b[{};1H\x1b[K", next.content.rows);
+        let last_row_clear = format!(
+            "\x1b[{};1H\x1b[K",
+            next.content.rows + content_origin(1) - 1
+        );
         assert!(
             !out.contains(&last_row_clear),
             "must not CSI-K the guest last row: {out:?}"
@@ -10020,7 +10260,10 @@ mod tests {
         ))
         .unwrap();
         assert!(out.contains("[held]"), "{out:?}");
-        let last_row_clear = format!("\x1b[{};1H\x1b[K", next.content.rows);
+        let last_row_clear = format!(
+            "\x1b[{};1H\x1b[K",
+            next.content.rows + content_origin(1) - 1
+        );
         assert!(
             !out.contains(&last_row_clear),
             "must not CSI-K the guest last row: {out:?}"
@@ -10057,7 +10300,10 @@ mod tests {
         ))
         .unwrap();
         assert!(out.contains("[sync]"), "{out:?}");
-        let last_row_clear = format!("\x1b[{};1H\x1b[K", next.content.rows);
+        let last_row_clear = format!(
+            "\x1b[{};1H\x1b[K",
+            next.content.rows + content_origin(1) - 1
+        );
         assert!(
             !out.contains(&last_row_clear),
             "must not CSI-K the guest last row: {out:?}"
@@ -10313,14 +10559,14 @@ mod tests {
 
         let wide = attach_toast_overlay(&text, 100);
         let mut wide_bytes = Vec::new();
-        append_attach_toast(&mut wide_bytes, &frame, Some(&wide), 100);
+        append_attach_toast(&mut wide_bytes, &frame, Some(&wide), 100, 1);
         let wide_output = String::from_utf8_lossy(&wide_bytes);
         assert!(wide_output.contains("\x1b[1;69H"), "{wide_output:?}");
         assert!(wide_output.contains("\x1b[1;100H"), "{wide_output:?}");
 
         let narrow = attach_toast_overlay(&text, 20);
         let mut narrow_bytes = Vec::new();
-        append_attach_toast(&mut narrow_bytes, &frame, Some(&narrow), 20);
+        append_attach_toast(&mut narrow_bytes, &frame, Some(&narrow), 20, 1);
         let narrow_output = String::from_utf8_lossy(&narrow_bytes);
         assert!(narrow_output.contains("\x1b[1;1H"), "{narrow_output:?}");
         assert!(!narrow_output.contains("\x1b[1;21H"), "{narrow_output:?}");

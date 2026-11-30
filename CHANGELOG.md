@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A floating pane, including its title, border, and Dock button, stays above every tiled pane. Clicks on the area it covers reach the floating pane.
+- The space and session line in a terminal attach sits on its own row above the grid. The pane is one row shorter, so that line no longer covers the first row or the cursor.
+- A floating pane can be resized from any edge or corner, or with the resize keys while it is focused. The size stays inside the window, is saved with the workspace, and comes back on the next launch.
+
 ### Tests and documentation
 
 - The release text check passes on the repository with a private denylist loaded. Product text that a denylist term also matches, such as a documented command, passes once a maintainer has reviewed that exact line, and `--review-hashes` lists the lines still to review. Stored proof logs and two notes no longer carry local build paths or pane and reviewer names.

@@ -473,15 +473,19 @@ def crash_restore_login_off(f):
             "login_restore": "disabled", "result": "PASS"}
 
 
-def stale_save_set_aside(f, read_only=False):
+def stale_save_set_aside(f, read_only=False, archived=False):
     """A crash of a daemon that never kept the workspace current does not restore an old Save and stop.
 
     With read_only the workspace directory cannot be changed, so the old file
-    cannot be moved aside: the next daemon must still start without it.
+    cannot be moved aside: the next daemon must still start without it. With
+    archived the old session is also in a saved Space, which a daemon with no
+    workspace would otherwise import: a fresh start must skip that too.
     """
     login_off(f)
     first = f.daemon()
     f.cli("new", "--no-attach", "old", "--", "/bin/sh", "-c", "exec sleep 120")
+    if archived:
+        f.cli("space", "save", "archived", "old")
     f.cli("stop", "--save")
     first.wait(timeout=20)
     assert "old" in saved_names(f), "Save and stop wrote the old session"
@@ -511,7 +515,8 @@ def stale_save_set_aside(f, read_only=False):
     else:
         assert len(kept) == 1 and "old" in kept[0].read_text(), kept
     f.cli("stop")
-    return {"case": "stale-save-read-only" if read_only else "stale-save-set-aside",
+    case = "stale-save-read-only" if read_only else "stale-save-archived-space" if archived else "stale-save-set-aside"
+    return {"case": case,
             "sessions_after": sorted(names), "set_aside": len(kept) == 1, "result": "PASS"}
 
 
@@ -809,13 +814,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -829,6 +834,7 @@ def main():
                           "crash-restore-login-off": lambda: crash_restore_login_off(fixture),
                           "stale-save-set-aside": lambda: stale_save_set_aside(fixture),
                           "stale-save-read-only": lambda: stale_save_set_aside(fixture, read_only=True),
+                          "stale-save-archived-space": lambda: stale_save_set_aside(fixture, archived=True),
                           "migration": lambda: migration(fixture, args.host),
                           "corrupt": lambda: corrupt_checkpoint(fixture), "service": lambda: service(fixture),
                           "live-update": lambda: live_update(fixture),

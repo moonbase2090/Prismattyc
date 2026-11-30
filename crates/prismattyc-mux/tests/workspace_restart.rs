@@ -93,6 +93,12 @@ fn a_crash_never_restores_an_out_of_date_save() {
 }
 
 #[test]
+fn a_fresh_start_does_not_import_an_old_session_from_a_saved_space() {
+    let proof = run("stale-save-archived-space");
+    assert_eq!(proof["sessions_after"], serde_json::json!(["default"]));
+}
+
+#[test]
 fn a_crash_starts_fresh_when_the_out_of_date_save_cannot_be_moved() {
     let proof = run("stale-save-read-only");
     assert_eq!(proof["set_aside"], false);

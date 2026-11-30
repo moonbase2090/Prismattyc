@@ -2,10 +2,16 @@
 
 ## [Unreleased]
 
+## [0.3.86] - 2026-11-30
+
 ### Added
 
 - The activity monitor's keys can be rebound under `[key_contexts."plugin.org.moonbase.activity-monitor.<view>"]`, for the `main`, `block` and `ascii` views. The defaults are the keys it used before; see [the monitor's keys](docs/activity-monitor-ui.md#keys). A key with Ctrl, Alt or Super held no longer acts as the plain key, and Left, `h` and Backspace now also cancel a removal prompt. The activity monitor package is now 1.5.0.
 - A plug-in key action matches a typed character the same way whatever Shift the terminal reports: an uppercase letter is Shift plus that letter, and a symbol such as `?` is its own glyph.
+
+### Fixed
+
+- A stopped plug-in manager releases its journal lock right away, so the next one starts even while a process launched at that moment still shares the lock file. Before, it could fail with "another manager owns this plug-in journal".
 
 ## [0.3.85] - 2026-11-29
 

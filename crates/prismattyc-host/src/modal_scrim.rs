@@ -105,6 +105,7 @@ pub(crate) struct Scrim {
     cached: Option<CachedBlur>,
     /// How many times a blurred backdrop was built. Tests use this to show
     /// a fade reuses one image.
+    #[cfg(test)]
     blur_builds: u32,
 }
 
@@ -186,7 +187,10 @@ impl Scrim {
                 let started = Instant::now();
                 let small = Small::blurred(buffer, width, height, look.step);
                 self.slow = started.elapsed() > budget_for(pixels);
-                self.blur_builds = self.blur_builds.saturating_add(1);
+                #[cfg(test)]
+                {
+                    self.blur_builds = self.blur_builds.saturating_add(1);
+                }
                 self.cached = Some(CachedBlur {
                     width,
                     height,
@@ -206,11 +210,6 @@ impl Scrim {
             blur: look.step > 0,
         });
         level < 1.0
-    }
-
-    /// How many times this scrim has built a blurred backdrop.
-    pub(crate) fn blur_builds(&self) -> u32 {
-        self.blur_builds
     }
 
     /// The scrim the last frame painted; `None` when it painted none.
@@ -657,7 +656,7 @@ mod tests {
         scrim.slow = true;
         assert!(edge(&mut scrim) > 0, "the open modal keeps its blur");
         assert_eq!(scrim.painted().map(|p| p.blur), Some(true));
-        assert_eq!(scrim.blur_builds(), 1);
+        assert_eq!(scrim.blur_builds, 1);
         scrim.slow = true;
         scrim.level(false, t0, true);
         assert!(scrim.slow, "closing does not forget the sample");
@@ -667,7 +666,7 @@ mod tests {
             "the next modal still blurs when its own frame is within budget"
         );
         assert_eq!(scrim.painted().map(|p| p.blur), Some(true));
-        assert_eq!(scrim.blur_builds(), 2, "the new open measures again");
+        assert_eq!(scrim.blur_builds, 2, "the new open measures again");
     }
 
     #[test]
@@ -682,12 +681,12 @@ mod tests {
             scrim.paint(&mut frame, w, h, look, level);
             assert_eq!(scrim.painted().map(|p| p.blur), Some(true));
         }
-        assert_eq!(scrim.blur_builds(), 1, "fade frames reuse the first blur");
+        assert_eq!(scrim.blur_builds, 1, "fade frames reuse the first blur");
         scrim.level(false, t0, false);
         scrim.level(true, t0 + FADE, false);
         let mut frame = vec![pack_argb(255, [40, 140, 220]); w * h];
         scrim.paint(&mut frame, w, h, look, 1.0);
-        assert_eq!(scrim.blur_builds(), 2, "the next open builds its own blur");
+        assert_eq!(scrim.blur_builds, 2, "the next open builds its own blur");
     }
 
     #[test]

@@ -3096,7 +3096,9 @@ impl OverlaySurface {
 pub enum PaletteLayoutMode {
     /// Size the card to its rows. Short confirmations and prompts use this.
     ContentFit,
-    /// Fixed height, with the width still taken from the rows.
+    /// Fixed height, with the width still taken from the rows. Tests compare
+    /// this with [`Self::FixedSize`] to show that fitting the rows moves the card.
+    #[cfg_attr(not(test), allow(dead_code))]
     FixedHeight,
     /// One card for every page of a multi-view surface. Width comes from
     /// [`palette_geom`] (85% of the window, at most [`PALETTE_MAX_CELLS`], and

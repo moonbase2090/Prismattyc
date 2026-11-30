@@ -164,6 +164,13 @@ to exercise the actual system Bash scanner rather than its shebang choice.
 The publication workflow also
 scans generated notes, tag text, and packaged assets with its configured private
 denylist; a local generic-pattern test alone does not establish that final gate.
+Run the checker on the repository root with your private denylist loaded too
+(`scripts/check-release-text.sh --root .`); it must exit 0. A denylist term can
+also be ordinary product text, such as a documented command. When such a line is
+flagged, read it, then add the hash that `--review-hashes` prints for it to
+`.config/release-text-reviewed.txt`. A reviewed line passes the denylist only;
+generic patterns and packaged assets are always checked, and an edited line is
+checked again. Remove anything else the checker flags instead.
 
 ## Evidence
 

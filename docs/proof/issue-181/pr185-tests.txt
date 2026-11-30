@@ -1,9 +1,9 @@
 === rail_context ===
-   Compiling prismattyc-core v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-core)
-   Compiling prismattyc-emulator v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-emulator)
-   Compiling prismattyc-render v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-render)
-   Compiling prismattyc-mux v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-mux)
-   Compiling prismattyc-host v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-host)
+   Compiling prismattyc-core v0.3.0 (<checkout>/crates/prismattyc-core)
+   Compiling prismattyc-emulator v0.3.0 (<checkout>/crates/prismattyc-emulator)
+   Compiling prismattyc-render v0.3.0 (<checkout>/crates/prismattyc-render)
+   Compiling prismattyc-mux v0.3.0 (<checkout>/crates/prismattyc-mux)
+   Compiling prismattyc-host v0.3.0 (<checkout>/crates/prismattyc-host)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.09s
      Running unittests src/main.rs (target/debug/deps/prismattyc_host-2075890f80059f4d)
 
@@ -24,11 +24,11 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
 
 === context_menu ===
-   Compiling prismattyc-core v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-core)
-   Compiling prismattyc-emulator v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-emulator)
-   Compiling prismattyc-render v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-render)
-   Compiling prismattyc-mux v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-mux)
-   Compiling prismattyc-host v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-host)
+   Compiling prismattyc-core v0.3.0 (<checkout>/crates/prismattyc-core)
+   Compiling prismattyc-emulator v0.3.0 (<checkout>/crates/prismattyc-emulator)
+   Compiling prismattyc-render v0.3.0 (<checkout>/crates/prismattyc-render)
+   Compiling prismattyc-mux v0.3.0 (<checkout>/crates/prismattyc-mux)
+   Compiling prismattyc-host v0.3.0 (<checkout>/crates/prismattyc-host)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.15s
      Running unittests src/main.rs (target/debug/deps/prismattyc_host-2075890f80059f4d)
 
@@ -53,11 +53,11 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
 
 === sidebar (subset) ===
-   Compiling prismattyc-core v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-core)
-   Compiling prismattyc-emulator v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-emulator)
-   Compiling prismattyc-render v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-render)
-   Compiling prismattyc-mux v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-mux)
-   Compiling prismattyc-host v0.3.0 (/private/tmp/prismattyc-181/crates/prismattyc-host)
+   Compiling prismattyc-core v0.3.0 (<checkout>/crates/prismattyc-core)
+   Compiling prismattyc-emulator v0.3.0 (<checkout>/crates/prismattyc-emulator)
+   Compiling prismattyc-render v0.3.0 (<checkout>/crates/prismattyc-render)
+   Compiling prismattyc-mux v0.3.0 (<checkout>/crates/prismattyc-mux)
+   Compiling prismattyc-host v0.3.0 (<checkout>/crates/prismattyc-host)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.17s
      Running unittests src/main.rs (target/debug/deps/prismattyc_host-2075890f80059f4d)
 

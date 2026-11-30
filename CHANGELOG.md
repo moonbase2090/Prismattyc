@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Tests and documentation
+
+- The release text check passes on the repository with a private denylist loaded. Product text that a denylist term also matches, such as a documented command, passes once a maintainer has reviewed that exact line, and `--review-hashes` lists the lines still to review. Stored proof logs and two notes no longer carry local build paths or pane and reviewer names.
+
 ## [0.3.86] - 2026-11-30
 
 ### Added

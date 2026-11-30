@@ -6,6 +6,10 @@
 
 - The activity monitor's footer, keys panel, command picker and removal prompt show the keys you bound: moving `quit` to `z` makes the footer read `z quit`. Keys you did not rebind keep their usual labels. Plug-in views get this from the new `pmux:keys/bindings` interface. The activity monitor package is now 1.6.0 and needs a core that offers that interface.
 
+### Changed
+
+- **Review Update**, the Linux and Windows update notice and **Restart now** on the Plug-ins page no longer ask for confirmation when live updates are on: the running sessions move to the new pmux server and keep running, and the dialog shows the progress. With `live_update = false` they still ask.
+
 ### Tests and documentation
 
 - The release text check passes on the repository with a private denylist loaded. Product text that a denylist term also matches, such as a documented command, passes once a maintainer has reviewed that exact line, and `--review-hashes` lists the lines still to review. Stored proof logs and two notes no longer carry local build paths or pane and reviewer names.

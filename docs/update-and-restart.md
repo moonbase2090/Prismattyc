@@ -13,6 +13,14 @@ and **Save and restart** confirms the pmux server restart in that step.
 all platforms. **Roll Back Last Update…** restores the previous verified app.
 The command-line update path remains available on all platforms.
 
+With live updates on (the default), **Review Update**, the Linux and Windows
+update notice and **Restart now** on the Plug-ins page skip that dialog: the
+running sessions move to the new pmux server and keep running, so there is
+nothing to confirm, and the dialog shows the update's progress instead. If the
+hand-over cannot happen, the sessions come back from the saved configuration
+as with **Save and restart**. With `live_update = false` the dialog asks as
+described below.
+
 On Linux and Windows the app runs the same check (`pmux update --check --json`)
 on launch and daily while `automatic_update_checks` is on. When a newer release
 exists it shows one notice naming the version and its top change, then stays

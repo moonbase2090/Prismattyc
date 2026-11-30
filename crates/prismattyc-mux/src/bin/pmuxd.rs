@@ -325,7 +325,7 @@ fn main() -> Result<()> {
     // A supervised daemon keeps its workspace checkpointed, so it starts from
     // that workspace too, as a daemon with login restore on always has. A
     // plain start must never overwrite a saved workspace it did not restore.
-    let restore = (cli.restore_workspace || login_enabled || supervised) && adopted.is_none();
+    let restore = supervised.restores(cli.restore_workspace, login_enabled) && adopted.is_none();
     let handed_off = adopted.is_some();
     let saved = if restore {
         match prismattyc_mux::workspace::load(&cli.socket)? {

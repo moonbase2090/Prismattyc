@@ -93,6 +93,13 @@ fn a_crash_never_restores_an_out_of_date_save() {
 }
 
 #[test]
+fn a_crash_starts_fresh_when_the_out_of_date_save_cannot_be_moved() {
+    let proof = run("stale-save-read-only");
+    assert_eq!(proof["set_aside"], false);
+    assert_eq!(proof["sessions_after"], serde_json::json!(["default"]));
+}
+
+#[test]
 fn saved_space_migration_respects_explicit_opt_out() {
     let proof = run("migration");
     assert_eq!(proof["saved_space"], "restored");

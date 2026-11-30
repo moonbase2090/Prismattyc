@@ -83,8 +83,10 @@ other way checkpoints and restores only while start at login is on.
 The daemon checkpoints right after it starts, then once per second when
 something changed, and at orderly shutdown. If the supervisor adopted a
 daemon that did not keep the checkpoint current and that daemon crashes, the
-supervisor does not restore the older saved workspace: it moves it to
-`workspace-set-aside-<time>.json` in the same directory and starts fresh. The
+supervisor does not restore the older saved workspace: it starts the next
+daemon fresh and moves the old file to `workspace-set-aside-<time>.json` in the
+same directory. If the file cannot be moved, the next daemon still starts
+fresh without it. The
 checkpoint never changes the start at login setting or its default. The
 private, versioned JSON file is under the Prismattyc data
 directory's `workspaces/<instance-hash>` directory. Atomic replacement keeps

@@ -4263,6 +4263,9 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
     // Whether the daemon being watched was started by this supervisor (or is
     // the live-update successor of one), so it checkpointed its workspace.
     let mut ours = false;
+    // The next daemon must start without the saved workspace, because the
+    // adopted one before it never kept that workspace current.
+    let mut fresh = false;
     let crashed = |backoff: &mut Backoff, ending: Ending, mark: u64, uptime: Duration| {
         let tail = crash_record::log_tail(&paths.logfile, mark, 20);
         let cause = crash_record::cause(ending, &tail);
@@ -4320,9 +4323,11 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
                 // than its sessions (a past Save and stop), and restoring it
                 // would bring back sessions the user had moved on from.
                 restore = ours || prismattyc_mux::login::enabled(&paths.socket).unwrap_or(false);
-                if !restore {
-                    // The daemon started next restores whatever is saved, so
-                    // keep the old file, but not where it would be restored.
+                fresh = !restore;
+                if fresh {
+                    // The next daemon is told to start fresh, so it never
+                    // restores this file. Keep the file for the user, out of
+                    // the way; failing to move it changes nothing else.
                     match prismattyc_mux::workspace::set_aside(&paths.socket) {
                         Ok(Some(kept)) => eprintln!(
                             "pmux: the stopped daemon did not keep the saved workspace current; moved it to {}",
@@ -4330,7 +4335,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
                         ),
                         Ok(None) => {}
                         Err(error) => eprintln!(
-                            "pmux: could not move the out-of-date saved workspace aside: {error:#}"
+                            "pmux: could not move the out-of-date saved workspace aside ({error:#}); starting fresh without it"
                         ),
                     }
                 }
@@ -4353,7 +4358,16 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             command.arg("--").args(program);
         }
         command
-            .env(prismattyc_mux::workspace::SUPERVISED_ENV, "1")
+            .env(
+                prismattyc_mux::workspace::SUPERVISED_ENV,
+                // Fresh even when moving the old workspace aside failed: the
+                // daemon must not restore it either way.
+                if std::mem::take(&mut fresh) {
+                    prismattyc_mux::workspace::SUPERVISED_FRESH
+                } else {
+                    prismattyc_mux::workspace::SUPERVISED
+                },
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));

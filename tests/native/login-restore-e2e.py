@@ -473,8 +473,12 @@ def crash_restore_login_off(f):
             "login_restore": "disabled", "result": "PASS"}
 
 
-def stale_save_set_aside(f):
-    """A crash of a daemon that never kept the workspace current does not restore an old Save and stop."""
+def stale_save_set_aside(f, read_only=False):
+    """A crash of a daemon that never kept the workspace current does not restore an old Save and stop.
+
+    With read_only the workspace directory cannot be changed, so the old file
+    cannot be moved aside: the next daemon must still start without it.
+    """
     login_off(f)
     first = f.daemon()
     f.cli("new", "--no-attach", "old", "--", "/bin/sh", "-c", "exec sleep 120")
@@ -489,16 +493,26 @@ def stale_save_set_aside(f):
     wait_for(lambda: any("login supervise" in line for line in subprocess.run(
         ["ps", "-axo", "command="], text=True, capture_output=True).stdout.splitlines()
         if str(f.socket) in line), "the adopting supervisor")
-    os.kill(second.pid, signal.SIGKILL)
-    pidfile = f.socket.with_suffix(".pid")
-    wait_for(lambda: int(pidfile.read_text()) != second.pid and f.snapshot(), "crash restart")
-    names = {s["name"] for s in f.snapshot()}
+    workspace_dir = next((f.root / "data/prismattyc/workspaces").glob("*/workspace.json")).parent
+    if read_only:
+        workspace_dir.chmod(0o500)
+    try:
+        os.kill(second.pid, signal.SIGKILL)
+        pidfile = f.socket.with_suffix(".pid")
+        wait_for(lambda: int(pidfile.read_text()) != second.pid and f.snapshot(), "crash restart")
+        names = {s["name"] for s in f.snapshot()}
+    finally:
+        workspace_dir.chmod(0o700)
     assert "old" not in names, f"an out-of-date saved workspace came back: {names}"
-    kept = list((f.root / "data/prismattyc/workspaces").glob("*/workspace-set-aside-*.json"))
-    assert len(kept) == 1 and "old" in kept[0].read_text(), kept
+    kept = list(workspace_dir.glob("workspace-set-aside-*.json"))
+    if read_only:
+        # Moving the file failed; the new daemon still started fresh.
+        assert kept == [], kept
+    else:
+        assert len(kept) == 1 and "old" in kept[0].read_text(), kept
     f.cli("stop")
-    return {"case": "stale-save-set-aside", "sessions_after": sorted(names),
-            "set_aside": kept[0].name.startswith("workspace-set-aside-"), "result": "PASS"}
+    return {"case": "stale-save-read-only" if read_only else "stale-save-set-aside",
+            "sessions_after": sorted(names), "set_aside": len(kept) == 1, "result": "PASS"}
 
 
 def new_install(f):
@@ -795,13 +809,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -814,6 +828,7 @@ def main():
                           "crash-loop": lambda: crash_loop(fixture),
                           "crash-restore-login-off": lambda: crash_restore_login_off(fixture),
                           "stale-save-set-aside": lambda: stale_save_set_aside(fixture),
+                          "stale-save-read-only": lambda: stale_save_set_aside(fixture, read_only=True),
                           "migration": lambda: migration(fixture, args.host),
                           "corrupt": lambda: corrupt_checkpoint(fixture), "service": lambda: service(fixture),
                           "live-update": lambda: live_update(fixture),

@@ -504,13 +504,6 @@ fn main() -> Result<()> {
                 Err(error) => eprintln!("pmuxd: {why}: could not save the sessions: {error:#}"),
             }
         }
-        // The layout is saved; the system need not wait any longer. Pane
-        // scrollback is written as the server is dropped below, which logind
-        // and Windows bound anyway.
-        #[cfg(all(target_os = "linux", feature = "logind"))]
-        drop(shutdown_inhibitor);
-        #[cfg(windows)]
-        prismattyc_mux::session_end::saved();
         prismattyc_mux::private_fs::write(&stopped_path, b"intentional shutdown\n")?;
     }
     drop(activity_config);
@@ -551,6 +544,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
     drop(server);
+    // Only now is everything written: the layout saved above and every pane's
+    // scrollback, which the server flushes as it is dropped. The system may go
+    // on with its shutdown or logoff.
+    #[cfg(all(target_os = "linux", feature = "logind"))]
+    drop(shutdown_inhibitor);
+    #[cfg(windows)]
+    prismattyc_mux::session_end::saved();
     Ok(())
 }
 

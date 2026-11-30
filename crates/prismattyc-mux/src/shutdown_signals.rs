@@ -3,8 +3,8 @@
 //! plain `kill`). Each one is handed to a callback on a background thread,
 //! which ends the server in order so it saves first.
 //!
-//! The signal handler only writes the signal number to a pipe, which is safe
-//! inside a handler; the reading thread does the rest. Handlers are reset to
+//! The signal handler only writes the signal number to a socket pair, which
+//! is safe inside a handler; the reading thread does the rest. Handlers are reset to
 //! the default action in every program the daemon starts, because `exec`
 //! does that for caught signals.
 
@@ -12,24 +12,21 @@
 /// time each signal arrives, on a background thread.
 #[cfg(unix)]
 pub fn install(on_signal: impl Fn(&'static str) + Send + 'static) -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
     use std::sync::atomic::Ordering;
 
-    let mut fds = [0; 2];
-    // SAFETY: `fds` is a valid two-element buffer for pipe() to fill.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let (read_fd, write_fd) = (fds[0], fds[1]);
-    for fd in fds {
-        // SAFETY: fcntl on descriptors this function just created.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-    }
-    // SAFETY: as above. A full pipe must never block the handler.
+    // Created through the shared descriptor boundary: close-on-exec from the
+    // start on Linux, and inside the launch gate on macOS, so no program the
+    // daemon starts at the same moment can inherit either end.
+    let (read_end, write_end) = prismattyc_process::fd::socket_pair()?;
+    let (read_fd, write_fd) = (read_end.into_raw_fd(), write_end.into_raw_fd());
+    // SAFETY: fcntl on a descriptor this function owns. A full buffer must
+    // never block the handler.
     unsafe {
         let flags = libc::fcntl(write_fd, libc::F_GETFL);
-        libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        if flags < 0 || libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     WRITE_FD.store(write_fd, Ordering::SeqCst);
     for signal in [libc::SIGTERM, libc::SIGHUP] {
@@ -135,6 +132,13 @@ mod tests {
             let _ = tx.send(name);
         })
         .unwrap();
+        let write_fd = WRITE_FD.load(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: fcntl on the descriptor install() keeps open.
+        let fd_flags = unsafe { libc::fcntl(write_fd, libc::F_GETFD) };
+        assert!(
+            fd_flags >= 0 && fd_flags & libc::FD_CLOEXEC != 0,
+            "no program the daemon starts may inherit the signal relay"
+        );
         // SAFETY: raising a handled signal in this process.
         unsafe {
             libc::raise(libc::SIGHUP);

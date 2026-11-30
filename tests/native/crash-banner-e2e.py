@@ -41,8 +41,8 @@ def main():
     for profile in ('.profile', '.bash_profile', '.bashrc', '.zshrc'):
         (out / 'home' / profile).write_text("PS1='demo> '\nPROMPT='demo> '\n")
     config = out / 'config.toml'
-    # Restore after a crash reads the checkpoint the daemon writes while
-    # start at login and restore workspace is on.
+    # Start at login is on here to match the other window fixtures; a
+    # supervised daemon checkpoints and restores either way.
     config.write_text('splash = false\nstart_at_login = true\nautomatic_update_checks = false\n'
                       'install_agent_skills = false\nspace_startup = "fresh"\nchrome_style = "graphite"\n')
     env = {k: v for k, v in os.environ.items() if not k.startswith(('PMUX', 'PRISMATTYC_', 'XDG_'))}

@@ -94,6 +94,38 @@ fn workspace_snapshots_list_and_restore_an_earlier_layout() {
 }
 
 #[test]
+fn a_crash_restores_the_sessions_with_login_restore_off() {
+    let proof = run("crash-restore-login-off");
+    assert!(proof["restored"].as_u64().unwrap() >= 1);
+    assert_eq!(proof["login_restore"], "disabled");
+}
+
+#[test]
+fn a_crash_never_restores_an_out_of_date_save() {
+    let proof = run("stale-save-set-aside");
+    assert_eq!(proof["set_aside"], true);
+}
+
+#[test]
+fn a_fresh_start_does_not_import_an_old_session_from_a_saved_space() {
+    let proof = run("stale-save-archived-space");
+    assert_eq!(proof["sessions_after"], serde_json::json!(["default"]));
+}
+
+#[test]
+fn a_fresh_start_survives_a_first_attempt_that_fails() {
+    let proof = run("stale-save-fresh-retry");
+    assert_eq!(proof["sessions_after"], serde_json::json!(["default"]));
+}
+
+#[test]
+fn a_crash_starts_fresh_when_the_out_of_date_save_cannot_be_moved() {
+    let proof = run("stale-save-read-only");
+    assert_eq!(proof["set_aside"], false);
+    assert_eq!(proof["sessions_after"], serde_json::json!(["default"]));
+}
+
+#[test]
 fn saved_space_migration_respects_explicit_opt_out() {
     let proof = run("migration");
     assert_eq!(proof["saved_space"], "restored");

@@ -2944,20 +2944,25 @@ fn draw_removal_prompt(
     bound: &crate::keys::Bound,
 ) {
     use crate::keys::Action as A;
-    // Enter / y confirm, Esc / n cancel, as the user binds them.
+    // Enter / y confirm, Esc / n cancel, as the user binds them. Quit also
+    // cancels a prompt, so it stands in when back and deny are unbound.
     let side = |builtin: &str, actions: &[A], word: &str| {
         bound
             .label(builtin, actions, true, " / ")
             .map(|keys| format!("{keys} {word}"))
     };
-    let answer = [
+    let answers = [
         side("Enter / y", &[A::Select, A::Confirm], "confirm"),
-        side("Esc / n", &[A::Back, A::Deny], "cancel"),
+        side("Esc / n", &[A::Back, A::Deny], "cancel").or_else(|| side("q", &[A::Quit], "cancel")),
     ]
     .into_iter()
     .flatten()
-    .collect::<Vec<_>>()
-    .join("    ");
+    .collect::<Vec<_>>();
+    let answer = if answers.is_empty() {
+        "No key answers this prompt: rebind confirm or deny".to_owned()
+    } else {
+        answers.join("    ")
+    };
     let detail = match prompt {
         RemovalPrompt::One(_) => "Remove the down row and clean up its dead pmux session?",
         RemovalPrompt::All { tracked, untracked } => {
@@ -4998,6 +5003,35 @@ mod tests {
         monitor.ui.keys = rebound(&[("confirm", &["o"]), ("deny", &[])]);
         let (text, ..) = draw(&mut monitor, 120, 30);
         assert!(text.contains("⏎ / o confirm    esc cancel"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_prompt_with_its_answers_unbound_still_says_what_answers() -> Result<()> {
+        let mut monitor = stopped_monitor();
+        press_char(&mut monitor, 'x');
+        let unbound: &[(&str, &[&str])] = &[
+            ("select", &[]),
+            ("confirm", &[]),
+            ("back", &[]),
+            ("deny", &[]),
+        ];
+        monitor.ui.keys = rebound(unbound);
+        let (text, ..) = draw(&mut monitor, 120, 30);
+        assert!(
+            text.contains("q cancel"),
+            "quit still cancels a prompt: {text}"
+        );
+        assert!(!press_char(&mut monitor, 'q'), "and q does not quit");
+        assert!(monitor.ui.removal_prompt.is_none(), "q closed the prompt");
+
+        press_char(&mut monitor, 'x');
+        monitor.ui.keys = rebound(&[unbound, &[("quit", &[])]].concat());
+        let (text, ..) = draw(&mut monitor, 120, 30);
+        assert!(
+            text.contains("No key answers this prompt: rebind confirm or deny"),
+            "{text}"
+        );
         Ok(())
     }
 }

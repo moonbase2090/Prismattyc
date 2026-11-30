@@ -84,8 +84,9 @@ pub(crate) fn missing_notice(
         return None;
     }
     let labels: Vec<&str> = missing.iter().map(|feature| feature.label).collect();
+    // Short enough for a toast in a narrow pane.
     Some(format!(
-        " The pmux server is older than this app: {} is off until it is updated ",
+        " Update the pmux server to use {} ",
         labels.join(", ")
     ))
 }
@@ -797,10 +798,7 @@ mod tests {
         let running = ServerState::Running;
         assert_eq!(answered(&running, &older_server()), ServerState::Running);
         let notice = missing_notice(None, &older_server()).expect("a notice");
-        assert!(
-            notice.contains("Go to directory is off until it is updated"),
-            "{notice}"
-        );
+        assert_eq!(notice, " Update the pmux server to use Go to directory ");
         assert_eq!(
             missing_notice(Some(&older_server()), &older_server()),
             None,

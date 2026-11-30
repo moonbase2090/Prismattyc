@@ -37,6 +37,8 @@ mod layout;
 mod layout_file;
 mod live;
 pub mod login;
+#[cfg(target_os = "linux")]
+pub mod logind_inhibit;
 pub mod mail_liveness;
 pub mod mailbox;
 mod pane_log;
@@ -53,6 +55,8 @@ pub mod pty_holder_frame;
 pub mod release_update;
 pub mod remote_catalog;
 mod remote_size;
+#[cfg(windows)]
+pub mod session_end;
 pub mod session_name;
 pub mod shutdown_signals;
 pub mod space_autosave;

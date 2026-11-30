@@ -455,22 +455,44 @@ fn main() -> Result<()> {
     // The system's way of ending the daemon (logout, power-off, a service
     // stop, a plain kill) is an orderly stop that saves first.
     let ended_by = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
-    {
+    let on_notice: std::sync::Arc<dyn Fn(&'static str) + Send + Sync> = {
         let ended_by = std::sync::Arc::clone(&ended_by);
         let trigger = server.shutdown_trigger();
-        let on_notice = move |why: &'static str| {
+        std::sync::Arc::new(move |why: &'static str| {
             if let Ok(mut slot) = ended_by.lock() {
                 slot.get_or_insert(why);
             }
             trigger.request();
-        };
-        #[cfg(unix)]
-        if let Err(error) = prismattyc_mux::shutdown_signals::install(on_notice) {
+        })
+    };
+    #[cfg(unix)]
+    {
+        let on_notice = std::sync::Arc::clone(&on_notice);
+        if let Err(error) = prismattyc_mux::shutdown_signals::install(move |why| on_notice(why)) {
             eprintln!("pmuxd: SIGTERM and SIGHUP will not save first: {error}");
         }
-        #[cfg(not(unix))]
-        let _ = on_notice;
     }
+    // Held until the save below is written, then released at once.
+    #[cfg(target_os = "linux")]
+    let shutdown_inhibitor = {
+        let on_notice = std::sync::Arc::clone(&on_notice);
+        match prismattyc_mux::logind_inhibit::start(move || on_notice("the system shutdown")) {
+            Ok(inhibitor) => Some(inhibitor),
+            Err(reason) => {
+                eprintln!("pmuxd: no shutdown inhibitor ({reason}); SIGTERM still saves");
+                None
+            }
+        }
+    };
+    #[cfg(windows)]
+    {
+        let on_notice = std::sync::Arc::clone(&on_notice);
+        if let Err(error) = prismattyc_mux::session_end::start(move || on_notice("the session end"))
+        {
+            eprintln!("pmuxd: the session end will not save first: {error}");
+        }
+    }
+    drop(on_notice);
     server.wait_shutdown();
     drop(activity_webhook);
     let handing_over = server.handoff_pending();
@@ -482,6 +504,13 @@ fn main() -> Result<()> {
                 Err(error) => eprintln!("pmuxd: {why}: could not save the sessions: {error:#}"),
             }
         }
+        // The layout is saved; the system need not wait any longer. Pane
+        // scrollback is written as the server is dropped below, which logind
+        // and Windows bound anyway.
+        #[cfg(target_os = "linux")]
+        drop(shutdown_inhibitor);
+        #[cfg(windows)]
+        prismattyc_mux::session_end::saved();
         prismattyc_mux::private_fs::write(&stopped_path, b"intentional shutdown\n")?;
     }
     drop(activity_config);

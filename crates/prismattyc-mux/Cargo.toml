@@ -47,6 +47,9 @@ arboard = { version = "3.6", default-features = false, features = [
     "image-data",
     "wayland-data-control",
 ] }
+# The systemd-logind shutdown inhibitor. Already in the tree through the
+# host's accessibility stack; the same runtime, plus the blocking API.
+zbus = { version = "5.16", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 arboard = "3.6"
@@ -63,4 +66,4 @@ serde_json = "1.0"
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1.2.1"
 sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Memory", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Memory", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

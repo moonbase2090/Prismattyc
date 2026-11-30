@@ -295,8 +295,19 @@ struct State {
     exports: BTreeMap<(String, String), Export>,
 }
 
+/// The exclusive lock on a state directory's plug-in journal. Dropping it
+/// unlocks explicitly: closing the descriptor alone leaves the lock held while
+/// a child forked by another thread still shares the file before it execs.
+struct JournalLock(std::fs::File);
+
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        let _ = crate::platform::unlock(&self.0);
+    }
+}
+
 struct Manager {
-    _writer: std::fs::File,
+    _writer: JournalLock,
     /// The daemon's control socket; the registered host's theme sits beside it.
     socket: PathBuf,
     executable: PathBuf,
@@ -399,6 +410,7 @@ impl Manager {
         )?;
         crate::platform::try_lock_exclusive(&writer)
             .context("another manager owns this plug-in journal")?;
+        let writer = JournalLock(writer);
         adopt_legacy_journal(socket, &path)?;
         let journal = load_journal(&path)?;
         let slots = journal
@@ -2236,6 +2248,20 @@ mod tests {
         drop(first);
         let second = Manager::new(&socket, &state(&socket), Weak::new()).unwrap();
         drop(second);
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn dropping_a_manager_frees_the_journal_while_a_forked_child_holds_its_lock_file() {
+        // A child forked by another thread shares the lock file's open
+        // description until it execs; a duplicate descriptor stands in for it.
+        let socket = socket();
+        let first = Manager::new(&socket, &state(&socket), Weak::new()).unwrap();
+        let inherited = first._writer.0.try_clone().unwrap();
+        drop(first);
+        let second = Manager::new(&socket, &state(&socket), Weak::new());
+        drop(inherited);
+        drop(second.unwrap());
         std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
     }
 

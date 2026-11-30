@@ -31,6 +31,8 @@ pub const BINARIES: [&str; 6] = [
     "prismattyc-host",
 ];
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
+/// The most a release listing or release JSON reply may hold.
+pub(crate) const RELEASE_JSON_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct Release {
@@ -697,12 +699,9 @@ fn fetch_release_json_with(program: &str, url: &str, token: Option<&str>) -> Res
 
 fn run_release_json(program: &str, url: &str, auth_config: Option<&str>) -> Result<Vec<u8>> {
     let mut cmd = curl_with(program);
-    cmd.args([
-        "--header",
-        "Accept: application/vnd.github+json",
-        "--max-filesize",
-        "4194304",
-    ]);
+    // No --max-filesize: curl would stop at the limit with a bare failure, while
+    // the bounded read below stops it and says the reply was too large.
+    cmd.args(["--header", "Accept: application/vnd.github+json"]);
     if auth_config.is_some() {
         cmd.args(["--config", "-"]).stdin(Stdio::piped());
     }
@@ -714,7 +713,7 @@ fn run_release_json(program: &str, url: &str, auth_config: Option<&str>) -> Resu
             .write_all(config.as_bytes())
             .context("send credentials to curl")?;
     }
-    read_capped_child_stdout(&mut child, 4_194_304)
+    read_capped_child_stdout(&mut child, url, RELEASE_JSON_LIMIT)
 }
 
 pub(crate) fn download_bounded(url: &str, cap: usize) -> Result<Vec<u8>> {
@@ -725,13 +724,17 @@ pub(crate) fn download_bounded(url: &str, cap: usize) -> Result<Vec<u8>> {
             .stdout(Stdio::piped()),
     )
     .context("start bounded HTTPS download")?;
-    read_capped_child_stdout(&mut child, cap)
+    read_capped_child_stdout(&mut child, url, cap)
 }
 
 /// Read up to `cap` bytes from a spawned child's stdout, killing it on
 /// overflow or error, and fail unless it exited cleanly within the cap.
 /// Split out of [`latest_release`] to keep each function's CRAP low.
-fn read_capped_child_stdout(child: &mut std::process::Child, cap: usize) -> Result<Vec<u8>> {
+fn read_capped_child_stdout(
+    child: &mut std::process::Child,
+    url: &str,
+    cap: usize,
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let result = child
         .stdout
@@ -746,7 +749,11 @@ fn read_capped_child_stdout(child: &mut std::process::Child, cap: usize) -> Resu
     let status = child.wait()?;
     result?;
     ensure!(
-        status.success() && bytes.len() <= cap,
+        bytes.len() <= cap,
+        "the reply from {url} is larger than {cap} bytes"
+    );
+    ensure!(
+        status.success(),
         "no usable release from {REPOSITORY}; releases start at 0.2.0. Nothing was installed"
     );
     Ok(bytes)
@@ -3807,7 +3814,7 @@ mod tests {
         let mut child =
             prismattyc_process::spawn(Command::new("printf").arg("hello").stdout(Stdio::piped()))
                 .unwrap();
-        let bytes = read_capped_child_stdout(&mut child, 64).unwrap();
+        let bytes = read_capped_child_stdout(&mut child, "printf", 64).unwrap();
         assert_eq!(bytes, b"hello");
 
         // Over cap: errors and does not return oversized data.
@@ -3817,7 +3824,7 @@ mod tests {
                 .stdout(Stdio::piped()),
         )
         .unwrap();
-        assert!(read_capped_child_stdout(&mut big, 3).is_err());
+        assert!(read_capped_child_stdout(&mut big, "printf", 3).is_err());
     }
 
     const API_URL: &str = "https://api.github.com/repos/o/r/releases/tags/t";
@@ -3904,6 +3911,25 @@ mod tests {
         assert_eq!(
             fs::read_to_string(directory.join("stdin.txt")).unwrap(),
             "header = \"Authorization: Bearer tok_secret_1\"\n"
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_release_listing_over_its_limit_says_so() {
+        let directory = fake_curl_dir("oversized");
+        let script = directory.join("curl");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nhead -c {} /dev/zero\n", RELEASE_JSON_LIMIT + 1),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = fetch_release_json_with(script.to_str().unwrap(), API_URL, None).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!("the reply from {API_URL} is larger than {RELEASE_JSON_LIMIT} bytes")
         );
         fs::remove_dir_all(&directory).unwrap();
     }

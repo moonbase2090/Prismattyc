@@ -1838,8 +1838,12 @@ impl ActivityProvider for Provider {
     }
 
     fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
-        let keys = self.keys.as_ref().filter(|keys| keys.view == view)?;
-        keys.answer(&crate::config::prism_config_path(), &key)
+        super::keys::worker_answer(
+            self.keys.as_ref(),
+            view,
+            &crate::config::prism_config_path(),
+            &key,
+        )
     }
 
     fn remove_stopped(

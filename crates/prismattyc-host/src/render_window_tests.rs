@@ -188,6 +188,55 @@ fn hyperlink_hover_respects_session_modal_and_view_lifetime() {
     std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
 }
 
+/// The modal scrim's backdrop revision, in its own window so its frames have
+/// their own time budget.
+#[test]
+fn modal_backdrop_follows_what_lies_under_it() {
+    const NAME: &str = "render_window_tests::modal_backdrop_follows_what_lies_under_it";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        run_in_private_display(NAME);
+        return;
+    }
+    struct Proof {
+        app: App,
+        completed: bool,
+    }
+    impl ApplicationHandler<UserAction> for Proof {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            let id = self.app.open_window(event_loop, false).unwrap();
+            let host = self.app.windows.get_mut(&id).unwrap();
+            App::paint(host).unwrap();
+            verify_modal_backdrop_revision(host);
+            self.completed = true;
+            self.app.windows.clear();
+            event_loop.exit();
+        }
+
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+    let event_loop = EventLoop::<UserAction>::with_user_event()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let cli = Cli::parse(["--no-splash", "/bin/cat"].into_iter().map(String::from)).unwrap();
+    let config = config::ConfigFile {
+        a11y: Some(config::A11ySection {
+            os_tree: Some(false),
+            announce: Some(false),
+        }),
+        ..Default::default()
+    };
+    let app = App::new(cli, config, None, event_loop.create_proxy()).unwrap();
+    let mut proof = Proof {
+        app,
+        completed: false,
+    };
+    event_loop.run_app(&mut proof).unwrap();
+    assert!(proof.completed);
+    std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
+}
+
 #[test]
 fn sidebar_keeps_blank_terminal_in_inactive_space() {
     const NAME: &str = "render_window_tests::sidebar_keeps_blank_terminal_in_inactive_space";
@@ -504,7 +553,6 @@ fn paint_in_real_window(restore_only: bool) {
             verify_background(host);
             verify_alt_screen_partial_and_scrollback(host);
             verify_pane_damage_and_chrome(host);
-            verify_modal_backdrop_revision(host);
             verify_render_guards(host);
             verify_caption_click(host);
             verify_decision_handlers(host);

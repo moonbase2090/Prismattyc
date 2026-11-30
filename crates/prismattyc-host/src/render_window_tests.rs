@@ -2100,6 +2100,47 @@ fn verify_modal_backdrop_revision(host: &mut HostState) {
     let changed = host.backdrop_revision;
     let _ = frame(host);
     assert_eq!(host.backdrop_revision, changed, "and settles again");
+
+    // A still server card under the palette is not a change: frame after
+    // frame keeps the revision and builds no new blur.
+    let saved = host.server.clone();
+    host.server_card_dismissed = false;
+    host.server = crate::server_state::ServerState::Failed("first reason".into());
+    let _ = frame(host);
+    let _ = frame(host);
+    assert!(host.server_card_shown, "the card sits under the palette");
+    let still = host.backdrop_revision;
+    let builds = host.modal_scrim.blur_builds();
+    for _ in 0..10 {
+        let _ = frame(host);
+    }
+    assert_eq!(
+        host.backdrop_revision, still,
+        "a still card keeps the revision"
+    );
+    assert_eq!(
+        host.modal_scrim.blur_builds(),
+        builds,
+        "and builds no new blur"
+    );
+    // What it shows changing is a change.
+    host.server = crate::server_state::ServerState::Failed("second reason".into());
+    let _ = frame(host);
+    assert_ne!(
+        host.backdrop_revision, still,
+        "the card's new text changes it"
+    );
+    // So is one extra giving way to another in the same frame.
+    let card = host.backdrop_revision;
+    host.server = saved;
+    host.footer_until = Some(Instant::now() + Duration::from_secs(30));
+    let _ = frame(host);
+    assert!(!host.server_card_shown);
+    assert_ne!(
+        host.backdrop_revision, card,
+        "the card giving way to the footer changes it"
+    );
+    host.footer_until = None;
     host.palette = None;
     host.reduced_motion = false;
     let _ = frame(host);

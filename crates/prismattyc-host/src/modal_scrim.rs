@@ -276,6 +276,12 @@ impl Scrim {
     pub(crate) fn painted(&self) -> Option<Painted> {
         self.painted
     }
+
+    /// How many blurred backdrops were built, for tests.
+    #[cfg(test)]
+    pub(crate) fn blur_builds(&self) -> u32 {
+        self.blur_builds
+    }
 }
 
 /// Time allowed for one blur of `pixels`. A 1280×800 frame gets

@@ -1194,9 +1194,10 @@ struct HostState {
     /// chrome and the paints between them and the scrim. The scrim builds a
     /// new blur when it changes instead of reading the frame to find out.
     backdrop_revision: u64,
-    /// The last frame painted a hover label, footer, toast or server card
-    /// under the scrim, so its removal counts as a change too.
-    backdrop_extras: bool,
+    /// What the hover labels, footer, toasts, server card and drag overlays
+    /// under the scrim showed last frame, as a signature; `None` when none
+    /// showed. A change in what they show, not their presence, is a change.
+    backdrop_extras: Option<u64>,
     last_frame_size: Option<(u32, u32)>,
     last_render_log: Option<Instant>,
     mux: mux::MuxRuntime,
@@ -4822,7 +4823,7 @@ impl App {
                 last_transient_overlay_visible: false,
                 modal_scrim: modal_scrim::Scrim::default(),
                 backdrop_revision: 0,
-                backdrop_extras: false,
+                backdrop_extras: None,
                 last_frame_size: None,
                 last_render_log: None,
                 mux,
@@ -6466,6 +6467,27 @@ fn server_card_accepts_input(host: &HostState) -> bool {
 
 /// Paint the modal scrim when a modal is open, and keep frames coming while
 /// it fades in.
+/// What the paints between the panes and the modal scrim showed in one
+/// frame, folded into a signature.
+#[derive(Default)]
+struct BackdropExtras {
+    hasher: std::collections::hash_map::DefaultHasher,
+    any: bool,
+}
+
+impl BackdropExtras {
+    fn note(&mut self, shown: impl std::hash::Hash) {
+        self.any = true;
+        shown.hash(&mut self.hasher);
+    }
+
+    /// The signature, or `None` when nothing showed.
+    fn signature(&self) -> Option<u64> {
+        use std::hash::Hasher;
+        self.any.then(|| self.hasher.finish())
+    }
+}
+
 fn paint_modal_scrim(host: &mut HostState, buffer: &mut [u32], width: usize, height: usize) {
     let modal = open_modal(host).map(|name| modal_scrim::Dialog {
         name,
@@ -8057,26 +8079,27 @@ fn rasterize_frame(
         cycle_progress,
         focused,
     );
-    // These paints sit under the modal scrim and change with the pointer,
-    // held keys or time, so while one shows the backdrop counts as changed.
-    let mut extras = host
-        .space_reorder_drag
-        .as_ref()
-        .is_some_and(|drag| drag.active);
+    // These paints sit under the modal scrim. Each notes what it shows, so a
+    // change in that, not its mere presence, changes the backdrop.
+    let mut extras = BackdropExtras::default();
+    let pointer = host.pointer_px.map(|(x, y)| (x.to_bits(), y.to_bits()));
+    if let Some(drag) = host.space_reorder_drag.as_ref().filter(|drag| drag.active) {
+        extras.note(("space reorder", &drag.name, pointer));
+    }
     paint_space_reorder_overlay(host, buffer, width as usize, height as usize, geom);
     // Header-drag chip and dashed slot (issue #109, graphite only). The
     // drop itself reuses the strip drag-to-move routing.
     if geom.chrome.graphite {
         if let Some(drag) = host.strip_drag.as_ref().filter(|drag| drag.active) {
             if let StripDragKind::Pane { pane, .. } = drag.kind {
-                extras = true;
+                extras.note(("header drag", pane.get(), pointer));
                 paint_header_drag_overlay(host, buffer, width as usize, geom, pane);
             }
         }
     }
     // Arrange tooltip (#162), over the panes below the sidebar header.
     if let Some((button, name)) = arrange_tooltip(host) {
-        extras = true;
+        extras.note(("arrange", name, button.x, button.y, button.w, button.h));
         let below_header = graphite::Rect::new(
             button.x,
             button.y,
@@ -8093,7 +8116,7 @@ fn rasterize_frame(
         );
     }
     if let Some((anchor, label)) = sidebar_icon_tooltip(host) {
-        extras = true;
+        extras.note(("sidebar icon", &label, format!("{anchor:?}")));
         graphite::paint_tooltip(
             buffer,
             width as usize,
@@ -8104,7 +8127,7 @@ fn rasterize_frame(
         );
     }
     if let Some(label) = host.hyperlink_hover.label() {
-        extras = true;
+        extras.note(("link", &label));
         graphite::paint_tooltip(
             buffer,
             width as usize,
@@ -8115,7 +8138,7 @@ fn rasterize_frame(
         );
     }
     if let Some(label) = git_hover_label(host) {
-        extras = true;
+        extras.note(("git", &label));
         let cols = (width as usize / host.font.cell_w.max(1))
             .saturating_sub(2)
             .max(1);
@@ -8147,7 +8170,7 @@ fn rasterize_frame(
     // the same shortcuts as keycap chips; classic keeps the sentence.
     let footer_bottom = (height as usize).saturating_sub(host.mux.geom().chrome_bottom());
     if footer_visible {
-        extras = true;
+        extras.note(("footer", host.modifiers.bits()));
         let show_tabs = show_tab_strip(host);
         let graphite = host.spacing.chrome_style == config::ChromeStyle::Graphite;
         if geom.chrome.graphite {
@@ -8214,7 +8237,11 @@ fn rasterize_frame(
         }
     }
     if let (Some(view), Some(band)) = (walkthrough_caption_view(host), walkthrough_band(host)) {
-        extras = true;
+        extras.note((
+            "walkthrough",
+            format!("{view:?}"),
+            format!("{:?}", host.hover_target),
+        ));
         if geom.chrome.graphite {
             let hovered = match host.hover_target {
                 Some(HoverTarget::Caption(hit)) => hit,
@@ -8248,7 +8275,7 @@ fn rasterize_frame(
     // above a bottom rail, so it never covers the strip or the drop target.
     if host.drag_toaster {
         if let Some(label) = drag_toast_label(host, width as usize) {
-            extras = true;
+            extras.note(("drag toast", &label));
             let fill = focus_border_rgb(host.focus_border);
             let chip_h = host.font.cell_h.min(footer_bottom);
             let pad = host.mux.geom().window_pad;
@@ -8283,14 +8310,27 @@ fn rasterize_frame(
             host.server_busy,
         );
     if host.server_card_shown {
-        extras = true;
+        // Its age line moves once a minute.
+        let minutes = match &host.server {
+            server_state::ServerState::Stopped { since } => SystemTime::now()
+                .duration_since(*since)
+                .map_or(0, |gap| gap.as_secs() / 60),
+            _ => 0,
+        };
+        extras.note((
+            "server card",
+            format!("{:?}", host.server),
+            host.server_busy,
+            minutes,
+        ));
         let server = host.server.clone();
         host.server_card_buttons =
             server_state::paint(host, &server, buffer, width as usize, height as usize);
     }
 
     // Everything above sits behind a modal; everything below is one.
-    if backdrop_changed || extras || host.backdrop_extras {
+    let extras = extras.signature();
+    if backdrop_changed || extras != host.backdrop_extras {
         host.backdrop_revision = host.backdrop_revision.wrapping_add(1);
     }
     host.backdrop_extras = extras;

@@ -80,6 +80,20 @@ fn quick_crashes_stop_after_five_and_up_and_restart_print_the_cause() {
 }
 
 #[test]
+fn sigterm_mid_output_keeps_the_layout_and_the_scrollback_tail() {
+    let proof = run("sigterm-save");
+    assert_eq!(proof["exit"], 0);
+    assert_eq!(proof["layout"], "restored");
+}
+
+#[test]
+fn workspace_snapshots_list_and_restore_an_earlier_layout() {
+    let proof = run("snapshots-cli");
+    assert_eq!(proof["restored_earlier"], true);
+    assert_eq!(proof["kept_replaced"], true);
+}
+
+#[test]
 fn saved_space_migration_respects_explicit_opt_out() {
     let proof = run("migration");
     assert_eq!(proof["saved_space"], "restored");

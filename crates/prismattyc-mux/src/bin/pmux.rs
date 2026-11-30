@@ -112,6 +112,8 @@ mod session_config;
 mod skills;
 #[path = "pmux/spaces.rs"]
 mod space_commands;
+#[path = "pmux/workspace_cmd.rs"]
+mod workspace_cmd;
 
 /// The daemon socket `pmux update` restarts components for, resolved like
 /// every other command (`--socket`, `--instance`, the `[mux]` config, the
@@ -188,6 +190,9 @@ session
     dir list [--path DIR | --pane ID] [--hidden]
                                   list the directories in DIR or a pane's working
                                   directory as JSON
+    workspace snapshots [--json | restore ID]
+                                  list the rolling layout snapshots, or make one
+                                  the saved workspace (server stopped)
                                   (default: derive a unique lowercase address).
     plugin <discover|list|inspect|install|enable|disable|invoke>
                                   manage opt-in contained plug-ins
@@ -382,6 +387,7 @@ enum Verb {
     Versions,
     SessionConfig,
     Dir,
+    Workspace,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,6 +451,7 @@ const VERBS: &[(&str, Verb)] = &[
     ("versions", Verb::Versions),
     ("session-config", Verb::SessionConfig),
     ("dir", Verb::Dir),
+    ("workspace", Verb::Workspace),
 ];
 
 const MAILBOX_LEADERS: &[&str] = &[
@@ -763,6 +770,10 @@ fn main() -> Result<()> {
         Verb::Versions => lifecycle::versions(&paths),
         Verb::SessionConfig => session_config::run(&paths, rest),
         Verb::Dir => dir::run(&paths, rest),
+        Verb::Workspace => {
+            reject_session_flag(cli_session.as_deref(), "workspace")?;
+            workspace_cmd::run(&paths, rest)
+        }
         Verb::Tutorial
         | Verb::Skills
         | Verb::Completions

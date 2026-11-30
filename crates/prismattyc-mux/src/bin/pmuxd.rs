@@ -452,10 +452,36 @@ fn main() -> Result<()> {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{}", server.path().display());
     }
+    // The system's way of ending the daemon (logout, power-off, a service
+    // stop, a plain kill) is an orderly stop that saves first.
+    let ended_by = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
+    {
+        let ended_by = std::sync::Arc::clone(&ended_by);
+        let trigger = server.shutdown_trigger();
+        let on_notice = move |why: &'static str| {
+            if let Ok(mut slot) = ended_by.lock() {
+                slot.get_or_insert(why);
+            }
+            trigger.request();
+        };
+        #[cfg(unix)]
+        if let Err(error) = prismattyc_mux::shutdown_signals::install(on_notice) {
+            eprintln!("pmuxd: SIGTERM and SIGHUP will not save first: {error}");
+        }
+        #[cfg(not(unix))]
+        let _ = on_notice;
+    }
     server.wait_shutdown();
     drop(activity_webhook);
     let handing_over = server.handoff_pending();
     if !handing_over {
+        let why = ended_by.lock().ok().and_then(|slot| *slot);
+        if let Some(why) = why {
+            match prismattyc_mux::workspace::save_now(&server.plane(), &cli.socket) {
+                Ok(count) => eprintln!("pmuxd: {why}: saved {count} sessions before stopping"),
+                Err(error) => eprintln!("pmuxd: {why}: could not save the sessions: {error:#}"),
+            }
+        }
         prismattyc_mux::private_fs::write(&stopped_path, b"intentional shutdown\n")?;
     }
     drop(activity_config);

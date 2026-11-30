@@ -647,6 +647,20 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+/// Write the running plane's workspace now, as a checkpoint would, whatever
+/// the checkpoint setting. Used when the system ends the daemon. Returns the
+/// number of sessions saved.
+pub fn save_now(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
+    let mut saved = plane
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .saved_workspace()?;
+    saved.refresh_process_metadata()?;
+    saved.view = crate::attach_tabs::load(&crate::attach_tabs::layout_path_from_socket(socket));
+    saved.save(socket)?;
+    Ok(saved.sessions.len())
+}
+
 /// The worker copies metadata under the plane lock, then serializes and writes
 /// outside it. No filesystem work is added to the render or PTY drain paths.
 pub struct Checkpointer {
@@ -682,6 +696,15 @@ impl Checkpointer {
                         if previous != bytes {
                             saved.save(&socket)?;
                             previous = bytes;
+                            // A rolling copy at most every 15 minutes, on
+                            // this thread, so layouts from earlier stay.
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |since| since.as_secs());
+                            if let Err(error) = crate::workspace_snapshots::maybe_take(&socket, now)
+                            {
+                                eprintln!("pmuxd: workspace snapshot failed: {error:#}");
+                            }
                         }
                         Ok(())
                     })();

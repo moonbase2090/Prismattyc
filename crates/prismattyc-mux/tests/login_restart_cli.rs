@@ -1657,7 +1657,13 @@ fn consented_restart_and_restore_keep_every_space_member() {
     );
     // The app starts detached, so wait on the stand-in's FIFO for its record.
     let launches = HostLaunches::open(&root);
-    let reopened = pmux(&["space", "open", "desk", "--replace", "--no-run"]);
+    // A display, so Linux opens the Space's window too; macOS needs none.
+    let reopened = crate::pmux(
+        &socket,
+        &root,
+        &[("DISPLAY", ":0")],
+        &["space", "open", "desk", "--replace", "--no-run"],
+    );
     assert!(reopened.status.success(), "{}", text(&reopened));
     // The window it asked for went to the stand-in, never to a real app.
     let calls = launches.next(Duration::from_secs(10));

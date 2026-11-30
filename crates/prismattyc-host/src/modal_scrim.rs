@@ -277,8 +277,8 @@ impl Scrim {
         self.painted
     }
 
-    /// How many blurred backdrops were built, for tests.
-    #[cfg(test)]
+    /// How many blurred backdrops were built, for the real-window test.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn blur_builds(&self) -> u32 {
         self.blur_builds
     }

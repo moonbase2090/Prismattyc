@@ -65,6 +65,21 @@ fn crashed_daemon_restarts_but_stop_does_not() {
 }
 
 #[test]
+fn a_daemon_started_by_up_comes_back_after_sigkill_with_its_sessions() {
+    let proof = run("up-crash-restart");
+    assert_eq!(proof["daemon_replaced"], true);
+    assert_eq!(proof["cause"], "killed by SIGKILL");
+    assert!(proof["restored"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn quick_crashes_stop_after_five_and_up_and_restart_print_the_cause() {
+    let proof = run("crash-loop");
+    assert_eq!(proof["crashes"], 5);
+    assert_eq!(proof["cause"], "too many open files");
+}
+
+#[test]
 fn saved_space_migration_respects_explicit_opt_out() {
     let proof = run("migration");
     assert_eq!(proof["saved_space"], "restored");

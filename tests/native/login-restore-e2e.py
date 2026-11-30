@@ -363,6 +363,80 @@ def supervisor(f):
     return {"case": "supervisor", "daemon_replaced": replacement != original, "intentional_stop": "honored", "result": "PASS"}
 
 
+def processes_for(socket_path):
+    """PIDs whose command line names this private socket (never another one)."""
+    result = subprocess.run(["ps", "-axo", "pid=,command="], text=True, capture_output=True, check=True)
+    return [int(line.split(None, 1)[0]) for line in result.stdout.splitlines()
+            if str(socket_path) in line and "ps -axo" not in line]
+
+
+def up_crash_restart(f):
+    """A daemon started by plain `pmux up` comes back after SIGKILL with its sessions."""
+    started = f.cli("up")
+    assert "started pmuxd" in started, started
+    pidfile = f.socket.with_suffix(".pid")
+    original = wait_for(lambda: int(pidfile.read_text()), "daemon PID")
+    f.cli("new", "--no-attach", "kept", "--", "/bin/sh", "-c", "exec sleep 120")
+    wait_for(lambda: any('"name": "kept"' in p.read_text()
+                        for p in (f.root / "data/prismattyc/workspaces").glob("*/workspace.json")), "checkpointed session")
+    os.kill(original, signal.SIGKILL)
+    replacement = wait_for(lambda: int(pidfile.read_text()) if int(pidfile.read_text()) != original else None,
+                           "crash restart without user action")
+    wait_for(lambda: any(s["name"] == "kept" for s in f.snapshot()), "crash-restored session")
+    record = wait_for(lambda: (lambda r: r if r.get("restored") is not None else None)(
+        json.loads(f.socket.with_suffix(".crash.json").read_text())), "crash record answered by the new daemon")
+    assert record["cause"] == "killed by SIGKILL", record
+    assert record["restored"] >= 1 and record["crashes"] == 1 and not record["gave_up"], record
+    again = f.cli("up")
+    assert "already running" in again, again
+    f.cli("stop")
+    wait_for(lambda: not processes_for(f.socket), "stop ends the daemon and its supervisor")
+    return {"case": "up-crash-restart", "daemon_replaced": replacement != original,
+            "cause": record["cause"], "restored": record["restored"], "result": "PASS"}
+
+
+def crash_loop(f):
+    """Quick crashes back off, stop after five, and `pmux up` and `pmux restart` say why."""
+    fail = f.root / "fail"
+    f.env["FAIL_MARK"] = str(fail)
+    f.env["PMUX_SERVER"] = str(stand_in(f, "pmuxd-flaky", (
+        'if [ -e "$FAIL_MARK" ]; then\n'
+        '  echo "Error: accept control connection: Too many open files (os error 24)" >&2\n'
+        '  exit 1\n'
+        'fi\n'
+        'exec "$REAL" "$@"\n')))
+    assert "started pmuxd" in f.cli("up")
+    pidfile = f.socket.with_suffix(".pid")
+    original = wait_for(lambda: int(pidfile.read_text()), "daemon PID")
+    fail.write_text("")
+    started = time.monotonic()
+    os.kill(original, signal.SIGKILL)
+    record_path = f.socket.with_suffix(".crash.json")
+    record = wait_for(lambda: (lambda r: r if r["gave_up"] else None)(json.loads(record_path.read_text())),
+                      "the supervisor gives up", timeout=60)
+    elapsed = time.monotonic() - started
+    assert record["crashes"] == 5 and record["cause"] == "too many open files", record
+    assert any("Too many open files" in line for line in record["log_tail"]), record
+    # Backoff 1+2+4+8 seconds between the five crashes, and no restart after.
+    assert elapsed >= 15, elapsed
+    wait_for(lambda: not processes_for(f.socket), "no supervisor left after giving up")
+    up = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "up"], env=f.env, cwd=f.root,
+                        text=True, capture_output=True, timeout=60)
+    assert up.returncode != 0, up.stdout
+    assert "crashed 5 times in a row" in up.stderr and "too many open files" in up.stderr, up.stderr
+    assert "last log lines:" in up.stderr and "Too many open files (os error 24)" in up.stderr, up.stderr
+    assert "server exited during start — too many open files" in up.stderr, up.stderr
+    restart = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "restart", "--daemon", "--json"],
+                             env=f.env, cwd=f.root, text=True, capture_output=True, timeout=60)
+    assert restart.returncode != 0, restart.stdout
+    assert "daemon up failed: " in restart.stderr and "too many open files" in restart.stderr, restart.stderr
+    assert "Too many open files (os error 24)" in restart.stderr, restart.stderr
+    fail.unlink()
+    assert "started pmuxd" in f.cli("up")
+    return {"case": "crash-loop", "crashes": record["crashes"], "cause": record["cause"],
+            "seconds_to_give_up": round(elapsed, 1), "result": "PASS"}
+
+
 def new_install(f):
     config = f.root / "config/prismattyc/config.toml"
     config.write_text('# first CLI-only launch\n')
@@ -657,13 +731,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -672,6 +746,8 @@ def main():
                           "stable-replay": lambda: stable_replay_command(fixture),
                           "reboot": lambda: reboot(fixture, args.host, args.capture),
                           "supervisor": lambda: supervisor(fixture), "new-install": lambda: new_install(fixture),
+                          "up-crash-restart": lambda: up_crash_restart(fixture),
+                          "crash-loop": lambda: crash_loop(fixture),
                           "migration": lambda: migration(fixture, args.host),
                           "corrupt": lambda: corrupt_checkpoint(fixture), "service": lambda: service(fixture),
                           "live-update": lambda: live_update(fixture),

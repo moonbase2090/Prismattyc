@@ -321,6 +321,7 @@ fn main() -> Result<()> {
     }
     let login_enabled = prismattyc_mux::login::initialize_default(&cli.socket)?;
     let restore = (cli.restore_workspace || login_enabled) && adopted.is_none();
+    let handed_off = adopted.is_some();
     let saved = if restore {
         match prismattyc_mux::workspace::load(&cli.socket)? {
             Some(saved) => Some(saved),
@@ -353,6 +354,15 @@ fn main() -> Result<()> {
     };
     if let Some(saved) = &saved {
         saved.checkpoint(&cli.socket)?;
+    }
+    if !handed_off {
+        // A crash the supervisor recorded is answered with what came back.
+        let restored = saved
+            .as_ref()
+            .map_or(0, prismattyc_mux::workspace::Workspace::session_count);
+        if let Err(error) = prismattyc_mux::crash_record::mark_restored(&cli.socket, restored) {
+            eprintln!("pmuxd: could not record the restore after a crash: {error:#}");
+        }
     }
     if let Some(view) = saved.as_ref().and_then(|saved| saved.view.as_ref()) {
         let path = prismattyc_mux::attach_tabs::layout_path_from_socket(&cli.socket);

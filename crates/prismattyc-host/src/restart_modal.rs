@@ -76,9 +76,12 @@ const FAILED_OPTIONS: [(&str, &str); 2] = [
 const PREFLIGHT_OPTIONS: [(&str, &str); 2] = [
     (
         "Start and retry",
-        "Start the session server and try the update again",
+        "Install the update, then start the new session server",
     ),
-    ("Skip and continue", "Continue without saving that session"),
+    (
+        "Skip and continue",
+        "Save it if it is running; otherwise restore the last workspace",
+    ),
 ];
 const WORKING: &str = "Please wait. The app restarts when the update finishes.";
 const DONE_OPTIONS: [(&str, &str); 1] = [("Close", "Back to your sessions")];
@@ -351,10 +354,11 @@ impl RestartModal {
         }
         if self.running.is_some() {
             if self.failure().is_none() {
-                return;
-            }
-            if self.preflight && action == "cancel" {
-                self.chosen = Some(update_flow::Action::Cancel);
+                // Cancel stays available while a probe is in progress. A full
+                // accept backlog used to block that probe with no way out.
+                if action == "cancel" {
+                    self.chosen = Some(update_flow::Action::Cancel);
+                }
                 return;
             }
             match action {
@@ -1703,20 +1707,15 @@ mod tests {
         assert_eq!(rows[1], "Verifying 2 of 6: pmuxd");
         assert_eq!(rows[2], "16%");
         assert!(rows.contains(&WORKING.to_string()));
-        for key in [
-            NamedKey::Enter,
-            NamedKey::Escape,
-            NamedKey::ArrowDown,
-            NamedKey::Space,
-        ] {
+        for key in [NamedKey::Enter, NamedKey::ArrowDown, NamedKey::Space] {
             m.key(&Key::Named(key));
         }
         assert!(
             m.chosen.is_none() && !m.dismissed,
-            "nothing to choose while it runs"
+            "a running update has no choice except cancel"
         );
-        m.activate(0);
-        assert!(m.chosen.is_none());
+        m.key(&Key::Named(NamedKey::Escape));
+        assert!(matches!(m.chosen, Some(update_flow::Action::Cancel)));
     }
 
     #[test]
@@ -1771,8 +1770,8 @@ mod tests {
         assert_eq!(
             &rows[rows.len() - 2..],
             [
-                "Start and retry: Start the session server and try the update again",
-                "Skip and continue: Continue without saving that session"
+                "Start and retry: Install the update, then start the new session server",
+                "Skip and continue: Save it if it is running; otherwise restore the last workspace"
             ]
         );
         m.key(&Key::Named(NamedKey::Enter));

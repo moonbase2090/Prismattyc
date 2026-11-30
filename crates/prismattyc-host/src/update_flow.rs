@@ -33,9 +33,9 @@ pub(super) enum Action {
     Continue,
     /// Restart the pmux server after the last session ends.
     RestartWhenIdle,
-    /// The session server was down. Start it, then try this update again.
+    /// The session server was down. Install, then start the new server.
     StartAndRetry,
-    /// Continue without saving sessions on a session server that is down.
+    /// Re-check the server: save it if it is running, otherwise restore.
     SkipAndContinue,
     Cancel,
     Restore,
@@ -78,7 +78,6 @@ pub(super) enum Event {
         plan: Plan,
         save: bool,
         views: Vec<restart::WindowState>,
-        skipped: Vec<PathBuf>,
         down: Vec<DownServer>,
     },
     Installed(Result<Box<Resume>, String>),
@@ -259,8 +258,6 @@ pub(super) enum Flow {
         plan: Plan,
         save: bool,
         views: Vec<restart::WindowState>,
-        skipped: Vec<PathBuf>,
-        down: Vec<DownServer>,
     },
     Restore(Box<Resume>),
 }
@@ -269,7 +266,6 @@ pub(super) enum Flow {
 #[derive(Clone, Debug)]
 pub(super) struct DownServer {
     socket: PathBuf,
-    label: String,
     message: String,
 }
 
@@ -413,47 +409,20 @@ pub(super) fn action(app: &mut App, action: Action) {
             } else {
                 Vec::new()
             };
-            begin_install(app, plan, save, views, Vec::new());
+            begin_install(app, plan, save, views, false);
         }
         Action::StartAndRetry | Action::SkipAndContinue => {
+            // Re-probe inside the install. A server KeepAlive brought back is
+            // saved. One that is still down is restored from its workspace
+            // by the new binary, after the release is installed. The binary
+            // that just ran out of files is not started again first.
             let Flow::Preflight {
-                plan,
-                save,
-                views,
-                mut skipped,
-                down,
+                plan, save, views, ..
             } = std::mem::replace(&mut app.full_update, Flow::Idle)
             else {
                 return;
             };
-            if matches!(action, Action::StartAndRetry) {
-                let pmux = find_mux_bin();
-                let mut failures = Vec::new();
-                for server in &down {
-                    if let Err(error) = daemon_startup::start_server(&pmux, &server.socket) {
-                        failures.push(format!("Could not start {}. {error:#}", server.label));
-                    }
-                }
-                if !failures.is_empty() {
-                    let message = failures.join("\n");
-                    app.full_update = Flow::Preflight {
-                        plan,
-                        save,
-                        views,
-                        skipped,
-                        down,
-                    };
-                    restart_modal::show_preflight(app, &message);
-                    return;
-                }
-            } else {
-                for server in &down {
-                    if !skipped.iter().any(|path| path == &server.socket) {
-                        skipped.push(server.socket.clone());
-                    }
-                }
-            }
-            begin_install(app, plan, save, views, skipped);
+            begin_install(app, plan, save, views, true);
         }
         Action::Restore => {
             let Flow::Restore(resume) = &app.full_update else {
@@ -480,7 +449,13 @@ pub(super) fn action(app: &mut App, action: Action) {
         }
         Action::RestartWhenIdle => {}
         Action::Cancel => {
-            let preflight = matches!(app.full_update, Flow::Preflight { .. });
+            let preflight = matches!(
+                app.full_update,
+                Flow::Preflight { .. } | Flow::Installing(..)
+            );
+            if let Flow::Installing(_, stop) = &app.full_update {
+                stop.store(true, Ordering::Relaxed);
+            }
             withdraw_idle_restart();
             restart_modal::close(app);
             app.full_update = Flow::Idle;
@@ -578,25 +553,21 @@ pub(super) fn event(app: &mut App, event: Event) {
             plan,
             save,
             views,
-            skipped,
             down,
         } => {
-            if let Flow::Installing(_, stop) = &app.full_update {
-                stop.store(true, Ordering::Relaxed);
-            }
+            // Cancel during the probe leaves the flow idle. A late report
+            // must not open the dialog again.
+            let Flow::Installing(_, stop) = &app.full_update else {
+                return;
+            };
+            stop.store(true, Ordering::Relaxed);
             let message = down
                 .iter()
                 .map(|server| server.message.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
             restart_modal::show_preflight(app, &message);
-            app.full_update = Flow::Preflight {
-                plan,
-                save,
-                views,
-                skipped,
-                down,
-            };
+            app.full_update = Flow::Preflight { plan, save, views };
         }
         Event::Installed(Err(error)) => {
             let text = format!("The operation could not finish.\n{error}");
@@ -815,7 +786,6 @@ fn unreachable_servers(main: &Path, skipped: &[PathBuf]) -> Vec<DownServer> {
         let subjects = subjects_for(socket == *main, &space_names(&socket));
         let open_files = log_reports_open_files(&socket);
         down.push(DownServer {
-            label: subjects.join(" and "),
             message: server_notice(&subjects, open_files),
             socket,
         });
@@ -823,12 +793,20 @@ fn unreachable_servers(main: &Path, skipped: &[PathBuf]) -> Vec<DownServer> {
     down
 }
 
+/// How the main session server is restarted.
+enum MainRestart {
+    /// A snapshot was just written, so stopping its sessions is allowed.
+    Snapshot,
+    /// It is down. Do not stop anything; start from the saved workspace.
+    RestoreSaved,
+}
+
 fn begin_install(
     app: &mut App,
     plan: Plan,
     save: bool,
     views: Vec<restart::WindowState>,
-    skipped: Vec<PathBuf>,
+    after_preflight: bool,
 ) {
     let meter = Meter::new(plan.update_available);
     let stop = Arc::new(AtomicBool::new(false));
@@ -849,24 +827,37 @@ fn begin_install(
         }
     });
     let proxy = app.event_proxy.clone();
+    let cancel = stop.clone();
     std::thread::spawn(move || {
         let report = |event| {
             let _ = proxy.send_event(UserAction::FullUpdate(event));
         };
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let socket = host_mux_socket().unwrap_or_default();
-        let down = unreachable_servers(&socket, &skipped);
-        if !down.is_empty() {
+        // Always re-probe. A server that came back is saved; one that is
+        // still down is not stopped.
+        let down = unreachable_servers(&socket, &[]);
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let main_down = down.iter().any(|server| server.socket == socket);
+        if !after_preflight && !down.is_empty() {
             report(Event::SessionServersDown {
                 plan,
                 save,
                 views,
-                skipped,
                 down,
             });
             return;
         }
-        let skip_main = skipped.iter().any(|path| path == &socket);
-        let result = install(plan, save, views, skip_main, &report).map_err(|error| {
+        let mode = if main_down {
+            MainRestart::RestoreSaved
+        } else {
+            MainRestart::Snapshot
+        };
+        let result = install(plan, save, views, mode, &report).map_err(|error| {
             let text = format!("{error:#}");
             if socket_connect_error(&text) {
                 server_notice(&["Main session server".to_string()], false)
@@ -874,6 +865,9 @@ fn begin_install(
                 text
             }
         });
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         report(Event::Installed(result.map(Box::new)));
     });
 }
@@ -882,22 +876,32 @@ fn install(
     plan: Plan,
     save: bool,
     views: Vec<restart::WindowState>,
-    skipped_main: bool,
+    mode: MainRestart,
     report: &dyn Fn(Event),
 ) -> Result<Resume> {
     let pmux = find_mux_bin();
-    let (file, delete_consent) = if skipped_main {
-        report(Event::Doing("Checking the session servers"));
-        (None, true)
-    } else {
-        require_same_sessions(&plan, &pmux)?;
-        let file = snapshot_path("update")?;
-        report(Event::Doing("Saving the session configuration"));
-        run(&pmux, &["session-config", "save", &file.to_string_lossy()])?;
-        (Some(file), !save)
+    let (file, delete_consent, restore_saved) = match mode {
+        MainRestart::RestoreSaved => {
+            report(Event::Doing("Checking the session servers"));
+            (None, true, true)
+        }
+        MainRestart::Snapshot => {
+            require_same_sessions(&plan, &pmux)?;
+            let file = snapshot_path("update")?;
+            report(Event::Doing("Saving the session configuration"));
+            run(&pmux, &["session-config", "save", &file.to_string_lossy()])?;
+            (Some(file), !save, false)
+        }
     };
-    let backup = file.clone().filter(|_| save && !skipped_main);
-    let result = complete_install(&plan, &pmux, file.as_deref(), delete_consent, report);
+    let backup = file.clone().filter(|_| save && !restore_saved);
+    let result = complete_install(
+        &plan,
+        &pmux,
+        file.as_deref(),
+        delete_consent,
+        restore_saved,
+        report,
+    );
     match result {
         Ok((notice, restored, steps)) => Ok(Resume {
             notice,
@@ -936,11 +940,36 @@ fn install(
     }
 }
 
+/// Arguments for `pmux restart` of the session server.
+///
+/// `--stop-sessions` is included only when a snapshot was just written
+/// (`consent`). A down server is started from its saved workspace and is
+/// not stopped.
+fn restart_daemon_args(
+    consent: Option<&Path>,
+    delete_consent: bool,
+    restore_saved: bool,
+) -> Vec<String> {
+    let mut restart = vec!["restart".to_string(), "--daemon".to_string()];
+    if let Some(consent) = consent {
+        restart.push("--stop-sessions".to_string());
+        restart.push("--consented-config".to_string());
+        restart.push(consent.to_string_lossy().into_owned());
+        if delete_consent {
+            restart.push("--delete-consented-config".to_string());
+        }
+    } else if restore_saved {
+        restart.push("--restore-workspace".to_string());
+    }
+    restart
+}
+
 fn complete_install(
     plan: &Plan,
     pmux: &Path,
     consent: Option<&Path>,
     delete_consent: bool,
+    restore_saved: bool,
     report: &dyn Fn(Event),
 ) -> Result<(String, Option<Restored>, usize)> {
     if plan.update_available {
@@ -981,18 +1010,7 @@ fn complete_install(
                 .context("The files are installed, but restarting the other app windows failed. No sessions were stopped")?,
         )
     };
-    let mut restart = vec![
-        "restart".to_string(),
-        "--daemon".to_string(),
-        "--stop-sessions".to_string(),
-    ];
-    if let Some(consent) = consent {
-        restart.push("--consented-config".to_string());
-        restart.push(consent.to_string_lossy().into_owned());
-        if delete_consent {
-            restart.push("--delete-consented-config".to_string());
-        }
-    }
+    let mut restart = restart_daemon_args(consent, delete_consent, restore_saved);
     restart.extend(["--worker".to_string(), "--json".to_string()]);
     let restart_args = restart.iter().map(String::as_str).collect::<Vec<_>>();
     let (restarted, steps) = restart_daemon(&installed, &restart_args, report)
@@ -2327,6 +2345,29 @@ echo '{"status":"restart_results"}'"#,
         let replaced = server_notice(&["Main session server".into()], false);
         assert!(!replaced.contains("pmux.sock"));
         assert!(!replaced.contains("os error"));
+    }
+
+    #[test]
+    fn a_down_server_is_restored_and_a_saved_one_is_the_only_stop() {
+        let saved = PathBuf::from("/tmp/prismattyc-consent.json");
+        let snapshot = restart_daemon_args(Some(&saved), false, false);
+        assert!(snapshot.iter().any(|arg| arg == "--stop-sessions"));
+        assert!(snapshot.windows(2).any(|pair| {
+            pair[0] == "--consented-config" && pair[1] == "/tmp/prismattyc-consent.json"
+        }));
+        assert!(!snapshot.iter().any(|arg| arg == "--restore-workspace"));
+
+        let restored = restart_daemon_args(None, true, true);
+        assert!(restored.iter().any(|arg| arg == "--restore-workspace"));
+        assert!(
+            !restored.iter().any(|arg| arg == "--stop-sessions"),
+            "a down server is not stopped: {restored:?}"
+        );
+        assert!(!restored.iter().any(|arg| arg == "--consented-config"));
+
+        let plain = restart_daemon_args(None, false, false);
+        assert!(!plain.iter().any(|arg| arg == "--stop-sessions"));
+        assert!(!plain.iter().any(|arg| arg == "--restore-workspace"));
     }
 
     #[cfg(unix)]

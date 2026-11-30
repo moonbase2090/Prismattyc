@@ -23589,6 +23589,10 @@ impl App {
 }
 
 fn main() -> Result<()> {
+    // The same soft open-file limit the session server raises. A host that
+    // keeps many pane readers hits the launchd default of 256 as well.
+    #[cfg(unix)]
+    prismattyc_mux::raise_nofile_limit();
     launch_timing::start();
     if prismattyc_mux::plugins::print_bundled_identity()? {
         return Ok(());

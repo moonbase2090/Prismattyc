@@ -182,6 +182,10 @@ MovePane can change session without respawn.
 }
 
 fn main() -> Result<()> {
+    // launchd on macOS leaves a soft open-file limit of 256. Raise it before
+    // any pane is spawned so one more pane cannot exhaust the process.
+    #[cfg(unix)]
+    prismattyc_mux::raise_nofile_limit();
     // A pane holder: own one pane's pseudoconsole and program (Windows).
     if std::env::args().nth(1).as_deref() == Some("--pty-holder") {
         #[cfg(windows)]

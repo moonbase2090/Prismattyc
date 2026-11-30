@@ -6,11 +6,13 @@
 //! It fades in when a modal opens; with reduced motion, from the app's
 //! `reduced_motion` setting or the system's, it appears at once. When the
 //! system asks for reduced transparency the scrim dims without blurring.
-//! The blur runs on a copy of the frame four logical pixels to the pixel,
-//! once when a modal opens. Later frames of that open reuse the image and
-//! only change the fade. A very large window dims only. The time budget
-//! grows with the pixel count, and a slow sample does not stick: the next
-//! open measures again. A modal keeps the look it opened with until it closes.
+//! The blur runs on a copy of the frame four logical pixels to the pixel.
+//! Fade frames reuse that image. When the panes underneath change, the blur
+//! is built again, but not on every keystroke: paints inside
+//! [`CONTENT_REFRESH`] keep the current image so typing does not wait on a
+//! new blur. A very large window dims only. The time budget grows with the
+//! pixel count, and a slow sample does not stick. A modal keeps the look it
+//! opened with until it closes.
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,9 @@ const BLUR_PIXEL_LIMIT: usize = 6144 * 3456;
 /// for doing more work.
 const BLUR_BUDGET: Duration = Duration::from_millis(12);
 const BUDGET_REFERENCE_PIXELS: f64 = 1280.0 * 800.0;
+/// How long a keystroke paint may keep the previous blur. The next paint
+/// after this, if the panes changed, builds a new one.
+const CONTENT_REFRESH: Duration = Duration::from_millis(50);
 
 /// What the scrim does to the frame behind a modal.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,6 +81,10 @@ struct CachedBlur {
     width: usize,
     height: usize,
     step: usize,
+    /// Sample of the frame this blur was built from.
+    stamp: u64,
+    /// When this blur was last compared with the frame.
+    checked_at: Instant,
     small: Small,
 }
 
@@ -164,7 +173,7 @@ impl Scrim {
         Some(1.0 - (1.0 - t) * (1.0 - t))
     }
 
-    /// Paint the scrim at `level` and report whether it is still fading in.
+    /// Paint the scrim at `level` and report whether another frame is due.
     pub(crate) fn paint(
         &mut self,
         buffer: &mut [u32],
@@ -173,31 +182,66 @@ impl Scrim {
         look: Look,
         level: f32,
     ) -> bool {
+        self.paint_at(buffer, width, height, look, level, Instant::now())
+    }
+
+    /// [`paint`] at `now`, so tests can move the refresh clock without sleeping.
+    pub(crate) fn paint_at(
+        &mut self,
+        buffer: &mut [u32],
+        width: usize,
+        height: usize,
+        look: Look,
+        level: f32,
+        now: Instant,
+    ) -> bool {
         let pixels = width.saturating_mul(height);
         let look = if !self.blur || pixels > BLUR_PIXEL_LIMIT || look.step == 0 {
             look.dim_only()
         } else {
             look
         };
+        let mut rebuild = false;
+        // Panes changed inside the refresh window. Ask for another frame so
+        // the blur catches up without doing the work on this paint.
+        let mut follow_up = false;
         if look.step > 0 {
-            let stale = self.cached.as_ref().is_none_or(|cached| {
-                cached.width != width || cached.height != height || cached.step != look.step
+            let same_geometry = self.cached.as_ref().is_some_and(|cached| {
+                cached.width == width && cached.height == height && cached.step == look.step
             });
-            if stale {
-                let started = Instant::now();
-                let small = Small::blurred(buffer, width, height, look.step);
-                self.slow = started.elapsed() > budget_for(pixels);
-                #[cfg(test)]
-                {
-                    self.blur_builds = self.blur_builds.saturating_add(1);
+            if !same_geometry {
+                rebuild = true;
+            } else {
+                let cached = self.cached.as_ref().expect("geometry matched");
+                let stamp = content_stamp(&buffer[..pixels.min(buffer.len())]);
+                let due = now.saturating_duration_since(cached.checked_at) >= CONTENT_REFRESH;
+                if stamp != cached.stamp {
+                    if due {
+                        rebuild = true;
+                    } else {
+                        follow_up = true;
+                    }
+                } else if due {
+                    self.cached.as_mut().expect("geometry matched").checked_at = now;
                 }
-                self.cached = Some(CachedBlur {
-                    width,
-                    height,
-                    step: look.step,
-                    small,
-                });
             }
+        }
+        if rebuild {
+            let started = Instant::now();
+            let small = Small::blurred(buffer, width, height, look.step);
+            self.slow = started.elapsed() > budget_for(pixels);
+            #[cfg(test)]
+            {
+                self.blur_builds = self.blur_builds.saturating_add(1);
+            }
+            self.cached = Some(CachedBlur {
+                width,
+                height,
+                step: look.step,
+                stamp: content_stamp(&buffer[..pixels.min(buffer.len())]),
+                checked_at: now,
+                small,
+            });
         }
         let small = self
             .cached
@@ -209,13 +253,26 @@ impl Scrim {
             settled: level >= 1.0,
             blur: look.step > 0,
         });
-        level < 1.0
+        follow_up || level < 1.0
     }
 
     /// The scrim the last frame painted; `None` when it painted none.
     pub(crate) fn painted(&self) -> Option<Painted> {
         self.painted
     }
+}
+
+/// A sample of `pixels` that changes when a pane cell changes, without
+/// reading every pixel on a keystroke paint.
+fn content_stamp(pixels: &[u32]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut index = 0;
+    while index < pixels.len() {
+        hash ^= u64::from(pixels[index]);
+        hash = hash.wrapping_mul(0x100000001b3);
+        index += 8;
+    }
+    hash ^ pixels.len() as u64
 }
 
 /// Time allowed for one blur of `pixels`. A 1280×800 frame gets
@@ -667,6 +724,84 @@ mod tests {
         );
         assert_eq!(scrim.painted().map(|p| p.blur), Some(true));
         assert_eq!(scrim.blur_builds, 2, "the new open measures again");
+    }
+
+    #[test]
+    fn changed_panes_reblur_after_the_typing_window_and_not_during_it() {
+        let look = Look::new(ThemeVariant::Dark, 1.0);
+        let (w, h) = (640, 360);
+        let left = |frame: &[u32]| channel(frame[h / 2 * w + w / 4]);
+        let picture = |bright_left: bool| -> Vec<u32> {
+            (0..w * h)
+                .map(|index| {
+                    let on_left = index % w < w / 2;
+                    let v = if on_left == bright_left { 240 } else { 0 };
+                    pack_argb(255, [v, v, v])
+                })
+                .collect()
+        };
+        let mut scrim = Scrim::default();
+        let t0 = Instant::now();
+        scrim.level(true, t0, true);
+        let mut first = picture(false);
+        assert!(!scrim.paint_at(&mut first, w, h, look, 1.0, t0));
+        assert_eq!(scrim.blur_builds, 1);
+        let frozen = left(&first);
+        assert_eq!(frozen, 0, "the dark half stays dark");
+
+        let burst = Instant::now();
+        for step in 1..13 {
+            let mut frame = picture(true);
+            let again = scrim.paint_at(
+                &mut frame,
+                w,
+                h,
+                look,
+                1.0,
+                t0 + Duration::from_millis(step),
+            );
+            assert!(again, "a changed backdrop asks for the refresh frame");
+            assert_eq!(
+                left(&frame),
+                frozen,
+                "the keystroke paint keeps the current blur"
+            );
+        }
+        let typing = burst.elapsed();
+        assert_eq!(scrim.blur_builds, 1, "typing does not build a new blur");
+
+        let mut cold = Scrim::default();
+        cold.level(true, t0, true);
+        let rebuilds = Instant::now();
+        for _ in 0..12 {
+            let mut frame = picture(true);
+            cold.paint_at(&mut frame, w, h, look, 1.0, t0);
+            cold.cached = None;
+        }
+        let rebuilding = rebuilds.elapsed();
+        assert!(
+            typing < rebuilding,
+            "twelve typing paints took {typing:?}; twelve fresh blurs took {rebuilding:?}"
+        );
+
+        let mut live = picture(true);
+        assert!(!scrim.paint_at(
+            &mut live,
+            w,
+            h,
+            look,
+            1.0,
+            t0 + CONTENT_REFRESH + Duration::from_millis(1),
+        ));
+        assert_eq!(
+            scrim.blur_builds, 2,
+            "the panes are blurred again once typing pauses"
+        );
+        assert!(
+            left(&live) > 40,
+            "the bright half shows through, not the frozen dark one ({})",
+            left(&live)
+        );
     }
 
     #[test]

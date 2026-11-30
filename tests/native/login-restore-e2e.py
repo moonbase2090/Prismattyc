@@ -629,6 +629,90 @@ def live_update_fallbacks(f):
             "import_failed": "restored", "result": "PASS"}
 
 
+def last_json(output):
+    return json.loads(output.strip().splitlines()[-1])
+
+
+def component(receipt, name):
+    return [c for c in receipt["components"] if c["component"] == name]
+
+
+def pane_of(f, name):
+    return next(s for s in f.snapshot() if s["name"] == name)["windows"][0]["panes"][0]
+
+
+def restart_hands_off(f):
+    """A plain `pmux restart` with running sessions hands them to the new server."""
+    f.daemon()
+    first, first_pid = live_session(f)
+    second, second_pid = live_session(f, "live-b")
+    f.cli("send", first, "echo before-$$", "--enter")
+    wait_for(lambda: f"before-{first_pid}" in f.cli("save-buffer", first, "-"), "output before the restart")
+    receipt = last_json(f.cli("restart", "--json"))
+    assert [c["status"] for c in component(receipt, "daemon")] == ["updated_live"], receipt
+    sessions = component(receipt, "sessions")
+    assert len(sessions) == 1, receipt
+    assert sessions[0]["status"] == "kept", sessions
+    assert sorted(sessions[0]["kept"]) == ["default", "live", "live-b"], sessions
+    assert sessions[0]["restored"] == [] and sessions[0]["failed"] == [], sessions
+    for name, pane_id, pid in (("live", first, first_pid), ("live-b", second, second_pid)):
+        pane = pane_of(f, name)
+        assert pane["id"] == pane_id and pane["child_pid"] == pid, pane
+        os.kill(pid, 0)
+    assert f"before-{first_pid}" in f.cli("save-buffer", first, "-"), "the scrollback did not carry over"
+    f.cli("send", first, "echo after-$$", "--enter")
+    wait_for(lambda: f"after-{first_pid}" in f.cli("save-buffer", first, "-"), "input after the restart")
+    return {"case": "restart-hands-off", "daemon": "updated_live", "pids": "kept", "scrollback": "kept",
+            "result": "PASS"}
+
+
+def restart_falls_back(f):
+    """When the new server refuses, the restart saves, stops and restores the sessions itself."""
+    f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
+    refuser = stand_in(f, "pmuxd-refuses",
+                       'case " $* " in *" --handoff-probe "*) exit 1;; esac\nexec "$REAL" "$@"\n')
+    f.env["PMUX_SERVER"] = str(refuser)
+    f.daemon()
+    pane_id, pid = live_session(f)
+    f.cli("send", pane_id, "echo kept-in-scrollback-$$", "--enter")
+    wait_for(lambda: f"kept-in-scrollback-{pid}" in f.cli("save-buffer", pane_id, "-"), "the marker line")
+    receipt = last_json(f.cli("restart", "--json"))
+    statuses = [c["status"] for c in component(receipt, "daemon")]
+    assert statuses == ["live_update_skipped", "restarted"], receipt
+    assert "refused" in component(receipt, "daemon")[0]["detail"], receipt
+    sessions = component(receipt, "sessions")
+    assert len(sessions) == 1 and sessions[0]["status"] == "restored", receipt
+    assert sessions[0]["kept"] == [] and sorted(sessions[0]["restored"]) == ["default", "live"] and sessions[0]["failed"] == [], sessions
+    restored = pane_of(f, "live")
+    assert restored["child_pid"] != pid, "a restore starts the program again"
+    history = f.cli("save-buffer", restored["id"], "-", "--history")
+    assert f"kept-in-scrollback-{pid}" in history, history[-2000:]
+    return {"case": "restart-falls-back", "refused": "restored", "scrollback": "kept", "result": "PASS"}
+
+
+def restart_hand_off_timeout(f):
+    """A hand-over that never answers fails closed within its deadline and restores the sessions."""
+    f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
+    hangs = stand_in(f, "pmuxd-hangs",
+                     'case " $* " in *" --handoff-fd "*) exec sleep 600;; esac\nexec "$REAL" "$@"\n')
+    f.env["PMUX_SERVER"] = str(hangs)
+    f.env["PMUX_HANDOFF_WAIT_MS"] = "2000"
+    f.daemon()
+    pane_id, pid = live_session(f)
+    started = time.monotonic()
+    receipt = last_json(f.cli("restart", "--json"))
+    elapsed = time.monotonic() - started
+    assert elapsed < 18, f"the restart took {elapsed:.1f}s"
+    daemon = component(receipt, "daemon")
+    assert [c["status"] for c in daemon] == ["live_update_failed", "restarted"], receipt
+    assert "did not answer in 2s" in daemon[0]["detail"], receipt
+    sessions = component(receipt, "sessions")
+    assert len(sessions) == 1 and sorted(sessions[0]["restored"]) == ["default", "live"], receipt
+    assert pane_of(f, "live")["child_pid"] != pid
+    return {"case": "restart-hand-off-timeout", "failed_closed_within_s": round(elapsed, 1),
+            "sessions": "restored", "result": "PASS"}
+
+
 def live_update_launch_forms(f):
     """The first pane's program keeps its pid whether it was given after -- or positionally."""
     kept = []
@@ -657,13 +741,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -677,7 +761,10 @@ def main():
                           "live-update": lambda: live_update(fixture),
                           "live-update-attach": lambda: live_update_attach(fixture),
                           "live-update-fallbacks": lambda: live_update_fallbacks(fixture),
-                          "live-update-launch-forms": lambda: live_update_launch_forms(fixture)}[name]()
+                          "live-update-launch-forms": lambda: live_update_launch_forms(fixture),
+                          "restart-hands-off": lambda: restart_hands_off(fixture),
+                          "restart-falls-back": lambda: restart_falls_back(fixture),
+                          "restart-hand-off-timeout": lambda: restart_hand_off_timeout(fixture)}[name]()
                 print(json.dumps(result), flush=True)
             finally:
                 if args.out:

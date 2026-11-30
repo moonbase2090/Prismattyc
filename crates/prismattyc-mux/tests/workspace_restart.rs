@@ -115,3 +115,24 @@ fn interactive_attach_repaints_and_forwards_input_after_a_live_update() {
     let proof = run("live-update-attach");
     assert_eq!(proof["observed"], format!("after-{}", proof["shell_pid"]));
 }
+
+#[test]
+fn a_plain_restart_hands_running_sessions_to_the_new_server() {
+    let proof = run("restart-hands-off");
+    assert_eq!(proof["daemon"], "updated_live");
+    assert_eq!(proof["pids"], "kept");
+    assert_eq!(proof["scrollback"], "kept");
+}
+
+#[test]
+fn a_refused_hand_off_restores_the_sessions_without_asking() {
+    let proof = run("restart-falls-back");
+    assert_eq!(proof["refused"], "restored");
+    assert_eq!(proof["scrollback"], "kept");
+}
+
+#[test]
+fn a_hand_off_that_never_answers_fails_closed_and_restores() {
+    let proof = run("restart-hand-off-timeout");
+    assert_eq!(proof["sessions"], "restored");
+}

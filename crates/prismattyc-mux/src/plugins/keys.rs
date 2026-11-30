@@ -8,8 +8,10 @@
 
 use std::path::Path;
 
-use pmux_plugin_api::host::pmux::view::frame;
-use prismattyc_keys::{Facts, KeyContexts, KeyName, Logical, Mods, Physical};
+use pmux_plugin_api::host::pmux::{keys::bindings::Binding, view::frame};
+use prismattyc_keys::{
+    ChordEntry, ContextValue, Facts, KeyContexts, KeyName, Logical, Mods, Physical,
+};
 
 use super::Manifest;
 
@@ -59,12 +61,87 @@ impl ViewKeys {
 }
 
 impl ViewKeys {
+    /// The chords bound to each action, in manifest order, under the user's
+    /// `[key_contexts]`, as written there or in the manifest. A config the
+    /// keymap refuses for this context gives every action no chords, as
+    /// [`ViewKeys::action`] then gives no action.
+    pub fn bindings(&self, user: Option<&KeyContexts>) -> Vec<Binding> {
+        if prismattyc_keys::plugin_bindings(user, &self.context, &self.actions).is_err() {
+            return self.unbound();
+        }
+        let configured = user.and_then(|user| user.get(&self.context));
+        self.actions
+            .iter()
+            .map(|(action, defaults)| {
+                match configured.and_then(|configured| configured.get(action)) {
+                    Some(value) => Binding {
+                        action: action.clone(),
+                        chords: written(value),
+                        rebound: true,
+                    },
+                    None => Binding {
+                        action: action.clone(),
+                        chords: defaults.clone(),
+                        rebound: false,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Every action with no chords: what a config the keymap cannot use
+    /// leaves the view.
+    fn unbound(&self) -> Vec<Binding> {
+        self.actions
+            .iter()
+            .map(|(action, _)| Binding {
+                action: action.clone(),
+                chords: Vec::new(),
+                rebound: true,
+            })
+            .collect()
+    }
+
+    /// The bindings under the config at `path`, as the daemon gives them. A
+    /// config that cannot be read or parsed fails closed: no chords.
+    pub fn answer_bindings(&self, path: &Path) -> Vec<Binding> {
+        match user_contexts(path) {
+            Ok(user) => self.bindings(user.as_ref()),
+            Err(()) => self.unbound(),
+        }
+    }
+
     /// The action for `key` under the config at `path`, as the daemon asks.
     /// A config that cannot be read or parsed fails closed: no actions.
     pub fn answer(&self, path: &Path, key: &frame::Key) -> Option<String> {
         let user = user_contexts(path).ok()?;
         self.action(user.as_ref(), key)
     }
+}
+
+/// The chords of one `[key_contexts]` value, as the user wrote them.
+fn written(value: &ContextValue) -> Vec<String> {
+    let entries = match value {
+        ContextValue::One(entry) => std::slice::from_ref(entry),
+        ContextValue::Many(entries) => entries.as_slice(),
+    };
+    entries
+        .iter()
+        .map(|entry| match entry {
+            ChordEntry::Text(chord) | ChordEntry::Full { chord, .. } => chord.clone(),
+        })
+        .collect()
+}
+
+/// What the daemon answers when a view worker asks `pmux:keys/bindings`:
+/// the chords bound to its own view's key actions under the config at
+/// `path`. A worker without key actions, or another view, gets none.
+pub(super) fn worker_bindings(
+    keys: Option<&ViewKeys>,
+    view: u64,
+    path: &Path,
+) -> Option<Vec<Binding>> {
+    Some(keys.filter(|keys| keys.view == view)?.answer_bindings(path))
 }
 
 /// What the daemon answers when a view worker asks `pmux:keys/actions`: the
@@ -352,6 +429,116 @@ default = ["space"]
         // A good file without plug-in entries keeps the defaults.
         std::fs::write(&path, "theme = \"x\"\n").unwrap();
         assert_eq!(keys.answer(&path, &r).as_deref(), Some("refresh"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn monitor_keys() -> ViewKeys {
+        let manifest = Manifest::parse(include_bytes!(
+            "../../../pmux-activity-monitor-plugin/package/plugin.toml"
+        ))
+        .unwrap();
+        ViewKeys::new(&manifest, 3, "main").unwrap()
+    }
+
+    fn chords(bindings: &[Binding], action: &str) -> (Vec<String>, bool) {
+        let binding = bindings
+            .iter()
+            .find(|binding| binding.action == action)
+            .unwrap();
+        (binding.chords.clone(), binding.rebound)
+    }
+
+    fn strings(chords: &[&str]) -> Vec<String> {
+        chords.iter().map(|chord| chord.to_string()).collect()
+    }
+
+    #[test]
+    fn bindings_list_each_action_in_manifest_order_with_its_default_chords() {
+        let keys = monitor_keys();
+        let bindings = keys.bindings(None);
+        assert_eq!(
+            bindings
+                .iter()
+                .map(|binding| binding.action.as_str())
+                .collect::<Vec<_>>(),
+            keys.actions
+                .iter()
+                .map(|(action, _)| action.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(chords(&bindings, "quit"), (strings(&["q"]), false));
+        assert_eq!(
+            chords(&bindings, "last"),
+            (strings(&["end", "shift+g"]), false)
+        );
+        assert_eq!(chords(&bindings, "palette"), (strings(&[":"]), false));
+        assert_eq!(
+            chords(&bindings, "interrupt"),
+            (strings(&["ctrl+c", "ctrl+shift+c"]), false)
+        );
+        assert!(bindings.iter().all(|binding| !binding.rebound));
+    }
+
+    #[test]
+    fn a_rebound_or_unbound_action_says_so_and_a_refused_config_binds_nothing() {
+        let keys = monitor_keys();
+        let user: KeyContexts = toml::from_str(
+            "[\"plugin.org.moonbase.activity-monitor.main\"]\nquit = [\"z\"]\nhelp = []\n",
+        )
+        .unwrap();
+        let bindings = keys.bindings(Some(&user));
+        assert_eq!(chords(&bindings, "quit"), (strings(&["z"]), true));
+        assert_eq!(chords(&bindings, "help"), (Vec::new(), true), "unbound");
+        assert_eq!(chords(&bindings, "first"), (strings(&["home", "g"]), false));
+
+        // Two actions on one key: the keymap refuses the context, so nothing
+        // is bound, as action-for then answers nothing.
+        let clash: KeyContexts =
+            toml::from_str("[\"plugin.org.moonbase.activity-monitor.main\"]\nquit = [\"g\"]\n")
+                .unwrap();
+        let refused = keys.bindings(Some(&clash));
+        assert_eq!(refused.len(), keys.actions.len());
+        assert!(refused
+            .iter()
+            .all(|binding| binding.chords.is_empty() && binding.rebound));
+        assert_eq!(
+            keys.action(Some(&clash), &key(frame::KeyCode::Character('q'), 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_daemon_answers_bindings_from_the_config_file_and_fails_closed() {
+        let keys = monitor_keys();
+        let dir = std::env::temp_dir().join(format!("plugin-key-bindings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        let answer = |view| worker_bindings(Some(&keys), view, &config);
+        assert_eq!(
+            chords(&answer(3).unwrap(), "quit"),
+            (strings(&["q"]), false),
+            "no config"
+        );
+        std::fs::write(
+            &config,
+            "[key_contexts.\"plugin.org.moonbase.activity-monitor.main\"]\nquit = [\"z\"]\n",
+        )
+        .unwrap();
+        assert_eq!(chords(&answer(3).unwrap(), "quit"), (strings(&["z"]), true));
+        assert_eq!(answer(4), None, "another view");
+        assert_eq!(worker_bindings(None, 3, &config), None, "no key actions");
+        std::fs::write(&config, "[key_contexts\n").unwrap();
+        assert!(answer(3)
+            .unwrap()
+            .iter()
+            .all(|binding| binding.chords.is_empty() && binding.rebound));
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        assert!(answer(3)
+            .unwrap()
+            .iter()
+            .all(|binding| binding.chords.is_empty() && binding.rebound));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

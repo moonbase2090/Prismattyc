@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use lunatui_term::{Event, Modifiers};
 use pmux_plugin_api::guest::pmux::{
     activity::{manage, read},
-    keys::actions,
+    keys::{actions, bindings},
     plugin::{host, lifecycle},
     theme::colors,
     view::frame,
@@ -207,6 +207,19 @@ impl View {
         self.monitor.palette = Palette::choose(self.choice, theme);
     }
 
+    /// Take the chords the user's keymap binds to each action, so the hints
+    /// follow a rebind on the next frame.
+    fn follow_keys(&mut self) {
+        self.monitor.ui.keys = bindings::chords(self.reference.id)
+            .map(|list| {
+                crate::keys::Bound::new(
+                    list.into_iter()
+                        .map(|binding| (binding.action, binding.chords, binding.rebound)),
+                )
+            })
+            .unwrap_or_default();
+    }
+
     fn event(&mut self, event: frame::Event) -> Result<lifecycle::Reply, String> {
         match event {
             frame::Event::Close => return Ok(lifecycle::Reply::Closed),
@@ -275,6 +288,7 @@ impl View {
             return Err("activity feed unavailable".into());
         }
         self.follow_theme();
+        self.follow_keys();
         let content = capture::render(
             &mut self.monitor,
             &self.reference.viewport,

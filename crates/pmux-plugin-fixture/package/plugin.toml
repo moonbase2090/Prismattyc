@@ -9,6 +9,7 @@ notices = ["LICENSE"]
 "pmux:view/frame" = "^2"
 "pmux:tool/call" = "^1"
 "pmux:keys/actions" = "^1"
+"pmux:keys/bindings" = "^1"
 [[contributions]]
 kind = "view"
 id = "main"

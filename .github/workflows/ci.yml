@@ -134,7 +134,7 @@ jobs:
       # Native proof on each OS: an app pane's input follows the server
       # through a restart instead of dropping every key.
       - name: Prove pane input follows a restarted server
-        run: cargo test --locked -p prismattyc-host --bin prismattyc-host attach_log::tests::writer_follows_the_server_through_a_restart -- --exact
+        run: cargo test --locked -p prismattyc-host --bin prismattyc-host -- --exact attach_log::tests::writer_follows_the_server_through_a_restart attach_log::tests::a_write_whose_reply_was_lost_is_never_sent_twice
 
       - name: Build the complete matched native installation
         if: runner.os != 'macOS'

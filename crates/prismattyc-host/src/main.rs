@@ -6365,6 +6365,15 @@ struct TransientOverlayState {
     palette: bool,
     theme_picker: bool,
     space_picker: bool,
+    /// Go to directory. Its rows, selection and query change with no pane
+    /// damage, so it forces full frames like the other pickers.
+    dir_picker: bool,
+    /// Any dialog, picker or modal menu [`open_modal`] names. A modal added
+    /// later without its own field above still forces full frames.
+    modal: bool,
+    /// The Graphite pane-header drag draws a ghost over the panes that moves
+    /// with the pointer, with or without the drag toast.
+    header_drag: bool,
     context_menu: bool,
     find_active: bool,
     tab_rename: bool,
@@ -6394,6 +6403,9 @@ fn transient_overlay_visible(state: TransientOverlayState) -> bool {
         || state.palette
         || state.theme_picker
         || state.space_picker
+        || state.dir_picker
+        || state.modal
+        || state.header_drag
         || state.context_menu
         || state.find_active
         || state.tab_rename
@@ -7106,6 +7118,12 @@ fn rasterize_frame(
         palette: host.palette.is_some(),
         theme_picker: host.theme_picker.is_some(),
         space_picker: host.space_picker.is_some(),
+        dir_picker: host.dir_picker.is_some(),
+        modal: open_modal(host).is_some(),
+        header_drag: host
+            .strip_drag
+            .as_ref()
+            .is_some_and(|drag| drag.active && matches!(drag.kind, StripDragKind::Pane { .. })),
         context_menu: host.context_menu.is_some(),
         find_active: host.find.active,
         tab_rename: host.tab_rename.is_some(),

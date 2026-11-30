@@ -501,6 +501,7 @@ fn paint_in_real_window(restore_only: bool) {
             verify_paint_bookkeeping(host);
             verify_repaint_reasons(host);
             verify_pixels_and_overlays(host);
+            verify_dir_picker_frames(host);
             verify_background(host);
             verify_alt_screen_partial_and_scrollback(host);
             verify_pane_damage_and_chrome(host);
@@ -1131,6 +1132,44 @@ fn verify_repaint_reasons(host: &mut HostState) {
         Some(FullRepaintReason::Scrollback)
     );
     host.view_scroll = 0;
+}
+
+/// Go to directory changes its rows, selection and query with no pane
+/// damage. With partial raster, such a frame presents only damaged regions
+/// (or none), so every frame while it is open must be a full one: otherwise
+/// the picker looks frozen while it still takes keys.
+/// (Pixels are not compared with a full repaint here: the modal scrim fades
+/// in over time, so two paints a moment apart differ.)
+fn verify_dir_picker_frames(host: &mut HostState) {
+    let size = host.window.inner_size();
+    let mut pixels = vec![0; size.width as usize * size.height as usize];
+    paint_full(host, &mut pixels);
+    paint_retained(host, &mut pixels);
+    host.dir_picker = Some(dir_picker::loaded(
+        "/work",
+        Some("/"),
+        &["app", "docs", "src"],
+    ));
+    let opened = paint_retained(host, &mut pixels);
+    assert!(
+        opened.full_repaint_reason.is_some(),
+        "opening the picker must paint a full frame"
+    );
+    // What a Down key does: only the selection moves.
+    host.dir_picker.as_mut().unwrap().selected = 3;
+    let moved = paint_retained(host, &mut pixels);
+    assert!(
+        moved.full_repaint_reason.is_some(),
+        "a moved selection must reach the screen: {:?}",
+        moved.full_repaint_reason
+    );
+    host.dir_picker = None;
+    host.palette_layout = None;
+    let closed = paint_retained(host, &mut pixels);
+    assert!(
+        closed.full_repaint_reason.is_some(),
+        "closing the picker must clear it"
+    );
 }
 
 fn verify_pixels_and_overlays(host: &mut HostState) {

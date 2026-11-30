@@ -408,6 +408,37 @@ pub(crate) fn display(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// A listing of `names` under `path`, for tests.
+#[cfg(test)]
+pub(crate) fn listing(path: &str, parent: Option<&str>, names: &[&str]) -> DirListing {
+    DirListing {
+        path: PathBuf::from(path),
+        parent: parent.map(PathBuf::from),
+        entries: names
+            .iter()
+            .map(|name| dir_list::DirEntry {
+                name: (*name).into(),
+                hidden: name.starts_with('.'),
+                symlink: false,
+            })
+            .collect(),
+        truncated: false,
+        skipped: 0,
+    }
+}
+
+/// A picker that has already received [`listing`], for tests.
+#[cfg(test)]
+pub(crate) fn loaded(path: &str, parent: Option<&str>, names: &[&str]) -> DirPicker {
+    let mut picker = DirPicker::new();
+    let (generation, sender) = picker.begin(path.into());
+    sender
+        .send((generation, Ok(listing(path, parent, names))))
+        .unwrap();
+    assert!(picker.poll());
+    picker
+}
+
 // ---- the window's side -------------------------------------------------
 
 use super::*;
@@ -606,7 +637,6 @@ pub(super) const FOOTER: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prismattyc_mux::dir_list::DirEntry;
 
     #[test]
     fn remapped_dir_picker_keys_act_and_the_old_keys_do_not() {
@@ -637,33 +667,6 @@ mod tests {
             press(&mut picker, enter, ModifiersState::empty()),
             Verdict::Open(_, OpenAs::Tab)
         ));
-    }
-
-    fn listing(path: &str, parent: Option<&str>, names: &[&str]) -> DirListing {
-        DirListing {
-            path: PathBuf::from(path),
-            parent: parent.map(PathBuf::from),
-            entries: names
-                .iter()
-                .map(|name| DirEntry {
-                    name: (*name).into(),
-                    hidden: name.starts_with('.'),
-                    symlink: false,
-                })
-                .collect(),
-            truncated: false,
-            skipped: 0,
-        }
-    }
-
-    fn loaded(path: &str, parent: Option<&str>, names: &[&str]) -> DirPicker {
-        let mut picker = DirPicker::new();
-        let (generation, sender) = picker.begin(path.into());
-        sender
-            .send((generation, Ok(listing(path, parent, names))))
-            .unwrap();
-        assert!(picker.poll());
-        picker
     }
 
     fn key(name: NamedKey) -> Key {

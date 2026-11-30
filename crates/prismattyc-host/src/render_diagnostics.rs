@@ -101,6 +101,9 @@ pub(super) enum Guard {
     Palette,
     ThemePicker,
     SpacePicker,
+    DirPicker,
+    Modal,
+    HeaderDrag,
     ContextMenu,
     FindActive,
     TabRename,
@@ -136,6 +139,9 @@ const GUARDS: &[(Guard, &str)] = &[
     (Guard::Palette, "palette"),
     (Guard::ThemePicker, "theme-picker"),
     (Guard::SpacePicker, "space-picker"),
+    (Guard::DirPicker, "dir-picker"),
+    (Guard::Modal, "modal"),
+    (Guard::HeaderDrag, "header-drag"),
     (Guard::ContextMenu, "context-menu"),
     (Guard::FindActive, "find-active"),
     (Guard::TabRename, "tab-rename"),
@@ -206,6 +212,9 @@ pub(super) fn record_overlay_guards(mask: &mut GuardMask, state: TransientOverla
     mask.set(Guard::Palette, state.palette);
     mask.set(Guard::ThemePicker, state.theme_picker);
     mask.set(Guard::SpacePicker, state.space_picker);
+    mask.set(Guard::DirPicker, state.dir_picker);
+    mask.set(Guard::Modal, state.modal);
+    mask.set(Guard::HeaderDrag, state.header_drag);
     mask.set(Guard::ContextMenu, state.context_menu);
     mask.set(Guard::FindActive, state.find_active);
     mask.set(Guard::TabRename, state.tab_rename);
@@ -632,6 +641,9 @@ mod tests {
             Guard::Palette,
             Guard::ThemePicker,
             Guard::SpacePicker,
+            Guard::DirPicker,
+            Guard::Modal,
+            Guard::HeaderDrag,
             Guard::ContextMenu,
             Guard::FindActive,
             Guard::TabRename,
@@ -796,6 +808,27 @@ mod tests {
                     ..TransientOverlayState::default()
                 },
                 "transparency",
+            ),
+            (
+                TransientOverlayState {
+                    dir_picker: true,
+                    ..TransientOverlayState::default()
+                },
+                "dir-picker",
+            ),
+            (
+                TransientOverlayState {
+                    modal: true,
+                    ..TransientOverlayState::default()
+                },
+                "modal",
+            ),
+            (
+                TransientOverlayState {
+                    header_drag: true,
+                    ..TransientOverlayState::default()
+                },
+                "header-drag",
             ),
         ];
         for (state, name) in cases {

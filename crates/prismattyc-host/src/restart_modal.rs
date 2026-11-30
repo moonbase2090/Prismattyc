@@ -72,6 +72,14 @@ const FAILED_OPTIONS: [(&str, &str); 2] = [
     ("Check again", "Run the update check again"),
     ("Close", "Keep the installed version"),
 ];
+/// The choices when a session server is down before anything is saved.
+const PREFLIGHT_OPTIONS: [(&str, &str); 2] = [
+    (
+        "Start and retry",
+        "Start the session server and try the update again",
+    ),
+    ("Skip and continue", "Continue without saving that session"),
+];
 const WORKING: &str = "Please wait. The app restarts when the update finishes.";
 const DONE_OPTIONS: [(&str, &str); 1] = [("Close", "Back to your sessions")];
 const DONE_KEYS: &str = "Enter or Esc close";
@@ -94,6 +102,8 @@ pub(super) struct RestartModal {
     chosen: Option<update_flow::Action>,
     hits: Hits,
     running: Option<Running>,
+    /// The update stopped before saving because a session server is down.
+    preflight: bool,
     /// Close was chosen after a failure.
     dismissed: bool,
     /// The release notes link was chosen and its page is not open yet.
@@ -147,6 +157,7 @@ impl RestartModal {
             chosen: None,
             hits: Hits::default(),
             running: None,
+            preflight: false,
             dismissed: false,
             open_notes: false,
             live: live_update_expected(),
@@ -206,7 +217,18 @@ impl RestartModal {
             .is_some_and(|running| running.meter.finished())
     }
 
+    fn failure_options(&self) -> &'static [(&'static str, &'static str)] {
+        if self.preflight {
+            &PREFLIGHT_OPTIONS
+        } else {
+            &FAILED_OPTIONS
+        }
+    }
+
     fn title(&self) -> &'static str {
+        if self.preflight {
+            return "Session server isn't running";
+        }
         match &self.running {
             Some(Running {
                 failure: Some(_), ..
@@ -278,6 +300,14 @@ impl RestartModal {
     /// Act on the selected row: choose an option or fold the session list.
     fn activate(&mut self, index: usize) {
         if self.running.is_some() {
+            if self.preflight {
+                self.chosen = match index {
+                    0 => Some(update_flow::Action::StartAndRetry),
+                    1 => Some(update_flow::Action::SkipAndContinue),
+                    _ => None,
+                };
+                return;
+            }
             // Only the choices after a failure or the finished update's
             // Close act; a running update has none.
             match (self.failure().is_some(), index) {
@@ -321,6 +351,10 @@ impl RestartModal {
         }
         if self.running.is_some() {
             if self.failure().is_none() {
+                return;
+            }
+            if self.preflight && action == "cancel" {
+                self.chosen = Some(update_flow::Action::Cancel);
                 return;
             }
             match action {
@@ -393,7 +427,7 @@ impl RestartModal {
                     rows.extend(running.meter.receipt());
                     rows.extend(error.lines().map(str::to_string));
                     rows.extend(
-                        FAILED_OPTIONS
+                        self.failure_options()
                             .iter()
                             .map(|(label, hint)| format!("{label}: {hint}")),
                     );
@@ -504,6 +538,7 @@ pub(super) fn open(
 pub(super) fn show_progress(app: &mut App, meter: &update_meter::Meter) {
     for host in app.windows.values_mut() {
         if let Some(modal) = host.restart_modal.as_mut() {
+            modal.preflight = false;
             modal.running = Some(Running {
                 meter: meter.clone(),
                 failure: None,
@@ -515,10 +550,29 @@ pub(super) fn show_progress(app: &mut App, meter: &update_meter::Meter) {
     }
 }
 
+/// The update stopped before saving. The dialog names the session server
+/// and offers to start it or to continue without that session.
+pub(super) fn show_preflight(app: &mut App, message: &str) {
+    for host in app.windows.values_mut() {
+        let Some(modal) = host.restart_modal.as_mut() else {
+            continue;
+        };
+        modal.preflight = true;
+        modal.selected = 0;
+        if let Some(running) = modal.running.as_mut() {
+            running.meter.fail();
+            running.failure = Some(message.to_string());
+        }
+        host.dirty = true;
+        host.window.request_redraw();
+    }
+}
+
 /// Hold the meter at the failed step, with the error and what to do next.
 pub(super) fn fail(app: &mut App, meter: &update_meter::Meter, error: &str) {
     for host in app.windows.values_mut() {
         if let Some(modal) = host.restart_modal.as_mut() {
+            modal.preflight = false;
             modal.running = Some(Running {
                 meter: meter.clone(),
                 failure: Some(error.into()),
@@ -993,6 +1047,7 @@ fn paint_progress(host: &mut HostState, buffer: &mut [u32], width: usize, height
     let accent = graphite::accent(&tok, focus_border_rgb(host.focus_border));
     let surface = host_overlay_surface(host);
     let modal = host.restart_modal.as_mut().unwrap();
+    let preflight = modal.preflight;
     let Some(running) = modal.running.as_ref() else {
         return;
     };
@@ -1037,7 +1092,9 @@ fn paint_progress(host: &mut HostState, buffer: &mut [u32], width: usize, height
     } else {
         Vec::new()
     };
-    let options: &[(&str, &str)] = if failed {
+    let options: &[(&str, &str)] = if failed && preflight {
+        &PREFLIGHT_OPTIONS
+    } else if failed {
         &FAILED_OPTIONS
     } else if finished {
         &DONE_OPTIONS
@@ -1691,6 +1748,44 @@ mod tests {
         m.key(&Key::Named(NamedKey::ArrowDown));
         m.key(&Key::Named(NamedKey::Enter));
         assert!(m.dismissed && m.chosen.is_none(), "Close only closes");
+
+        let mut m = modal(1);
+        running(
+            &mut m,
+            Some("Main session server isn't running; it stopped after running out of open files."),
+        );
+        m.preflight = true;
+        assert_eq!(m.title(), "Session server isn't running");
+        let rows = m.rows();
+        assert!(
+            rows.iter()
+                .any(|row| row == "Main session server isn't running; it stopped after running out of open files."),
+            "{rows:?}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("os error") || row.contains(".sock")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            &rows[rows.len() - 2..],
+            [
+                "Start and retry: Start the session server and try the update again",
+                "Skip and continue: Continue without saving that session"
+            ]
+        );
+        m.key(&Key::Named(NamedKey::Enter));
+        assert!(matches!(m.chosen, Some(update_flow::Action::StartAndRetry)));
+        let mut m = modal(1);
+        running(&mut m, Some("Space lab isn't running; not responding."));
+        m.preflight = true;
+        m.key(&Key::Named(NamedKey::ArrowDown));
+        m.key(&Key::Named(NamedKey::Enter));
+        assert!(matches!(
+            m.chosen,
+            Some(update_flow::Action::SkipAndContinue)
+        ));
 
         let mut m = modal(3);
         running(&mut m, Some("x"));

@@ -6,7 +6,9 @@
 use lunatui_badge::{Badge, Kbd, Look, Marker};
 use lunatui_core::Size;
 use lunatui_core::{Attrs, Color, Rect, Style};
-use lunatui_term::{Event, KeyCode, KeyEvent, KeyKind, MouseButton, MouseEvent, MouseKind, Scroll};
+use lunatui_term::{Event, MouseButton, MouseEvent, MouseKind, Scroll};
+
+use crate::keys::Action;
 use lunatui_text::source::VecSource;
 use lunatui_theme::{Theme, Token, Variant};
 use lunatui_ui_tokens::Tone;
@@ -636,14 +638,13 @@ impl Ui {
         }
     }
 
-    /// Applies one key. Returns true to quit.
-    pub fn key(&mut self, key: &KeyEvent, hosts: &mut [Host], now: u64) -> bool {
-        if key.kind == KeyKind::Release {
-            return false;
-        }
+    /// Applies one key press, as the action the keymap gave it (`None` for
+    /// an unbound key). Returns true to quit.
+    pub fn action(&mut self, action: Option<Action>, hosts: &mut [Host], now: u64) -> bool {
+        use Action as A;
         if let Some(prompt) = self.removal_prompt.take() {
-            match key.code {
-                KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+            match action {
+                Some(A::Select | A::Confirm) => {
                     match prompt {
                         RemovalPrompt::One(request) => self.cleanup_requests.push(request),
                         RemovalPrompt::All { tracked, untracked } => {
@@ -660,7 +661,7 @@ impl Ui {
                     }
                     self.notice = Some("Checking each session with pmuxd…".into());
                 }
-                KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q') => {
+                Some(A::Back | A::Deny | A::Quit) => {
                     self.notice = Some("Nothing was removed.".into());
                 }
                 _ => self.removal_prompt = Some(prompt),
@@ -668,110 +669,102 @@ impl Ui {
             return false;
         }
         if self.command_palette {
-            match key.code {
-                KeyCode::Char('1') => {
+            match action {
+                Some(A::PaletteRemove) => {
                     self.command_palette = false;
                     self.request_remove_selected(hosts);
                 }
-                KeyCode::Char('2') => {
+                Some(A::PaletteClear) => {
                     self.command_palette = false;
                     self.request_clear_stopped(hosts);
                 }
-                KeyCode::Esc | KeyCode::Char('q') => self.command_palette = false,
+                Some(A::Back | A::Quit) => self.command_palette = false,
                 _ => {}
             }
             return false;
         }
         self.notice = None;
-        let ctrl = key.modifiers.is_control();
-        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        if action == Some(A::Interrupt) {
             return true;
         }
         if self.help {
-            // Any key closes the help, and q still quits.
+            // Any key closes the help, and quit still quits.
             self.help = false;
-            return key.code == KeyCode::Char('q');
+            return action == Some(A::Quit);
         }
+        let Some(action) = action else {
+            return false;
+        };
         let rows = rows(hosts, self, now);
         self.current(&rows);
         let page = self.page.max(1) as isize;
-        if self.screen == Screen::List && key.code == KeyCode::Char('x') {
-            self.request_remove_selected(hosts);
-            return false;
-        }
-        if self.screen == Screen::List && key.code == KeyCode::Char('R') {
-            self.rescan = true;
-            self.notice = Some("Rescanning the live panes…".into());
-            return false;
-        }
-        if self.screen == Screen::List && key.code == KeyCode::Char('X') {
-            self.request_clear_stopped(hosts);
-            return false;
-        }
-        if self.screen == Screen::List && key.code == KeyCode::Char(':') {
-            self.command_palette = true;
-            return false;
-        }
-        match (self.screen, key.code) {
-            (_, KeyCode::Char('q')) => return true,
-            (_, KeyCode::Char('?')) => self.help = true,
-            (_, KeyCode::Char('p')) => self.pixels = !self.pixels,
-            (_, KeyCode::Char('i')) => self.hashes = !self.hashes,
-            (Screen::List, KeyCode::Up | KeyCode::Char('k')) => self.step(&rows, -1),
-            (Screen::List, KeyCode::Down | KeyCode::Char('j')) => self.step(&rows, 1),
-            (Screen::List, KeyCode::PageUp) => self.step(&rows, -page),
-            (Screen::List, KeyCode::PageDown) => self.step(&rows, page),
-            (Screen::List, KeyCode::Home | KeyCode::Char('g')) => self.step(&rows, isize::MIN / 2),
-            (Screen::List, KeyCode::End | KeyCode::Char('G')) => self.step(&rows, isize::MAX / 2),
-            (Screen::List, KeyCode::Tab) if key.modifiers.is_shift() => {
-                self.jump_host(&rows, false, hosts.len());
+        if self.screen == Screen::List {
+            match action {
+                A::Remove => {
+                    self.request_remove_selected(hosts);
+                    return false;
+                }
+                A::Rescan => {
+                    self.rescan = true;
+                    self.notice = Some("Rescanning the live panes…".into());
+                    return false;
+                }
+                A::ClearStopped => {
+                    self.request_clear_stopped(hosts);
+                    return false;
+                }
+                A::Palette => {
+                    self.command_palette = true;
+                    return false;
+                }
+                _ => {}
             }
-            (Screen::List, KeyCode::Tab) => self.jump_host(&rows, true, hosts.len()),
-            (Screen::List, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l')) => {
+        }
+        match (self.screen, action) {
+            (_, A::Quit) => return true,
+            (_, A::Help) => self.help = true,
+            (_, A::Pixels) => self.pixels = !self.pixels,
+            (_, A::Ids) => self.hashes = !self.hashes,
+            (Screen::List, A::Up) => self.step(&rows, -1),
+            (Screen::List, A::Down) => self.step(&rows, 1),
+            (Screen::List, A::PageUp) => self.step(&rows, -page),
+            (Screen::List, A::PageDown) => self.step(&rows, page),
+            (Screen::List, A::First) => self.step(&rows, isize::MIN / 2),
+            (Screen::List, A::Last) => self.step(&rows, isize::MAX / 2),
+            (Screen::List, A::PreviousHost) => self.jump_host(&rows, false, hosts.len()),
+            (Screen::List, A::NextHost) => self.jump_host(&rows, true, hosts.len()),
+            (Screen::List, A::Select | A::Open) => {
                 if self.selected.is_some() {
                     self.screen = Screen::Timeline;
                     self.timeline_offset = 0;
                 }
             }
-            (Screen::List, KeyCode::Char('d')) => {
+            (Screen::List, A::Details) => {
                 if self.selected.is_some() {
                     self.open_details();
                 }
             }
-            (Screen::List, KeyCode::Char('f')) => self.filter = self.filter.next(),
-            (Screen::List, KeyCode::Char('s')) => self.sort = self.sort.next(),
-            (
-                Screen::Timeline | Screen::Details,
-                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace,
-            ) => {
-                self.screen = Screen::List;
-            }
-            (Screen::Details, KeyCode::Up | KeyCode::Char('k')) => self.move_cursor(-1),
-            (Screen::Details, KeyCode::Down | KeyCode::Char('j')) => self.move_cursor(1),
-            (Screen::Details, KeyCode::PageUp) => self.move_cursor(-page),
-            (Screen::Details, KeyCode::PageDown) => self.move_cursor(page),
-            (Screen::Details, KeyCode::Home | KeyCode::Char('g')) => {
-                self.move_cursor(isize::MIN / 2)
-            }
-            (Screen::Details, KeyCode::End | KeyCode::Char('G')) => {
-                self.move_cursor(isize::MAX / 2)
-            }
-            (Screen::Details, KeyCode::Enter | KeyCode::Char(' ')) => {
-                self.toggle_line(self.detail_cursor)
-            }
-            (Screen::Details, KeyCode::Char('e')) => self.toggle_all(),
-            (Screen::Timeline, KeyCode::Up | KeyCode::Char('k')) => {
+            (Screen::List, A::Filter) => self.filter = self.filter.next(),
+            (Screen::List, A::Sort) => self.sort = self.sort.next(),
+            (Screen::Timeline | Screen::Details, A::Back) => self.screen = Screen::List,
+            (Screen::Details, A::Up) => self.move_cursor(-1),
+            (Screen::Details, A::Down) => self.move_cursor(1),
+            (Screen::Details, A::PageUp) => self.move_cursor(-page),
+            (Screen::Details, A::PageDown) => self.move_cursor(page),
+            (Screen::Details, A::First) => self.move_cursor(isize::MIN / 2),
+            (Screen::Details, A::Last) => self.move_cursor(isize::MAX / 2),
+            (Screen::Details, A::Select | A::ToggleLine) => self.toggle_line(self.detail_cursor),
+            (Screen::Details, A::ToggleAll) => self.toggle_all(),
+            (Screen::Timeline, A::Up) => {
                 self.timeline_offset = self.timeline_offset.saturating_sub(1);
             }
-            (Screen::Timeline, KeyCode::Down | KeyCode::Char('j')) => self.timeline_offset += 1,
-            (Screen::Timeline, KeyCode::PageUp) => {
+            (Screen::Timeline, A::Down) => self.timeline_offset += 1,
+            (Screen::Timeline, A::PageUp) => {
                 self.timeline_offset = self.timeline_offset.saturating_sub(page as usize);
             }
-            (Screen::Timeline, KeyCode::PageDown) => self.timeline_offset += page as usize,
-            (Screen::Timeline, KeyCode::Home | KeyCode::Char('g')) => self.timeline_offset = 0,
-            (Screen::Timeline, KeyCode::End | KeyCode::Char('G')) => {
-                self.timeline_offset = usize::MAX / 2
-            }
+            (Screen::Timeline, A::PageDown) => self.timeline_offset += page as usize,
+            (Screen::Timeline, A::First) => self.timeline_offset = 0,
+            (Screen::Timeline, A::Last) => self.timeline_offset = usize::MAX / 2,
             _ => {}
         }
         false
@@ -841,7 +834,7 @@ impl Ui {
 
     pub fn event(&mut self, event: &Event, hosts: &mut [Host], now: u64) -> bool {
         match event {
-            Event::Key(key) => self.key(key, hosts, now),
+            // Keys arrive as actions, through `Ui::action`.
             Event::Mouse(mouse) => {
                 self.mouse(mouse, hosts, now);
                 false
@@ -2925,11 +2918,21 @@ pub(crate) mod tests_support {
     use crate::model::tests::{page_in, record_run};
     use anyhow::Result;
     use lunatui_core::{ClusterTable, Grid};
+    use lunatui_term::{KeyCode, KeyEvent};
 
     pub const NOW: u64 = 1_000_000;
 
     pub fn press(monitor: &mut Monitor, code: KeyCode) -> bool {
-        monitor.event(&Event::Key(KeyEvent::press(code)))
+        send(monitor, KeyEvent::press(code))
+    }
+
+    /// Sends a key the way the host does: the default keymap names its
+    /// action, and a release never reaches the monitor.
+    pub fn send(monitor: &mut Monitor, key: KeyEvent) -> bool {
+        match crate::keys::tests_support::action(&key) {
+            Some(action) => monitor.key(action),
+            None => false,
+        }
     }
 
     /// Two hosts: mac with three seats in different states, windows disconnected with one.
@@ -3010,6 +3013,7 @@ mod tests {
     use crate::app::Monitor;
     use crate::model::tests::{page_in, record_run};
     use anyhow::Result;
+    use lunatui_term::{KeyCode, KeyEvent, KeyKind};
 
     /// Reviewed frames: each was checked against the design note before being pinned here.
     const FRAMES: &[(u16, u16, &str, &str)] = &[
@@ -3349,6 +3353,42 @@ mod tests {
     }
 
     #[test]
+    fn the_removal_prompt_and_picker_keep_their_keys_and_ignore_the_rest() {
+        let ctrl_c = || {
+            KeyEvent::press(KeyCode::Char('c')).modifiers(lunatui_term::Modifiers::new().control())
+        };
+        // Every cancel key closes the prompt without removing anything; quit
+        // and Ctrl+C do not quit while it is open.
+        for cancel in [
+            KeyCode::Char('n'),
+            KeyCode::Char('N'),
+            KeyCode::Char('q'),
+            KeyCode::Esc,
+        ] {
+            let mut monitor = stopped_monitor();
+            press_char(&mut monitor, 'x');
+            assert!(!send(&mut monitor, ctrl_c()), "Ctrl+C waits for an answer");
+            assert!(monitor.ui.removal_prompt.is_some());
+            assert!(!press(&mut monitor, cancel), "{cancel:?} does not quit");
+            assert!(monitor.ui.removal_prompt.is_none(), "{cancel:?} cancels");
+            assert!(monitor.ui.take_cleanup_requests().is_empty());
+        }
+        // A shifted Y from a terminal that reports no Shift still confirms.
+        let mut monitor = stopped_monitor();
+        press_char(&mut monitor, 'x');
+        press_char(&mut monitor, 'Y');
+        assert_eq!(monitor.ui.take_cleanup_requests().len(), 1);
+        // The picker ignores Ctrl+C and closes on Esc.
+        let mut monitor = stopped_monitor();
+        press_char(&mut monitor, ':');
+        assert!(!send(&mut monitor, ctrl_c()));
+        assert!(monitor.ui.command_palette);
+        press(&mut monitor, KeyCode::Esc);
+        assert!(!monitor.ui.command_palette);
+        assert!(monitor.ui.removal_prompt.is_none());
+    }
+
+    #[test]
     fn command_palette_runs_selected_remove_and_clear_all() {
         let mut one = stopped_monitor();
         press_char(&mut one, ':');
@@ -3559,11 +3599,12 @@ mod tests {
         let mut monitor = fleet()?;
         monitor.frame(80, 24, 0);
         let release = KeyEvent::press(KeyCode::Char('j')).kind(KeyKind::Release);
-        monitor.event(&Event::Key(release));
+        send(&mut monitor, release);
         assert_eq!(selected(&monitor), Some((0, "builder".into())));
-        monitor.event(&Event::Key(
+        send(
+            &mut monitor,
             KeyEvent::press(KeyCode::Char('q')).kind(KeyKind::Release),
-        ));
+        );
         press(&mut monitor, KeyCode::Char('?'));
         assert!(monitor.ui.help);
         assert!(
@@ -3596,9 +3637,9 @@ mod tests {
             "Tab skips the empty host"
         );
         let back = KeyEvent::press(KeyCode::Tab).modifiers(lunatui_term::Modifiers::new().shift());
-        monitor.event(&Event::Key(back.clone()));
+        send(&mut monitor, back.clone());
         assert_eq!(selected(&monitor), Some((0, "one".into())));
-        monitor.event(&Event::Key(back));
+        send(&mut monitor, back);
         assert_eq!(
             selected(&monitor),
             Some((2, "two".into())),
@@ -4505,7 +4546,20 @@ mod tests {
         monitor.ui.help = true;
         let key =
             KeyEvent::press(KeyCode::Char('c')).modifiers(lunatui_term::Modifiers::new().control());
-        assert!(monitor.event(&Event::Key(key)));
+        assert!(send(&mut monitor, key));
+    }
+
+    #[test]
+    fn space_expands_a_details_line_like_enter() {
+        let mut monitor = long_command_seat().unwrap();
+        draw(&mut monitor, 60, 24);
+        let line = monitor.ui.detail_cursor;
+        let before = monitor.ui.flipped.clone();
+        press_char(&mut monitor, ' ');
+        assert_ne!(monitor.ui.flipped, before, "space toggles the line");
+        press(&mut monitor, KeyCode::Enter);
+        assert_eq!(monitor.ui.flipped, before, "enter toggles it back");
+        assert_eq!(monitor.ui.detail_cursor, line);
     }
 
     const LONG_COMMAND: &str = "run-checks --suite activity-monitor-plugin --reporter verbose --token [redacted] --out build/results/activity-monitor-plugin.json";

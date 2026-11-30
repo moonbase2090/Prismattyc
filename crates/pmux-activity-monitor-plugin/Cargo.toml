@@ -25,3 +25,7 @@ lunatui-text.workspace = true
 lunatui-theme.workspace = true
 lunatui-ui-tokens.workspace = true
 lunatui-widgets = { workspace = true, features = ["graphite-text", "widget-list"] }
+
+[dev-dependencies]
+prismattyc-keys = { path = "../prismattyc-keys" }
+toml.workspace = true

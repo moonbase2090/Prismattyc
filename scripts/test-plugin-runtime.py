@@ -212,9 +212,9 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
     connections = []
     log = (scratch / "daemon.log").open("wb")
 
-    def setting(on):
+    def setting(on, extra=""):
         temporary = config.with_suffix(".new")
-        temporary.write_text(f"start_at_login = false\n[mux]\nexperimental_activity = {'true' if on else 'false'}\n")
+        temporary.write_text(f"start_at_login = false\n[mux]\nexperimental_activity = {'true' if on else 'false'}\n{extra}")
         os.replace(temporary, config)
 
     def start(restore_workspace=False):
@@ -903,7 +903,21 @@ sys.stdin.readline()
         core("send", str(pane), "x", "--literal", "--force")
         assert connection.request("resize", window_id=window["id"], cols=42, rows=12)["status"] == "ok"
         screen("fixture-seat")
-        core("send", str(pane), "q", "--literal", "--force")
+        # Monitor 1.5.0 takes its keys from the keymap: move quit from q to z.
+        # A pinned bundle may still carry an earlier monitor that reads raw keys.
+        selected = cli("inspect", "org.moonbase.activity-monitor")["state"]["selected"]["version"]
+        quit_key = "q"
+        if tuple(map(int, selected.split("."))) >= (1, 5, 0):
+            setting(True, '[key_contexts."plugin.org.moonbase.activity-monitor.main"]\nquit = ["z"]\n')
+            core("send", str(pane), "q", "--literal", "--force")
+            core("send", str(pane), "?", "--literal", "--force")
+            screen("Keys")
+            core("send", str(pane), "x", "--literal", "--force")
+            quit_key = "z"
+            print(f"PASS monitor {selected} keys follow the config: q unbound, z quits", flush=True)
+        else:
+            print(f"SKIP live key rebinding: monitor {selected} predates key actions", flush=True)
+        core("send", str(pane), quit_key, "--literal", "--force")
         try:
             restored = screen("view-restored")
         except AssertionError:

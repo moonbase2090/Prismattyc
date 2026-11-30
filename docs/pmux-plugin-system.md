@@ -413,6 +413,11 @@ the view with no actions rather than silently using its defaults; with no
 config at all, the defaults apply. A view gets actions only when the
 interface is negotiated as available for it.
 
+A typed character matches by the character itself, because terminals differ
+in whether they report the Shift that produced it: an uppercase letter is
+Shift plus that letter, so `G` matches `shift+g` and never `g`, and any other
+character is its own glyph without Shift, so `?` and `:` match as written.
+
 The initial `start` context contains the selected exact versions, admitted
 contributions, resource limits and feature flags. `ready` confirms that context
 before any view/tool dispatch. It establishes no guest-chosen identity or new

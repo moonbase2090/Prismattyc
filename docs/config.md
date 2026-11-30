@@ -1692,6 +1692,17 @@ plug-in's manifest, and you rebind them the same way:
 refresh = "ctrl+r"
 ```
 
+The activity monitor's views are `main`, `block` and `ascii`, and
+[its keys](activity-monitor-ui.md#keys) list their actions. For example, to
+move between seats with Ctrl+N and Ctrl+P instead of `j` and `k` in the main
+view:
+
+```toml
+[key_contexts."plugin.org.moonbase.activity-monitor.main"]
+down = ["down", "ctrl+n"]
+up = ["up", "ctrl+p"]
+```
+
 `pmux render-status --json` lists the contexts open now under
 `keys.contexts`, top first: the first one in the list gets a key before the
 others.

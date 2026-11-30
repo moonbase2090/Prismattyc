@@ -95,7 +95,9 @@ fn note_with(socket: &Path, budget: &FdNote) {
             }
             format!("{used} {limit}\n")
         }
+        #[cfg(unix)]
         SoftLimit::Unlimited => format!("{used} unlimited\n"),
+        #[cfg(unix)]
         SoftLimit::Unknown => return,
     };
     let _ = crate::private_fs::write(budget_path(socket), body.as_bytes());
@@ -103,7 +105,9 @@ fn note_with(socket: &Path, budget: &FdNote) {
 
 enum SoftLimit {
     Limited(u64),
+    #[cfg(unix)]
     Unlimited,
+    #[cfg(unix)]
     Unknown,
 }
 

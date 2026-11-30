@@ -680,6 +680,13 @@ class Flow:
         Returns what was still running from this build's binaries after
         both trees were stopped, after killing it too.
         """
+        # The app adopts the daemon with a supervisor when it starts, and a
+        # supervisor restarts a daemon that is killed. Stop the server in
+        # order first, which ends its supervisor too; then kill what is left.
+        try:
+            self.cli("stop", check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         for process in (self.host, self.daemon):
             if process and process.poll() is None:
                 kill_tree(process)

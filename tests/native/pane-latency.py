@@ -108,7 +108,8 @@ def trial(bins, mode, samples):
                     continue
                 return f
             raise RuntimeError(f"missing {mode} presented frame: {history[-8:]}")
-        frame(False)
+        first = frame(False)
+        full_chrome_bytes = int(first["write_bytes"]) if mode == "gpu" else None
         times = []
         uploads = []
         warm_frames = 0
@@ -130,9 +131,11 @@ def trial(bins, mode, samples):
                 uploads.append(int(f["write_bytes"]))
         if mode == "gpu" and not adapter:
             raise RuntimeError("renderer did not identify its GPU adapter")
+        if mode == "gpu" and max(uploads) >= full_chrome_bytes:
+            raise RuntimeError(f"one-row update uploaded a full chrome surface ({max(uploads)} bytes)")
         return dict(renderer=mode, backend=f["present_backend"], adapter=adapter,
                     samples=len(times), median_us=statistics.median(times),
-                    max_write_bytes=max(uploads))
+                    max_write_bytes=max(uploads), full_chrome_bytes=full_chrome_bytes)
 
 
 def main():

@@ -1171,6 +1171,8 @@ struct HostState {
     #[cfg(target_os = "macos")]
     _clipboard_responder: Option<objc2::rc::Retained<objc2_app_kit::NSResponder>>,
     present: Option<PresentBackend>,
+    #[cfg(feature = "gpu")]
+    cpu_use_iosurface: bool,
     font: FontMetrics,
     font_loader: Option<font_load::Handle>,
     pending_font_load: Option<PendingFontLoad>,
@@ -3691,8 +3693,7 @@ impl App {
             // capable tile presenter. Restore its background for opaque configs.
             #[cfg(target_os = "macos")]
             if wants_alpha_visual(&self.file_config) != wants_alpha_visual(&prior) {
-                host.window
-                    .set_transparent(wants_alpha_visual(&self.file_config));
+                set_macos_transparency(host, wants_alpha_visual(&self.file_config));
             }
             // The alpha visual is chosen once, at window creation. Reloading a
             // lower window_opacity into an opaque window would paint the
@@ -4834,6 +4835,8 @@ impl App {
                 #[cfg(target_os = "macos")]
                 _clipboard_responder: clipboard_responder,
                 present: Some(present),
+                #[cfg(feature = "gpu")]
+                cpu_use_iosurface: use_iosurface,
                 font,
                 font_loader,
                 pending_font_load: None,
@@ -5221,9 +5224,13 @@ impl App {
                     false,
                     host.alpha_visual,
                     false,
-                    false,
+                    host.cpu_use_iosurface,
                 ) {
                     eprintln!("prismattyc-host: GPU present failed ({error:#}); switching to CPU");
+                    #[cfg(target_os = "macos")]
+                    {
+                        host.alpha_visual = cpu.carries_alpha(&host.window);
+                    }
                     present = cpu;
                     host.window.request_redraw();
                 }
@@ -17978,6 +17985,29 @@ fn persist_transparency(writes: &[transparency::Write]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn set_macos_transparency(host: &mut HostState, wants: bool) {
+    #[cfg(feature = "gpu")]
+    if wants && matches!(host.present, Some(PresentBackend::Gpu(_))) {
+        match open_present_backend(
+            host.window.clone(),
+            false,
+            true,
+            false,
+            host.cpu_use_iosurface,
+        ) {
+            Ok(cpu) => {
+                host.alpha_visual = cpu.carries_alpha(&host.window);
+                host.present = Some(cpu);
+                host.pending_full_repaint = Some(FullRepaintReason::Fallback);
+                host.dirty = true;
+            }
+            Err(error) => eprintln!("prismattyc-host: could not enable window alpha: {error:#}"),
+        }
+    }
+    host.window.set_transparent(wants);
+}
+
 fn apply_transparency_live(
     host: &mut HostState,
     values: &transparency::Values,
@@ -18029,7 +18059,7 @@ fn apply_transparency_live(
     if window_changed || chrome_changed || blur_changed {
         let wants =
             values.window_blur || values.window_opacity < 1.0 || values.chrome_opacity < 1.0;
-        host.window.set_transparent(wants);
+        set_macos_transparency(host, wants);
     }
     if host.alpha_visual && (window_changed || chrome_changed) {
         let chrome = if values.chrome_follows {

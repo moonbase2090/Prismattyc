@@ -2450,6 +2450,12 @@ impl PtySession {
         self.child.process_id()
     }
 
+    /// The program was handed to another owner, so dropping the session
+    /// must not signal it.
+    pub fn program_released(&self) -> bool {
+        self.reaped
+    }
+
     /// A close-on-exec duplicate of the master for reading output, in place of
     /// [`take_reader`]. Unlike the boxed reader it can be polled, so a reader
     /// thread can wait on it and on a stop signal together. Reads that fail with

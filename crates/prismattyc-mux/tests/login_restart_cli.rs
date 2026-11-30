@@ -225,8 +225,66 @@ fn an_existing_socket_is_not_a_daemon_readiness_signal() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A stand-in for the app: it records its arguments next to itself, in the
+/// FIFO `host-stub.fifo` when a test waits on one, else in `host-stub.calls`.
+/// A test must never open a real app window: one left running stays attached
+/// to a test server that is gone, and takes no keys on the user's desktop.
+fn host_stub(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = root.join("host-stub");
+    if !stub.exists() {
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nif [ -p \"$0.fifo\" ]; then echo \"$*\" > \"$0.fifo\"; else echo \"$*\" >> \"$0.calls\"; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    stub
+}
+
+/// The read end of the stand-in app's FIFO, opened before the launch so the
+/// stand-in's write never blocks.
+struct HostLaunches(std::fs::File);
+
+impl HostLaunches {
+    fn open(root: &Path) -> Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        let fifo = host_stub(root).with_extension("fifo");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        Self(file)
+    }
+
+    /// The arguments of the next launch, or "" when none comes in `timeout`.
+    fn next(&self, timeout: Duration) -> String {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let mut ready = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of the call.
+        let polled = unsafe { libc::poll(&mut ready, 1, timeout.as_millis() as libc::c_int) };
+        if polled <= 0 {
+            return String::new();
+        }
+        let mut text = String::new();
+        let _ = (&self.0).read_to_string(&mut text);
+        text
+    }
+}
+
 fn apply_isolation(command: &mut Command, root: &Path) {
     command
+        .env("PRISMATTYC_HOST", host_stub(root))
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"))
@@ -1597,8 +1655,16 @@ fn consented_restart_and_restore_keep_every_space_member() {
         listed.contains("desk  2 sessions"),
         "a restart must not empty the Space: {listed}"
     );
+    // The app starts detached, so wait on the stand-in's FIFO for its record.
+    let launches = HostLaunches::open(&root);
     let reopened = pmux(&["space", "open", "desk", "--replace", "--no-run"]);
     assert!(reopened.status.success(), "{}", text(&reopened));
+    // The window it asked for went to the stand-in, never to a real app.
+    let calls = launches.next(Duration::from_secs(10));
+    assert!(
+        calls.contains("--attach-title alpha") && calls.contains("--attach-title beta"),
+        "space open must ask the stand-in app for the Space's window: {calls:?}"
+    );
     let sessions = ok(&pmux(&["restart", "--plan", "--json"]));
     assert!(sessions.contains("\"alpha\""), "{sessions}");
     assert!(sessions.contains("\"beta\""), "{sessions}");

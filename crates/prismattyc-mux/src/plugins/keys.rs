@@ -96,7 +96,10 @@ fn event(key: &frame::Key) -> Option<(Logical, Mods)> {
         super_key: bit(pmux_plugin_api::modifiers::SUPER),
     };
     let logical = match key.code {
-        frame::KeyCode::Character(c) => Logical::Character(c.to_string()),
+        frame::KeyCode::Character(c) => {
+            mods = prismattyc_keys::typed_character_mods(c, mods);
+            Logical::Character(c.to_string())
+        }
         frame::KeyCode::Function(n) => Logical::Named(function(n)?),
         frame::KeyCode::Named(named) => Logical::Named(match named {
             frame::NamedKey::Escape => KeyName::Escape,
@@ -167,6 +170,90 @@ default = ["r", "f5", "shift+tab"]
 
     fn key(code: frame::KeyCode, modifiers: u8) -> frame::Key {
         frame::Key { code, modifiers }
+    }
+
+    #[test]
+    fn the_activity_monitor_manifest_is_accepted_and_resolves_its_keys() {
+        let manifest = Manifest::parse(include_bytes!(
+            "../../../pmux-activity-monitor-plugin/package/plugin.toml"
+        ))
+        .expect("the shipped monitor manifest is valid");
+        let shift = pmux_plugin_api::modifiers::SHIFT;
+        for view in ["main", "block", "ascii"] {
+            let keys = ViewKeys::new(&manifest, 1, view).expect("the view has key actions");
+            let action =
+                |code, modifiers| keys.action(None, &key(code, modifiers)).unwrap_or_default();
+            let c = frame::KeyCode::Character;
+            assert_eq!(action(c('g'), 0), "first");
+            assert_eq!(action(c('G'), 0), "last");
+            assert_eq!(action(c('G'), shift), "last");
+            assert_eq!(action(c(':'), shift), "palette");
+            assert_eq!(action(c('X'), 0), "clear_stopped");
+            assert_eq!(
+                action(frame::KeyCode::Named(frame::NamedKey::BackTab), 0),
+                "previous_host"
+            );
+            assert_eq!(
+                action(c('c'), pmux_plugin_api::modifiers::CONTROL),
+                "interrupt"
+            );
+            assert_eq!(action(c('z'), 0), "", "an unbound key has no action");
+        }
+    }
+
+    #[test]
+    fn a_typed_character_matches_the_same_chord_whatever_shift_the_terminal_reports() {
+        let manifest = Manifest::parse(
+            br#"
+manifest_version = 2
+id = "org.moonbase.example"
+version = "1.2.3"
+plugin_api = ">=2, <3"
+component = "view.wasm"
+notices = ["LICENSE"]
+[requires]
+"pmux:view/frame" = "^2"
+"pmux:keys/actions" = "^1"
+[[contributions]]
+kind = "view"
+id = "main"
+title = "Example"
+[[keys]]
+contribution = "main"
+action = "first"
+description = "First row"
+default = ["g"]
+[[keys]]
+contribution = "main"
+action = "last"
+description = "Last row"
+default = ["shift+g"]
+[[keys]]
+contribution = "main"
+action = "help"
+description = "Show the keys"
+default = ["?"]
+[[keys]]
+contribution = "main"
+action = "toggle"
+description = "Toggle the line"
+default = ["space"]
+"#,
+        )
+        .unwrap();
+        let keys = ViewKeys::new(&manifest, 7, "main").unwrap();
+        let shift = pmux_plugin_api::modifiers::SHIFT;
+        let action =
+            |c, modifiers| keys.action(None, &key(frame::KeyCode::Character(c), modifiers));
+        // A legacy terminal sends "G" alone; one with full key reports sends
+        // Shift too. Both are Shift+G, never plain g.
+        assert_eq!(action('G', 0).as_deref(), Some("last"));
+        assert_eq!(action('G', shift).as_deref(), Some("last"));
+        assert_eq!(action('g', 0).as_deref(), Some("first"));
+        // A symbol is its glyph, with or without the Shift that typed it.
+        assert_eq!(action('?', 0).as_deref(), Some("help"));
+        assert_eq!(action('?', shift).as_deref(), Some("help"));
+        assert_eq!(action(' ', 0).as_deref(), Some("toggle"));
     }
 
     #[test]

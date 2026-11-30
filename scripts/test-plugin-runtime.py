@@ -212,9 +212,9 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
     connections = []
     log = (scratch / "daemon.log").open("wb")
 
-    def setting(on):
+    def setting(on, extra=""):
         temporary = config.with_suffix(".new")
-        temporary.write_text(f"start_at_login = false\n[mux]\nexperimental_activity = {'true' if on else 'false'}\n")
+        temporary.write_text(f"start_at_login = false\n[mux]\nexperimental_activity = {'true' if on else 'false'}\n{extra}")
         os.replace(temporary, config)
 
     def start(restore_workspace=False):
@@ -903,7 +903,13 @@ sys.stdin.readline()
         core("send", str(pane), "x", "--literal", "--force")
         assert connection.request("resize", window_id=window["id"], cols=42, rows=12)["status"] == "ok"
         screen("fixture-seat")
+        # The monitor's keys come from the keymap: move quit from q to z.
+        setting(True, '[key_contexts."plugin.org.moonbase.activity-monitor.main"]\nquit = ["z"]\n')
         core("send", str(pane), "q", "--literal", "--force")
+        core("send", str(pane), "?", "--literal", "--force")
+        screen("Keys")
+        core("send", str(pane), "x", "--literal", "--force")
+        core("send", str(pane), "z", "--literal", "--force")
         try:
             restored = screen("view-restored")
         except AssertionError:

@@ -46,6 +46,12 @@ impl Monitor {
         self.ui.event(event, &mut self.hosts, self.now_ms)
     }
 
+    /// One key press, as the action the host's keymap gave it (`None` when
+    /// the key is unbound). Returns true to quit.
+    pub fn key(&mut self, action: Option<crate::keys::Action>) -> bool {
+        self.ui.action(action, &mut self.hosts, self.now_ms)
+    }
+
     /// Graphite whenever the host shows pixels, the viewer has not turned
     /// them off with `p` and the fonts are loaded. Cells otherwise.
     pub fn mode(&self, pixels: bool) -> RenderMode {

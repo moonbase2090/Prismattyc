@@ -144,22 +144,37 @@ Enter opens the timeline for the selected seat, and in the wide tier the timelin
 
 ## Keys
 
-| Key | Action |
-| --- | --- |
-| `↑` `↓` / `k` `j` | Move the selection; in the timeline, scroll |
-| `PgUp` `PgDn`, `Home` `End` / `g` `G` | Move by page, or to the first or last row |
-| `Tab` / `Shift-Tab` | Jump to the next or previous host |
-| `Enter` / `→` / `l` | Open the timeline |
-| `Esc` / `←` / `h` | Back to the list |
-| `f` | Filter: all, needs attention (waiting, stuck, failed, stale), working |
-| `s` | Sort: by name, by most recent, by state |
-| `x` | Remove the selected row. A stopped session is cleaned up after confirmation if pmuxd still tracks it; a no-agent row is only hidden and its session keeps running (it returns if an agent starts there) |
-| `R` | Rescan: poll the live panes now and report how many rows have no agent, are idle or are stuck |
-| `X` | Clear all stopped sessions with the same confirmation and live-session refusal |
-| `:` | Open the monitor command picker for either removal action |
-| `p` | Toggle pixel lanes when the terminal supports them |
-| `?` | Show the keys |
-| `q` / `Ctrl-C` | Quit |
+| Key | Action name | Action |
+| --- | --- | --- |
+| `↑` `↓` / `k` `j` | `up`, `down` | Move the selection; in the timeline, scroll; in the details, move the line cursor |
+| `PgUp` `PgDn` | `page_up`, `page_down` | Move by a page |
+| `Home` `End` / `g` `G` | `first`, `last` | Go to the first or last row or line |
+| `Tab` / `Shift-Tab` | `next_host`, `previous_host` | Jump to the next or previous host |
+| `Enter` | `select` | Open the timeline; in the details, expand or collapse the line; in a removal prompt, confirm |
+| `→` / `l` | `open` | Open the timeline |
+| `Esc` / `←` / `h` / `Backspace` | `back` | Back to the list; in a prompt or the command picker, cancel |
+| `d` | `details` | Open the selected seat's details |
+| `Space` / `e` | `toggle_line`, `toggle_all` | In the details, expand or collapse the line, or every line |
+| `f` | `filter` | Filter: all, needs attention (waiting, stuck, failed, stale), working |
+| `s` | `sort` | Sort: by name, by most recent, by state |
+| `x` | `remove` | Remove the selected row. A stopped session is cleaned up after confirmation if pmuxd still tracks it; a no-agent row is only hidden and its session keeps running (it returns if an agent starts there) |
+| `R` | `rescan` | Rescan: poll the live panes now and report how many rows have no agent, are idle or are stuck |
+| `X` | `clear_stopped` | Clear all stopped sessions with the same confirmation and live-session refusal |
+| `:` | `palette` | Open the monitor command picker for either removal action |
+| `1` / `2` | `palette_remove`, `palette_clear` | In the command picker, run the first or second action |
+| `y` / `n` | `confirm`, `deny` | Confirm or cancel a removal |
+| `p` | `pixels` | Toggle pixel lanes when the terminal supports them |
+| `i` | `ids` | Show or hide run and operation ids |
+| `?` | `help` | Show the keys |
+| `q` | `quit` | Quit; in a prompt or the command picker, cancel |
+| `Ctrl-C` | `interrupt` | Quit, unless a prompt or the command picker is open |
+
+Every key is a key action of the monitor's package, and the host's keymap
+says which action a key means. Rebind them in the config under
+`[key_contexts."plugin.org.moonbase.activity-monitor.<view>"]`, where the
+view is `main`, `block` or `ascii`; see
+[keys that act in one part of the app](config.md#keys-that-act-in-one-part-of-the-app).
+The footer and the keys panel show the default keys.
 
 Sorting by name is the default, so rows don't jump while you read them.
 Removal hides stale rows across refreshes. If pmuxd still tracks a stopped

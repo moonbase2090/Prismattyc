@@ -3,15 +3,16 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use lunatui_term::{Event, KeyCode, KeyEvent, Modifiers};
+use lunatui_term::{Event, Modifiers};
 use pmux_plugin_api::guest::pmux::{
     activity::{manage, read},
+    keys::actions,
     plugin::{host, lifecycle},
     theme::colors,
     view::frame,
 };
 use pmux_plugin_api::monitor::GraphStyle;
-use pmux_plugin_api::{activity, modifiers as bits, API_VERSION};
+use pmux_plugin_api::{activity, API_VERSION};
 
 use crate::{
     app::Monitor,
@@ -222,7 +223,11 @@ impl View {
             }
             frame::Event::Key(key) => {
                 self.monitor.now_ms = self.clock.wall_ms;
-                if self.monitor.event(&Event::Key(key_event(key))) {
+                // The host's keymap names the action, so the keys follow the
+                // user's config.
+                let action = actions::action_for(self.reference.id, key)
+                    .and_then(|name| crate::keys::Action::from_name(&name));
+                if self.monitor.key(action) {
                     return Ok(lifecycle::Reply::Closed);
                 }
                 if self.monitor.ui.take_rescan() {
@@ -292,49 +297,6 @@ impl View {
             content,
         }))
     }
-}
-
-fn key_event(key: frame::Key) -> KeyEvent {
-    let mut modifiers = Modifiers::new();
-    for (bit, apply) in [
-        (bits::SHIFT, Modifiers::shift as fn(Modifiers) -> Modifiers),
-        (bits::ALT, Modifiers::alt),
-        (bits::CONTROL, Modifiers::control),
-        (bits::SUPER, Modifiers::super_key),
-        (bits::HYPER, Modifiers::hyper),
-        (bits::META, Modifiers::meta),
-        (bits::CAPS_LOCK, Modifiers::caps_lock),
-        (bits::NUM_LOCK, Modifiers::num_lock),
-    ] {
-        if key.modifiers & bit != 0 {
-            modifiers = apply(modifiers);
-        }
-    }
-    let code = match key.code {
-        frame::KeyCode::Character(character) => KeyCode::Char(character),
-        frame::KeyCode::Function(number) => KeyCode::F(number),
-        frame::KeyCode::Named(named) => match named {
-            frame::NamedKey::Escape => KeyCode::Esc,
-            frame::NamedKey::Enter => KeyCode::Enter,
-            frame::NamedKey::Tab => KeyCode::Tab,
-            frame::NamedKey::BackTab => {
-                modifiers = modifiers.shift();
-                KeyCode::Tab
-            }
-            frame::NamedKey::Backspace => KeyCode::Backspace,
-            frame::NamedKey::Delete => KeyCode::Delete,
-            frame::NamedKey::Insert => KeyCode::Insert,
-            frame::NamedKey::Up => KeyCode::Up,
-            frame::NamedKey::Down => KeyCode::Down,
-            frame::NamedKey::Left => KeyCode::Left,
-            frame::NamedKey::Right => KeyCode::Right,
-            frame::NamedKey::Home => KeyCode::Home,
-            frame::NamedKey::End => KeyCode::End,
-            frame::NamedKey::PageUp => KeyCode::PageUp,
-            frame::NamedKey::PageDown => KeyCode::PageDown,
-        },
-    };
-    KeyEvent::press(code).modifiers(modifiers)
 }
 
 fn mouse_event(mouse: frame::Mouse) -> lunatui_term::MouseEvent {

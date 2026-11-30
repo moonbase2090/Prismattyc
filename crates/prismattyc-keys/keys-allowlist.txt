@@ -1,8 +1,6 @@
 # Bypass-guard allowlist: file<TAB>function (* = whole file)<TAB>permanent|temporary<TAB>reason.
 # Permanent entries translate or classify events; they bind nothing.
 # Temporary entries are handlers a later slice moves onto the keymap; remove them as they move.
-crates/pmux-activity-monitor-plugin/src/guest.rs	key_event	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
-crates/pmux-activity-monitor-plugin/src/ui.rs	key	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
 crates/prismattyc/src/main.rs	handle_host_key_with_pending	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
 crates/prismattyc/src/main.rs	is_mark_key	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
 crates/prismattyc/src/main.rs	is_scrollback_key	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b

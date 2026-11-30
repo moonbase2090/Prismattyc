@@ -21,9 +21,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub use context::{
-    plugin_bindings, plugin_context, resolve_plugin, Binding, ChordEntry, Context, ContextMaps,
-    ContextValue, Fact, Facts, KeyContexts, KeySend, MatchBy, PluginBinding, Send, When,
-    PLUGIN_CONTEXT_PREFIX,
+    plugin_bindings, plugin_context, resolve_plugin, typed_character_mods, Binding, ChordEntry,
+    Context, ContextMaps, ContextValue, Fact, Facts, KeyContexts, KeySend, MatchBy, PluginBinding,
+    Send, When, PLUGIN_CONTEXT_PREFIX,
 };
 
 /// A named key the keymap knows. Platform layers convert their own key

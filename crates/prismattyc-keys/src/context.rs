@@ -2215,6 +2215,19 @@ pub fn resolve_plugin<'a>(
         .map(|b| b.action.as_str())
 }
 
+/// The modifiers a typed character matches a plug-in chord with. Terminals
+/// differ in whether they report Shift with the character it produced, so
+/// the character decides: an uppercase letter is Shift plus that letter
+/// (`shift+g`), and any other character is its own glyph without Shift (`?`,
+/// `:`). Other modifiers are kept.
+pub fn typed_character_mods(c: char, mods: Mods) -> Mods {
+    let letter = c.is_uppercase() || c.is_lowercase();
+    Mods {
+        shift: letter && c.is_uppercase(),
+        ..mods
+    }
+}
+
 fn unknown_modifier(where_: &str, name: &str) -> String {
     format!("{where_}: extra_modifiers names ctrl, shift, alt or super, not {name:?}")
 }

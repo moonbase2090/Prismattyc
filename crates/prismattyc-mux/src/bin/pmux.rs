@@ -41,7 +41,7 @@
 //! pmux layout ls                list saved layouts and spaces
 //! pmux sync on|off [SESSION]    fan typed input to every pane in the session
 //! pmux sync status [SESSION]    print per-window sync state
-//! pmux status                   socket liveness + server pid
+//! pmux status                   socket liveness + server pid + open files
 //! pmux stop                     ShutdownServer, then TERM/KILL fallback
 //! pmux --session NAME stop      destroy one session; server stays up
 //! pmux restart [--host|--daemon|--mcp|--all]  cooperative component restart
@@ -230,7 +230,7 @@ session
                                   KIND: main-vertical|main-horizontal|
                                   even-h|even-v|grid
     sync on|off|status [SESSION]  fan typed input across panes
-    status                        socket liveness + server pid + log path
+    status                        socket liveness + server pid + log path + open files
     stop [SESSION]                stop the mux, or one named session
     session clear [--all] [--keep NAME]
                                   stop every session except the caller
@@ -8029,6 +8029,12 @@ fn cmd_status(paths: &Paths) -> Result<()> {
                 None => println!("pid:    unknown (no valid pidfile; server still answers)"),
             }
             println!("log:    {}", paths.logfile.display());
+            let fds =
+                std::fs::read_to_string(prismattyc_mux::fd_budget::budget_path(&paths.socket))
+                    .ok()
+                    .and_then(|text| prismattyc_mux::fd_budget::format_status(&text))
+                    .unwrap_or_else(|| "fds:    unavailable".to_string());
+            println!("{fds}");
         }
         SocketLiveness::Missing => {
             println!("status: not running (no socket)");

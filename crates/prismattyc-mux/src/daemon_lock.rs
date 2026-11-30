@@ -101,6 +101,7 @@ fn repair_runtime_files(socket: &Path) -> io::Result<()> {
     for extension in [
         "log",
         "pid",
+        "fd-budget",
         "restart.log",
         "host.pid",
         "host.pid.lock",

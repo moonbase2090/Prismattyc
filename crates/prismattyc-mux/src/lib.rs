@@ -21,6 +21,7 @@ pub mod default_space;
 pub mod dir_list;
 mod domain;
 pub mod executable;
+pub mod fd_budget;
 mod float_record;
 mod geometry;
 pub mod handoff;

@@ -1339,6 +1339,9 @@ impl LiveRuntime {
             std::sync::Arc::clone(&self.watch),
         )?;
         self.panes.insert(pane.pane_id, runtime);
+        if let Some(socket) = &self.mux_socket {
+            crate::fd_budget::note(socket);
+        }
         Ok(())
     }
 

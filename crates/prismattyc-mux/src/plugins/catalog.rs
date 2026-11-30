@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -138,19 +138,8 @@ impl Catalog {
     /// Explicit catalog refresh. Package releases use a separate tag grammar,
     /// so the core updater's semver release selection never selects them.
     pub(super) fn refreshed() -> Result<Self> {
-        let releases: Vec<Release> = serde_json::from_slice(&fetch_release_json(&format!(
-            "https://api.github.com/repos/{REPOSITORY}/releases?per_page=100"
-        ))?)?;
-        let release = releases
-            .iter()
-            .filter(|release| !release.draft && release.immutable && release.prerelease)
-            .filter_map(|release| {
-                catalog_version(&release.tag_name).map(|version| (version, release))
-            })
-            .max_by(|(a, _), (b, _)| a.cmp(b))
-            .map(|(_, release)| release)
-            .context("no published immutable official plug-in catalog is available")?;
-        let (_, published) = Self::published(release)?;
+        let release = newest_catalog_release(fetch_release_json)?;
+        let (_, published) = Self::published(&release)?;
         let mut catalog = Self::bundled()?;
         for entry in published.0.into_values() {
             catalog.insert(entry)?;
@@ -288,6 +277,44 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Vec<CatalogEntry>> {
     Ok(document.packages)
 }
 
+/// The release listing is read in pages of this many releases. A core
+/// release carries about 50 KB of asset metadata, so a page of 30 is about
+/// 2 MB, half the reply limit; one page of 100 passed the limit once the
+/// repository held 87 releases.
+const CATALOG_PAGE_SIZE: usize = 30;
+/// Catalogs ship with most core releases, so the newest one is normally on
+/// the first page; the lookup reads at most this many.
+const CATALOG_PAGES: usize = 4;
+
+/// The newest published catalog release. GitHub lists releases newest first,
+/// so the lookup stops at the first page that holds a catalog, at the end of
+/// the listing, or after [`CATALOG_PAGES`] pages.
+fn newest_catalog_release(fetch: impl Fn(&str) -> Result<Vec<u8>>) -> Result<Release> {
+    for page in 1..=CATALOG_PAGES {
+        let url = format!(
+            "https://api.github.com/repos/{REPOSITORY}/releases?per_page={CATALOG_PAGE_SIZE}&page={page}"
+        );
+        let releases: Vec<Release> = fetch(&url)
+            .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+            .with_context(|| format!("read page {page} of the plug-in catalog listing"))?;
+        let last = releases.len() < CATALOG_PAGE_SIZE;
+        let newest = releases
+            .into_iter()
+            .filter(|release| !release.draft && release.immutable && release.prerelease)
+            .filter_map(|release| {
+                catalog_version(&release.tag_name).map(|version| (version, release))
+            })
+            .max_by(|(a, _), (b, _)| a.cmp(b));
+        if let Some((_, release)) = newest {
+            return Ok(release);
+        }
+        if last {
+            break;
+        }
+    }
+    bail!("no published immutable official plug-in catalog is available")
+}
+
 pub(super) fn catalog_version(tag: &str) -> Option<Version> {
     let version = Version::parse(tag.strip_prefix(CATALOG_TAG_PREFIX)?).ok()?;
     (version.pre.is_empty() && version.build.is_empty()).then_some(version)
@@ -318,5 +345,98 @@ mod tests {
         };
         entry.verify(b"package").unwrap();
         assert!(entry.verify(b"changed").is_err());
+    }
+
+    /// A page of the GitHub release listing, newest first, as `(tag,
+    /// prerelease, immutable)`.
+    fn page(releases: &[(String, bool, bool)]) -> Vec<u8> {
+        serde_json::to_vec(
+            &releases
+                .iter()
+                .map(|(tag, prerelease, immutable)| {
+                    serde_json::json!({"tag_name": tag, "draft": false, "prerelease": prerelease,
+                        "immutable": immutable, "assets": []})
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    /// `count` core releases, as the listing carries them between catalogs.
+    fn core_releases(count: usize) -> Vec<(String, bool, bool)> {
+        (0..count)
+            .map(|n| (format!("v0.3.{}", 900 - n), false, true))
+            .collect()
+    }
+
+    fn catalog_release(version: &str, immutable: bool) -> (String, bool, bool) {
+        (format!("pmux-plugins-v{version}"), true, immutable)
+    }
+
+    /// Looks up the newest catalog in `pages`, returning it and every URL
+    /// the lookup asked for.
+    fn lookup(pages: Vec<Vec<u8>>) -> (Result<Release>, Vec<String>) {
+        let pages = std::cell::RefCell::new(pages.into_iter());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let found = newest_catalog_release(|url| {
+            asked.borrow_mut().push(url.to_owned());
+            pages
+                .borrow_mut()
+                .next()
+                .context("the listing has no more pages")
+        });
+        (found, asked.into_inner())
+    }
+
+    #[test]
+    fn refresh_reads_small_pages_until_one_holds_a_catalog() {
+        let mut second = core_releases(3);
+        second.push(catalog_release("9.0.0", false));
+        second.push(catalog_release("1.5.0", true));
+        second.push(catalog_release("1.4.0", true));
+        second.extend(core_releases(CATALOG_PAGE_SIZE - 6));
+        let (found, asked) = lookup(vec![
+            page(&core_releases(CATALOG_PAGE_SIZE)),
+            page(&second),
+            page(&[catalog_release("2.0.0", true)]),
+        ]);
+        assert_eq!(
+            found.unwrap().tag_name,
+            "pmux-plugins-v1.5.0",
+            "a mutable catalog is skipped"
+        );
+        assert_eq!(
+            asked,
+            [1, 2].map(|n| format!(
+                "https://api.github.com/repos/{REPOSITORY}/releases?per_page={CATALOG_PAGE_SIZE}&page={n}"
+            )),
+            "the lookup stops at the first page that holds a catalog"
+        );
+    }
+
+    #[test]
+    fn refresh_gives_up_after_its_page_budget_or_the_last_page() {
+        let full = || page(&core_releases(CATALOG_PAGE_SIZE));
+        let (found, asked) = lookup((0..CATALOG_PAGES + 1).map(|_| full()).collect());
+        let error = format!("{:#}", found.unwrap_err());
+        assert!(
+            error.contains("no published immutable official plug-in catalog"),
+            "{error}"
+        );
+        assert_eq!(asked.len(), CATALOG_PAGES);
+
+        let (found, asked) = lookup(vec![full(), page(&core_releases(2)), full()]);
+        assert!(found.is_err());
+        assert_eq!(asked.len(), 2, "a short page is the end of the listing");
+    }
+
+    #[test]
+    fn a_listing_page_that_fails_names_the_catalog_lookup() {
+        let (found, _) = lookup(Vec::new());
+        let error = format!("{:#}", found.unwrap_err());
+        assert!(
+            error.starts_with("read page 1 of the plug-in catalog listing"),
+            "{error}"
+        );
     }
 }

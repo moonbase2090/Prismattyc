@@ -7,6 +7,10 @@
 - The activity monitor's keys can be rebound under `[key_contexts."plugin.org.moonbase.activity-monitor.<view>"]`, for the `main`, `block` and `ascii` views. The defaults are the keys it used before; see [the monitor's keys](docs/activity-monitor-ui.md#keys). A key with Ctrl, Alt or Super held no longer acts as the plain key, and Left, `h` and Backspace now also cancel a removal prompt. The activity monitor package is now 1.5.0.
 - A plug-in key action matches a typed character the same way whatever Shift the terminal reports: an uppercase letter is Shift plus that letter, and a symbol such as `?` is its own glyph.
 
+### Fixed
+
+- `pmux plugin update`, `pmux plugin discover --refresh` and the one-step plug-in update work again. They stopped with "no usable release" once the list of published releases grew past 4 MiB. The plug-in catalog is now looked up a page of 30 releases at a time, and a reply that is too large is reported as too large.
+
 ## [0.3.85] - 2026-11-29
 
 ### Added

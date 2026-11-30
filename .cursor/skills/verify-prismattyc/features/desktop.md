@@ -426,3 +426,27 @@ from the drive's own clock before it spawns the app or presses the key. On
 Linux, run it under Xvfb with Openbox as in the drives above; the figures then
 reflect software rendering. On macOS in a VM, pass `--key-relay DIR` with a
 relay that sends the keys over VNC. Never run it in the owner's session.
+
+
+## Terminal GPU renderer
+
+Use an opaque window. Build the host and mux binaries with the default Cargo
+features in release mode. Run the two presenters against the same terminal
+updates on macOS, or in a clean Linux desktop with Mesa and a display:
+
+```sh
+python3 tests/native/pane-latency.py --bins "$verify_bins" --rounds 5 --samples 20
+```
+
+Each JSON record identifies the presenter and reports the median host time to
+record or rasterize the dirty row, composite chrome, and submit the surface for
+presentation. The GPU record also names the adapter, backend, device type and
+upload size. The clock stops at submission. The fixture requires one uploaded
+GPU row or a partial CPU paint. A missing presenter or an unexpected full
+repaint fails the drive.
+
+For pixel evidence, set `PRISMATTYC_GPU_PROOF_DIR` to a fresh directory and run
+`cargo test --release -p prismattyc-host --locked pane_gpu::tests -- --nocapture`.
+The generated image pairs compare offscreen composited GPU pixels to the CPU
+rasterizer. The host's CPU framebuffer dump contains the chrome layer when GPU
+panes are active.

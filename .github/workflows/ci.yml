@@ -426,6 +426,11 @@ jobs:
           [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           cargo test --workspace --locked
 
+      - name: Measure a one-row update through the CPU and GPU presenters
+        run: |
+          cargo build --locked -p prismattyc-host -p prismattyc-mux --bins
+          xvfb-run -a python3 tests/native/pane-latency.py --bins target/debug --rounds 1 --samples 8
+
       - name: Show the real-window Escape check
         run: |
           cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"

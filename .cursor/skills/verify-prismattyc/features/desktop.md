@@ -442,8 +442,10 @@ Each JSON record identifies the presenter and reports the median host time to
 record or rasterize the dirty row, composite chrome, and submit the surface for
 presentation. The GPU record also names the adapter, backend, device type and
 upload size. The clock stops at submission. The fixture requires one uploaded
-GPU row or a partial CPU paint. A missing presenter or an unexpected full
-repaint fails the drive.
+GPU row or one rasterized CPU row per sample. Startup or layout paints appear
+under `other_paints`, and updates without a paint under `no_paint`. Both restart
+the three one-row warmup paints. The drive
+fails if partial updates never stabilize or upload a full chrome surface.
 
 For pixel evidence, set `PRISMATTYC_GPU_PROOF_DIR` to a fresh directory and run
 `cargo test --release -p prismattyc-host --locked pane_gpu::tests -- --nocapture`.

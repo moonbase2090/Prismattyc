@@ -49,6 +49,7 @@ def trial(bins, mode, samples):
         env.update(HOME=tmp, PATH=f"{bins}:/usr/bin:/bin:/usr/sbin:/sbin", SHELL="/bin/sh",
                    XDG_CONFIG_HOME=str(root/"config"), XDG_DATA_HOME=str(root/"data"),
                    XDG_STATE_HOME=str(root/"state"), PMUX_SOCKET=str(root/"mux.sock"),
+                   PRISMATTYC_UNSUPERVISED="1", PRISMATTYC_NO_LOGIN_SERVICE="1",
                    PRISMATTYC_E2E_WINDOW_CELLS="80x24", PRISMATTYC_CONFIG=str(cfg), PRISMATTYC_NO_AGENT_SKILLS="1")
         server = stack.enter_context(socket.socket(socket.AF_UNIX))
         channel = str(root / "producer.sock")
@@ -74,16 +75,19 @@ def trial(bins, mode, samples):
         threading.Thread(target=read, daemon=True).start()
         adapter = None
         history = []
-        def frame(after_update, warming=False):
+        row_counter = "gpu_rows" if mode == "gpu" else "cpu_rows"
+        def frame(after_update):
             nonlocal adapter
-            deadline = time.monotonic() + 45
+            # A resize can consume an update before the attached grid settles.
+            # Keep driving distinct changes, and report updates with no paint.
+            deadline = time.monotonic() + (2 if after_update else 45)
             while time.monotonic() < deadline:
                 try:
                     line = logs.get(timeout=max(.001, deadline - time.monotonic()))
                 except queue.Empty:
                     break
                 if line is None:
-                    break
+                    raise RuntimeError(f"{mode} host exited: {history[-8:]}")
                 if "render-status" not in line:
                     history.append(line)
                 if os.getenv("PANE_BENCH_TRACE") and "present_backend=" in line:
@@ -96,36 +100,37 @@ def trial(bins, mode, samples):
                 backend = f["present_backend"]
                 if (mode == "gpu") != (backend == "gpu"):
                     raise RuntimeError(f"requested {mode}, observed {backend}: {history[-8:]}")
-                if not after_update:
+                if not after_update or f["full_repaint_reason"] != "-" or int(f[row_counter]) > 0:
                     return f
-                if f["full_repaint_reason"] != "-":
-                    if warming:
-                        return f
-                    continue
-                if mode == "gpu" and int(f["gpu_rows"]) != 1:
-                    continue
-                if mode == "cpu" and int(f["cpu_rows"]) != 1:
-                    continue
-                return f
+            if after_update:
+                return None
             raise RuntimeError(f"missing {mode} presented frame: {history[-8:]}")
         first = frame(False)
         full_chrome_bytes = int(first["write_bytes"]) if mode == "gpu" else None
         times = []
         uploads = []
         warm_frames = 0
-        warm_deadline = time.monotonic() + 45
+        other_paints = 0
+        no_paint = 0
         i = 0
         while len(times) < samples:
-            warming = warm_frames < 3
-            if warming and time.monotonic() >= warm_deadline:
-                raise RuntimeError(f"{mode} never reached steady partial repaint: {history[-8:]}")
-            peer.sendall(b"A" if i % 2 == 0 else b"B")
+            if i >= 2 * samples + 12:
+                raise RuntimeError(f"{mode} did not sustain one-row paints: {history[-8:]}")
+            peer.sendall(bytes([ord("a") + i % 8]))
             i += 1
             if peer.recv(1) != b"!":
                 raise RuntimeError("terminal producer exited")
-            f = frame(True, warming)
-            if warming:
-                warm_frames = warm_frames + 1 if f["full_repaint_reason"] == "-" else 0
+            f = frame(True)
+            if f is None:
+                no_paint += 1
+                warm_frames = 0
+                continue
+            if f["full_repaint_reason"] != "-" or int(f[row_counter]) != 1:
+                other_paints += 1
+                warm_frames = 0
+                continue
+            if warm_frames < 3:
+                warm_frames += 1
             else:
                 times.append(sum(int(f[k].removesuffix("us")) for k in ("raster", "present")))
                 uploads.append(int(f["write_bytes"]))
@@ -135,7 +140,8 @@ def trial(bins, mode, samples):
             raise RuntimeError(f"one-row update uploaded a full chrome surface ({max(uploads)} bytes)")
         return dict(renderer=mode, backend=f["present_backend"], adapter=adapter,
                     samples=len(times), median_us=statistics.median(times),
-                    max_write_bytes=max(uploads), full_chrome_bytes=full_chrome_bytes)
+                    max_write_bytes=max(uploads), full_chrome_bytes=full_chrome_bytes,
+                    other_paints=other_paints, no_paint=no_paint)
 
 
 def main():

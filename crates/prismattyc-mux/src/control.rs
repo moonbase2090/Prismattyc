@@ -14127,7 +14127,7 @@ function Read-Exact([int]$Count) {
             if !now.child_alive {
                 break;
             }
-            thread::sleep(Duration::from_millis(10));
+            std::thread::yield_now();
         }
         let reaped = pane_content(plane.handle(ControlRequest::ReadPane {
             version: PROTOCOL_VERSION,

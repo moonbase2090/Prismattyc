@@ -3553,15 +3553,12 @@ mod handoff_tests {
     fn closing_a_reaped_pane_joins_the_writer_blocked_on_the_pty() {
         let mut runtime = one_pane("exec sleep 30");
         let pid = runtime.child_pid(1).expect("pid");
-        for _ in 0..TO_CHILD_CAP {
-            let _ = runtime.write(1, vec![b'x'; 4096]);
-        }
-        thread::sleep(Duration::from_millis(100));
+        wait_until_writer_blocks(&runtime);
         assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
         let deadline = Instant::now() + Duration::from_secs(2);
         while runtime.panes[&1].child_alive() && Instant::now() < deadline {
             runtime.drain();
-            thread::sleep(Duration::from_millis(10));
+            std::thread::yield_now();
         }
         assert!(
             !runtime.panes[&1].child_alive(),
@@ -3574,5 +3571,33 @@ mod handoff_tests {
             after >= joined + 2,
             "closing a reaped pane must join its reader and writer, joined {joined} then {after}"
         );
+    }
+
+    /// Fill the PTY until the writer is blocked in `write` and the input
+    /// queue stays full across yields. A fixed pause cannot see that.
+    fn wait_until_writer_blocks(runtime: &LiveRuntime) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match runtime.write(1, vec![b'x'; 4096]) {
+                Ok(()) => std::thread::yield_now(),
+                Err(LiveWriteError::Backpressure) if writer_stays_blocked(runtime) => return,
+                Err(LiveWriteError::Backpressure) => std::thread::yield_now(),
+                Err(error) => panic!("write failed while filling the PTY: {error:?}"),
+            }
+        }
+        panic!("the writer never blocked on the full PTY");
+    }
+
+    fn writer_stays_blocked(runtime: &LiveRuntime) -> bool {
+        for _ in 0..64 {
+            if !matches!(
+                runtime.write(1, vec![b'x'; 4096]),
+                Err(LiveWriteError::Backpressure)
+            ) {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
     }
 }

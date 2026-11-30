@@ -2,7 +2,7 @@
 
 **Status:** for MB2090 sign-off. This document is the plan. It adds no runtime code.
 
-**Approver:** MB2090. **Reviewer:** muse-73-74. This pull request stays open until MB2090 signs off. The author does not merge it.
+**Approver:** MB2090. **Reviewer:** an independent reviewer. This pull request stays open until MB2090 signs off. The author does not merge it.
 
 **Where this file lives.** It is in Prismattyc, next to the Graphite crate plan (PR #182, `docs/design/graphite-crate-plan.md`), because that is the review surface for this sign-off. The Graphite repo does not exist yet. When G0 of #182 creates public `github.com/moonbase2090/graphite`, copy this plan there and leave this file as the pointer. The token JSON itself does not live in Prismattyc.
 

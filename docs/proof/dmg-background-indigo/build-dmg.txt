@@ -1,4 +1,4 @@
-# Local DMG build (composer-2, Oct 9 2026)
+# Local DMG build (Oct 9 2026)
 
 Tip branch: feat/dmg-background-indigo
 App: /Applications/Prismattyc.app (icon unchanged; only background asset updated in repo)

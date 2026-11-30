@@ -13,6 +13,8 @@ struct Options {
     mcp: bool,
     plan: bool,
     stop_sessions: bool,
+    /// Start a down daemon from its saved workspace. Does not stop a live one.
+    restore_workspace: bool,
     worker: bool,
     consent_config: Option<PathBuf>,
     delete_consent_config: bool,
@@ -39,6 +41,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--all" => all = true,
             "--plan" => opts.plan = true,
             "--stop-sessions" => opts.stop_sessions = true,
+            "--restore-workspace" => opts.restore_workspace = true,
             "--worker" => opts.worker = true,
             "--consented-config" => {
                 opts.consent_config = Some(PathBuf::from(
@@ -95,8 +98,16 @@ fn parse(args: &[String]) -> Result<Options> {
 }
 
 fn stop_idle(paths: &Paths) -> Result<()> {
-    if probe_socket_liveness(&paths.socket) == SocketLiveness::Missing {
-        return Ok(());
+    match probe_socket_liveness(&paths.socket) {
+        SocketLiveness::Missing => return Ok(()),
+        // A crashed daemon leaves its socket file behind. With no process
+        // holding the instance lock there is nothing left to stop.
+        SocketLiveness::Stale
+            if !prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket)? =>
+        {
+            return Ok(());
+        }
+        _ => {}
     }
     let mut client = Client::connect(&paths.socket)?;
     let ControlResponseData::ClientRegistered { client_id } =
@@ -169,7 +180,7 @@ fn running_sessions(paths: &Paths) -> Result<Vec<(u64, String)>> {
 
 pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("pmux restart [--all|--host|--daemon|--mcp] [--except-pid PID]... [--plan] [--json] [--progress]\n\nRestart cooperative components. Default: all safe components.\nHost: restore windows and reconnect mux sessions; defer if blank terminals exist.\n--except-pid PID leaves that host alone; the caller restarts itself last.\nMCP: restart supervised adapters without replaying pending operations.\nDaemon: running sessions move to the new server and keep their programs. If\nthat cannot happen, they are saved, the server stops in order and they come\nback with their layouts and scrollback, their programs started again. The\nrestart defers only when both fail. --stop-sessions explicitly permits\nstopping every session; the restart then runs from a detached helper.\n--consented-config FILE limits an update restart to the unchanged saved session list.\nUse --plan to inspect the impact before changing anything.\n--progress reports each daemon restart step as a progress line on stderr.");
+        println!("pmux restart [--all|--host|--daemon|--mcp] [--except-pid PID]... [--plan] [--json] [--progress]\n\nRestart cooperative components. Default: all safe components.\nHost: restore windows and reconnect mux sessions; defer if blank terminals exist.\n--except-pid PID leaves that host alone; the caller restarts itself last.\nMCP: restart supervised adapters without replaying pending operations.\nDaemon: running sessions move to the new server and keep their programs. If\nthat cannot happen, they are saved, the server stops in order and they come\nback with their layouts and scrollback, their programs started again. The\nrestart defers only when both fail. --stop-sessions explicitly permits\nstopping every session; the restart then runs from a detached helper.\n--consented-config FILE limits an update restart to the unchanged saved session list.\n--restore-workspace starts a down daemon from its saved workspace and does not stop a running one.\nUse --plan to inspect the impact before changing anything.\n--progress reports each daemon restart step as a progress line on stderr.");
         return Ok(());
     }
     let opts = parse(&args)?;
@@ -224,7 +235,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     let _lock = components::coordinator_lock(&paths.socket)?;
     let mut results = Vec::new();
     if opts.daemon {
-        if !sessions.is_empty() && !opts.stop_sessions {
+        if !sessions.is_empty() && !opts.stop_sessions && !opts.restore_workspace {
             hand_off_running(paths, &opts, &mut results);
         } else {
             // Run lifecycle verbs as children so their progress cannot corrupt JSON.
@@ -309,13 +320,22 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
             } else if opts.stop_sessions {
                 steps.start("Stopping the old daemon");
                 stop_daemon(&executable, paths)?;
+            } else if opts.restore_workspace {
+                // No snapshot was written for this restart, so nothing is
+                // stopped. A server that came back on its own keeps running.
+                steps.start("Starting the saved workspace");
             } else {
                 steps.start("Stopping the old daemon");
                 stop_idle(paths)?;
             }
             if !live_done {
                 steps.start("Starting the new daemon");
-                start_daemon(&executable, paths, kept.is_some())?;
+                let saved_workspace = prismattyc_mux::workspace::path(&paths.socket).is_file();
+                start_daemon(
+                    &executable,
+                    paths,
+                    kept.is_some() || (opts.restore_workspace && saved_workspace),
+                )?;
                 results.push(json!({"component":"daemon","status":"restarted"}));
             }
             if let Some(names) = kept {
@@ -727,21 +747,31 @@ fn stop_stuck(paths: &Paths, pid: u32) -> Result<()> {
 }
 
 /// `pmux up`, with the saved workspace when `restore`, on the installed
-/// release's server when there is one.
+/// release's server when there is one. `up` says why a dead daemon went down
+/// and, when the new one fails, why and with which log lines: pass that on.
 fn start_daemon(executable: &Path, paths: &Paths, restore: bool) -> Result<()> {
     let mut up = Command::new(executable);
     up.arg("--socket").arg(&paths.socket).arg("up");
     if restore {
         up.arg("--restore-workspace");
     }
-    up.stdout(Stdio::null());
+    up.stdout(Stdio::null()).stderr(Stdio::piped());
     if let Some(server) = prismattyc_mux::release_update::installed_binary("pmuxd") {
         up.env("PMUX_SERVER", server);
     }
-    anyhow::ensure!(
-        prismattyc_process::status(&mut up)?.success(),
-        "daemon up failed"
-    );
+    let output = prismattyc_process::spawn(&mut up)
+        .and_then(std::process::Child::wait_with_output)
+        .context("run pmux up")?;
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        if detail.is_empty() {
+            anyhow::bail!("daemon up failed ({})", output.status);
+        }
+        anyhow::bail!("daemon up failed: {detail}");
+    }
+    if !detail.is_empty() {
+        eprintln!("{detail}");
+    }
     Ok(())
 }
 
@@ -1037,5 +1067,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unknown restart option"));
+        let restore = parse_words(&["--daemon", "--restore-workspace"]).unwrap();
+        assert!(restore.daemon && restore.restore_workspace && !restore.stop_sessions);
     }
 }

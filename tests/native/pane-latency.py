@@ -17,9 +17,16 @@ import threading
 import time
 
 
-def produce(path):
+def produce(path, key_events=False):
     with socket.socket(socket.AF_UNIX) as peer:
         peer.connect(path)
+        if key_events:
+            import tty
+            tty.setraw(0)
+            while char := os.read(0, 1):
+                os.write(1, char)
+                peer.sendall(char)
+            return
         os.write(1, b"\x1b[?25l\x1b[2J" + b"\r\n".join([b"abcdefgh" * 8] * 16))
         while char := peer.recv(1):
             os.write(1, b"\x1b[8;12H" + char)
@@ -36,7 +43,50 @@ def stop(proc):
             proc.wait()
 
 
-def trial(bins, mode, samples):
+def count_key_presents(host, peer, logs, mode, adapter, samples):
+    """Mirror the guest key drive: count every present for 250 ms after each echo."""
+    window = subprocess.check_output(
+        ["xdotool", "search", "--onlyvisible", "--pid", str(host.pid)], text=True
+    ).splitlines()[-1]
+    subprocess.run(["xdotool", "windowfocus", "--sync", window], check=True)
+
+    def collect(seconds):
+        records = []
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                line = logs.get(timeout=max(.001, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if line is None:
+                raise RuntimeError("host exited during the key drive")
+            if "present_backend=" in line:
+                records.append(dict(re.findall(r"(\w+)=([^ ]+)", line)))
+        return records
+
+    def key(char):
+        subprocess.run(["xdotool", "key", "--window", window, char], check=True)
+        if peer.recv(1) != char.encode():
+            raise RuntimeError(f"terminal did not receive {char!r}")
+        return collect(.25)
+
+    key("a")
+    idle = collect(2)
+    records = []
+    for i in range(samples):
+        records.extend(key("abcdefgh"[i % 8]))
+    rows = "gpu_rows" if mode == "gpu" else "cpu_rows"
+    if not records or any((f["present_backend"] == "gpu") != (mode == "gpu") for f in records):
+        raise RuntimeError(f"missing requested presenter during {mode} key drive")
+    return dict(renderer=mode, adapter=adapter, keys=samples, presents=len(records),
+                presents_per_key=len(records) / samples, idle_presents_per_second=len(idle) / 2,
+                zero_row_frames=sum(int(f[rows]) == 0 for f in records),
+                one_row_frames=sum(int(f[rows]) == 1 for f in records),
+                full_frames=sum(f["full_repaint_reason"] != "-" for f in records),
+                write_bytes=sum(int(f["write_bytes"]) for f in records))
+
+
+def trial(bins, mode, samples, key_events=False):
     with tempfile.TemporaryDirectory(prefix="pane-", dir="/tmp") as tmp, ExitStack() as stack:
         root = Path(tmp)
         cfg = root / "config.toml"
@@ -57,8 +107,9 @@ def trial(bins, mode, samples):
         server.listen(1)
         server.settimeout(45)
         daemon_log = stack.enter_context((root/"daemon.log").open("w"))
+        driver_args = ["--produce-keys" if key_events else "--produce", channel]
         daemon = subprocess.Popen([bins/"pmuxd", "--socket", env["PMUX_SOCKET"], "--",
-                                   sys.executable, Path(__file__).resolve(), "--produce", channel],
+                                   sys.executable, Path(__file__).resolve(), *driver_args],
                                   env=env, stdout=daemon_log, stderr=daemon_log)
         stack.callback(stop, daemon)
         peer = stack.enter_context(server.accept()[0])
@@ -106,9 +157,12 @@ def trial(bins, mode, samples):
                 return None
             raise RuntimeError(f"missing {mode} presented frame: {history[-8:]}")
         first = frame(False)
+        if key_events:
+            return count_key_presents(host, peer, logs, mode, adapter, samples)
         full_chrome_bytes = int(first["write_bytes"]) if mode == "gpu" else None
         times = []
         uploads = []
+        reused = 0
         warm_frames = 0
         other_paints = 0
         no_paint = 0
@@ -133,15 +187,22 @@ def trial(bins, mode, samples):
                 warm_frames += 1
             else:
                 times.append(sum(int(f[k].removesuffix("us")) for k in ("raster", "present")))
-                uploads.append(int(f["write_bytes"]))
+                size = int(f["write_bytes"])
+                uploads.append(size)
+                if f["gpu_chrome_reused"] == "true":
+                    if size:
+                        raise RuntimeError("unchanged chrome was uploaded")
+                    reused += 1
         if mode == "gpu" and not adapter:
             raise RuntimeError("renderer did not identify its GPU adapter")
+        if mode == "gpu" and reused == 0:
+            raise RuntimeError("no terminal-only paint reused the chrome")
         if mode == "gpu" and max(uploads) >= full_chrome_bytes:
             raise RuntimeError(f"one-row update uploaded a full chrome surface ({max(uploads)} bytes)")
         return dict(renderer=mode, backend=f["present_backend"], adapter=adapter,
                     samples=len(times), median_us=statistics.median(times),
                     max_write_bytes=max(uploads), full_chrome_bytes=full_chrome_bytes,
-                    other_paints=other_paints, no_paint=no_paint)
+                    other_paints=other_paints, no_paint=no_paint, reused_chrome=reused)
 
 
 def main():
@@ -149,14 +210,16 @@ def main():
     parser.add_argument("--bins", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument("--x11-key-census", action="store_true",
+                        help="count presents for actual key presses on a private X11 display")
     args = parser.parse_args()
     for i in range(args.rounds):
         for mode in ("cpu", "gpu") if i % 2 == 0 else ("gpu", "cpu"):
-            print(json.dumps(trial(args.bins.resolve(), mode, args.samples)), flush=True)
+            print(json.dumps(trial(args.bins.resolve(), mode, args.samples, args.x11_key_census)), flush=True)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--produce"]:
-        produce(sys.argv[2])
+    if sys.argv[1:2] in (["--produce"], ["--produce-keys"]):
+        produce(sys.argv[2], sys.argv[1] == "--produce-keys")
     else:
         main()

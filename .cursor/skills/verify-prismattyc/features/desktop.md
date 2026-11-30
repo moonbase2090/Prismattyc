@@ -445,7 +445,18 @@ upload size. The clock stops at submission. The fixture requires one uploaded
 GPU row or one rasterized CPU row per sample. Startup or layout paints appear
 under `other_paints`, and updates without a paint under `no_paint`. Both restart
 the three one-row warmup paints. The drive
-fails if partial updates never stabilize or upload a full chrome surface.
+fails if partial updates never stabilize, upload a full chrome surface, or
+never reuse the chrome. A reused chrome layer must upload zero bytes.
+
+To count host presents per actual key, run this in a private X11 display:
+
+```sh
+xvfb-run -a python3 tests/native/pane-latency.py --bins "$verify_bins" --x11-key-census --rounds 1 --samples 40
+```
+
+The terminal acknowledges each key. The drive records all host presents through
+250 ms after its echo and counts zero-row, one-row, and full paints. It also
+reports the idle present rate from the two seconds before typing.
 
 For pixel evidence, set `PRISMATTYC_GPU_PROOF_DIR` to a fresh directory and run
 `cargo test --release -p prismattyc-host --locked pane_gpu::tests -- --nocapture`.

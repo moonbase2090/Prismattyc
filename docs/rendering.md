@@ -30,7 +30,10 @@ The platform CPU presenter is the default. Set `renderer = "gpu"` to draw opaque
 into an atlas; backgrounds, glyphs, underlines, the cursor, and images are
 instanced quads. Only dirty rows upload new instance data. Window chrome
 (tabs, sidebar, menus, palette, focus borders) is still drawn by the CPU and
-composited over the pane layer. A window background image keeps the CPU cell
+composited over the pane layer. A terminal-only change reuses the chrome
+texture without painting or uploading it. Layout changes and overlays can
+repaint chrome. Only the changed area of each damage rectangle is uploaded.
+A window background image keeps the CPU cell
 rasterizer for that frame.
 
 The host tries hardware Vulkan, Metal or DX12, then hardware GL. A software adapter can run the GPU pipeline when available. The platform CPU presenter handles fallback, transparency and blur. On native Wayland it updates damaged regions in shared memory. For one launch, set `PRISMATTYC_RENDERER=gpu` or `PRISMATTYC_RENDERER=cpu`.

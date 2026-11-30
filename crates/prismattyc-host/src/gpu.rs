@@ -16,6 +16,7 @@ pub struct GpuPresent {
     config: wgpu::SurfaceConfiguration,
     pixels: Vec<u32>,
     chrome_bytes: Vec<u8>,
+    uploaded_pixels: Vec<u32>,
     panes: Vec<prismattyc_gpu::PanePaint>,
     reset: bool,
 }
@@ -193,6 +194,7 @@ impl GpuPresent {
             config,
             pixels: vec![0; width as usize * height as usize],
             chrome_bytes: Vec::new(),
+            uploaded_pixels: Vec::new(),
             panes: Vec::new(),
             reset: true,
         })
@@ -213,6 +215,7 @@ impl GpuPresent {
         if self.config.width == width && self.config.height == height {
             return Ok(());
         }
+        self.uploaded_pixels.clear();
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(self.renderer.device(), &self.config);
@@ -226,7 +229,12 @@ impl GpuPresent {
         let width = self.config.width;
         let height = self.config.height;
         let full = [PixelRect::new(0, 0, width as usize, height as usize)];
+        let initial = self.uploaded_pixels.is_empty();
+        if initial {
+            self.uploaded_pixels.resize(self.pixels.len(), 0);
+        }
         let rects = match damage {
+            _ if initial => &full[..],
             FrameDamage::Full => &full[..],
             FrameDamage::Rects(rects) => rects.as_slice(),
         };
@@ -235,6 +243,20 @@ impl GpuPresent {
             let Some(r) = rect.clipped(width as usize, height as usize) else {
                 continue;
             };
+            let r = if initial {
+                r
+            } else if let Some(changed) =
+                changed_chrome(&self.pixels, &self.uploaded_pixels, width as usize, r)
+            {
+                changed
+            } else {
+                continue;
+            };
+            for y in r.y..r.y + r.height {
+                let start = y * width as usize + r.x;
+                let span = start..start + r.width;
+                self.uploaded_pixels[span.clone()].copy_from_slice(&self.pixels[span]);
+            }
             pack_chrome(&self.pixels, width as usize, r, &mut self.chrome_bytes);
             uploaded += self.chrome_bytes.len();
             self.renderer.upload_chrome(
@@ -303,6 +325,37 @@ fn pick_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
     wgpu::PresentMode::Fifo
 }
 
+/// Damage from a chrome painter is conservative. Compare its rectangle with
+/// the pixels already on the device before converting or queuing an upload.
+fn changed_chrome(
+    current: &[u32],
+    previous: &[u32],
+    stride: usize,
+    r: PixelRect,
+) -> Option<PixelRect> {
+    let mut left = r.x + r.width;
+    let mut right = r.x;
+    let mut top = r.y + r.height;
+    let mut bottom = r.y;
+    for y in r.y..r.y + r.height {
+        let start = y * stride + r.x;
+        let range = start..start + r.width;
+        let old = &previous[range.clone()];
+        let new = &current[range];
+        if new == old {
+            continue;
+        }
+        let mut differences = new.iter().zip(old).enumerate().filter(|(_, (a, b))| a != b);
+        if let Some((first, _)) = differences.next() {
+            left = left.min(r.x + first);
+            right = right.max(r.x + differences.next_back().map_or(first, |(i, _)| i) + 1);
+            top = top.min(y);
+            bottom = y + 1;
+        }
+    }
+    (bottom > top).then(|| PixelRect::new(left, top, right - left, bottom - top))
+}
+
 fn pack_chrome(pixels: &[u32], stride: usize, rect: PixelRect, bytes: &mut Vec<u8>) {
     bytes.clear();
     for y in rect.y..rect.y + rect.height {
@@ -324,6 +377,21 @@ mod tests {
         let mut packed = vec![0xff; 40];
         pack_chrome(&pixels, 3, PixelRect::new(1, 0, 1, 2), &mut packed);
         assert_eq!(packed, [0x11, 0x22, 0x33, 0x80, 0x44, 0x55, 0x66, 0x00]);
+    }
+
+    #[test]
+    fn chrome_upload_bounds_exclude_unchanged_pixels_and_outside_damage() {
+        let previous = [0; 12];
+        let mut current = previous;
+        let rect = PixelRect::new(1, 0, 3, 3);
+        current[4] = 5;
+        assert_eq!(changed_chrome(&current, &previous, 4, rect), None);
+        current[6] = 1;
+        current[11] = 2;
+        assert_eq!(
+            changed_chrome(&current, &previous, 4, rect),
+            Some(PixelRect::new(2, 1, 2, 2))
+        );
     }
 
     #[test]

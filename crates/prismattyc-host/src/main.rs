@@ -413,6 +413,7 @@ struct RenderFrame {
     cells_painted: u64,
     gpu_rows_uploaded: u32,
     cpu_rows_painted: usize,
+    gpu_chrome_reused: bool,
     rows_scrolled_as_blit: u64,
     full_repaint_reason: Option<FullRepaintReason>,
     guards: render_diagnostics::GuardMask,
@@ -1197,6 +1198,8 @@ struct HostState {
     /// painted by the CPU rasterizer. Chrome still lands in the framebuffer.
     #[cfg(feature = "gpu")]
     capture_gpu_panes: bool,
+    #[cfg(feature = "gpu")]
+    gpu_chrome_retained: bool,
     #[cfg(feature = "gpu")]
     gpu_panes: Vec<prismattyc_gpu::PanePaint>,
     /// Last alternate-screen and scrollback state observed for each pane.
@@ -2419,6 +2422,7 @@ impl PresentBackend {
         host.render_frame.present = None;
         host.render_frame.gpu_rows_uploaded = 0;
         host.render_frame.cpu_rows_painted = 0;
+        host.render_frame.gpu_chrome_reused = false;
         // The OSD rewrites a moving host-drawn rectangle after terminal
         // rasterization. Keep it on the conservative full-frame path until
         // its exact rectangle is part of FrameDamage.
@@ -4857,6 +4861,8 @@ impl App {
                 #[cfg(feature = "gpu")]
                 capture_gpu_panes: false,
                 #[cfg(feature = "gpu")]
+                gpu_chrome_retained: false,
+                #[cfg(feature = "gpu")]
                 gpu_panes: Vec::new(),
                 last_pane_views: HashMap::new(),
                 last_painted_cursor_rows: HashMap::new(),
@@ -5173,7 +5179,7 @@ impl App {
                 .and_then(|present| present.changed_tiles)
                 .map_or_else(|| "-".to_string(), |count| count.to_string());
             eprintln!(
-                "prismattyc-host: render parse={}us damage={}us raster={}us present={}us pump={}us slowest={}:{}us present_backend={} present_write={}us present_commit={}us dirty_tiles={} changed_tiles={} write_bytes={} busy_surface_stalls={} gpu_rows={} cpu_rows={} cells_painted={} rows_scrolled_as_blit={} full_repaint_reason={} full_repaint_guards={}",
+                "prismattyc-host: render parse={}us damage={}us raster={}us present={}us pump={}us slowest={}:{}us present_backend={} present_write={}us present_commit={}us dirty_tiles={} changed_tiles={} write_bytes={} busy_surface_stalls={} gpu_rows={} cpu_rows={} gpu_chrome_reused={} cells_painted={} rows_scrolled_as_blit={} full_repaint_reason={} full_repaint_guards={}",
                 parse_us,
                 frame.timing.damage_us,
                 frame.timing.raster_us,
@@ -5190,6 +5196,7 @@ impl App {
                 present.busy_surface_stalls,
                 frame.gpu_rows_uploaded,
                 frame.cpu_rows_painted,
+                frame.gpu_chrome_reused,
                 frame.cells_painted,
                 frame.rows_scrolled_as_blit,
                 frame.full_repaint_reason.map_or("-", FullRepaintReason::as_str),
@@ -7247,6 +7254,41 @@ fn rasterize_frame(
     let mut full = reason.is_some();
     host.render_frame.cells_painted = if full { render_cells_painted(host) } else { 0 };
     host.render_frame.rows_scrolled_as_blit = 0;
+    // The GPU pane texture is independent of the retained CPU chrome. Keep
+    // the latter untouched when only terminal cells or their cursor changed.
+    #[cfg(feature = "gpu")]
+    let reusable_chrome = {
+        let static_layers = host.capture_gpu_panes
+            && !transient_overlay
+            && !osd_visible
+            && host.settings.is_none()
+            && host.dir_picker.is_none()
+            && host.space_reorder_drag.is_none()
+            && host.strip_drag.is_none()
+            && host.pane_bells.is_empty()
+            && host.bell_flash.is_none()
+            && host.border_anim.is_none()
+            && host.mux.panes_and_rects().all(|(_, pane, _)| {
+                let content = pane.content();
+                !content.is_native()
+                    && content.scroll() == 0
+                    && prismattyc_mux::remote_size_chip(
+                        pane.size_owner,
+                        None,
+                        (
+                            pane.emulator.screen().columns() as u32,
+                            pane.emulator.screen().rows() as u32,
+                        ),
+                    )
+                    .is_none()
+            });
+        let retained = std::mem::replace(&mut host.gpu_chrome_retained, static_layers);
+        retained
+            && static_layers
+            && host.last_chrome_snapshot.as_ref() == Some(&damage_snapshot.chrome)
+    };
+    #[cfg(not(feature = "gpu"))]
+    let reusable_chrome = false;
     let (mut frame_damage, composed_paint_rows) =
         compose_host_frame_damage(host, damage_snapshot, full);
     if composer_promotes_to_full(full, &frame_damage) {
@@ -7255,6 +7297,8 @@ fn rasterize_frame(
         host.render_frame.full_repaint_reason = reason;
         host.render_frame.cells_painted = render_cells_painted(host);
     }
+    let reuse_chrome = reusable_chrome && !full;
+    host.render_frame.gpu_chrome_reused = reuse_chrome;
     if !full {
         // Header and rail rects are not chrome boxes. A box would be counted
         // twice against the damage budget on every pulse, and removing it
@@ -7279,12 +7323,14 @@ fn rasterize_frame(
     if empty_partial_skips_paint(full, &frame_damage, pane_damage_empty) {
         return frame_damage;
     }
-    if host.selective_border_rings {
-        host.border_underlay
-            .restore_changed(buffer, width as usize, &mut frame_damage);
-    } else {
-        host.border_underlay
-            .restore(buffer, width as usize, &mut frame_damage);
+    if !reuse_chrome {
+        if host.selective_border_rings {
+            host.border_underlay
+                .restore_changed(buffer, width as usize, &mut frame_damage);
+        } else {
+            host.border_underlay
+                .restore(buffer, width as usize, &mut frame_damage);
+        }
     }
     let overlay_surface = host_overlay_surface(host);
     if host.find.active
@@ -7553,7 +7599,7 @@ fn rasterize_frame(
             );
         }
     }
-    if !sidebar_mode {
+    if !sidebar_mode && !reuse_chrome {
         paint_pane_header(host, buffer, width as usize, geom);
     }
     for (pane_id, pane, rect) in host.mux.panes_and_rects() {
@@ -7583,7 +7629,7 @@ fn rasterize_frame(
         }
         // Whole-slot damage must restore the surface as well as terminal rows.
         // Otherwise old light-cycle heads remain inside the border padding.
-        if pane_full {
+        if pane_full && !reuse_chrome {
             if host.background.is_none() && geom.chrome.graphite {
                 graphite::paint_pane_surface(
                     buffer,
@@ -7698,7 +7744,7 @@ fn rasterize_frame(
                                 rows: damage.rows(),
                             })
                         });
-                if let Some(rect) = blit_rect {
+                if let Some(rect) = blit_rect.filter(|_| !reuse_chrome) {
                     if let Some(copied_rows) = apply_framebuffer_scroll_blits(
                         buffer,
                         width as usize,
@@ -7751,7 +7797,7 @@ fn rasterize_frame(
                 continue;
             }
         }
-        if !pane_full {
+        if !pane_full && !reuse_chrome {
             for row in &paint_rows {
                 let y = guest_y.saturating_add(row.saturating_mul(host.font.cell_h));
                 let row_height = host
@@ -7831,38 +7877,41 @@ fn rasterize_frame(
                                 full: full_pane,
                                 id: pane_id.get(),
                             }));
-                        let grid_w = screen
-                            .columns()
-                            .saturating_mul(host.font.cell_w)
-                            .min(content_w);
-                        let grid_h = screen.rows().saturating_mul(host.font.cell_h).min(guest_h);
-                        if full_pane {
-                            set_rect_alpha(
-                                buffer,
-                                width as usize,
-                                content_x,
-                                guest_y,
-                                grid_w,
-                                grid_h,
-                                0,
-                            );
-                        } else {
-                            for row in &paint_rows {
-                                let y =
-                                    guest_y.saturating_add(row.saturating_mul(host.font.cell_h));
-                                let row_h = host
-                                    .font
-                                    .cell_h
-                                    .min(guest_y.saturating_add(grid_h).saturating_sub(y));
+                        if !reuse_chrome {
+                            let grid_w = screen
+                                .columns()
+                                .saturating_mul(host.font.cell_w)
+                                .min(content_w);
+                            let grid_h =
+                                screen.rows().saturating_mul(host.font.cell_h).min(guest_h);
+                            if full_pane {
                                 set_rect_alpha(
                                     buffer,
                                     width as usize,
                                     content_x,
-                                    y,
+                                    guest_y,
                                     grid_w,
-                                    row_h,
+                                    grid_h,
                                     0,
                                 );
+                            } else {
+                                for row in &paint_rows {
+                                    let y = guest_y
+                                        .saturating_add(row.saturating_mul(host.font.cell_h));
+                                    let row_h = host
+                                        .font
+                                        .cell_h
+                                        .min(guest_y.saturating_add(grid_h).saturating_sub(y));
+                                    set_rect_alpha(
+                                        buffer,
+                                        width as usize,
+                                        content_x,
+                                        y,
+                                        grid_w,
+                                        row_h,
+                                        0,
+                                    );
+                                }
                             }
                         }
                     }
@@ -7958,6 +8007,9 @@ fn rasterize_frame(
                     PhysicalSize::new(area.2 as u32, area.3 as u32),
                 );
             }
+        }
+        if reuse_chrome {
+            continue;
         }
         let pane_box = ClipRect {
             x: content_x,
@@ -8189,6 +8241,9 @@ fn rasterize_frame(
                 pane_id == focused && focus_border_name(host.focus_border) == "amber",
             );
         }
+    }
+    if reuse_chrome {
+        return FrameDamage::rects();
     }
     paint_retained_graphite_panes(
         host,

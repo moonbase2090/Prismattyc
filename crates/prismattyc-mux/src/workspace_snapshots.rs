@@ -152,12 +152,19 @@ fn restore_at(workspace: &Path, id: u64, now: u64) -> Result<Option<u64>> {
     if !source.is_file() {
         bail!("no snapshot {id}; `pmux workspace snapshots` lists them");
     }
-    let bytes = std::fs::read(&source).with_context(|| format!("read snapshot {id}"))?;
-    let readable = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .is_ok_and(|value| value["sessions"].is_array());
-    if !readable {
-        bail!("snapshot {id} is not a readable workspace");
+    // The same check the daemon makes when it loads a workspace, before
+    // anything is copied or replaced: a snapshot the daemon could not start
+    // from must never take the saved workspace's place.
+    match crate::workspace::load_from(&source) {
+        Ok(Some(_)) => {}
+        Ok(None) => bail!("no snapshot {id}; `pmux workspace snapshots` lists them"),
+        Err(error) => {
+            return Err(error.context(format!(
+                "snapshot {id} is not a workspace the server can load"
+            )))
+        }
     }
+    let bytes = std::fs::read(&source).with_context(|| format!("read snapshot {id}"))?;
     let kept = if workspace.is_file() {
         Some(take(workspace, now)?)
     } else {
@@ -185,18 +192,32 @@ mod tests {
         dir.join("workspace.json")
     }
 
+    /// A workspace the server can load, with these session names.
     fn save(workspace: &Path, names: &[&str]) {
         let sessions: Vec<_> = names
             .iter()
-            .map(|name| serde_json::json!({"name": name}))
+            .zip(1u64..)
+            .map(|(name, id)| {
+                serde_json::json!({"id": id, "name": name, "agent_id": null, "space_id": null, "windows": []})
+            })
             .collect();
+        let next = names.len() as u64 + 1;
         crate::workspace::write_private(
             workspace,
-            serde_json::json!({"sessions": sessions})
-                .to_string()
-                .as_bytes(),
+            serde_json::json!({
+                "version": 1,
+                "next_ids": {"session": next, "window": 1, "pane": 1},
+                "sessions": sessions,
+                "view": null
+            })
+            .to_string()
+            .as_bytes(),
         )
         .unwrap();
+        assert!(
+            crate::workspace::load_from(workspace).unwrap().is_some(),
+            "fixture loads"
+        );
     }
 
     #[test]
@@ -259,6 +280,39 @@ mod tests {
             current.sessions,
             ["current"],
             "the replaced workspace is kept"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_the_server_cannot_load_never_replaces_the_workspace() {
+        let workspace = workspace("semantic");
+        save(&workspace, &["current"]);
+        let before = std::fs::read(&workspace).unwrap();
+        // Valid JSON with a sessions list, but no version, ids or layout; and
+        // a version this server does not read.
+        for (id, bytes) in [
+            (50u64, &br#"{"sessions":[]}"#[..]),
+            (
+                51,
+                &br#"{"version":2,"next_ids":{"session":1,"window":1,"pane":1},"sessions":[],"view":null}"#[..],
+            ),
+        ] {
+            crate::workspace::write_private(&snapshot_path(&dir_for(&workspace), id), bytes).unwrap();
+            let error = restore_at(&workspace, id, 9_000).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not a workspace the server can load"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&workspace).unwrap(),
+            before,
+            "the saved workspace is unchanged"
+        );
+        assert_eq!(
+            list_at(&workspace).iter().map(|s| s.id).collect::<Vec<_>>(),
+            [51, 50],
+            "no copy of the current workspace was taken"
         );
     }
 

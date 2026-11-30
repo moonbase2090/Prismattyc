@@ -68,6 +68,40 @@ fn restore(paths: &Paths, id: u64) -> Result<()> {
         probe_socket_liveness(&paths.socket) != SocketLiveness::Live,
         "the pmux server is running; stop it first with `pmux stop --save`, then restore"
     );
+    // Hold off everything that could start a server while the saved
+    // workspace changes. A running supervisor may be about to start one
+    // (for example a fresh start after a crash, which would ignore the
+    // restored file), so its lock must be free; then the instance lock keeps
+    // any other start out until the file is written.
+    if let Some(dir) = paths.socket.parent() {
+        prismattyc_mux::private_fs::create_dir(dir)?;
+    }
+    let supervisor = prismattyc_mux::platform::private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(paths.socket.with_extension("login.lock"))?;
+    // Right after `pmux stop` its supervisor takes up to half a second to
+    // notice and exit, so give it a moment before refusing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match prismattyc_mux::platform::try_lock_exclusive(&supervisor) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "a supervisor is running for this server and may be starting it; stop it first with `pmux stop`, then restore"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let _instance = prismattyc_mux::daemon_lock::DaemonLock::acquire(&paths.socket).map_err(|error| {
+        anyhow::anyhow!(
+            "the pmux server is starting or running ({error}); stop it first with `pmux stop --save`, then restore"
+        )
+    })?;
     let now = prismattyc_mux::crash_record::unix_now();
     let kept = workspace_snapshots::restore(&paths.socket, id, now)?;
     println!("restored snapshot {id} as the saved workspace");

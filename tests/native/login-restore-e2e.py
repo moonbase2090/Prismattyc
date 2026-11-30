@@ -493,12 +493,33 @@ def snapshots_cli(f):
                               "restore", str(kept)], env=f.env, cwd=f.root, text=True, capture_output=True)
     assert stopped.returncode != 0 and "stop it first" in stopped.stderr, stopped.stderr
     f.cli("stop", "--save")
+    saved_file = next((f.root / "data/prismattyc/workspaces").glob("*/workspace.json"))
+    before = saved_file.read_bytes()
+
+    def refused(snapshot_id, says):
+        result = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "workspace", "snapshots",
+                                 "restore", str(snapshot_id)], env=f.env, cwd=f.root, text=True, capture_output=True)
+        assert result.returncode != 0 and says in result.stderr, result.stderr
+        assert saved_file.read_bytes() == before, "a refused restore changed the saved workspace"
+
+    # A snapshot the server could not load (no version, ids or layout).
+    broken = saved_file.with_name("snapshots") / "workspace-42.json"
+    broken.write_text('{"sessions":[]}')
+    refused(42, "not a workspace the server can load")
+    # Something may be starting the server: a supervisor, or a daemon that
+    # holds the instance lock before its socket answers.
+    for lock, says in ((f.socket.with_suffix(".login.lock"), "a supervisor is running"),
+                       (f.socket.with_suffix(".lock"), "starting or running")):
+        with open(lock, "a+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            refused(kept, says)
     f.cli("workspace", "snapshots", "restore", str(kept))
     f.cli("up", "--restore-workspace")
     assert "later" in {s["name"] for s in f.snapshot()}, "the replaced workspace was kept and restores"
     f.cli("stop")
     return {"case": "snapshots-cli", "listed": len(snapshots()), "restored_earlier": True,
-            "kept_replaced": True, "refused_while_running": True, "result": "PASS"}
+            "kept_replaced": True, "refused_while_running": True, "refused_unloadable": True,
+            "refused_while_starting": True, "result": "PASS"}
 
 
 def new_install(f):

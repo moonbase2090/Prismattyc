@@ -174,7 +174,12 @@ says which action a key means. Rebind them in the config under
 `[key_contexts."plugin.org.moonbase.activity-monitor.<view>"]`, where the
 view is `main`, `block` or `ascii`; see
 [keys that act in one part of the app](config.md#keys-that-act-in-one-part-of-the-app).
-The footer and the keys panel show the default keys.
+The footer, the keys panel, the command picker and the removal prompt show
+the keys you bound: move `quit` to `z` and the footer reads `z quit`. A key
+you did not rebind keeps its usual label, and an action you unbind (`[]`)
+drops out of the footer and reads `none` in the keys panel. A config the
+host cannot read binds nothing, so the hints for the monitor's own keys go
+with it.
 
 Sorting by name is the default, so rows don't jump while you read them.
 Removal hides stale rows across refreshes. If pmuxd still tracks a stopped

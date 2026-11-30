@@ -954,6 +954,12 @@ sys.stdin.readline()
             core("send", str(pane), "x", "--literal", "--force")
             quit_key = "z"
             print(f"PASS monitor {selected} keys follow the config: q unbound, z quits", flush=True)
+            # Monitor 1.6.0 also shows the bound keys in its hints.
+            if tuple(map(int, selected.split("."))) >= (1, 6, 0):
+                assert connection.request("resize", window_id=window["id"], cols=120, rows=30)["status"] == "ok"
+                footer = screen("z  quit")
+                assert "q  quit" not in footer, footer
+                print(f"PASS monitor {selected} hints follow the config: the footer reads z quit", flush=True)
         else:
             print(f"SKIP live key rebinding: monitor {selected} predates key actions", flush=True)
         core("send", str(pane), quit_key, "--literal", "--force")

@@ -6,6 +6,10 @@
 
 - The activity monitor's footer, keys panel, command picker and removal prompt show the keys you bound: moving `quit` to `z` makes the footer read `z quit`. Keys you did not rebind keep their usual labels. Plug-in views get this from the new `pmux:keys/bindings` interface. The activity monitor package is now 1.6.0 and needs a core that offers that interface.
 
+### Changed
+
+- `pmux restart`, `pmux update`, the app's **Restart…** and the macOS updater keep running sessions running: they hand them to the new pmux server, with the same programs, screens and scrollback, instead of leaving the server on the old version. When the new server refuses or does not answer within 20 seconds, the sessions are saved, the old server stops in order and they come back with their layouts and scrollback, their programs started again. The restart is deferred only when both fail, with the reason. `live_update = false` skips the hand-over and restores instead. The receipt names the sessions that kept running, the ones restored and any that did not come back.
+
 ### Tests and documentation
 
 - The release text check passes on the repository with a private denylist loaded. Product text that a denylist term also matches, such as a documented command, passes once a maintainer has reviewed that exact line, and `--review-hashes` lists the lines still to review. Stored proof logs and two notes no longer carry local build paths or pane and reviewer names.

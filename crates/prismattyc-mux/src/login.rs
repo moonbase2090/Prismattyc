@@ -287,6 +287,49 @@ pub fn sync(socket: &Path, executable: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Start the registered login job so its supervisor brings the daemon up and
+/// keeps it up. Returns false when no job can be started here: login is off,
+/// the job is not registered, `PRISMATTYC_NO_LOGIN_SERVICE` is set, the
+/// service manager refused, or the platform has no manager to ask (Windows,
+/// whose Startup shortcut only runs at logon). The caller then runs the same
+/// supervisor itself.
+pub fn start_job(socket: &Path) -> bool {
+    if std::env::var_os("PRISMATTYC_NO_LOGIN_SERVICE").is_some() {
+        return false;
+    }
+    if !enabled(socket).unwrap_or(false) {
+        return false;
+    }
+    let Ok(path) = registration_path(socket) else {
+        return false;
+    };
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = format!("gui/{}/{}", unsafe { libc::getuid() }, label(socket));
+        checked(prismattyc_process::capture_command("/bin/launchctl").args(["kickstart", &target]))
+            .is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(unit) = path.file_name() else {
+            return false;
+        };
+        checked(
+            prismattyc_process::capture_command("systemctl")
+                .args(["--user", "start"])
+                .arg(unit),
+        )
+        .is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 /// VBScript beside the Startup shortcut. `wscript //B` runs it with no window,
 /// and the script starts `pmux login run` hidden.
 pub fn login_script_path(shortcut: &Path) -> PathBuf {

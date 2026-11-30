@@ -443,6 +443,11 @@ impl Workspace {
         Ok(plane)
     }
 
+    /// Sessions this workspace restores.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
     pub fn restore_plane(&self, socket: &Path) -> Result<(ControlPlane, Vec<(u64, String)>)> {
         let domain = Domain::from_workspace(self)?;
         let bounds = self

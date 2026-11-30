@@ -621,7 +621,8 @@ fn main() -> Result<()> {
             if restore {
                 rest.remove(0);
             }
-            cmd_up(&paths, program_from(rest), restore)
+            let explicit = rest.iter().any(|arg| arg != "--");
+            cmd_up(&paths, program_from(rest), explicit, restore)
         }
         Verb::Attach => {
             reject_session_flag(cli_session.as_deref(), "attach")?;
@@ -1118,9 +1119,27 @@ fn find_bin(keys: &[&str], names: &[&str]) -> PathBuf {
     prismattyc_mux::executable::app_companion(names).unwrap_or_else(|| PathBuf::from(names[0]))
 }
 
+/// Whether `pmux up` starts the daemon under the supervisor. A daemon for an
+/// explicit program, or one started with `PRISMATTYC_UNSUPERVISED` set, runs
+/// on its own as before.
+fn supervised_up(explicit_program: bool) -> bool {
+    !explicit_program && std::env::var_os("PRISMATTYC_UNSUPERVISED").is_none()
+}
+
 /// Start the server detached. With `restore`, the server recreates the saved
 /// workspace (sessions, layouts and scrollback) instead of starting one shell.
-fn cmd_up(paths: &Paths, program: Vec<String>, restore: bool) -> Result<()> {
+///
+/// The daemon runs under the login job's supervisor, so a crash brings it
+/// back with the saved workspace. The registered login job is started when
+/// there is one; otherwise `pmux up` runs the same supervisor itself. A live
+/// daemon started some other way is adopted by that supervisor.
+fn cmd_up(
+    paths: &Paths,
+    program: Vec<String>,
+    explicit_program: bool,
+    restore: bool,
+) -> Result<()> {
+    let supervised = supervised_up(explicit_program);
     let deadline = Instant::now() + UP_WAIT;
     while prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket)? {
         if probe_socket_liveness(&paths.socket) == SocketLiveness::Live {
@@ -1140,6 +1159,14 @@ fn cmd_up(paths: &Paths, program: Vec<String>, restore: bool) -> Result<()> {
             if let Some(pid) = read_valid_pid(paths) {
                 println!("  pid:    {pid}");
             }
+            if supervised {
+                // Adopt a daemon started outside the supervisor. A
+                // supervisor that is already watching it keeps the lock and
+                // the new one exits at once.
+                if let Err(error) = start_supervisor(paths, false) {
+                    eprintln!("pmux: the running server is not supervised: {error:#}");
+                }
+            }
             return Ok(());
         }
         SocketLiveness::Foreign => bail!(
@@ -1149,6 +1176,9 @@ fn cmd_up(paths: &Paths, program: Vec<String>, restore: bool) -> Result<()> {
         // Missing starts fresh; Stale is replaced by the server's own bind
         // logic. Never unlinked here.
         SocketLiveness::Missing | SocketLiveness::Stale => {}
+    }
+    if supervised {
+        return up_supervised(paths, restore, deadline);
     }
 
     if let Some(dir) = paths.socket.parent() {
@@ -1222,6 +1252,116 @@ fn cmd_up(paths: &Paths, program: Vec<String>, restore: bool) -> Result<()> {
     );
 }
 
+/// Start the supervisor for this socket: the registered login job when one
+/// can be started, else `pmux login supervise` run detached from this
+/// process. Returns our own supervisor child, or `None` for the login job.
+fn start_supervisor(paths: &Paths, restore: bool) -> Result<Option<std::process::Child>> {
+    if prismattyc_mux::login::start_job(&paths.socket) {
+        return Ok(None);
+    }
+    if let Some(dir) = paths.socket.parent() {
+        prismattyc_mux::private_fs::create_dir(dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+    }
+    let log = prismattyc_mux::private_fs::append(&paths.logfile)
+        .with_context(|| format!("open {}", paths.logfile.display()))?;
+    let pmux = std::env::current_exe().context("locate pmux")?;
+    let mut command = Command::new(&pmux);
+    command
+        .arg("--socket")
+        .arg(&paths.socket)
+        .args(["login", "supervise"]);
+    if restore {
+        command.arg("--restore-workspace");
+    }
+    // Never inherit the caller's pipes: the app waits for `pmux up`'s output
+    // to close.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    let child = prismattyc_mux::platform::spawn_detached(&mut command)
+        .with_context(|| format!("spawn {} login supervise", pmux.display()))?;
+    Ok(Some(child))
+}
+
+/// `pmux up` for a daemon that is down: say why it went down, start the
+/// supervisor, and wait for the daemon it starts.
+fn up_supervised(paths: &Paths, restore: bool, deadline: Instant) -> Result<()> {
+    use prismattyc_mux::crash_record;
+    let previous = crash_record::load(&paths.socket);
+    if let Some(record) = previous
+        .as_ref()
+        .filter(|record| record.restarted_at.is_none())
+    {
+        eprintln!("{}", crash_record::stopped_report(record));
+    }
+    let started_at = crash_record::unix_now();
+    let mut supervisor = start_supervisor(paths, restore)?;
+    // A new record written after this start means the daemon we are waiting
+    // for has already crashed.
+    let fresh_crash = || {
+        crash_record::load(&paths.socket).filter(|record| {
+            record.restarted_at.is_none()
+                && record.at >= started_at
+                && previous.as_ref() != Some(record)
+        })
+    };
+    while Instant::now() < deadline {
+        if probe_socket_liveness(&paths.socket) == SocketLiveness::Live {
+            if let Some(pid) = read_valid_pid(paths) {
+                println!("started pmuxd");
+                println!("  pid:    {pid}");
+                println!("  socket: {}", paths.socket.display());
+                println!("  log:    {}", paths.logfile.display());
+                println!(
+                    "  supervisor: {}",
+                    if supervisor.is_some() {
+                        "pmux login supervise"
+                    } else {
+                        "login job"
+                    }
+                );
+                println!("  attach: pmux attach");
+                return Ok(());
+            }
+        }
+        if let Some(record) = fresh_crash() {
+            // Report the failed start once, and stop our own supervisor so it
+            // does not keep retrying behind a command that said it failed.
+            if let Some(mut child) = supervisor.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_file(crash_record::path(&paths.socket));
+            let tail = record.log_tail.join("\n");
+            bail!(
+                "server exited during start — {} — log tail ({}):\n{tail}",
+                record.cause,
+                paths.logfile.display()
+            );
+        }
+        if let Some(child) = supervisor.as_mut() {
+            // Exiting at once means another supervisor holds the lock; its
+            // daemon is the one to wait for.
+            if child.try_wait()?.is_some() {
+                supervisor = None;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(mut child) = supervisor {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let tail = crash_record::log_tail(&paths.logfile, 0, 20).join("\n");
+    bail!(
+        "socket not ready after {UP_WAIT:?}: {} — log tail ({}):\n{tail}",
+        paths.socket.display(),
+        paths.logfile.display()
+    );
+}
+
 fn ensure_live_server(paths: &Paths) -> Result<()> {
     match probe_socket_liveness(&paths.socket) {
         SocketLiveness::Live => Ok(()),
@@ -1236,7 +1376,7 @@ fn ensure_live_server(paths: &Paths) -> Result<()> {
                 }
             }
             eprintln!("pmux: no live server; starting one");
-            cmd_up(paths, program_from(Vec::new()), false)
+            cmd_up(paths, program_from(Vec::new()), false, false)
         }
     }
 }
@@ -3997,6 +4137,17 @@ fn cmd_doctor(paths: &Paths, key: Option<String>) -> Result<()> {
 
 fn cmd_login(paths: &Paths, rest: &[String]) -> Result<()> {
     use prismattyc_mux::login;
+    // `pmux up` runs the login job's supervisor itself when no service
+    // manager can: it outlives the caller and does not follow the login
+    // preference.
+    if rest.first().map(String::as_str) == Some("supervise") && rest.len() <= 2 {
+        let restore = match rest.get(1).map(String::as_str) {
+            None => false,
+            Some("--restore-workspace") => true,
+            Some(_) => return login::command_help(),
+        };
+        return run_login_supervisor(paths, Supervision::Up { restore });
+    }
     if rest.len() != 1 {
         return login::command_help();
     }
@@ -4009,7 +4160,7 @@ fn cmd_login(paths: &Paths, rest: &[String]) -> Result<()> {
         }
         "sync" => login::sync(&paths.socket, &executable),
         "status" => login::report(&paths.socket),
-        "run" => run_login_supervisor(paths),
+        "run" => run_login_supervisor(paths, Supervision::LoginJob),
         "print" => {
             #[cfg(target_os = "macos")]
             println!(
@@ -4033,7 +4184,23 @@ fn cmd_login(paths: &Paths, rest: &[String]) -> Result<()> {
     }
 }
 
-fn run_login_supervisor(paths: &Paths) -> Result<()> {
+/// Who runs the supervisor, which decides when it lets go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Supervision {
+    /// The login job (`pmux login run`): it stops when login is turned off.
+    LoginJob,
+    /// `pmux up` (`pmux login supervise`): it keeps the daemon up whatever the
+    /// login preference, and its first start restores only when asked to.
+    Up { restore: bool },
+}
+
+/// Keep one daemon for this socket running. A daemon that dies without an
+/// orderly stop is recorded (`<socket>.crash.json`) and started again with
+/// the saved workspace, after a delay that doubles with each quick crash. After
+/// [`crash_record::CRASH_LIMIT`] quick crashes in a row it stops and leaves
+/// the cause for `pmux up` and the app.
+fn run_login_supervisor(paths: &Paths, supervision: Supervision) -> Result<()> {
+    use prismattyc_mux::crash_record::{self, Backoff, Ending, Next};
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Console::FreeConsole();
@@ -4051,30 +4218,93 @@ fn run_login_supervisor(paths: &Paths) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
         Err(error) => return Err(error.into()),
     }
-    let mut delay = Duration::from_secs(1);
-    let mut observed_live = false;
+    let follows_login = supervision == Supervision::LoginJob;
+    let released =
+        || -> Result<bool> { Ok(follows_login && !prismattyc_mux::login::enabled(&paths.socket)?) };
+    // A supervisor `pmux up` started for a private socket directory that has
+    // since been removed has nothing left to keep running.
+    let abandoned = || !follows_login && paths.socket.parent().is_some_and(|dir| !dir.is_dir());
+    let stopped = || paths.socket.with_extension("stopped").is_file();
+    // While its instance lock is held the daemon is alive: starting, stopping
+    // or handing its sessions to a new binary.
+    let alive = || {
+        probe_socket_liveness(&paths.socket) == SocketLiveness::Live
+            || prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(false)
+    };
+    let mut restore = match supervision {
+        Supervision::LoginJob => true,
+        Supervision::Up { restore } => restore,
+    };
+    let mut backoff = Backoff::default();
+    let crashed = |backoff: &mut Backoff, ending: Ending, mark: u64, uptime: Duration| {
+        let tail = crash_record::log_tail(&paths.logfile, mark, 20);
+        let cause = crash_record::cause(ending, &tail);
+        let next = backoff.crashed(uptime);
+        let keep = tail.len().saturating_sub(crash_record::TAIL_LINES);
+        let record = crash_record::CrashRecord {
+            at: crash_record::unix_now(),
+            cause: cause.clone(),
+            log_tail: tail[keep..].to_vec(),
+            crashes: backoff.crashes,
+            gave_up: next == Next::GiveUp,
+            restarted_at: None,
+            restored: None,
+        };
+        if let Err(error) = crash_record::save(&paths.socket, &record) {
+            eprintln!("pmux: could not record the pmuxd crash: {error:#}");
+        }
+        match next {
+            Next::RestartAfter(delay) => eprintln!(
+                "pmux: pmuxd stopped unexpectedly ({cause}); restarting in {}s",
+                delay.as_secs()
+            ),
+            Next::GiveUp => eprintln!(
+                "pmux: pmuxd crashed {} times in a row ({cause}); not restarting",
+                backoff.crashes
+            ),
+        }
+        next
+    };
     loop {
-        if !prismattyc_mux::login::enabled(&paths.socket)? {
+        if released()? {
             return Ok(());
         }
         match probe_socket_liveness(&paths.socket) {
             SocketLiveness::Live => {
-                observed_live = true;
-                std::thread::sleep(Duration::from_millis(500));
+                // Watch a daemon this supervisor did not start: one started
+                // before it, or the one a live update handed the sessions to.
+                let mark = crash_record::log_len(&paths.logfile);
+                let since = Instant::now();
+                while alive() {
+                    if released()? {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if stopped() || abandoned() {
+                    return Ok(());
+                }
+                match crashed(&mut backoff, Ending::Vanished, mark, since.elapsed()) {
+                    Next::GiveUp => return Ok(()),
+                    Next::RestartAfter(delay) => std::thread::sleep(delay),
+                }
+                restore = true;
                 continue;
             }
             SocketLiveness::Foreign => bail!("login restore refused a foreign socket"),
             SocketLiveness::Missing | SocketLiveness::Stale => {}
         }
-        if observed_live && paths.socket.with_extension("stopped").is_file() {
+        if abandoned() {
             return Ok(());
         }
+        let mark = crash_record::log_len(&paths.logfile);
         let log = prismattyc_mux::private_fs::append(&paths.logfile)?;
         let mut command = Command::new(find_bin(&["PMUX_SERVER"], &["pmuxd"]));
+        command.arg("--socket").arg(&paths.socket);
+        if restore {
+            command.arg("--restore-workspace");
+        }
         command
-            .arg("--socket")
-            .arg(&paths.socket)
-            .arg("--restore-workspace")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
@@ -4084,24 +4314,34 @@ fn run_login_supervisor(paths: &Paths) -> Result<()> {
         // like a restart loop.
         let mut child =
             prismattyc_mux::platform::spawn_detached(&mut command).context("start login daemon")?;
-        loop {
+        let status = loop {
             if let Some(status) = child.try_wait()? {
-                if status.success() {
-                    return Ok(());
-                }
-                break;
+                break status;
             }
             // Disabling login leaves this detached daemon's live sessions alone.
-            if !prismattyc_mux::login::enabled(&paths.socket)? {
+            if released()? {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(500));
+        };
+        // A daemon that lost the start to another one, or handed its
+        // sessions to a new process, leaves a live server to watch.
+        if alive() {
+            continue;
         }
-        if started.elapsed() > Duration::from_secs(60) {
-            delay = Duration::from_secs(1);
+        if status.success() || stopped() || abandoned() {
+            return Ok(());
         }
-        std::thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_secs(30));
+        match crashed(
+            &mut backoff,
+            Ending::from_status(status),
+            mark,
+            started.elapsed(),
+        ) {
+            Next::GiveUp => return Ok(()),
+            Next::RestartAfter(delay) => std::thread::sleep(delay),
+        }
+        restore = true;
     }
 }
 
@@ -8291,13 +8531,13 @@ fn find_server_pid(socket: &Path) -> Option<u32> {
         .find(|&pid| inode.is_none_or(|inode| procinfo::pid_holds_socket(pid, inode)))
 }
 
+/// The log's last lines, reading only its final 64 KiB: the log is never
+/// rotated and can be hundreds of megabytes.
 fn log_tail(path: &Path, lines: usize) -> String {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    if !path.is_file() {
         return "<log unreadable>".to_string();
-    };
-    let all: Vec<&str> = raw.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    all[start..].join("\n")
+    }
+    prismattyc_mux::crash_record::log_tail(path, 0, lines).join("\n")
 }
 
 fn client_link_io(error: io::Error) -> anyhow::Error {

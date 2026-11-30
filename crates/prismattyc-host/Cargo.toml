@@ -12,9 +12,11 @@ name = "prismattyc-host"
 path = "src/main.rs"
 
 [features]
-default = []
-# opt-in wgpu present. Softbuffer stays the default path.
-gpu = ["dep:wgpu", "dep:pollster"]
+default = ["gpu"]
+# GPU pane renderer. Softbuffer remains the fallback when no adapter is available.
+gpu = ["dep:prismattyc-gpu", "dep:wgpu", "dep:pollster"]
+# Enables the software wgpu backend used by the adapter enumeration test.
+noop = ["gpu", "wgpu/noop"]
 
 [dependencies]
 prismattyc-process = { path = "../prismattyc-process" }
@@ -32,6 +34,7 @@ prismattyc-keys = { path = "../prismattyc-keys" }
 prismattyc-mux = { path = "../prismattyc-mux" }
 prismattyc-protocol = { path = "../prismattyc-protocol" }
 prismattyc-render = { path = "../prismattyc-render" }
+prismattyc-gpu = { path = "../prismattyc-gpu", optional = true }
 png = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -8,7 +8,7 @@ CPU framebuffer. A platform backend presents that image to the desktop.
 | X11 and XWayland | softbuffer. Transparency requires a depth-32 visual and a compositor. |
 | Native Wayland with transparency | Shared-memory ARGB buffers. |
 | macOS | Core Animation with premultiplied per-pixel alpha. |
-| Optional `--gpu` | wgpu presentation. Per-pixel window transparency is not supported. |
+| Default | GPU pane renderer (Vulkan, Metal, or DX12, then GL). Softbuffer if no adapter is available. `renderer = "cpu"` keeps the CPU rasterizer. |
 
 `window_opacity` controls the default window background. Text and explicit terminal
 background colors stay opaque on the alpha-capable presentation paths.
@@ -24,16 +24,22 @@ copies and converts only the damaged 512 by 128 pixel tiles for Core
 Animation. Resize, config changes, and other full repaint requests still
 refresh the whole window. This path works with blur enabled or disabled.
 
-## Optional GPU presentation
+## GPU pane renderer
 
-Build the host with the `gpu` feature and pass `--gpu`:
+Terminal cells are drawn on the GPU by default. Glyphs are rasterized once
+into an atlas; backgrounds, glyphs, underlines, the cursor, and images are
+instanced quads. Only dirty rows upload new instance data. Window chrome
+(tabs, sidebar, menus, palette, focus borders) is still drawn by the CPU and
+composited over the pane layer. A window background image keeps the CPU cell
+rasterizer for that frame.
+
+The host tries a Vulkan, Metal, or DX12 adapter, then GL, then the softbuffer
+CPU path when no adapter or device can be created. Set `renderer = "cpu"` to
+keep the CPU rasterizer. `PRISMATTYC_RENDERER=cpu` does the same for one launch.
 
 ```bash
-cargo run -p prismattyc-host --features gpu --locked -- --gpu
+cargo run -p prismattyc-host --locked
 ```
-
-This option changes presentation. It does not move all terminal rasterization
-to the GPU. Use the default backend when you need window transparency or blur.
 
 ## Native-window tests
 

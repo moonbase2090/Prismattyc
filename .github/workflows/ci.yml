@@ -358,6 +358,14 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo check -p prismattyc-labs --target wasm32-unknown-unknown --locked
 
+      - name: Check the pane renderer on wasm32
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-gpu --target wasm32-unknown-unknown --no-default-features --features web --locked
+
   test:
     name: Test
     runs-on: ubuntu-24.04
@@ -399,7 +407,7 @@ jobs:
       - name: Install CJK test font
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          sudo apt-get install -y -qq fonts-noto-cjk mesa-vulkan-drivers
           fc-cache -f
 
       - name: Test workspace
@@ -417,7 +425,7 @@ jobs:
           cargo test -p prismattyc-host --locked --bin prismattyc-host escape_closes_overlays_in_a_real_window -- --nocapture --test-threads=1
 
       - name: Test GPU adapter enumeration without hardware
-        run: cargo test -p prismattyc-host --features gpu,wgpu/noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+        run: cargo test -p prismattyc-host --features noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
 
       - name: Update and restart end to end
         run: |
@@ -470,7 +478,7 @@ jobs:
       - name: Install CJK test font
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          sudo apt-get install -y -qq fonts-noto-cjk mesa-vulkan-drivers
           fc-cache -f
 
       - name: Test workspace
@@ -481,7 +489,7 @@ jobs:
           cargo test --workspace --locked
 
       - name: Test GPU adapter enumeration without hardware
-        run: cargo test -p prismattyc-host --features gpu,wgpu/noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+        run: cargo test -p prismattyc-host --features noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
 
   # Classic host transport rows T2/T3/T6: capability messages never reach
   # the grid through tmux or a nested host. Not a light-stage gate.

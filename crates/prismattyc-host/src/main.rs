@@ -65,6 +65,8 @@ mod native_platform_tests;
 mod notify;
 mod palette;
 mod pane_bell;
+#[cfg(feature = "gpu")]
+mod pane_gpu;
 mod panic_log;
 mod paste_job;
 mod pixel_alpha;
@@ -921,6 +923,28 @@ fn seed_attach_focus(
     let _ = mux.seed_tab_and_focus(tab, pane);
 }
 
+/// GPU panes are the default in the shipped binary. `renderer = "cpu"` and
+/// `PRISMATTYC_RENDERER=cpu` keep the CPU rasterizer. `PRISMATTYC_RENDERER=gpu`
+/// forces the GPU even in tests.
+fn want_gpu_panes(cli_gpu: bool, config_cpu: bool) -> bool {
+    match std::env::var("PRISMATTYC_RENDERER")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("cpu") => return false,
+        Some("gpu") => return true,
+        _ => {}
+    }
+    if config_cpu {
+        return false;
+    }
+    if cli_gpu {
+        return true;
+    }
+    !cfg!(test)
+}
+
 fn env_flag_enabled(name: &str) -> bool {
     match std::env::var(name) {
         Ok(value) => matches!(
@@ -1002,7 +1026,8 @@ Native sessions: --experimental-native or PRISMATTYC_EXPERIMENTAL_NATIVE=1
 Alt scrollback:  --alt-screen-scrollback or PRISMATTYC_ALT_SCREEN_SCROLLBACK=1
                  (or config alt_screen_scrollback = true). Default off:
                  full-screen TUIs keep the classic live-only view.
-GPU present:     --gpu or PRISMATTYC_GPU=1 (needs --features gpu; else errors)
+GPU panes:       on by default (Vulkan, Metal, or DX12, then GL, then softbuffer).
+                 renderer = \"cpu\" or PRISMATTYC_RENDERER=cpu keeps the CPU rasterizer.
 Launch splash:   shown on the first window, including when sessions are
                  already running; --no-splash, PRISMATTYC_NO_SPLASH=1, or
                  config splash = false opts out. An explicit PROGRAM skips
@@ -1175,6 +1200,12 @@ struct HostState {
     pending_full_repaint: Option<FullRepaintReason>,
     /// Damage taken from panes for the current raster pass (PT-243).
     pane_damage: HashMap<PaneId, GridDamage>,
+    /// When set, classic pane cells are recorded for the GPU atlas instead of
+    /// painted by the CPU rasterizer. Chrome still lands in the framebuffer.
+    #[cfg(feature = "gpu")]
+    capture_gpu_panes: bool,
+    #[cfg(feature = "gpu")]
+    gpu_panes: Vec<prismattyc_gpu::PanePaint>,
     /// Last alternate-screen and scrollback state observed for each pane.
     /// Transitions require a full repaint; steady views can use partial raster.
     last_pane_views: HashMap<PaneId, (bool, usize)>,
@@ -2032,8 +2063,9 @@ fn rail_oriented_space_menu(host: &HostState) -> bool {
 /// Core Animation layer. Other platforms default to softbuffer;
 /// on native Wayland with transparency configured, our own `wl_shm`
 /// ARGB8888 path (PT-118) takes over because softbuffer presents XRGB
-/// there; wgpu is opt-in (`--features gpu` + `--gpu`) and falls back to
-/// softbuffer on init failure.
+/// there. The GPU pane renderer is on by default and falls back to
+/// softbuffer when no adapter or device can be created. `renderer = "cpu"`
+/// keeps this CPU path.
 enum PresentBackend {
     #[cfg(target_os = "macos")]
     Mac(Box<mac_present::MacPresent>),
@@ -2076,7 +2108,7 @@ fn backend_supports_partial_raster(backend: PartialRasterBackend) -> bool {
         #[cfg(target_os = "linux")]
         PartialRasterBackend::WaylandShm => true,
         #[cfg(feature = "gpu")]
-        PartialRasterBackend::Gpu => false,
+        PartialRasterBackend::Gpu => true,
     }
 }
 
@@ -2578,8 +2610,15 @@ impl PresentBackend {
             Self::Gpu(gpu) => {
                 gpu.resize(width, height)?;
                 let raster_started = Instant::now();
-                let _damage =
+                host.gpu_panes.clear();
+                host.capture_gpu_panes = host.background.is_none();
+                let damage =
                     rasterize_frame(host, gpu.pixels_mut(), width, height, partial_allowed);
+                host.capture_gpu_panes = false;
+                gpu.set_panes(
+                    std::mem::take(&mut host.gpu_panes),
+                    matches!(damage, frame_damage::FrameDamage::Full),
+                );
                 if host.render_timer.shows_osd() {
                     rasterize_render_timer(
                         gpu.pixels_mut(),
@@ -4688,7 +4727,7 @@ impl App {
         let use_iosurface = false;
         let present = open_present_backend(
             window.clone(),
-            self.cli.gpu,
+            want_gpu_panes(self.cli.gpu, self.file_config.forces_cpu_renderer()),
             want_alpha,
             self.file_config.window_blur(),
             use_iosurface,
@@ -4808,6 +4847,10 @@ impl App {
                 render_osd: RenderWindowSummary::default(),
                 pending_full_repaint: None,
                 pane_damage: HashMap::new(),
+                #[cfg(feature = "gpu")]
+                capture_gpu_panes: false,
+                #[cfg(feature = "gpu")]
+                gpu_panes: Vec::new(),
                 last_pane_views: HashMap::new(),
                 last_painted_cursor_rows: HashMap::new(),
                 last_layout_snapshot: None,
@@ -5554,6 +5597,10 @@ fn prepare_config_reload<'a>(
 ) -> Option<config::ConfigFile> {
     for panel in panels {
         panel.refresh();
+    }
+    if newest.forces_cpu_renderer() != running.forces_cpu_renderer() {
+        eprintln!("prismattyc-host: renderer changes take effect after restart");
+        newest.renderer = running.renderer;
     }
     if newest.async_file_writes() != running.async_file_writes() {
         eprintln!("prismattyc-host: async_file_writes changes take effect after restart");
@@ -7710,52 +7757,127 @@ fn rasterize_frame(
                 frame_damage.push_rect(PixelRect::new(content_x, guest_y, content_w, guest_h));
             }
             content::Content::Classic { screen, .. } => {
-                rasterize_screen_at_with_theme_options_filtered(
-                    &host.theme,
-                    screen,
-                    &host.font,
-                    matches!(overlay.input, InputOverlay::Cursor),
-                    pane.emulator.cursor_shape(),
-                    scroll,
-                    pane.selection.range(),
-                    buffer,
-                    width as usize,
-                    content_x,
-                    guest_y,
-                    content_w,
-                    guest_h,
-                    host.font_ligatures,
-                    &host.font_features,
-                    pane_screen_paint(host, pane_id, focused, zoomed),
-                    pane.emulator.images(),
-                    pane.emulator.screen().scrolled_lines(),
-                    (!pane_full).then_some(paint_rows.as_slice()),
-                );
-                // Unicode placeholders replace the U+10EEEE glyph (Ghostty skip + tile).
-                blit_kitty_placeholders(
-                    &pane.emulator,
-                    &host.font,
-                    scroll,
-                    buffer,
-                    width as usize,
-                    content_x,
-                    guest_y,
-                    content_w,
-                    guest_h,
-                );
-                // Inline Kitty-graphics images for this pane (any mode).
-                blit_direct_kitty_images(
-                    pane.emulator.images(),
-                    pane.emulator.screen().scrolled_lines(),
-                    scroll,
-                    &host.font,
-                    buffer,
-                    width as usize,
-                    content_x,
-                    guest_y,
-                    content_w,
-                    guest_h,
-                );
+                let capture_gpu = {
+                    #[cfg(feature = "gpu")]
+                    {
+                        host.capture_gpu_panes
+                    }
+                    #[cfg(not(feature = "gpu"))]
+                    {
+                        false
+                    }
+                };
+                if capture_gpu {
+                    #[cfg(feature = "gpu")]
+                    {
+                        let scrolled =
+                            damage.is_some_and(|damage| !damage.scroll_events().is_empty());
+                        let full_pane = pane_full || blit_applied || scrolled;
+                        host.gpu_panes
+                            .push(pane_gpu::record_pane(pane_gpu::PaneSource {
+                                screen,
+                                font: &host.font,
+                                theme: &host.theme,
+                                paint: pane_screen_paint(host, pane_id, focused, zoomed),
+                                cursor_visible: matches!(overlay.input, InputOverlay::Cursor),
+                                cursor_shape: pane.emulator.cursor_shape(),
+                                scroll,
+                                selection: pane.selection.range(),
+                                images: pane.emulator.images(),
+                                scrolled_lines: pane.emulator.screen().scrolled_lines(),
+                                ligatures: host.font_ligatures,
+                                features: &host.font_features,
+                                origin_x: content_x as i32,
+                                origin_y: guest_y as i32,
+                                clip_w: content_w as i32,
+                                clip_h: guest_h as i32,
+                                dirty_rows: &paint_rows,
+                                full: full_pane,
+                                id: pane_id.get(),
+                            }));
+                        let grid_w = screen
+                            .columns()
+                            .saturating_mul(host.font.cell_w)
+                            .min(content_w);
+                        let grid_h = screen.rows().saturating_mul(host.font.cell_h).min(guest_h);
+                        if full_pane {
+                            set_rect_alpha(
+                                buffer,
+                                width as usize,
+                                content_x,
+                                guest_y,
+                                grid_w,
+                                grid_h,
+                                0,
+                            );
+                        } else {
+                            for row in &paint_rows {
+                                let y =
+                                    guest_y.saturating_add(row.saturating_mul(host.font.cell_h));
+                                let row_h = host
+                                    .font
+                                    .cell_h
+                                    .min(guest_y.saturating_add(grid_h).saturating_sub(y));
+                                set_rect_alpha(
+                                    buffer,
+                                    width as usize,
+                                    content_x,
+                                    y,
+                                    grid_w,
+                                    row_h,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    rasterize_screen_at_with_theme_options_filtered(
+                        &host.theme,
+                        screen,
+                        &host.font,
+                        matches!(overlay.input, InputOverlay::Cursor),
+                        pane.emulator.cursor_shape(),
+                        scroll,
+                        pane.selection.range(),
+                        buffer,
+                        width as usize,
+                        content_x,
+                        guest_y,
+                        content_w,
+                        guest_h,
+                        host.font_ligatures,
+                        &host.font_features,
+                        pane_screen_paint(host, pane_id, focused, zoomed),
+                        pane.emulator.images(),
+                        pane.emulator.screen().scrolled_lines(),
+                        (!pane_full).then_some(paint_rows.as_slice()),
+                    );
+                    // Unicode placeholders replace the U+10EEEE glyph (Ghostty skip + tile).
+                    blit_kitty_placeholders(
+                        &pane.emulator,
+                        &host.font,
+                        scroll,
+                        buffer,
+                        width as usize,
+                        content_x,
+                        guest_y,
+                        content_w,
+                        guest_h,
+                    );
+                    // Inline Kitty-graphics images for this pane (any mode).
+                    blit_direct_kitty_images(
+                        pane.emulator.images(),
+                        pane.emulator.screen().scrolled_lines(),
+                        scroll,
+                        &host.font,
+                        buffer,
+                        width as usize,
+                        content_x,
+                        guest_y,
+                        content_w,
+                        guest_h,
+                    );
+                }
             }
         }
         let cursor_row_painted =
@@ -23643,7 +23765,7 @@ fn main() -> Result<()> {
             file_config.font.clone(),
             file_config.font_fallback.clone().unwrap_or_default(),
         ),
-        cli.gpu,
+        want_gpu_panes(cli.gpu, file_config.forces_cpu_renderer()),
         pmux_bin(),
         host_mux_socket(),
     );
@@ -25711,7 +25833,7 @@ mod tests {
             PartialRasterBackend::WaylandShm
         ));
         #[cfg(feature = "gpu")]
-        assert!(!backend_supports_partial_raster(PartialRasterBackend::Gpu));
+        assert!(backend_supports_partial_raster(PartialRasterBackend::Gpu));
     }
 
     #[cfg(target_os = "linux")]

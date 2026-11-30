@@ -199,6 +199,16 @@ macro_rules! config_choice {
         }
     };
 }
+/// How terminal panes are drawn. Absent means `gpu`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+pub enum RendererMode {
+    #[default]
+    Gpu,
+    Cpu,
+}
+
 config_choice!(FocusBorderAnimation { None => "none", LightCycle => "light-cycle" });
 config_choice!(SessionNaming { Ask => "ask", Auto => "auto", Blank => "blank" });
 config_choice!(SpaceStartup { Ask => "ask", Restore => "restore", Fresh => "fresh" });
@@ -241,6 +251,10 @@ pub struct ConfigFile {
     pub render_timer: Option<RenderTimer>,
     /// macOS present path: `tiles` (default) or `iosurface`. Startup only.
     pub macos_present: Option<String>,
+    /// Pane renderer. Absent or `gpu` draws terminal cells on the GPU and
+    /// falls back to softbuffer when no adapter is available. `cpu` keeps
+    /// the CPU rasterizer. Startup only.
+    pub renderer: Option<RendererMode>,
     /// Maximum PTY parsing time per event-loop pump in milliseconds. Default 8; hot-reloaded.
     pub pty_drain_budget_ms: Option<u64>,
     /// Log every rendered frame when `render_timer` includes `log`. Default false.
@@ -733,6 +747,11 @@ impl ConfigFile {
 
     pub fn window_blur(&self) -> bool {
         self.window_blur.unwrap_or(DEFAULT_WINDOW_BLUR)
+    }
+
+    /// `renderer = "cpu"` keeps the CPU rasterizer. Anything else tries the GPU.
+    pub fn forces_cpu_renderer(&self) -> bool {
+        matches!(self.renderer, Some(RendererMode::Cpu))
     }
 
     pub fn hover_blend(&self) -> f32 {

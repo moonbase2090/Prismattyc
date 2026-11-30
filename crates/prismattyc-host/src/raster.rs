@@ -195,7 +195,7 @@ pub(crate) fn resolve_style_colors_with_theme(theme: &Theme, style: &Style) -> (
     (fg, bg)
 }
 
-fn resolve_underline_color_with_theme(
+pub(crate) fn resolve_underline_color_with_theme(
     theme: &Theme,
     style: &Style,
     effective_fg: [u8; 3],
@@ -206,7 +206,7 @@ fn resolve_underline_color_with_theme(
     }
 }
 
-fn underline_style(style: &Style) -> UnderlineStyle {
+pub(crate) fn underline_style(style: &Style) -> UnderlineStyle {
     if style.underline_style == UnderlineStyle::None && style.underline {
         UnderlineStyle::Single
     } else {
@@ -1891,7 +1891,7 @@ fn rasterize_unshaped_cell(
     col: usize,
 ) {
     let cell = screen.view_cell(scroll, row, col);
-    let covered = direct_image_covers_view_cell(images, scrolled_lines, scroll, row, col);
+    let covered = image_covers_cell(images, scrolled_lines, scroll, row, col);
     let (mut fg, mut bg) = resolve_style_colors_with_theme(theme, &cell.style);
     // Host selection is paint-only: never mutate the child grid/style.
     if selection.is_some_and(|range| screen.selection_covers_abs_at_view(scroll, range, row, col)) {
@@ -2025,7 +2025,7 @@ fn paint_live_caret(
     let (cr, cc) = (cursor.row, cursor.column);
     if cr >= screen.rows()
         || cc >= screen.columns()
-        || direct_image_covers_view_cell(images, scrolled_lines, scroll, cr, cc)
+        || image_covers_cell(images, scrolled_lines, scroll, cr, cc)
     {
         return;
     }
@@ -2084,21 +2084,25 @@ pub(crate) struct Run {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RunCell {
-    style: Style,
-    selected: bool,
-    cursor: bool,
-    wide_cont: bool,
-    special: bool,
-    multi_scalar: bool,
-    sprite: bool,
-    primary_covered: bool,
+pub(crate) struct RunCell {
+    pub(crate) style: Style,
+    pub(crate) selected: bool,
+    pub(crate) cursor: bool,
+    pub(crate) wide_cont: bool,
+    pub(crate) special: bool,
+    pub(crate) multi_scalar: bool,
+    pub(crate) sprite: bool,
+    pub(crate) primary_covered: bool,
 }
 
 /// Split one screen row into eligible, style-consistent shaping runs.
 ///
 /// The input is precomputed from terminal cells. Keeping this function free
 /// of screen and renderer state makes semantic boundaries easy to test.
+pub(crate) fn split_row_runs(cells: &[RunCell]) -> Vec<Run> {
+    split_runs(cells)
+}
+
 fn split_runs(cells: &[RunCell]) -> Vec<Run> {
     let eligible = |cell: &RunCell| {
         !cell.selected
@@ -2163,7 +2167,7 @@ fn rasterize_ligature_rows(
         let mut metadata = Vec::with_capacity(cols);
         let mut graphemes = Vec::with_capacity(cols);
         for col in 0..cols {
-            let covered = direct_image_covers_view_cell(images, scrolled_lines, scroll, row, col);
+            let covered = image_covers_cell(images, scrolled_lines, scroll, row, col);
             let cell = screen.view_cell(scroll, row, col);
             let selected = selection
                 .is_some_and(|range| screen.selection_covers_abs_at_view(scroll, range, row, col));
@@ -2204,7 +2208,7 @@ fn rasterize_ligature_rows(
                         wide_cont: cell.wide_cont,
                         special: true,
                         multi_scalar: grapheme.chars().count() != 1,
-                        sprite: is_sprite(ch_draw),
+                        sprite: is_sprite_char(ch_draw),
                         primary_covered: font.primary_covers(ch_draw),
                     });
                     graphemes.push(grapheme);
@@ -2268,13 +2272,13 @@ fn rasterize_ligature_rows(
                     || ch_draw == '\0'
                     || covered,
                 multi_scalar: grapheme.chars().count() != 1,
-                sprite: is_sprite(ch_draw),
+                sprite: is_sprite_char(ch_draw),
                 primary_covered: font.primary_covers(ch_draw),
             });
             graphemes.push(grapheme);
         }
 
-        let runs = split_runs(&metadata);
+        let runs = split_row_runs(&metadata);
         let mut run_index = 0;
         let mut col = 0;
         while col < cols {
@@ -2306,9 +2310,7 @@ fn rasterize_ligature_rows(
                 run_index += 1;
             }
             let cell = screen.view_cell(scroll, row, col);
-            if !cell.wide_cont
-                && !direct_image_covers_view_cell(images, scrolled_lines, scroll, row, col)
-            {
+            if !cell.wide_cont && !image_covers_cell(images, scrolled_lines, scroll, row, col) {
                 let (mut fg, mut bg) = resolve_style_colors_with_theme(theme, &cell.style);
                 if metadata[col].selected {
                     if let (Some(selection_fg), Some(selection_bg)) =
@@ -2356,66 +2358,22 @@ fn paint_shaped_run(
     clip_y1: usize,
     feature_tags: &[String],
 ) -> bool {
-    let Some(face) = font.primary_face() else {
-        return false;
-    };
-    let parsed: Vec<rustybuzz::Feature> = feature_tags
-        .iter()
-        .filter_map(|tag| tag.parse().ok())
-        .collect();
-    let mut buffer_in = rustybuzz::UnicodeBuffer::new();
-    buffer_in.push_str(text);
-    buffer_in.guess_segment_properties();
-    let shaped = rustybuzz::shape(&face, &parsed, buffer_in);
-    let infos = shaped.glyph_infos();
-    let positions = shaped.glyph_positions();
-    if infos.is_empty() {
-        return false;
-    }
-    let run_x0 = origin_x + run.start * font.cell_w;
+    let run_origin = origin_x + run.start * font.cell_w;
     let run_x1 = origin_x
         .saturating_add((run.start + run.len) * font.cell_w)
         .min(clip_x1);
-    for (info, position) in infos.iter().zip(positions.iter()) {
-        let _ = position;
-        let glyph_id = usize::try_from(info.glyph_id).unwrap_or(0);
-        if glyph_id == 0 {
-            continue;
-        }
-        let (metrics, bitmap) = font.rasterize_primary_indexed(glyph_id, font.px);
-        if metrics.width == 0 || metrics.height == 0 || bitmap.is_empty() {
-            continue;
-        }
-        let cluster = (info.cluster as usize).min(text.len());
-        let local_cell = text[..cluster]
-            .chars()
-            .count()
-            .min(run.len.saturating_sub(1));
+    let clip = [
+        0,
+        0,
+        run_x1 as i32 - run_origin as i32,
+        clip_y1 as i32 - y0 as i32,
+    ];
+    let Some(inks) = shape_run_inks(font, text, run.len, feature_tags, clip) else {
+        return false;
+    };
+    for (local_cell, ink) in inks {
         let cell_x = origin_x + (run.start + local_cell) * font.cell_w;
-        let mut ox = cell_x as i32 + metrics.xmin;
-        let mut oy =
-            y0 as i32 + font.baseline.round() as i32 - metrics.ymin - metrics.height as i32;
-        (ox, oy) = shift_ink_into_clip(
-            ox,
-            oy,
-            metrics.width as i32,
-            metrics.height as i32,
-            [run_x0 as i32, y0 as i32, run_x1 as i32, clip_y1 as i32],
-        );
-        blit_coverage(
-            buffer,
-            stride,
-            &bitmap,
-            metrics.width,
-            metrics.height,
-            ox,
-            oy,
-            fg,
-            run_x0 as i32,
-            y0 as i32,
-            run_x1 as i32,
-            clip_y1 as i32,
-        );
+        blit_ink(buffer, stride, &ink, cell_x, y0, fg);
     }
     true
 }
@@ -6634,6 +6592,218 @@ fn blit_glyph(
     );
 }
 
+/// Bitmap the CPU blitter and the GPU atlas both sample.
+#[derive(Clone)]
+pub(crate) struct GlyphInk {
+    pub color: bool,
+    pub pixels: std::sync::Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+    /// Origin relative to the cell's top-left.
+    pub ox: i32,
+    pub oy: i32,
+    /// Half-open clip relative to the cell's top-left.
+    pub clip: [i32; 4],
+}
+
+pub(crate) fn unshaped_cell_ink(
+    font: &FontMetrics,
+    cluster: &str,
+    ch_draw: char,
+    is_placeholder: bool,
+    covered: bool,
+    pane_left: i32,
+    pane_right: i32,
+) -> Option<GlyphInk> {
+    if covered || is_placeholder || ch_draw == ' ' || ch_draw == '\0' {
+        return None;
+    }
+    cluster_ink(
+        font,
+        cluster,
+        ch_draw == MAIL_LETTER_GLYPH,
+        pane_left,
+        pane_right,
+    )
+}
+
+fn cluster_ink(
+    font: &FontMetrics,
+    cluster: &str,
+    pin_nw: bool,
+    pane_left: i32,
+    pane_right: i32,
+) -> Option<GlyphInk> {
+    let wide = cluster_occupies_two_cells(cluster);
+    let cell_w = font.cell_w as i32 * if wide { 2 } else { 1 };
+    let clip_x0 = pane_left.max(0);
+    let clip_x1 = cell_w.min(pane_right);
+    let clip_y1 = font.cell_h as i32 + 1;
+    let clip = [clip_x0, 0, clip_x1, clip_y1];
+    if let Some(glyph) = font.cached_emoji_cluster(cluster) {
+        return Some(GlyphInk {
+            color: true,
+            width: glyph.width as u32,
+            height: glyph.height as u32,
+            ox: (cell_w - glyph.width as i32) / 2,
+            oy: glyph.oy,
+            clip,
+            pixels: std::sync::Arc::from(glyph.rgba.as_slice()),
+        });
+    }
+    let ch = cluster.chars().next().unwrap_or('\0');
+    glyph_ink(font, ch, pin_nw, clip)
+}
+
+fn glyph_ink(font: &FontMetrics, ch: char, pin_nw: bool, clip: [i32; 4]) -> Option<GlyphInk> {
+    let wide = prismattyc_core::char_display_width(ch) >= 2;
+    let cell_w = font.cell_w as i32 * if wide { 2 } else { 1 };
+    if let Some(coverage) = sprite_coverage(ch, font.cell_w, font.cell_h) {
+        return Some(GlyphInk {
+            color: false,
+            width: font.cell_w as u32,
+            height: font.cell_h as u32,
+            ox: 0,
+            oy: 0,
+            clip,
+            pixels: std::sync::Arc::from(coverage),
+        });
+    }
+    let paint = font.cached_glyph_fitting(ch, cell_w, font.cell_h as i32);
+    match &*paint {
+        GlyphPaint::Empty => None,
+        GlyphPaint::Coverage(glyph) => {
+            let mut ox = glyph.xmin;
+            let mut oy = font.coverage_origin_y(glyph);
+            if pin_nw {
+                ox = clip[0];
+                oy = clip[1];
+            }
+            (ox, oy) = shift_ink_into_clip(ox, oy, glyph.width as i32, glyph.height as i32, clip);
+            Some(GlyphInk {
+                color: false,
+                width: glyph.width as u32,
+                height: glyph.height as u32,
+                ox,
+                oy,
+                clip,
+                pixels: std::sync::Arc::from(glyph.bitmap.as_slice()),
+            })
+        }
+        GlyphPaint::Color(glyph) => Some(GlyphInk {
+            color: true,
+            width: glyph.width as u32,
+            height: glyph.height as u32,
+            ox: glyph.ox,
+            oy: glyph.oy,
+            clip,
+            pixels: std::sync::Arc::from(glyph.rgba.as_slice()),
+        }),
+    }
+}
+
+/// Shaped glyphs for one run, in coordinates relative to each glyph's cell.
+pub(crate) fn shape_run_inks(
+    font: &FontMetrics,
+    text: &str,
+    run_len: usize,
+    features: &[String],
+    clip: [i32; 4],
+) -> Option<Vec<(usize, GlyphInk)>> {
+    let face = font.primary_face()?;
+    let parsed: Vec<rustybuzz::Feature> =
+        features.iter().filter_map(|tag| tag.parse().ok()).collect();
+    let mut buffer_in = rustybuzz::UnicodeBuffer::new();
+    buffer_in.push_str(text);
+    buffer_in.guess_segment_properties();
+    let shaped = rustybuzz::shape(&face, &parsed, buffer_in);
+    let infos = shaped.glyph_infos();
+    if infos.is_empty() {
+        return None;
+    }
+    let positions = shaped.glyph_positions();
+    let mut inks = Vec::new();
+    for (info, position) in infos.iter().zip(positions.iter()) {
+        let _ = position;
+        let glyph_id = usize::try_from(info.glyph_id).unwrap_or(0);
+        if glyph_id == 0 {
+            continue;
+        }
+        let (metrics, bitmap) = font.rasterize_primary_indexed(glyph_id, font.px);
+        if metrics.width == 0 || metrics.height == 0 || bitmap.is_empty() {
+            continue;
+        }
+        let cluster = (info.cluster as usize).min(text.len());
+        let local_cell = text[..cluster]
+            .chars()
+            .count()
+            .min(run_len.saturating_sub(1));
+        let cell_x = local_cell as i32 * font.cell_w as i32;
+        let mut ox = cell_x + metrics.xmin;
+        let mut oy = font.baseline.round() as i32 - metrics.ymin - metrics.height as i32;
+        (ox, oy) = shift_ink_into_clip(ox, oy, metrics.width as i32, metrics.height as i32, clip);
+        inks.push((
+            local_cell,
+            GlyphInk {
+                color: false,
+                width: metrics.width as u32,
+                height: metrics.height as u32,
+                ox: ox - cell_x,
+                oy,
+                clip: [clip[0] - cell_x, clip[1], clip[2] - cell_x, clip[3]],
+                pixels: std::sync::Arc::from(bitmap),
+            },
+        ));
+    }
+    Some(inks)
+}
+
+fn blit_ink(
+    buffer: &mut [u32],
+    stride: usize,
+    ink: &GlyphInk,
+    cell_x: usize,
+    cell_y: usize,
+    fg: [u8; 3],
+) {
+    let ox = cell_x as i32 + ink.ox;
+    let oy = cell_y as i32 + ink.oy;
+    let clip_x0 = cell_x as i32 + ink.clip[0];
+    let clip_y0 = cell_y as i32 + ink.clip[1];
+    let clip_x1 = cell_x as i32 + ink.clip[2];
+    let clip_y1 = cell_y as i32 + ink.clip[3];
+    if ink.color {
+        blit_rgba(
+            buffer,
+            stride,
+            &ink.pixels,
+            ink.width as usize,
+            ink.height as usize,
+            ox,
+            oy,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+        );
+    } else {
+        blit_coverage(
+            buffer,
+            stride,
+            &ink.pixels,
+            ink.width as usize,
+            ink.height as usize,
+            ox,
+            oy,
+            fg,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blit_cluster_in(
     buffer: &mut [u32],
@@ -6647,28 +6817,12 @@ fn blit_cluster_in(
     clip_max_x: usize,
     pin_nw: bool,
 ) {
-    if let Some(g) = font.cached_emoji_cluster(cluster) {
-        // RI flag pairs are two width-1 scalars that occupy one width-2 cell.
-        // Measuring only the first scalar clips the flag glyph in half.
-        let wide = cluster_occupies_two_cells(cluster);
-        let clip_min = i32::try_from(clip_min_x).unwrap_or(0);
-        let clip_max = i32::try_from(clip_max_x).unwrap_or(i32::MAX);
-        let clip_x0 = (cell_x as i32).max(clip_min);
-        let clip_y0 = cell_y as i32;
-        let cell_w = font.cell_w as i32 * if wide { 2 } else { 1 };
-        let clip_x1 = (cell_x as i32 + cell_w).min(clip_max);
-        let clip_y1 = clip_y0 + font.cell_h as i32 + 1;
-        let ox = cell_x as i32 + (cell_w - g.width as i32) / 2;
-        let oy = cell_y as i32 + g.oy;
-        blit_rgba(
-            buffer, stride, &g.rgba, g.width, g.height, ox, oy, clip_x0, clip_y0, clip_x1, clip_y1,
-        );
+    let pane_left = i32::try_from(clip_min_x).unwrap_or(0) - cell_x as i32;
+    let pane_right = i32::try_from(clip_max_x).unwrap_or(i32::MAX) - cell_x as i32;
+    let Some(ink) = cluster_ink(font, cluster, pin_nw, pane_left, pane_right) else {
         return;
-    }
-    let ch = cluster.chars().next().unwrap_or('\0');
-    blit_glyph_in(
-        buffer, stride, font, ch, cell_x, cell_y, fg, clip_min_x, clip_max_x, pin_nw,
-    );
+    };
+    blit_ink(buffer, stride, &ink, cell_x, cell_y, fg);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6684,72 +6838,17 @@ fn blit_glyph_in(
     clip_max_x: usize,
     pin_nw: bool,
 ) {
-    // Wide emoji may spill one cell to the right (continuation half is skipped by caller).
     let wide = prismattyc_core::char_display_width(ch) >= 2;
-    let clip_min = i32::try_from(clip_min_x).unwrap_or(0);
-    let clip_max = i32::try_from(clip_max_x).unwrap_or(i32::MAX);
-    let clip_x0 = (cell_x as i32).max(clip_min);
-    let clip_y0 = cell_y as i32;
     let cell_w = font.cell_w as i32 * if wide { 2 } else { 1 };
-    let cell_end = cell_x as i32 + cell_w;
-    let clip_x1 = cell_end.min(clip_max);
-    let clip_y1 = clip_y0 + font.cell_h as i32 + 1;
-
-    // Procedural sprites for box, block, braille, powerline triangles,
-    // sextants, and corner triangles. Font outlines leave seams (Kiro
-    // braille banner, Claude ─ composer, powerline prompts).
-    if let Some(cov) = sprite_coverage(ch, font.cell_w, font.cell_h) {
-        blit_coverage(
-            buffer,
-            stride,
-            &cov,
-            font.cell_w,
-            font.cell_h,
-            cell_x as i32,
-            cell_y as i32,
-            fg,
-            clip_x0,
-            clip_y0,
-            clip_x1,
-            clip_y1,
-        );
+    let pane_left = i32::try_from(clip_min_x).unwrap_or(0) - cell_x as i32;
+    let pane_right = i32::try_from(clip_max_x).unwrap_or(i32::MAX) - cell_x as i32;
+    let clip_x0 = pane_left.max(0);
+    let clip_x1 = cell_w.min(pane_right);
+    let clip = [clip_x0, 0, clip_x1, font.cell_h as i32 + 1];
+    let Some(ink) = glyph_ink(font, ch, pin_nw, clip) else {
         return;
-    }
-
-    // Scale + shift any outline that would clip the cell. Nerd title
-    // spinners and Grok Working frames (⸬ / ⁙) otherwise lose ink.
-    let paint = font.cached_glyph_fitting(ch, cell_w, font.cell_h as i32);
-    match &*paint {
-        GlyphPaint::Empty => {}
-        GlyphPaint::Coverage(g) => {
-            let mut ox = cell_x as i32 + g.xmin;
-            let mut oy = cell_y as i32 + font.coverage_origin_y(g);
-            if pin_nw {
-                // Ignore baseline / xmin so the letter sits in the cell corner.
-                ox = clip_x0;
-                oy = clip_y0;
-            }
-            (ox, oy) = shift_ink_into_clip(
-                ox,
-                oy,
-                g.width as i32,
-                g.height as i32,
-                [clip_x0, clip_y0, clip_x1, clip_y1],
-            );
-            blit_coverage(
-                buffer, stride, &g.bitmap, g.width, g.height, ox, oy, fg, clip_x0, clip_y0,
-                clip_x1, clip_y1,
-            );
-        }
-        GlyphPaint::Color(g) => {
-            let ox = cell_x as i32 + g.ox;
-            let oy = cell_y as i32 + g.oy;
-            blit_rgba(
-                buffer, stride, &g.rgba, g.width, g.height, ox, oy, clip_x0, clip_y0, clip_x1,
-                clip_y1,
-            );
-        }
-    }
+    };
+    blit_ink(buffer, stride, &ink, cell_x, cell_y, fg);
 }
 
 /// Slide a bitmap so its ink stays inside the clip box. If it is taller
@@ -7233,7 +7332,7 @@ fn is_box_dashed(cp: u32) -> bool {
 /// Keep this predicate dimension-free so ligature metadata can classify a
 /// cell without allocating a coverage bitmap. It must stay in sync with the
 /// dispatch order in `sprite_coverage`.
-fn is_sprite(ch: char) -> bool {
+pub(crate) fn is_sprite_char(ch: char) -> bool {
     let cp = ch as u32;
     (0x2580..=0x259F).contains(&cp)
         || (0x2500..=0x257F).contains(&cp)
@@ -7716,7 +7815,7 @@ pub(crate) fn blit_kitty_placeholders(
 ///
 /// Same geometry as [`blit_direct_kitty_images`]: the placement's top view
 /// row is `anchor_abs_line - scrolled_lines + scroll_offset`.
-fn direct_image_covers_view_cell(
+pub(crate) fn image_covers_cell(
     images: &[PlacedImage],
     scrolled_lines: u64,
     scroll_offset: usize,
@@ -10516,14 +10615,14 @@ mod tests {
     #[test]
     fn sprite_predicate_matches_procedural_character_sets() {
         for ch in ['─', '╭', '┄', '█', '⠿', '', '\u{1FB00}', '◢'] {
-            assert!(is_sprite(ch), "{ch} must be classified as a sprite");
+            assert!(is_sprite_char(ch), "{ch} must be classified as a sprite");
             assert!(
                 sprite_coverage(ch, 13, 16).is_some(),
                 "{ch} must have coverage"
             );
         }
         for ch in ['A', '╳'] {
-            assert!(!is_sprite(ch), "{ch} must stay font-drawn");
+            assert!(!is_sprite_char(ch), "{ch} must stay font-drawn");
             assert!(sprite_coverage(ch, 13, 16).is_none());
         }
     }

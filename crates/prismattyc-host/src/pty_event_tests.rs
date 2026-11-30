@@ -297,7 +297,7 @@ fn verify_timers_and_hover(host: &mut HostState) {
     host.mux
         .focused_mut()
         .emulator
-        .feed(b"\x1b[Hhttps://moonbase2090.com/");
+        .feed(b"\x1b[H\x1b[2Khttps://moonbase2090.com/");
     host.hyperlink_hover
         .update(host.mux.focused_id(), host.mux.focused().content(), 0, 0);
     assert_eq!(

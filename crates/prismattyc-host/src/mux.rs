@@ -2437,6 +2437,10 @@ impl PaneRuntime {
                         eprintln!("prismattyc-host: attach write failed: {reason}");
                         self.log_write_notice = Some(attach_log::WRITE_FAILED_TOAST.to_string());
                     }
+                    Ok(LogMessage::InputDropped { reason }) => {
+                        eprintln!("prismattyc-host: attach keys dropped: {reason}");
+                        self.log_write_notice = Some(attach_log::INPUT_DROPPED_TOAST.to_string());
+                    }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.child_alive = false;
                         return (true, content_changed, false);

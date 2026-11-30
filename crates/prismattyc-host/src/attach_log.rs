@@ -933,6 +933,9 @@ pub(crate) enum LogMessage {
     Ended { reason: Option<String> },
     /// Writer `WritePane` failed. Pane stays read-only; toast the host.
     WriteFailed { reason: String },
+    /// Keys were dropped because the server went away while they were being
+    /// written; it may or may not have received them. Input goes on.
+    InputDropped { reason: String },
 }
 
 impl std::fmt::Debug for LogMessage {
@@ -944,6 +947,7 @@ impl std::fmt::Debug for LogMessage {
             Self::Reset => "Reset",
             Self::Ended { .. } => "Ended",
             Self::WriteFailed { .. } => "WriteFailed",
+            Self::InputDropped { .. } => "InputDropped",
         };
         f.write_str(variant)
     }
@@ -952,6 +956,11 @@ impl std::fmt::Debug for LogMessage {
 /// Toast chip after [`LogMessage::WriteFailed`]. Not a BEL; not gated on
 /// `bell_toaster` (PT-119). Spaces match other chips.
 pub(crate) const WRITE_FAILED_TOAST: &str = " input disconnected — reopen the pane ";
+
+/// Toast chip after [`LogMessage::InputDropped`]: typing still works, but the
+/// last keys may not have arrived.
+pub(crate) const INPUT_DROPPED_TOAST: &str =
+    " the pmux server restarted while you typed — check the last keys ";
 
 /// Host geometry waiting to go to the server as `Resize`. Latest wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1750,6 +1759,12 @@ fn writer_loop(
                         // go to a new connection.
                         pending.clear();
                         pastes.incomplete("the pmux server went away during the write");
+                        let _ = events_tx.send(LogMessage::InputDropped {
+                            reason: "the pmux server went away during a write".into(),
+                        });
+                        if let Some(wake) = wake {
+                            wake();
+                        }
                         controller = false;
                         reconnect_writer(socket, space_id, &mut client, &mut client_id);
                         break;
@@ -3642,7 +3657,7 @@ mod tests {
             serve_writes_then_close(&listener, 2, 1, &seen_tx);
         });
         let (to_tx, to_rx) = mpsc::sync_channel(4);
-        let (ev_tx, _ev_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
         let writer_socket = socket.clone();
         let writer = thread::spawn(move || {
             writer_loop(
@@ -3670,6 +3685,12 @@ mod tests {
             ("b".to_string(), 2),
             "the write whose reply was lost must not be sent again"
         );
+        // The user is told the keys may not have arrived; input goes on.
+        let notices: Vec<_> = ev_rx
+            .try_iter()
+            .map(|message| format!("{message:?}"))
+            .collect();
+        assert_eq!(notices, ["InputDropped"], "{notices:?}");
         drop(to_tx);
         writer.join().expect("writer thread");
         server.join().expect("server thread");

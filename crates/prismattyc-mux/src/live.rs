@@ -246,18 +246,23 @@ impl Drop for LivePane {
         let _ = std::mem::replace(&mut self.from_pty_rx, closed_rx);
         let (closed_tx, _) = mpsc::sync_channel::<Vec<u8>>(0);
         self.to_child_tx = closed_tx;
-        let released = self.session.program_released();
-        if !released {
-            self.session.kill_and_reap();
+        if self.session.handed_off() {
+            // The next server owns the program. A writer blocked in a full
+            // PTY cannot be joined, and this process must not signal it.
+            self.io.request_stop();
+            if self.io.stopped() {
+                self.io.shutdown();
+            } else {
+                let _ = self.io.reader.take();
+                let _ = self.io.writer.take();
+            }
+            return;
         }
-        self.io.request_stop();
-        // A handed-over pane can have a writer blocked in the PTY. Joining
-        // it would wait forever, and the program is no longer ours to kill.
-        // Threads that already stopped (a normal close, or a quiesced
-        // handoff) are joined so their master duplicates close with the pane.
-        if !released || self.io.stopped() {
-            self.io.shutdown();
-        }
+        // A child that has already exited is still ours. Kill only when it
+        // is running, so a writer blocked on a full PTY unblocks, then always
+        // join both threads. Their master duplicates close with the pane.
+        self.session.kill_and_reap();
+        self.io.shutdown();
     }
 }
 
@@ -290,6 +295,11 @@ impl CursorRequest {
         seen
     }
 }
+
+/// How many pane I/O threads a close has joined. A close that detaches them
+/// leaves this unchanged, so the descriptor they hold stays open.
+#[cfg(test)]
+static PANE_IO_JOINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A pane's reader and writer threads on unix.
 ///
@@ -379,9 +389,13 @@ impl PaneIo {
         self.request_stop();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
+            #[cfg(test)]
+            PANE_IO_JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
+            #[cfg(test)]
+            PANE_IO_JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -3531,5 +3545,34 @@ mod handoff_tests {
         assert!(error.to_string().contains("did not stop"), "{error}");
         old.resume_after_handoff().expect("resume");
         wait_for(&mut old, "after-abort");
+    }
+
+    /// Closing a pane whose child already exited must join a writer that was
+    /// blocked in the full PTY, instead of detaching it with its master dup.
+    #[test]
+    fn closing_a_reaped_pane_joins_the_writer_blocked_on_the_pty() {
+        let mut runtime = one_pane("exec sleep 30");
+        let pid = runtime.child_pid(1).expect("pid");
+        for _ in 0..TO_CHILD_CAP {
+            let _ = runtime.write(1, vec![b'x'; 4096]);
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.panes[&1].child_alive() && Instant::now() < deadline {
+            runtime.drain();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !runtime.panes[&1].child_alive(),
+            "the child must be reaped before the pane is closed"
+        );
+        let joined = PANE_IO_JOINS.load(std::sync::atomic::Ordering::Relaxed);
+        runtime.remove_pane(1);
+        let after = PANE_IO_JOINS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after >= joined + 2,
+            "closing a reaped pane must join its reader and writer, joined {joined} then {after}"
+        );
     }
 }

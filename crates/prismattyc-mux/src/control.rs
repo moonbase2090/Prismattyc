@@ -7474,7 +7474,7 @@ pub fn probe_socket_liveness(path: impl AsRef<Path>) -> SocketLiveness {
     if !owned_socket(path, &metadata) {
         return SocketLiveness::Foreign;
     }
-    match UnixStream::connect(path) {
+    match connect_control(path) {
         // A successful connect is not proof of a live server: macOS keeps a
         // crashed server's socket connectable while its accept queue drains, so
         // connect lands in a backlog no one will ever accept. Require an
@@ -7484,11 +7484,129 @@ pub fn probe_socket_liveness(path: impl AsRef<Path>) -> SocketLiveness {
             SocketLiveness::Live
         }
         Ok(_) => SocketLiveness::Stale,
-        Err(error) if is_stale_connect_error(&error) => SocketLiveness::Stale,
+        // A full accept backlog never completes connect. That server is not
+        // running for a caller that has to decide within IO_TIMEOUT.
+        Err(error) if is_connect_timeout(&error) || is_stale_connect_error(&error) => {
+            SocketLiveness::Stale
+        }
         // Conservatively treat other connect failures as occupied so bind
         // does not steal a socket we could not diagnose.
         Err(_) => SocketLiveness::Live,
     }
+}
+
+fn is_connect_timeout(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+}
+
+/// Connect without waiting longer than `IO_TIMEOUT`. A blocking connect on a
+/// full accept backlog would hang the caller past that.
+fn connect_control(path: &Path) -> io::Result<UnixStream> {
+    #[cfg(unix)]
+    {
+        connect_unix_timeout(path, IO_TIMEOUT)
+    }
+    #[cfg(not(unix))]
+    {
+        UnixStream::connect(path)
+    }
+}
+
+#[cfg(unix)]
+fn connect_unix_timeout(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket path contains NUL",
+        ));
+    }
+    if bytes.len() >= 108 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket path is too long",
+        ));
+    }
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a new socket, owned exclusively here.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as _;
+    for (index, byte) in bytes.iter().enumerate() {
+        addr.sun_path[index] = *byte as _;
+    }
+    let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: `addr` is a zeroed unix address with a NUL-terminated path.
+    let connected = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            len,
+        )
+    };
+    if connected != 0 {
+        let error = io::Error::last_os_error();
+        let waiting = error.kind() == io::ErrorKind::WouldBlock
+            || matches!(
+                error.raw_os_error(),
+                Some(code)
+                    if code == libc::EINPROGRESS || code == libc::EAGAIN || code == libc::EWOULDBLOCK
+            );
+        if !waiting {
+            return Err(error);
+        }
+        let mut pollfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: `pollfd` refers to the socket owned above.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
+        if ready == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "session server did not accept",
+            ));
+        }
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut so_error: libc::c_int = 0;
+        let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `so_error` matches `SO_ERROR`'s `c_int` out-parameter.
+        let got = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut so_error as *mut libc::c_int as *mut libc::c_void,
+                &mut so_len,
+            )
+        };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if so_error != 0 {
+            return Err(io::Error::from_raw_os_error(so_error));
+        }
+    }
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(UnixStream::from(fd))
 }
 
 /// Whether a connected control socket answers the versioned handshake within
@@ -9853,6 +9971,49 @@ function Read-Exact([int]$Count) {
         );
         assert_eq!(probe_socket_liveness(&path), SocketLiveness::Stale);
         drop(listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_accept_backlog_is_not_running_and_does_not_wait_forever() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        let path = socket_path();
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let bytes = path.as_os_str().as_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as _;
+        for (index, byte) in bytes.iter().enumerate() {
+            addr.sun_path[index] = *byte as _;
+        }
+        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    owned.as_raw_fd(),
+                    &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                    len,
+                )
+            },
+            0,
+            "bind: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(unsafe { libc::listen(owned.as_raw_fd(), 1) }, 0);
+        // One connection fills a backlog of one. The probe must give up.
+        let _held = UnixStream::connect(&path).expect("fill the backlog");
+        let started = std::time::Instant::now();
+        let liveness = probe_socket_liveness(&path);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "probe waited {:?}",
+            started.elapsed()
+        );
+        assert_ne!(liveness, SocketLiveness::Live);
+        drop(owned);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -13790,6 +13951,63 @@ function Read-Exact([int]$Count) {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn restoring_a_session_keeps_the_server_up_when_one_pane_cannot_spawn() {
+        let mut domain = Domain::bootstrap("restore-partial").unwrap();
+        let session = domain.sessions().next().unwrap().id;
+        let window = domain.session(session).unwrap().windows[0];
+        let first = domain.window(window).unwrap().layout.panes()[0];
+        let second = domain
+            .split_pane(window, first, crate::layout::Axis::Vertical, 0.5, None)
+            .unwrap();
+        let mut plane = ControlPlane::new_live(
+            domain,
+            [WindowBounds {
+                window_id: window.get(),
+                cols: 80,
+                rows: 24,
+            }],
+            Some(32),
+            [
+                (first.get(), sh_c("printf 'READY\\n'; exec sleep 999")),
+                (
+                    second.get(),
+                    SpawnSpec {
+                        program: "/no/such/prismattyc-restore".into(),
+                        argv: Vec::new(),
+                        cwd: Some(PathBuf::from("/tmp")),
+                        env: BTreeMap::new(),
+                    },
+                ),
+            ],
+            None,
+        )
+        .expect("a pane that cannot spawn must not abort startup");
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        let failed = pane_content(plane.handle(ControlRequest::ReadPane {
+            version: PROTOCOL_VERSION,
+            request_id: 2,
+            client_id: client,
+            pane_id: second.get(),
+        }));
+        let shown = failed.lines.join("\n");
+        assert!(
+            shown.contains("This pane did not start"),
+            "the failed pane should show the error, got {shown:?}"
+        );
+        assert!(!failed.child_alive);
+        let ready = wait_live_text(&mut plane, client, first.get(), "READY");
+        assert!(ready.contains("READY"), "the pane that spawned stays up");
+        assert!(
+            plane.snapshot().is_ok(),
+            "the server must still answer after a partial restore"
+        );
+    }
+
+    #[cfg(unix)]
     fn open_file_count() -> usize {
         let dir = std::fs::read_dir("/proc/self/fd")
             .or_else(|_| std::fs::read_dir("/dev/fd"))
@@ -13800,11 +14018,34 @@ function Read-Exact([int]$Count) {
     #[cfg(unix)]
     #[test]
     fn opening_and_closing_many_panes_does_not_grow_the_file_descriptor_table() {
+        // The workspace suite runs this beside other tests in one process, so
+        // a process-wide count there includes their files. Measure in a
+        // process that runs only this test.
+        if std::env::var_os("PRISMATTYC_FD_ISOLATED").is_none() {
+            let name = std::thread::current()
+                .name()
+                .expect("the test thread is named")
+                .to_string();
+            let mut command = prismattyc_process::capture_command(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &name, "--test-threads=1"])
+                .env("PRISMATTYC_FD_ISOLATED", "1");
+            let output = prismattyc_process::spawn(&mut command)
+                .and_then(|child| child.wait_with_output())
+                .expect("re-run the descriptor test alone");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "isolated descriptor test failed\n{stdout}{stderr}"
+            );
+            return;
+        }
         let _limit = crate::rlimit::nofile_test_lock();
         let (mut plane, pane) = live_inject_fixture("exec sleep 999");
         let window = plane.snapshot().unwrap().sessions[0].windows[0].id;
         let mut request_id = 10u64;
-        let open_close = |plane: &mut ControlPlane, request_id: &mut u64| {
+        let open_close = |plane: &mut ControlPlane, request_id: &mut u64, command: &str| {
             let split = plane.handle(ControlRequest::Split {
                 version: PROTOCOL_VERSION,
                 request_id: *request_id,
@@ -13812,7 +14053,7 @@ function Read-Exact([int]$Count) {
                 target_pane_id: pane,
                 axis: AxisWire::Horizontal,
                 ratio: 0.5,
-                spawn: sh_c("exec sleep 999"),
+                spawn: sh_c(command),
                 client_id: None,
             });
             *request_id += 1;
@@ -13826,6 +14067,9 @@ function Read-Exact([int]$Count) {
                 .find(|candidate| candidate.id != pane)
                 .expect("new pane")
                 .id;
+            (opened, *request_id)
+        };
+        let close_pane = |plane: &mut ControlPlane, request_id: &mut u64, opened: u64| {
             let close = plane.handle(ControlRequest::Close {
                 version: PROTOCOL_VERSION,
                 request_id: *request_id,
@@ -13840,16 +14084,67 @@ function Read-Exact([int]$Count) {
                 "close failed: {close:?}"
             );
         };
-        // One open and close settles thread startup before the measurement.
-        open_close(&mut plane, &mut request_id);
+        let (warm, _) = open_close(&mut plane, &mut request_id, "exec sleep 999");
+        close_pane(&mut plane, &mut request_id, warm);
         let before = open_file_count();
         for _ in 0..24 {
-            open_close(&mut plane, &mut request_id);
+            let (opened, _) = open_close(&mut plane, &mut request_id, "exec sleep 999");
+            close_pane(&mut plane, &mut request_id, opened);
         }
         let after = open_file_count();
         assert!(
             after <= before + 2,
             "open files grew from {before} to {after} after opening and closing 24 panes"
+        );
+
+        // The child has already been reaped. Closing the pane must still
+        // join its reader and writer instead of leaving their master dup open.
+        let baseline = open_file_count();
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id,
+        }));
+        request_id += 1;
+        let (opened, _) = open_close(&mut plane, &mut request_id, "exec sleep 999");
+        let content = pane_content(plane.handle(ControlRequest::ReadPane {
+            version: PROTOCOL_VERSION,
+            request_id,
+            client_id: client,
+            pane_id: opened,
+        }));
+        request_id += 1;
+        let child = content.child_pid.expect("spawned child");
+        assert_eq!(unsafe { libc::kill(child as i32, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            plane.drain_for_test();
+            let now = pane_content(plane.handle(ControlRequest::ReadPane {
+                version: PROTOCOL_VERSION,
+                request_id,
+                client_id: client,
+                pane_id: opened,
+            }));
+            if !now.child_alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let reaped = pane_content(plane.handle(ControlRequest::ReadPane {
+            version: PROTOCOL_VERSION,
+            request_id,
+            client_id: client,
+            pane_id: opened,
+        }));
+        request_id += 1;
+        assert!(
+            !reaped.child_alive,
+            "the child must be reaped before the pane is closed"
+        );
+        close_pane(&mut plane, &mut request_id, opened);
+        let after_reaped = open_file_count();
+        assert!(
+            after_reaped <= baseline + 2,
+            "closing a pane whose child had exited left files open: {baseline} then {after_reaped}"
         );
         drop(plane);
     }

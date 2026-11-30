@@ -7,6 +7,7 @@
 //! limit is left alone.
 
 /// Soft limit to aim for when the hard limit does not cap us lower.
+#[cfg(unix)]
 const SANE_NOFILE: u64 = 8192;
 
 /// Raise the soft open-file limit. A failure is logged and ignored: the

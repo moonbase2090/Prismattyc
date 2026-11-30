@@ -7496,117 +7496,18 @@ pub fn probe_socket_liveness(path: impl AsRef<Path>) -> SocketLiveness {
 }
 
 fn is_connect_timeout(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::TimedOut
+    // A full listen queue comes back as `WouldBlock` at once. A connect that
+    // never finishes comes back as `TimedOut`. Neither is a running server.
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
 }
 
 /// Connect without waiting longer than `IO_TIMEOUT`. A blocking connect on a
 /// full accept backlog would hang the caller past that.
 fn connect_control(path: &Path) -> io::Result<UnixStream> {
-    #[cfg(unix)]
-    {
-        connect_unix_timeout(path, IO_TIMEOUT)
-    }
-    #[cfg(not(unix))]
-    {
-        UnixStream::connect(path)
-    }
-}
-
-#[cfg(unix)]
-fn connect_unix_timeout(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "socket path contains NUL",
-        ));
-    }
-    if bytes.len() >= 108 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "socket path is too long",
-        ));
-    }
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is a new socket, owned exclusively here.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as _;
-    for (index, byte) in bytes.iter().enumerate() {
-        addr.sun_path[index] = *byte as _;
-    }
-    let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-    // SAFETY: `addr` is a zeroed unix address with a NUL-terminated path.
-    let connected = unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
-            len,
-        )
-    };
-    if connected != 0 {
-        let error = io::Error::last_os_error();
-        let waiting = error.kind() == io::ErrorKind::WouldBlock
-            || matches!(
-                error.raw_os_error(),
-                Some(code)
-                    if code == libc::EINPROGRESS || code == libc::EAGAIN || code == libc::EWOULDBLOCK
-            );
-        if !waiting {
-            return Err(error);
-        }
-        let mut pollfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        // SAFETY: `pollfd` refers to the socket owned above.
-        let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
-        if ready == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "session server did not accept",
-            ));
-        }
-        if ready < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut so_error: libc::c_int = 0;
-        let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: `so_error` matches `SO_ERROR`'s `c_int` out-parameter.
-        let got = unsafe {
-            libc::getsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_ERROR,
-                &mut so_error as *mut libc::c_int as *mut libc::c_void,
-                &mut so_len,
-            )
-        };
-        if got < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if so_error != 0 {
-            return Err(io::Error::from_raw_os_error(so_error));
-        }
-    }
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(UnixStream::from(fd))
+    crate::local_socket::connect_timeout(path, IO_TIMEOUT)
 }
 
 /// Whether a connected control socket answers the versioned handshake within
@@ -9976,34 +9877,32 @@ function Read-Exact([int]$Count) {
     #[cfg(unix)]
     #[test]
     fn a_full_accept_backlog_is_not_running_and_does_not_wait_forever() {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::ffi::OsStrExt;
+        use rustix::io::ioctl_fionbio;
+        use rustix::net::{connect, listen, socket, AddressFamily, SocketAddrUnix, SocketType};
+
         let path = socket_path();
-        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0);
-        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        let bytes = path.as_os_str().as_bytes();
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as _;
-        for (index, byte) in bytes.iter().enumerate() {
-            addr.sun_path[index] = *byte as _;
+        let listener = UnixListener::bind(&path).unwrap();
+        listen(&listener, 1).unwrap();
+        let addr = SocketAddrUnix::new(&path).unwrap();
+        let mut held = Vec::new();
+        let mut filled = false;
+        for _ in 0..64 {
+            let sock = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+            ioctl_fionbio(&sock, true).unwrap();
+            match connect(&sock, &addr) {
+                Ok(()) | Err(rustix::io::Errno::INPROGRESS) => held.push(sock),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(_) => {
+                    filled = true;
+                    break;
+                }
+            }
         }
-        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-        assert_eq!(
-            unsafe {
-                libc::bind(
-                    owned.as_raw_fd(),
-                    &addr as *const libc::sockaddr_un as *const libc::sockaddr,
-                    len,
-                )
-            },
-            0,
-            "bind: {}",
-            std::io::Error::last_os_error()
+        assert!(
+            filled,
+            "listen queue still accepted {} connections",
+            held.len()
         );
-        assert_eq!(unsafe { libc::listen(owned.as_raw_fd(), 1) }, 0);
-        // One connection fills a backlog of one. The probe must give up.
-        let _held = UnixStream::connect(&path).expect("fill the backlog");
         let started = std::time::Instant::now();
         let liveness = probe_socket_liveness(&path);
         assert!(
@@ -10012,8 +9911,8 @@ function Read-Exact([int]$Count) {
             started.elapsed()
         );
         assert_ne!(liveness, SocketLiveness::Live);
-        drop(owned);
-        let _ = fs::remove_file(&path);
+        drop(held);
+        drop(listener);
     }
 
     #[test]

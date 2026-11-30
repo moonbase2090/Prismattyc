@@ -5,12 +5,20 @@
 //! [`vte::Perform`]. The collector is constructed only for a pane with native
 //! sessions on, so the classic path pays about one null check, not a scan.
 
+#[cfg(feature = "pty")]
 use std::collections::BTreeMap;
+#[cfg(feature = "pty")]
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+#[cfg(feature = "pty")]
+use std::io::Read;
+#[cfg(feature = "pty")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+#[cfg(feature = "pty")]
+use anyhow::anyhow;
+use anyhow::Result;
+#[cfg(feature = "pty")]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use prismattyc_core::{
     Color, Screen, ScreenStateV1, Style, UnderlineStyle, MAX_HYPERLINK_URI_BYTES,
@@ -58,6 +66,7 @@ impl CursorShape {
 ///
 /// Producers (Claude Code Kitty graphics) divide by `cols`/`rows` to get cell
 /// size; `0×0` made them emit a postage-stamp PNG. Zero cell metrics clamp to 1.
+#[cfg(feature = "pty")]
 pub fn pty_size_with_cell_pixels(cols: usize, rows: usize, cell_w: u32, cell_h: u32) -> PtySize {
     let cols = cols.min(u16::MAX as usize);
     let rows = rows.min(u16::MAX as usize);
@@ -1800,6 +1809,7 @@ pub struct ChildTermIdentity {
 /// Apps probe these to enable kitty graphics, VTE-specific behavior, etc.
 /// Leaving them set while forcing a Prismattyc `TERM` would still leak the outer
 /// host's richer identity.
+#[cfg(feature = "pty")]
 const CHILD_ENV_STRIP: &[&str] = &[
     "ALACRITTY_LOG",
     "ALACRITTY_SOCKET",
@@ -1829,6 +1839,7 @@ const CHILD_ENV_STRIP: &[&str] = &[
 /// Agent sandboxes and CI shells export these so tool output stays plain; a
 /// daemon started from such a shell would pass them to every pane. Shell
 /// profiles run after spawn, so users who want them keep them.
+#[cfg(feature = "pty")]
 const CHILD_ENV_COLOR_STRIP: &[&str] = &[
     "CARGO_TERM_COLOR",
     "CLICOLOR",
@@ -2089,6 +2100,7 @@ pub fn child_term_identity() -> ChildTermIdentity {
 /// truecolor and 256 (not 16), points `TERMINFO` at the bundled database when
 /// found, and removes outer-host identity variables in [`CHILD_ENV_STRIP`]
 /// plus inherited color suppressors in [`CHILD_ENV_COLOR_STRIP`].
+#[cfg(feature = "pty")]
 pub fn apply_child_term_env(command: &mut CommandBuilder) {
     let identity = child_term_identity();
     command.env("TERM", identity.term);
@@ -2140,6 +2152,7 @@ pub struct TtyModes {
 }
 
 /// A child process connected to a native pseudo-terminal.
+#[cfg(feature = "pty")]
 pub struct PtySession {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -2230,11 +2243,12 @@ fn percent_decode_path(input: &str) -> Option<String> {
 
 /// Descriptors mapped into a child: owned parent descriptor and child target number.
 /// Off unix there are no descriptor mappings, so the list can only be empty.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 pub type ChildFdList = Vec<(std::os::fd::OwnedFd, std::os::fd::RawFd)>;
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "pty"))]
 pub type ChildFdList = Vec<(std::convert::Infallible, i32)>;
 
+#[cfg(feature = "pty")]
 impl PtySession {
     pub fn spawn<I, S>(program: &str, arguments: I, size: PtySize) -> Result<Self>
     where
@@ -2605,20 +2619,21 @@ impl PtySession {
 /// a shell that a live update hands to the next pmux server. The descriptor it
 /// holds is a duplicate, so leaking the writer leaks one descriptor until exec
 /// closes it.
+#[cfg(feature = "pty")]
 pub fn release_writer(writer: Box<dyn Write + Send>) {
     std::mem::forget(writer);
 }
 
 /// A program adopted after a live update: a child of this process known only
 /// by pid.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 #[derive(Debug)]
 struct AdoptedChild {
     pid: u32,
     status: Option<portable_pty::ExitStatus>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 impl AdoptedChild {
     fn new(pid: u32) -> Self {
         Self { pid, status: None }
@@ -2657,7 +2672,7 @@ impl AdoptedChild {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 impl portable_pty::ChildKiller for AdoptedChild {
     fn kill(&mut self) -> std::io::Result<()> {
         if self.status.is_some() {
@@ -2682,7 +2697,7 @@ impl portable_pty::ChildKiller for AdoptedChild {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 impl Child for AdoptedChild {
     fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
         self.reap(libc::WNOHANG)
@@ -2701,13 +2716,13 @@ impl Child for AdoptedChild {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 #[derive(Debug)]
 struct AdoptedKiller {
     pid: u32,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 impl portable_pty::ChildKiller for AdoptedKiller {
     fn kill(&mut self) -> std::io::Result<()> {
         let pid = libc::pid_t::try_from(self.pid)
@@ -2725,6 +2740,7 @@ impl portable_pty::ChildKiller for AdoptedKiller {
     }
 }
 
+#[cfg(feature = "pty")]
 impl Drop for PtySession {
     fn drop(&mut self) {
         // Only kill if not already reaped (wait-then-Drop must not
@@ -2733,7 +2749,7 @@ impl Drop for PtySession {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 fn unread_input_bytes_on_tty(tty_name: &Path) -> Option<usize> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

@@ -367,6 +367,16 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo check -p prismattyc-labs --target wasm32-unknown-unknown --locked
 
+      - name: Check the emulator's parser and screen state on wasm32
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-emulator --target wasm32-unknown-unknown --no-default-features --locked
+
   test:
     name: Test
     runs-on: ubuntu-24.04

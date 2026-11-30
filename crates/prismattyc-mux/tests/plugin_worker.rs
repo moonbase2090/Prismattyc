@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Exercise the private parent protocol against the actual pmuxd executable.
 
+#[allow(dead_code)] // The daemon's own key answer, as its provider gives it.
+#[path = "../src/plugins/keys.rs"]
+mod keys;
 #[path = "../src/plugins/schema.rs"]
 mod schema;
 #[path = "../src/plugins/wire.rs"]
@@ -8,6 +11,7 @@ mod wire;
 #[allow(dead_code)] // The child executes the entry point in the built pmuxd.
 #[path = "../src/plugins/worker.rs"]
 mod worker;
+use prismattyc_mux::plugins::Manifest;
 
 const INTERNAL_WORKER_ARG: &str = prismattyc_mux::plugins::INTERNAL_WORKER_ARG;
 
@@ -231,4 +235,144 @@ fn worker_parent_eof_exits_without_acquiring_a_daemon_lock_or_spawning_a_shell()
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(child.wait().unwrap().success());
+}
+
+/// The daemon's provider for a view worker's `pmux:keys/actions` questions,
+/// reading the shared config at `config` the way the daemon reads its own.
+struct Keymap {
+    keys: Option<keys::ViewKeys>,
+    config: std::path::PathBuf,
+    asked: usize,
+}
+impl ActivityProvider for Keymap {
+    fn remove_stopped(&mut self, _: u64, _: u64) -> Result<manage::Removal, String> {
+        Err("unavailable".into())
+    }
+    fn endpoints(&mut self) -> Result<Vec<read::Endpoint>, read::Error> {
+        Err(read::Error::NotActivated)
+    }
+    fn poll(
+        &mut self,
+        _: u64,
+        _: Option<ActivityCursor>,
+        _: u16,
+    ) -> Result<ActivityPage, read::Error> {
+        Err(read::Error::NotActivated)
+    }
+    fn key_action(
+        &mut self,
+        view: u64,
+        key: pmux_plugin_api::host::pmux::view::frame::Key,
+    ) -> Option<String> {
+        self.asked += 1;
+        keys::worker_answer(self.keys.as_ref(), view, &self.config, &key)
+    }
+}
+
+#[test]
+fn a_view_worker_asks_the_daemon_keymap_over_the_wire_and_follows_the_config() {
+    use pmux_plugin_api::host::pmux::view::frame;
+    const VIEW: u64 = 7;
+    let manifest = Manifest::parse(include_bytes!(
+        "../../pmux-plugin-fixture/package/plugin.toml"
+    ))
+    .unwrap();
+    let viewport = frame::Viewport {
+        columns: 8,
+        rows: 1,
+        pixels: None,
+    };
+    let offered = |name: &str| lifecycle::Capability {
+        name: name.into(),
+        version: pmux_plugin_api::CONTRACTS
+            .iter()
+            .find(|(contract, _)| *contract == name)
+            .unwrap()
+            .1
+            .into(),
+        available: true,
+    };
+    let worker = worker::PendingWorker::spawn(executable())
+        .unwrap()
+        .prepare(
+            pmux_plugin_fixture::component().to_vec(),
+            lifecycle::Context {
+                capabilities: vec![offered("pmux:view/frame"), offered("pmux:keys/actions")],
+                role: lifecycle::Role::View(lifecycle::ViewReference {
+                    id: VIEW,
+                    contribution: "main".into(),
+                    viewport,
+                    preferences: frame::Preferences {
+                        snapshot: false,
+                        motion: true,
+                        palette: frame::Palette::Auto,
+                        dark_background: None,
+                    },
+                }),
+                ..context()
+            },
+            BTreeMap::new(),
+            schemas(),
+        )
+        .unwrap()
+        .activate()
+        .unwrap();
+    let directory = std::env::temp_dir().join(format!("plugin-worker-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut keymap = Keymap {
+        keys: keys::ViewKeys::new(&manifest, VIEW, "main"),
+        config: directory.join("config.toml"),
+        asked: 0,
+    };
+    // The fixture view spells the action the keymap gave after an F.
+    let press = |keymap: &mut Keymap, c: char| {
+        let asked = keymap.asked;
+        let reply = worker
+            .invoke(
+                lifecycle::Message::View(lifecycle::ViewEvent {
+                    id: VIEW,
+                    event: frame::Event::Key(frame::Key {
+                        code: frame::KeyCode::Character(c),
+                        modifiers: 0,
+                    }),
+                }),
+                keymap,
+            )
+            .unwrap();
+        assert_eq!(keymap.asked, asked + 1, "the key crossed the worker wire");
+        let lifecycle::Reply::Frame(frame) = reply else {
+            panic!("expected a frame");
+        };
+        frame
+            .content
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+
+    // No config: the manifest's default binds p.
+    assert_eq!(press(&mut keymap, 'p'), "Fping");
+    assert_eq!(press(&mut keymap, 'q'), "F", "q is unbound");
+
+    // The config moves the action, and the worker follows without a restart.
+    std::fs::write(
+        &keymap.config,
+        "[key_contexts.\"plugin.org.moonbase.runtime-fixture.main\"]\nping = [\"x\"]\n",
+    )
+    .unwrap();
+    assert_eq!(press(&mut keymap, 'x'), "Fping");
+    assert_eq!(press(&mut keymap, 'p'), "F", "the default is replaced");
+
+    // A config that cannot be read gives no actions, not the defaults.
+    std::fs::remove_file(&keymap.config).unwrap();
+    std::fs::create_dir(&keymap.config).unwrap();
+    assert_eq!(press(&mut keymap, 'p'), "F");
+    assert_eq!(press(&mut keymap, 'x'), "F");
+
+    worker.cancel();
+    std::fs::remove_dir_all(&directory).unwrap();
 }

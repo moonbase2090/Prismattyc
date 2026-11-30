@@ -144,6 +144,18 @@ pub(super) fn worker_bindings(
     Some(keys.filter(|keys| keys.view == view)?.answer_bindings(path))
 }
 
+/// What the daemon answers when a view worker asks `pmux:keys/actions`: the
+/// action for a key its own view received, under the config at `path`. A
+/// worker without key actions, or a key for another view, gets none.
+pub(super) fn worker_answer(
+    keys: Option<&ViewKeys>,
+    view: u64,
+    path: &Path,
+    key: &frame::Key,
+) -> Option<String> {
+    keys.filter(|keys| keys.view == view)?.answer(path, key)
+}
+
 /// The `[key_contexts]` table of the config at `path`: none when there is
 /// no config or it has no such table, and an error when the file cannot be
 /// read or is not a config the keymap can read.
@@ -528,5 +540,22 @@ default = ["space"]
             .iter()
             .all(|binding| binding.chords.is_empty() && binding.rebound));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_worker_gets_answers_only_for_its_own_view() {
+        let keys = ViewKeys::new(&manifest(), 7, "main").unwrap();
+        let missing = std::env::temp_dir().join(format!("plugin-keys-none-{}", std::process::id()));
+        let r = key(frame::KeyCode::Character('r'), 0);
+        assert_eq!(
+            worker_answer(Some(&keys), 7, &missing, &r).as_deref(),
+            Some("refresh")
+        );
+        assert_eq!(
+            worker_answer(Some(&keys), 8, &missing, &r),
+            None,
+            "another view"
+        );
+        assert_eq!(worker_answer(None, 7, &missing, &r), None, "no key actions");
     }
 }

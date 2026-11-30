@@ -787,7 +787,7 @@ pub(super) fn paint(host: &mut HostState, buffer: &mut [u32], width: usize, heig
         rows: &rows,
     }];
     let frame = PaletteFrame {
-        layout_mode: PaletteLayoutMode::FixedHeight,
+        layout_mode: PaletteLayoutMode::ContentFit,
         query: Some(&prompt.buffer),
         query_focused: true,
         chips: None,

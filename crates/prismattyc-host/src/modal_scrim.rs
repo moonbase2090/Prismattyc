@@ -6,10 +6,11 @@
 //! It fades in when a modal opens; with reduced motion, from the app's
 //! `reduced_motion` setting or the system's, it appears at once. When the
 //! system asks for reduced transparency the scrim dims without blurring.
-//! The blur runs on a copy of the frame four logical pixels to the pixel.
-//! Where that would cost too much the scrim dims only: on a very large
-//! window, and for the next modal after a blurred frame took longer than the
-//! budget. A modal keeps the look it opened with until it closes.
+//! The blur runs on a copy of the frame four logical pixels to the pixel,
+//! once when a modal opens. Later frames of that open reuse the image and
+//! only change the fade. A very large window dims only. The time budget
+//! grows with the pixel count, and a slow sample does not stick: the next
+//! open measures again. A modal keeps the look it opened with until it closes.
 
 use std::time::{Duration, Instant};
 
@@ -30,8 +31,11 @@ const STEP_LOGICAL: f64 = 4.0;
 const BLUR_RADIUS: usize = 1;
 /// Above this many pixels the scrim dims only.
 const BLUR_PIXEL_LIMIT: usize = 6144 * 3456;
-/// After a blur slower than this, the next modal's scrim dims only.
+/// Blur budget for a 1280×800 frame. Larger frames get the same time per
+/// pixel, up to eight times this, so a dense display is not marked slow
+/// for doing more work.
 const BLUR_BUDGET: Duration = Duration::from_millis(12);
+const BUDGET_REFERENCE_PIXELS: f64 = 1280.0 * 800.0;
 
 /// What the scrim does to the frame behind a modal.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,18 +69,29 @@ pub(crate) struct Dialog {
     pub(crate) opening: u64,
 }
 
+/// The blurred downsample kept for one open. Fade frames sample it again
+/// instead of blurring the frame each time.
+#[derive(Debug)]
+struct CachedBlur {
+    width: usize,
+    height: usize,
+    step: usize,
+    small: Small,
+}
+
 /// Fade and cost state, kept across frames while a modal is open.
 #[derive(Debug, Default)]
 pub(crate) struct Scrim {
     /// When the current modal opened; `None` while no modal is open.
     pub(crate) opened_at: Option<Instant>,
-    /// The last blurred frame went over budget.
+    /// The last blur took longer than the budget for its pixel count.
+    /// The next open measures again; this does not turn blur off.
     slow: bool,
-    /// The open modal's scrim blurs. Chosen when it opens, from `slow`, and
-    /// kept until it closes, so a dialog never changes look while it is up.
+    /// The open modal's scrim blurs. Chosen when it opens and kept until it
+    /// closes, so a dialog never changes look while it is up.
     blur: bool,
-    /// The blur was affordable when the scrim opened. A dialog handed over to
-    /// keeps this, so only the system's choice can change its look.
+    /// Blur was chosen when the scrim opened. A dialog handed over to keeps
+    /// this, so only the system's choice can change its look.
     blur_fits: bool,
     /// What the last frame painted.
     painted: Option<Painted>,
@@ -85,6 +100,12 @@ pub(crate) struct Scrim {
     system: Preferences,
     /// Which modal the choices above belong to.
     modal: Option<Dialog>,
+    /// Blurred backdrop for the open modal. `None` until the first blurred
+    /// frame, and cleared when the modal closes.
+    cached: Option<CachedBlur>,
+    /// How many times a blurred backdrop was built. Tests use this to show
+    /// a fade reuses one image.
+    blur_builds: u32,
 }
 
 /// The scrim a frame painted, for native drivers' change lines.
@@ -107,6 +128,9 @@ impl Scrim {
     /// The system choices `modal` follows. A dialog taking over from another
     /// keeps the fade already under way but chooses its own look.
     pub(crate) fn follow_system(&mut self, modal: Option<Dialog>, system: Preferences) {
+        if modal != self.modal {
+            self.cached = None;
+        }
         self.modal = modal;
         self.system = system;
         if self.opened_at.is_some() {
@@ -120,11 +144,15 @@ impl Scrim {
             self.opened_at = None;
             self.painted = None;
             self.modal = None;
+            self.cached = None;
             return None;
         }
         let opened = *self.opened_at.get_or_insert_with(|| {
-            self.blur_fits = !self.slow;
-            self.blur = self.blur_fits && !self.system.reduce_transparency;
+            // Each open measures for itself. A slow previous open does not
+            // decide this one.
+            self.cached = None;
+            self.blur_fits = !self.system.reduce_transparency;
+            self.blur = self.blur_fits;
             now
         });
         if reduced_motion || self.system.reduce_motion {
@@ -144,21 +172,45 @@ impl Scrim {
         look: Look,
         level: f32,
     ) -> bool {
-        let look = if !self.blur || width.saturating_mul(height) > BLUR_PIXEL_LIMIT {
+        let pixels = width.saturating_mul(height);
+        let look = if !self.blur || pixels > BLUR_PIXEL_LIMIT || look.step == 0 {
             look.dim_only()
         } else {
             look
         };
-        let started = Instant::now();
-        paint(buffer, width, height, look, level);
         if look.step > 0 {
-            self.slow = started.elapsed() > BLUR_BUDGET;
+            let stale = self.cached.as_ref().is_none_or(|cached| {
+                cached.width != width || cached.height != height || cached.step != look.step
+            });
+            if stale {
+                let started = Instant::now();
+                let small = Small::blurred(buffer, width, height, look.step);
+                self.slow = started.elapsed() > budget_for(pixels);
+                self.blur_builds = self.blur_builds.saturating_add(1);
+                self.cached = Some(CachedBlur {
+                    width,
+                    height,
+                    step: look.step,
+                    small,
+                });
+            }
         }
+        let small = self
+            .cached
+            .as_ref()
+            .filter(|cached| look.step > 0 && cached.step == look.step)
+            .map(|cached| &cached.small);
+        paint_with(buffer, width, height, look, level, small);
         self.painted = Some(Painted {
             settled: level >= 1.0,
             blur: look.step > 0,
         });
         level < 1.0
+    }
+
+    /// How many times this scrim has built a blurred backdrop.
+    pub(crate) fn blur_builds(&self) -> u32 {
+        self.blur_builds
     }
 
     /// The scrim the last frame painted; `None` when it painted none.
@@ -167,8 +219,74 @@ impl Scrim {
     }
 }
 
+/// Time allowed for one blur of `pixels`. A 1280×800 frame gets
+/// [`BLUR_BUDGET`]; a larger frame gets more, up to eight times that.
+fn budget_for(pixels: usize) -> Duration {
+    let scale = (pixels as f64 / BUDGET_REFERENCE_PIXELS).clamp(1.0, 8.0);
+    Duration::from_millis((BLUR_BUDGET.as_millis() as f64 * scale).round() as u64)
+}
+
+/// Blur and dim the pixels around a popover card, leaving a frosted matte
+/// the card then covers. Menus get the same treatment from the full-frame
+/// scrim; a tooltip or status chip is too small to dim the whole window.
+pub(crate) fn frost_around(
+    buffer: &mut [u32],
+    stride: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    pad: usize,
+) {
+    let height = buffer.len() / stride.max(1);
+    if stride == 0 || height == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let x0 = x.saturating_sub(pad);
+    let y0 = y.saturating_sub(pad);
+    let x1 = x.saturating_add(w).saturating_add(pad).min(stride);
+    let y1 = y.saturating_add(h).saturating_add(pad).min(height);
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    if w < 2 || h < 2 {
+        return;
+    }
+    let mut patch = vec![0u32; w * h];
+    for y in 0..h {
+        let src = (y0 + y) * stride + x0;
+        patch[y * w..(y + 1) * w].copy_from_slice(&buffer[src..src + w]);
+    }
+    paint(
+        &mut patch,
+        w,
+        h,
+        Look {
+            dim: DIM_DARK * 0.55,
+            step: 2,
+        },
+        1.0,
+    );
+    for y in 0..h {
+        let dst = (y0 + y) * stride + x0;
+        buffer[dst..dst + w].copy_from_slice(&patch[y * w..(y + 1) * w]);
+    }
+}
+
 /// Dim and blur `buffer` (row stride `width`) at `level` from 0 to 1.
 pub(crate) fn paint(buffer: &mut [u32], width: usize, height: usize, look: Look, level: f32) {
+    let prepared = (look.step > 0).then(|| Small::blurred(buffer, width, height, look.step));
+    paint_with(buffer, width, height, look, level, prepared.as_ref());
+}
+
+/// Dim `buffer`, sampling `small` when a blur was prepared for this open.
+fn paint_with(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    look: Look,
+    level: f32,
+    small: Option<&Small>,
+) {
     let level = level.clamp(0.0, 1.0);
     if level <= 0.0 || width == 0 || height == 0 || buffer.len() < width * height {
         return;
@@ -176,16 +294,15 @@ pub(crate) fn paint(buffer: &mut [u32], width: usize, height: usize, look: Look,
     let dim = look.dim.clamp(0.0, 1.0) * level;
     // Opaque pixels (nearly all of them) take the integer path.
     let keep = ((1.0 - dim) * 256.0).round() as u32;
-    let blurred = (look.step > 0).then(|| Small::blurred(buffer, width, height, look.step));
     let blur_weight = (level * 256.0).round() as u32;
-    let columns: Vec<(usize, usize, u32)> = match blurred.as_ref() {
+    let columns: Vec<(usize, usize, u32)> = match small {
         Some(small) => (0..width).map(|x| axis(x, small.w, small.step)).collect(),
         None => Vec::new(),
     };
     let shade = |first_row: usize, band: &mut [u32]| {
-        let mut soft_row = vec![[0u32; 3]; blurred.as_ref().map_or(0, |small| small.w)];
+        let mut soft_row = vec![[0u32; 3]; small.map_or(0, |small| small.w)];
         for (i, row) in band.chunks_exact_mut(width).enumerate() {
-            if let Some(small) = blurred.as_ref() {
+            if let Some(small) = small {
                 small.row(first_row + i, &mut soft_row);
             }
             for (x, px) in row.iter_mut().enumerate() {
@@ -282,6 +399,7 @@ fn over_black(rgb: [u8; 3], alpha: u8, dim: f32) -> u32 {
 }
 
 /// The frame shrunk by `step` and blurred, sampled back bilinearly.
+#[derive(Debug)]
 struct Small {
     w: usize,
     h: usize,
@@ -514,11 +632,16 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_blur_dims_only_from_the_next_modal() {
+    fn a_slow_frame_does_not_strip_blur_from_a_later_modal() {
         let look = Look::new(ThemeVariant::Dark, 1.0);
         assert_eq!(look.step, 4);
         assert_eq!(Look::new(ThemeVariant::Dark, 2.0).step, 8);
         assert_eq!(Look::new(ThemeVariant::Light, 1.0).dim, DIM_LIGHT);
+        assert!(
+            budget_for(2880 * 1800) > budget_for(1280 * 800),
+            "a denser frame is allowed more time"
+        );
+        assert_eq!(budget_for(32 * 8), BLUR_BUDGET);
         let (w, h) = (32, 8);
         let edge = |scrim: &mut Scrim| {
             let mut frame: Vec<u32> = (0..w * h)
@@ -534,11 +657,55 @@ mod tests {
         scrim.slow = true;
         assert!(edge(&mut scrim) > 0, "the open modal keeps its blur");
         assert_eq!(scrim.painted().map(|p| p.blur), Some(true));
+        assert_eq!(scrim.blur_builds(), 1);
         scrim.slow = true;
         scrim.level(false, t0, true);
+        assert!(scrim.slow, "closing does not forget the sample");
         scrim.level(true, t0, true);
-        assert_eq!(edge(&mut scrim), 0, "the next modal dims only");
-        assert_eq!(scrim.painted().map(|p| p.blur), Some(false));
+        assert!(
+            edge(&mut scrim) > 0,
+            "the next modal still blurs when its own frame is within budget"
+        );
+        assert_eq!(scrim.painted().map(|p| p.blur), Some(true));
+        assert_eq!(scrim.blur_builds(), 2, "the new open measures again");
+    }
+
+    #[test]
+    fn the_blurred_backdrop_is_built_once_per_open() {
+        let look = Look::new(ThemeVariant::Dark, 1.0);
+        let (w, h) = (48, 16);
+        let mut scrim = Scrim::default();
+        let t0 = Instant::now();
+        scrim.level(true, t0, false);
+        for level in [0.15, 0.45, 0.8, 1.0] {
+            let mut frame = vec![pack_argb(255, [40, 140, 220]); w * h];
+            scrim.paint(&mut frame, w, h, look, level);
+            assert_eq!(scrim.painted().map(|p| p.blur), Some(true));
+        }
+        assert_eq!(scrim.blur_builds(), 1, "fade frames reuse the first blur");
+        scrim.level(false, t0, false);
+        scrim.level(true, t0 + FADE, false);
+        let mut frame = vec![pack_argb(255, [40, 140, 220]); w * h];
+        scrim.paint(&mut frame, w, h, look, 1.0);
+        assert_eq!(scrim.blur_builds(), 2, "the next open builds its own blur");
+    }
+
+    #[test]
+    fn a_popover_frosts_the_matte_around_its_card() {
+        let (w, h) = (48, 32);
+        let mut frame: Vec<u32> = (0..w * h)
+            .map(|i| {
+                let v = if i % w < w / 2 { 0 } else { 240 };
+                pack_argb(255, [v, v, v])
+            })
+            .collect();
+        let before = frame.clone();
+        frost_around(&mut frame, w, 16, 8, 16, 12, 4);
+        // The split sits inside the frosted matte, beside where the card paints.
+        let at = 10 * w + 24;
+        let outside = frame[at];
+        assert_ne!(outside, before[at], "the matte blurs the edge");
+        assert!(channel(outside) > 0 && channel(outside) < 240);
     }
 
     #[test]

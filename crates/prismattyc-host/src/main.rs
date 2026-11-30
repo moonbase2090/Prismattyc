@@ -8337,7 +8337,7 @@ fn rasterize_frame(
             _ => "Enter run · Esc close · ↑↓/wheel move · C-←/→ filter",
         };
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&palette.query),
             query_focused: true,
             chips: Some((&chips, palette.chip_index())),
@@ -8548,7 +8548,7 @@ fn rasterize_frame(
                 })
         });
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&query),
             query_focused: picker.query_focused,
             chips: None,
@@ -8597,7 +8597,7 @@ fn rasterize_frame(
             rows: &rows,
         }];
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&query),
             query_focused: true,
             chips: None,
@@ -8676,7 +8676,7 @@ fn rasterize_frame(
                 .as_ref()
                 .is_some_and(space_panel::Panel::fixed_size)
             {
-                PaletteLayoutMode::FixedHeight
+                PaletteLayoutMode::FixedSize
             } else {
                 PaletteLayoutMode::ContentFit
             };

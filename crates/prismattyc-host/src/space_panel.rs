@@ -2766,7 +2766,7 @@ mod layout_tests {
                 rows: &rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: PaletteLayoutMode::FixedSize,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -2913,7 +2913,7 @@ mod layout_tests {
                 rows: &rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: PaletteLayoutMode::FixedSize,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -3044,8 +3044,8 @@ mod layout_tests {
     }
 
     /// The panel goes through the same Graphite palette painter as the app.
-    /// Its vertical size is fixed across pages, while wider labels can widen
-    /// it; every option row is a pointer target (the hand cursor).
+    /// Settings, layout, and messages share one card; every option row is a
+    /// pointer target (the hand cursor).
     #[test]
     fn layout_panel_paints_at_the_settings_size_with_pointer_rows() {
         let Ok(font) = FontMetrics::load(14.0) else {
@@ -3072,7 +3072,7 @@ mod layout_tests {
                 rows: &rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: PaletteLayoutMode::FixedSize,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -3101,17 +3101,40 @@ mod layout_tests {
         };
         let layout_page = panel(Page::Layout, Some(LayoutMode::Bars));
         let settings_page = panel(Page::Settings, Some(LayoutMode::Bars));
-        let (small, _) = paint(&layout_page, theme::ThemeVariant::Dark);
-        let (large, _) = paint(&settings_page, theme::ThemeVariant::Dark);
+        let messages_page = panel(
+            Page::Messages(vec![("Queued".into(), "agent · just now".into())]),
+            None,
+        );
+        let (layout_card, _) = paint(&layout_page, theme::ThemeVariant::Dark);
+        let (settings_card, _) = paint(&settings_page, theme::ThemeVariant::Dark);
+        let (messages_card, _) = paint(&messages_page, theme::ThemeVariant::Dark);
+        let card = (
+            layout_card.panel_x,
+            layout_card.panel_y,
+            layout_card.panel_w,
+            layout_card.panel_h,
+        );
         assert_eq!(
-            (small.panel_y, small.panel_h),
-            (large.panel_y, large.panel_h),
-            "fixed-height panels keep their vertical position and height across pages"
+            (
+                settings_card.panel_x,
+                settings_card.panel_y,
+                settings_card.panel_w,
+                settings_card.panel_h
+            ),
+            card,
+            "settings must keep the layout card"
         );
-        assert!(
-            large.panel_w >= small.panel_w,
-            "the wider settings labels may expand the panel"
+        assert_eq!(
+            (
+                messages_card.panel_x,
+                messages_card.panel_y,
+                messages_card.panel_w,
+                messages_card.panel_h
+            ),
+            card,
+            "messages must keep the layout card"
         );
+        let small = layout_card;
         // Pointing at each option hits that row, and a context-menu row
         // shows the pointing hand.
         for row in 0..2 {

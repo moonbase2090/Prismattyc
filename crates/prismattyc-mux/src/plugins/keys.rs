@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: MIT
+//! A plug-in view's own key actions under the user's keymap.
+//!
+//! A view's manifest lists its key actions with default chords; the user
+//! rebinds them under `[key_contexts."plugin.<plug-in id>.<view>"]` in the
+//! shared config. `pmux:keys/actions` asks which action a key the view
+//! received triggers.
+
+use std::path::Path;
+
+use pmux_plugin_api::host::pmux::view::frame;
+use prismattyc_keys::{Facts, KeyContexts, KeyName, Logical, Mods, Physical};
+
+use super::Manifest;
+
+/// The key actions of one open view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ViewKeys {
+    /// The id the view's events carry.
+    pub view: u64,
+    /// Its keymap context, `plugin.<plug-in id>.<contribution>`.
+    pub context: String,
+    /// Each action's name and default chords, from the manifest.
+    pub actions: Vec<(String, Vec<String>)>,
+}
+
+impl ViewKeys {
+    /// The key actions the manifest gives `contribution`, or None when it
+    /// gives none.
+    pub fn new(manifest: &Manifest, view: u64, contribution: &str) -> Option<Self> {
+        let actions: Vec<(String, Vec<String>)> = manifest
+            .keys
+            .iter()
+            .filter(|key| key.contribution == contribution)
+            .map(|key| (key.action.clone(), key.default.clone()))
+            .collect();
+        (!actions.is_empty()).then(|| Self {
+            view,
+            context: prismattyc_keys::plugin_context(&manifest.id, contribution),
+            actions,
+        })
+    }
+
+    /// The action `key` triggers under the user's `[key_contexts]`. A
+    /// config the keymap refuses for this context leaves the view with no
+    /// actions rather than its defaults, so a mistake is not silent.
+    pub fn action(&self, user: Option<&KeyContexts>, key: &frame::Key) -> Option<String> {
+        let bindings = prismattyc_keys::plugin_bindings(user, &self.context, &self.actions).ok()?;
+        let (logical, mods) = event(key)?;
+        prismattyc_keys::resolve_plugin(
+            &bindings,
+            &logical,
+            Physical::Unidentified,
+            mods,
+            Facts::default(),
+        )
+        .map(str::to_string)
+    }
+}
+
+impl ViewKeys {
+    /// The action for `key` under the config at `path`, as the daemon asks.
+    /// A config that cannot be read or parsed fails closed: no actions.
+    pub fn answer(&self, path: &Path, key: &frame::Key) -> Option<String> {
+        let user = user_contexts(path).ok()?;
+        self.action(user.as_ref(), key)
+    }
+}
+
+/// The `[key_contexts]` table of the config at `path`: none when there is
+/// no config or it has no such table, and an error when the file cannot be
+/// read or is not a config the keymap can read.
+pub(super) fn user_contexts(path: &Path) -> Result<Option<KeyContexts>, ()> {
+    #[derive(serde::Deserialize)]
+    struct Tables {
+        #[serde(default)]
+        key_contexts: Option<KeyContexts>,
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    toml::from_str::<Tables>(&text)
+        .map(|tables| tables.key_contexts)
+        .map_err(|_| ())
+}
+
+/// A frame key as the keymap sees it.
+fn event(key: &frame::Key) -> Option<(Logical, Mods)> {
+    let bit = |mask: u8| key.modifiers & mask != 0;
+    let mut mods = Mods {
+        shift: bit(pmux_plugin_api::modifiers::SHIFT),
+        alt: bit(pmux_plugin_api::modifiers::ALT),
+        ctrl: bit(pmux_plugin_api::modifiers::CONTROL),
+        super_key: bit(pmux_plugin_api::modifiers::SUPER),
+    };
+    let logical = match key.code {
+        frame::KeyCode::Character(c) => Logical::Character(c.to_string()),
+        frame::KeyCode::Function(n) => Logical::Named(function(n)?),
+        frame::KeyCode::Named(named) => Logical::Named(match named {
+            frame::NamedKey::Escape => KeyName::Escape,
+            frame::NamedKey::Enter => KeyName::Enter,
+            frame::NamedKey::Tab => KeyName::Tab,
+            frame::NamedKey::BackTab => {
+                mods.shift = true;
+                KeyName::Tab
+            }
+            frame::NamedKey::Backspace => KeyName::Backspace,
+            frame::NamedKey::Delete => KeyName::Delete,
+            frame::NamedKey::Insert => KeyName::Insert,
+            frame::NamedKey::Up => KeyName::ArrowUp,
+            frame::NamedKey::Down => KeyName::ArrowDown,
+            frame::NamedKey::Left => KeyName::ArrowLeft,
+            frame::NamedKey::Right => KeyName::ArrowRight,
+            frame::NamedKey::Home => KeyName::Home,
+            frame::NamedKey::End => KeyName::End,
+            frame::NamedKey::PageUp => KeyName::PageUp,
+            frame::NamedKey::PageDown => KeyName::PageDown,
+        }),
+    };
+    Some((logical, mods))
+}
+
+fn function(n: u8) -> Option<KeyName> {
+    use KeyName::*;
+    const KEYS: [KeyName; 24] = [
+        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19, F20,
+        F21, F22, F23, F24,
+    ];
+    KEYS.get(usize::from(n).checked_sub(1)?).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest() -> Manifest {
+        Manifest::parse(
+            br#"
+manifest_version = 2
+id = "org.moonbase.example"
+version = "1.2.3"
+plugin_api = ">=2, <3"
+component = "view.wasm"
+notices = ["LICENSE"]
+[requires]
+"pmux:view/frame" = "^2"
+"pmux:keys/actions" = "^1"
+[[contributions]]
+kind = "view"
+id = "main"
+title = "Example"
+[[contributions]]
+kind = "view"
+id = "other"
+title = "Other"
+[[keys]]
+contribution = "main"
+action = "refresh"
+description = "Reload the list"
+default = ["r", "f5", "shift+tab"]
+"#,
+        )
+        .unwrap()
+    }
+
+    fn key(code: frame::KeyCode, modifiers: u8) -> frame::Key {
+        frame::Key { code, modifiers }
+    }
+
+    #[test]
+    fn a_view_resolves_its_manifest_keys_and_the_users_overrides() {
+        let manifest = manifest();
+        assert!(
+            ViewKeys::new(&manifest, 7, "other").is_none(),
+            "no actions, no table"
+        );
+        let keys = ViewKeys::new(&manifest, 7, "main").unwrap();
+        assert_eq!(keys.context, "plugin.org.moonbase.example.main");
+        let r = key(frame::KeyCode::Character('r'), 0);
+        assert_eq!(keys.action(None, &r).as_deref(), Some("refresh"));
+        assert_eq!(
+            keys.action(None, &key(frame::KeyCode::Function(5), 0))
+                .as_deref(),
+            Some("refresh")
+        );
+        // Back-tab is Shift+Tab.
+        assert_eq!(
+            keys.action(
+                None,
+                &key(frame::KeyCode::Named(frame::NamedKey::BackTab), 0)
+            )
+            .as_deref(),
+            Some("refresh")
+        );
+        assert_eq!(
+            keys.action(None, &key(frame::KeyCode::Character('q'), 0)),
+            None
+        );
+        // Ctrl is not tolerated by the plain "r" default.
+        let ctrl = pmux_plugin_api::modifiers::CONTROL;
+        assert_eq!(
+            keys.action(None, &key(frame::KeyCode::Character('r'), ctrl)),
+            None
+        );
+
+        // The user's config moves the action.
+        let dir = std::env::temp_dir().join(format!("plugin-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "theme = \"x\"\n[key_contexts.\"plugin.org.moonbase.example.main\"]\nrefresh = \"ctrl+r\"\n",
+        )
+        .unwrap();
+        let user = user_contexts(&path).unwrap();
+        assert_eq!(keys.action(user.as_ref(), &r), None);
+        assert_eq!(
+            keys.action(user.as_ref(), &key(frame::KeyCode::Character('r'), ctrl))
+                .as_deref(),
+            Some("refresh")
+        );
+        // A config the keymap refuses for this context gives no actions.
+        std::fs::write(
+            &path,
+            "[key_contexts.\"plugin.org.moonbase.example.main\"]\nteleport = \"t\"\n",
+        )
+        .unwrap();
+        assert_eq!(keys.answer(&path, &r), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_gives_no_actions_and_a_missing_one_the_defaults() {
+        let keys = ViewKeys::new(&manifest(), 7, "main").unwrap();
+        let r = key(frame::KeyCode::Character('r'), 0);
+        let dir = std::env::temp_dir().join(format!("plugin-keys-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        // No config file: the manifest's defaults apply.
+        assert_eq!(keys.answer(&path, &r).as_deref(), Some("refresh"));
+        // A file that is not TOML, or a key_contexts table of the wrong
+        // type, fails closed: no actions at all.
+        for text in [
+            "this is = not [toml",
+            "key_contexts = 5\n",
+            "[key_contexts]\n\"plugin.org.moonbase.example.main\" = 3\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(keys.answer(&path, &r), None, "{text:?}");
+        }
+        // A good file without plug-in entries keeps the defaults.
+        std::fs::write(&path, "theme = \"x\"\n").unwrap();
+        assert_eq!(keys.answer(&path, &r).as_deref(), Some("refresh"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -1,4 +1,4 @@
-manifest_version = 1
+manifest_version = 2
 id = "org.moonbase.runtime-fixture"
 version = "1.0.0"
 plugin_api = "^2"
@@ -8,6 +8,7 @@ notices = ["LICENSE"]
 "pmux:activity/read" = "^1"
 "pmux:view/frame" = "^2"
 "pmux:tool/call" = "^1"
+"pmux:keys/actions" = "^1"
 [[contributions]]
 kind = "view"
 id = "main"
@@ -36,3 +37,8 @@ id = "counter"
 mcp_name = "fixture_counter"
 input_schema = "input.json"
 output_schema = "output.json"
+[[keys]]
+contribution = "main"
+action = "ping"
+description = "Show that the keymap answered"
+default = ["p"]

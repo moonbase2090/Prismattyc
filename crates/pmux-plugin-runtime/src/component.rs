@@ -43,6 +43,15 @@ pub trait ActivityProvider: Send {
     fn theme(&mut self) -> Option<colors::Theme> {
         None
     }
+    /// The plug-in's own key action `key` triggers in view `view` under the
+    /// user's keymap, if any.
+    fn key_action(
+        &mut self,
+        _view: u64,
+        _key: pmux_plugin_api::host::pmux::view::frame::Key,
+    ) -> Option<String> {
+        None
+    }
 }
 
 pub struct Runtime {
@@ -122,6 +131,10 @@ impl Runtime {
             .capabilities
             .iter()
             .any(|capability| capability.name == "pmux:activity/read" && capability.available);
+        let keys = context
+            .capabilities
+            .iter()
+            .any(|capability| capability.name == "pmux:keys/actions" && capability.available);
         let session_manage = context
             .capabilities
             .iter()
@@ -133,6 +146,7 @@ impl Runtime {
                 phase: Phase::Prepared,
                 activity,
                 session_manage,
+                keys,
                 provider,
                 assets,
                 started: Instant::now(),
@@ -296,6 +310,8 @@ struct HostState {
     phase: Phase,
     activity: bool,
     session_manage: bool,
+    /// Whether `pmux:keys/actions` was negotiated as available.
+    keys: bool,
     provider: Box<dyn ActivityProvider>,
     assets: BTreeMap<String, Vec<u8>>,
     started: Instant,
@@ -332,6 +348,22 @@ impl colors::Host for HostState {
         }
         self.calls += 1;
         self.provider.theme()
+    }
+}
+impl pmux_plugin_api::host::pmux::keys::actions::Host for HostState {
+    fn action_for(
+        &mut self,
+        view: u64,
+        key: pmux_plugin_api::host::pmux::view::frame::Key,
+    ) -> Option<String> {
+        if !self.keys
+            || !matches!(self.phase, Phase::Active)
+            || self.calls >= pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL
+        {
+            return None;
+        }
+        self.calls += 1;
+        self.provider.key_action(view, key)
     }
 }
 impl pmux_plugin_api::host::pmux::tool::call::Host for HostState {}
@@ -984,6 +1016,7 @@ mod tests {
             phase: Phase::Active,
             activity: true,
             session_manage: false,
+            keys: false,
             provider: Box::new(Backlog {
                 calls: calls.clone(),
             }),
@@ -1089,6 +1122,12 @@ mod tests {
     impl ActivityProvider for Provider {
         fn remove_stopped(&mut self, _: u64, _: u64) -> Result<manage::Removal, String> {
             Ok(manage::Removal::Missing)
+        }
+
+        /// The fixture's view binds `p` to `ping` in view 7.
+        fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
+            (view == 7 && key.code == frame::KeyCode::Character('p') && key.modifiers == 0)
+                .then(|| "ping".into())
         }
 
         fn endpoints(&mut self) -> Result<Vec<read::Endpoint>, read::Error> {
@@ -1341,6 +1380,77 @@ mod tests {
     }
 
     #[test]
+    fn a_real_view_asks_the_keymap_for_its_actions() {
+        let runtime = Runtime::new().unwrap();
+        let role = lifecycle::Role::View(lifecycle::ViewReference {
+            preferences: frame::Preferences::default(),
+            id: 7,
+            contribution: "main".into(),
+            viewport: frame::Viewport {
+                columns: 8,
+                rows: 1,
+                pixels: None,
+            },
+        });
+        let press = |c| {
+            lifecycle::Message::View(lifecycle::ViewEvent {
+                id: 7,
+                event: frame::Event::Key(frame::Key {
+                    code: frame::KeyCode::Character(c),
+                    modifiers: 0,
+                }),
+            })
+        };
+        let text = |reply| {
+            let lifecycle::Reply::Frame(frame) = reply else {
+                panic!("expected frame");
+            };
+            frame
+                .content
+                .cells
+                .iter()
+                .map(|cell| cell.text.clone())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        let keys = |available| lifecycle::Capability {
+            name: "pmux:keys/actions".into(),
+            version: CONTRACTS
+                .iter()
+                .find(|(name, _)| *name == "pmux:keys/actions")
+                .map(|(_, version)| version.to_string())
+                .expect("the keys contract"),
+            available,
+        };
+        // Negotiated: the view is told its action.
+        let mut negotiated = context(false, role.clone());
+        negotiated.capabilities.push(keys(true));
+        let (first, _, _) = provider();
+        let mut active = runtime
+            .prepare(component(), negotiated, first, BTreeMap::new())
+            .unwrap()
+            .activate();
+        assert_eq!(text(active.handle(press('p')).unwrap()), "Fping");
+        assert_eq!(
+            text(active.handle(press('q')).unwrap()),
+            "F",
+            "an unbound key has no action"
+        );
+        active.stop().unwrap();
+        // Not available in the negotiated range: no actions.
+        let mut unavailable = context(false, role);
+        unavailable.capabilities.push(keys(false));
+        let (second, _, _) = provider();
+        let mut active = runtime
+            .prepare(component(), unavailable, second, BTreeMap::new())
+            .unwrap()
+            .activate();
+        assert_eq!(text(active.handle(press('p')).unwrap()), "F");
+        active.stop().unwrap();
+    }
+
+    #[test]
     fn a_real_component_cannot_grow_past_its_memory_limit() {
         let runtime = Runtime::new().unwrap();
         let (provider, _, _) = provider();
@@ -1380,5 +1490,80 @@ mod tests {
             Some(wasmtime::Trap::OutOfFuel | wasmtime::Trap::Interrupt)
         ));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod key_action_tests {
+    use super::*;
+    use pmux_plugin_api::host::pmux::keys::actions::Host as _;
+
+    /// A provider that names the view and key it was asked about.
+    struct Keys;
+    impl ActivityProvider for Keys {
+        fn endpoints(&mut self) -> Result<Vec<read::Endpoint>, read::Error> {
+            Ok(vec![])
+        }
+        fn poll(
+            &mut self,
+            _: u64,
+            _: Option<domain::ActivityCursor>,
+            _: u16,
+        ) -> Result<domain::ActivityPage, read::Error> {
+            Err(read::Error::NotActivated)
+        }
+        fn remove_stopped(&mut self, _: u64, _: u64) -> Result<manage::Removal, String> {
+            Err("unused".into())
+        }
+        fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
+            match key.code {
+                frame::KeyCode::Character(c) => Some(format!("{view}:{c}")),
+                _ => None,
+            }
+        }
+    }
+
+    fn state(phase: Phase) -> HostState {
+        HostState {
+            limits: StoreLimitsBuilder::new().build(),
+            phase,
+            activity: false,
+            session_manage: false,
+            keys: true,
+            provider: Box::new(Keys),
+            assets: BTreeMap::new(),
+            started: Instant::now(),
+            imports: BTreeMap::new(),
+            calls: 0,
+        }
+    }
+
+    #[test]
+    fn action_for_asks_the_provider_only_while_active_and_within_budget() {
+        let key = frame::Key {
+            code: frame::KeyCode::Character('p'),
+            modifiers: 0,
+        };
+        assert_eq!(
+            state(Phase::Prepared).action_for(7, key),
+            None,
+            "not before activation"
+        );
+        assert_eq!(
+            state(Phase::Revoked).action_for(7, key),
+            None,
+            "not after revocation"
+        );
+        let mut unavailable = state(Phase::Active);
+        unavailable.keys = false;
+        assert_eq!(
+            unavailable.action_for(7, key),
+            None,
+            "not unless negotiated"
+        );
+        let mut active = state(Phase::Active);
+        assert_eq!(active.action_for(7, key).as_deref(), Some("7:p"));
+        active.calls = pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL;
+        assert_eq!(active.action_for(7, key), None, "the call budget applies");
     }
 }

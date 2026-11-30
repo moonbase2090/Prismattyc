@@ -1683,6 +1683,15 @@ open_link = "alt+click"
 while the program reads the mouse; only its modifiers count. `pane_menu`
 (right-click without Shift) opens a pane's menu.
 
+A plug-in's views have their own contexts, named
+`plugin.<plug-in id>.<view>`. Their actions and default keys come from the
+plug-in's manifest, and you rebind them the same way:
+
+```toml
+[key_contexts."plugin.org.moonbase.example.main"]
+refresh = "ctrl+r"
+```
+
 `pmux render-status --json` lists the contexts open now under
 `keys.contexts`, top first: the first one in the list gets a key before the
 others.

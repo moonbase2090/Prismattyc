@@ -77,3 +77,11 @@ crates/prismattyc-host/src/main.rs	handle_find_key_at	permanent	passes the event
 crates/prismattyc-host/src/main.rs	escape_dismisses_overlay	permanent	passes the key to the menu and settings contexts, whose cancel closes them before other handling
 crates/prismattyc-host/src/main.rs	space_rail_key_resolved	permanent	typed name text and the rule that a Ctrl, Alt or Super key leaves the rail; rail keys resolve through the rail context
 crates/prismattyc-host/src/space_panel.rs	input_key_resolved	permanent	typed text and its modifier gate; the field's keys resolve through the space_field context
+crates/pmux-plugin-runtime/src/component.rs	action_for	permanent	passes a view's key to the keymap for pmux:keys/actions
+crates/pmux-plugin-runtime/src/component.rs	key_action	permanent	passes a view's key to the keymap for pmux:keys/actions
+crates/prismattyc-mux/src/plugins/keys.rs	action	permanent	resolves a view's key against its plug-in key context
+crates/prismattyc-mux/src/plugins/keys.rs	event	permanent	converts a plug-in frame key for the keymap
+crates/prismattyc-mux/src/plugins/manager.rs	key_action	permanent	passes a view's key to its plug-in key context
+crates/prismattyc-mux/src/plugins/worker.rs	key_action	permanent	carries a view's key to the daemon for pmux:keys/actions
+crates/prismattyc-mux/src/plugins/wire.rs	<item>	permanent	the worker wire carries a view's key for pmux:keys/actions
+crates/prismattyc-mux/src/plugins/keys.rs	answer	permanent	resolves a view's key against its plug-in key context and the user's config

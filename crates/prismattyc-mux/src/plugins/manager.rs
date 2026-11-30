@@ -261,6 +261,8 @@ struct Worker {
     rate_window: Instant,
     reads: u16,
     last_reads: BTreeMap<(String, u64), Instant>,
+    /// The key actions of the view this worker draws, if it has any.
+    keys: Option<super::keys::ViewKeys>,
 }
 
 #[derive(Clone)]
@@ -1270,6 +1272,12 @@ impl Manager {
             .capabilities
             .iter()
             .any(|capability| capability.name == "pmux:activity/read" && capability.available);
+        // A view gets key actions only when the host offers the interface in
+        // a range the plug-in accepts.
+        let keys_available = prepared_context
+            .capabilities
+            .iter()
+            .any(|capability| capability.name == super::KEYS_CAPABILITY && capability.available);
         let requested = requested.map(|endpoints| -> Result<BTreeMap<String, (usize, String)>> {
             ensure!(!endpoints.is_empty() && endpoints.len() <= 32, "views require 1 to 32 endpoints");
             let mut labels = BTreeSet::new();
@@ -1390,6 +1398,16 @@ impl Manager {
                     rate_window: Instant::now(),
                     reads: 0,
                     last_reads: BTreeMap::new(),
+                    keys: match &role {
+                        lifecycle::Role::View(reference) if keys_available => {
+                            super::keys::ViewKeys::new(
+                                &selection.package.manifest,
+                                reference.id,
+                                &reference.contribution,
+                            )
+                        }
+                        _ => None,
+                    },
                 },
             );
             if let Some((connection, handle)) = &view {
@@ -1462,13 +1480,13 @@ impl Manager {
                 "command arguments exceed their byte budget"
             );
         }
-        let process = {
+        let (process, keys) = {
             let state = self.state.lock().unwrap();
             let worker = admitted(&state, identity)?;
             let Phase::Running(process) = &worker.phase else {
                 bail!("plug-in worker is starting");
             };
-            process.clone()
+            (process.clone(), worker.keys.clone())
         };
         let mut provider = Provider {
             manager: self.clone(),
@@ -1478,6 +1496,7 @@ impl Manager {
             connection: connection.into(),
             min_interval_ms,
             read: BTreeSet::new(),
+            keys,
         };
         let response = process.invoke(event, &mut provider);
         if let Err(error) = response {
@@ -1798,11 +1817,17 @@ struct Provider {
     connection: String,
     min_interval_ms: u32,
     read: BTreeSet<u64>,
+    keys: Option<super::keys::ViewKeys>,
 }
 
 impl ActivityProvider for Provider {
     fn theme(&mut self) -> Option<colors::Theme> {
         crate::host_theme::read(&self.manager.socket).map(view_theme)
+    }
+
+    fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
+        let keys = self.keys.as_ref().filter(|keys| keys.view == view)?;
+        keys.answer(&crate::config::prism_config_path(), &key)
     }
 
     fn remove_stopped(

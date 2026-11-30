@@ -133,6 +133,7 @@ impl Process {
                         | Response::Poll { .. }
                         | Response::RemoveStopped { .. }
                         | Response::Theme
+                        | Response::KeyAction { .. }
                 ) {
                     imports += 1;
                     ensure!(
@@ -152,6 +153,9 @@ impl Process {
                         session_id,
                     } => Request::RemovedStopped(provider.remove_stopped(endpoint, session_id)),
                     Response::Theme => Request::Theme(provider.theme()),
+                    Response::KeyAction { view, key } => {
+                        Request::KeyAction(provider.key_action(view, key))
+                    }
                     Response::Failed(message) => bail!("plug-in worker failed: {message}"),
                     response => return Ok(response),
                 };
@@ -391,6 +395,22 @@ impl ActivityProvider for Broker {
         wire::write(&mut std::io::stdout().lock(), &Response::Theme).ok()?;
         match self.receive().ok()? {
             Request::Theme(theme) => theme,
+            _ => None,
+        }
+    }
+
+    fn key_action(
+        &mut self,
+        view: u64,
+        key: pmux_plugin_api::host::pmux::view::frame::Key,
+    ) -> Option<String> {
+        wire::write(
+            &mut std::io::stdout().lock(),
+            &Response::KeyAction { view, key },
+        )
+        .ok()?;
+        match self.receive().ok()? {
+            Request::KeyAction(action) => action,
             _ => None,
         }
     }

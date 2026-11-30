@@ -8,6 +8,7 @@ mod client;
 mod endpoint;
 mod endpoint_import;
 mod input;
+mod keys;
 mod manager;
 mod manifest;
 mod package;
@@ -33,7 +34,7 @@ pub use client::{decode_frame, Client, ConnectionCloser};
 pub use endpoint::{Endpoint, EndpointDefinition, EndpointSource};
 pub use manager::inspect_offline;
 pub(crate) use manager::Service;
-pub use manifest::{Contribution, Manifest};
+pub use manifest::{Contribution, KeyContribution, Manifest, KEYS_CAPABILITY, MANIFEST_VERSION};
 pub use package::{pack, Installed};
 pub use protocol::{
     AdminAction, Observed, Reply, Request, RetryReason, Status, ToolExport, ViewEndpoint,

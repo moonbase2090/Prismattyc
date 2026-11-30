@@ -77,6 +77,7 @@ pub(super) enum Request {
     RemoveStopped { endpoint: u64, session_id: u64 },
     RemovedStopped(Result<pmux_plugin_api::host::pmux::activity::manage::Removal, String>),
     Theme(Option<pmux_plugin_api::host::pmux::theme::colors::Theme>),
+    KeyAction(Option<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +100,10 @@ pub(super) enum Response {
     Theme,
     Failed(String),
     Rejected,
+    KeyAction {
+        view: u64,
+        key: pmux_plugin_api::host::pmux::view::frame::Key,
+    },
 }
 
 pub(super) fn write<T: Serialize>(output: &mut impl Write, value: &T) -> Result<()> {
@@ -131,6 +136,31 @@ pub(super) fn read<T: DeserializeOwned>(input: &mut impl Read) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_views_key_and_its_action_cross_the_worker_wire() {
+        use pmux_plugin_api::host::pmux::view::frame;
+        let key = frame::Key {
+            code: frame::KeyCode::Character('p'),
+            modifiers: pmux_plugin_api::modifiers::CONTROL,
+        };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &Response::KeyAction { view: 7, key }).unwrap();
+        let Response::KeyAction {
+            view,
+            key: read_key,
+        } = read(&mut bytes.as_slice()).unwrap()
+        else {
+            panic!("expected a key action question");
+        };
+        assert_eq!((view, read_key), (7, key));
+        let mut answer = Vec::new();
+        write(&mut answer, &Request::KeyAction(Some("ping".into()))).unwrap();
+        assert!(matches!(
+            read(&mut answer.as_slice()).unwrap(),
+            Request::KeyAction(Some(action)) if action == "ping"
+        ));
+    }
 
     #[test]
     fn legacy_activity_page_crosses_worker_wire_without_session_metadata() {

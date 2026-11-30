@@ -73,8 +73,20 @@ removing the executable. `--keep-data` preserves the workspace checkpoint.
 
 ## Saved state
 
-While enabled, the daemon checkpoints once per second and at orderly
-shutdown. The private, versioned JSON file is under the Prismattyc data
+A daemon its supervisor started (the default, see
+[Crash supervision](#crash-supervision)) checkpoints its workspace whether or
+not start at login is on, and starts from the saved workspace, so a crash, a
+stop and a later `pmux up` all bring the sessions back. Start at login then
+only decides whether the daemon starts when you log in. A daemon started some
+other way checkpoints and restores only while start at login is on.
+
+The daemon checkpoints right after it starts, then once per second when
+something changed, and at orderly shutdown. If the supervisor adopted a
+daemon that did not keep the checkpoint current and that daemon crashes, the
+supervisor does not restore the older saved workspace: it moves it to
+`workspace-set-aside-<time>.json` in the same directory and starts fresh. The
+checkpoint never changes the start at login setting or its default. The
+private, versioned JSON file is under the Prismattyc data
 directory's `workspaces/<instance-hash>` directory. Atomic replacement keeps
 a partial write from replacing the last complete checkpoint. The key stays
 stable when reboot removes the runtime directory or its socket.

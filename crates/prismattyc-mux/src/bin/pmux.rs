@@ -4260,6 +4260,9 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
         Supervision::Up { restore, program } => (*restore, program.as_slice()),
     };
     let mut backoff = Backoff::default();
+    // Whether the daemon being watched was started by this supervisor (or is
+    // the live-update successor of one), so it checkpointed its workspace.
+    let mut ours = false;
     let crashed = |backoff: &mut Backoff, ending: Ending, mark: u64, uptime: Duration| {
         let tail = crash_record::log_tail(&paths.logfile, mark, 20);
         let cause = crash_record::cause(ending, &tail);
@@ -4312,7 +4315,25 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
                     Next::GiveUp => return Ok(()),
                     Next::RestartAfter(delay) => std::thread::sleep(delay),
                 }
-                restore = true;
+                // A daemon started some other way checkpoints only while
+                // login restore is on. Otherwise the saved workspace is older
+                // than its sessions (a past Save and stop), and restoring it
+                // would bring back sessions the user had moved on from.
+                restore = ours || prismattyc_mux::login::enabled(&paths.socket).unwrap_or(false);
+                if !restore {
+                    // The daemon started next restores whatever is saved, so
+                    // keep the old file, but not where it would be restored.
+                    match prismattyc_mux::workspace::set_aside(&paths.socket) {
+                        Ok(Some(kept)) => eprintln!(
+                            "pmux: the stopped daemon did not keep the saved workspace current; moved it to {}",
+                            kept.display()
+                        ),
+                        Ok(None) => {}
+                        Err(error) => eprintln!(
+                            "pmux: could not move the out-of-date saved workspace aside: {error:#}"
+                        ),
+                    }
+                }
                 continue;
             }
             SocketLiveness::Foreign => bail!("login restore refused a foreign socket"),
@@ -4332,6 +4353,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             command.arg("--").args(program);
         }
         command
+            .env(prismattyc_mux::workspace::SUPERVISED_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
@@ -4352,8 +4374,10 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             std::thread::sleep(Duration::from_millis(500));
         };
         // A daemon that lost the start to another one, or handed its
-        // sessions to a new process, leaves a live server to watch.
+        // sessions to a new process, leaves a live server to watch. Only the
+        // live-update successor (a clean exit) carries this supervisor's mark.
         if alive() {
+            ours = status.success();
             continue;
         }
         if status.success() || stopped() || abandoned() {

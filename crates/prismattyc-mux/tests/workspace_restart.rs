@@ -80,6 +80,19 @@ fn quick_crashes_stop_after_five_and_up_and_restart_print_the_cause() {
 }
 
 #[test]
+fn a_crash_restores_the_sessions_with_login_restore_off() {
+    let proof = run("crash-restore-login-off");
+    assert!(proof["restored"].as_u64().unwrap() >= 1);
+    assert_eq!(proof["login_restore"], "disabled");
+}
+
+#[test]
+fn a_crash_never_restores_an_out_of_date_save() {
+    let proof = run("stale-save-set-aside");
+    assert_eq!(proof["set_aside"], true);
+}
+
+#[test]
 fn saved_space_migration_respects_explicit_opt_out() {
     let proof = run("migration");
     assert_eq!(proof["saved_space"], "restored");

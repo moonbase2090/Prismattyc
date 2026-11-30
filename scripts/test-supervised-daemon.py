@@ -84,9 +84,9 @@ def main():
                    PRISMATTYC_NO_LOGIN_SERVICE="1", PRISMATTYC_DEFAULT_SPACE="0",
                    PRISMATTYC_DEFAULT_PLUGINS="0")
 
-        # Restore after a crash needs the workspace checkpoint, which the
-        # daemon writes while start at login and restore workspace is on.
-        (root / "config.toml").write_text("start_at_login = true\n")
+        # Start at login stays off (the default): a supervised daemon keeps
+        # its workspace checkpoint anyway, so a crash restores the session.
+        (root / "config.toml").write_text("start_at_login = false\n")
 
         def cli(*arguments, ok=True):
             result = subprocess.run([str(pmux), "--socket", str(socket_path), *arguments], env=env,

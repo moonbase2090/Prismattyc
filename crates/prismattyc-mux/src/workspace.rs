@@ -654,20 +654,71 @@ pub struct Checkpointer {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Move the saved workspace out of the way so the next start does not
+/// restore it, and keep it beside the checkpoint for the user. Returns where
+/// it went, or `None` when there was none.
+pub fn set_aside(socket: &Path) -> Result<Option<PathBuf>> {
+    let current = path(socket);
+    if !current.is_file() {
+        return Ok(None);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let kept = current.with_file_name(format!("workspace-set-aside-{stamp}.json"));
+    std::fs::rename(&current, &kept)?;
+    Ok(Some(kept))
+}
+
+/// Set by the supervisor on the daemon it starts. The daemon takes it out of
+/// its own environment at once, so pane programs and servers started from a
+/// pane never inherit it, and puts it back only for a live update's successor.
+pub const SUPERVISED_ENV: &str = "PRISMATTYC_SUPERVISED";
+
+/// Whether the supervisor started this daemon. Clears the mark from the
+/// environment; call once, before anything is spawned.
+pub fn take_supervised_mark() -> bool {
+    let supervised = std::env::var_os(SUPERVISED_ENV).is_some_and(|value| value == "1");
+    std::env::remove_var(SUPERVISED_ENV);
+    supervised
+}
+
+/// Hand the mark to a live update's successor, which inherits this
+/// process's environment.
+pub fn restore_supervised_mark(supervised: bool) {
+    if supervised {
+        std::env::set_var(SUPERVISED_ENV, "1");
+    }
+}
+
 impl Checkpointer {
-    pub fn start(plane: Arc<Mutex<ControlPlane>>, socket: PathBuf) -> Result<Self> {
+    /// Checkpoint once a second, and once right away. A daemon its supervisor
+    /// started always checkpoints, so a crash restart can bring its sessions
+    /// back; otherwise only while start at login and restore workspace is on.
+    pub fn start(
+        plane: Arc<Mutex<ControlPlane>>,
+        socket: PathBuf,
+        supervised: bool,
+    ) -> Result<Self> {
         let (stop, receiver) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("pmux-workspace".into())
             .spawn(move || {
                 let mut previous = String::new();
+                // The first pass runs at once: a crash in the first second
+                // must not leave an older saved workspace to be restored.
+                let mut first = true;
                 loop {
-                    let done = !matches!(
-                        receiver.recv_timeout(Duration::from_secs(1)),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                    );
+                    let done = if std::mem::take(&mut first) {
+                        false
+                    } else {
+                        !matches!(
+                            receiver.recv_timeout(Duration::from_secs(1)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        )
+                    };
                     let result = (|| -> Result<()> {
-                        if !crate::login::enabled(&socket)? {
+                        if !supervised && !crate::login::enabled(&socket)? {
                             return Ok(());
                         }
                         let mut saved = plane

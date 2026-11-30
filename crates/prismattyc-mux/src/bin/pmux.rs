@@ -1163,7 +1163,7 @@ fn cmd_up(
                 // Adopt a daemon started outside the supervisor. A
                 // supervisor that is already watching it keeps the lock and
                 // the new one exits at once.
-                if let Err(error) = start_supervisor(paths, false) {
+                if let Err(error) = start_supervisor(paths, false, &program) {
                     eprintln!("pmux: the running server is not supervised: {error:#}");
                 }
             }
@@ -1178,7 +1178,7 @@ fn cmd_up(
         SocketLiveness::Missing | SocketLiveness::Stale => {}
     }
     if supervised {
-        return up_supervised(paths, restore, deadline);
+        return up_supervised(paths, &program, restore, deadline);
     }
 
     if let Some(dir) = paths.socket.parent() {
@@ -1255,7 +1255,11 @@ fn cmd_up(
 /// Start the supervisor for this socket: the registered login job when one
 /// can be started, else `pmux login supervise` run detached from this
 /// process. Returns our own supervisor child, or `None` for the login job.
-fn start_supervisor(paths: &Paths, restore: bool) -> Result<Option<std::process::Child>> {
+fn start_supervisor(
+    paths: &Paths,
+    restore: bool,
+    program: &[String],
+) -> Result<Option<std::process::Child>> {
     if prismattyc_mux::login::start_job(&paths.socket) {
         return Ok(None);
     }
@@ -1274,6 +1278,9 @@ fn start_supervisor(paths: &Paths, restore: bool) -> Result<Option<std::process:
     if restore {
         command.arg("--restore-workspace");
     }
+    if !program.is_empty() {
+        command.arg("--").args(program);
+    }
     // Never inherit the caller's pipes: the app waits for `pmux up`'s output
     // to close.
     command
@@ -1287,7 +1294,12 @@ fn start_supervisor(paths: &Paths, restore: bool) -> Result<Option<std::process:
 
 /// `pmux up` for a daemon that is down: say why it went down, start the
 /// supervisor, and wait for the daemon it starts.
-fn up_supervised(paths: &Paths, restore: bool, deadline: Instant) -> Result<()> {
+fn up_supervised(
+    paths: &Paths,
+    program: &[String],
+    restore: bool,
+    deadline: Instant,
+) -> Result<()> {
     use prismattyc_mux::crash_record;
     let previous = crash_record::load(&paths.socket);
     if let Some(record) = previous
@@ -1297,7 +1309,8 @@ fn up_supervised(paths: &Paths, restore: bool, deadline: Instant) -> Result<()> 
         eprintln!("{}", crash_record::stopped_report(record));
     }
     let started_at = crash_record::unix_now();
-    let mut supervisor = start_supervisor(paths, restore)?;
+    let mut supervisor = start_supervisor(paths, restore, program)?;
+    let mut retry_at = Instant::now() + Duration::from_secs(1);
     // A new record written after this start means the daemon we are waiting
     // for has already crashed.
     let fresh_crash = || {
@@ -1342,11 +1355,18 @@ fn up_supervised(paths: &Paths, restore: bool, deadline: Instant) -> Result<()> 
             );
         }
         if let Some(child) = supervisor.as_mut() {
-            // Exiting at once means another supervisor holds the lock; its
-            // daemon is the one to wait for.
+            // Exiting at once means another supervisor holds the lock. That
+            // one may be about to exit after an intentional stop, so ask
+            // again until a daemon answers.
             if child.try_wait()?.is_some() {
                 supervisor = None;
+                retry_at = Instant::now() + Duration::from_millis(250);
             }
+        } else if Instant::now() >= retry_at {
+            // A login job's supervisor that exited after a stop is started
+            // again; a running one ignores the request.
+            supervisor = start_supervisor(paths, restore, program)?;
+            retry_at = Instant::now() + Duration::from_secs(1);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -4140,13 +4160,18 @@ fn cmd_login(paths: &Paths, rest: &[String]) -> Result<()> {
     // `pmux up` runs the login job's supervisor itself when no service
     // manager can: it outlives the caller and does not follow the login
     // preference.
-    if rest.first().map(String::as_str) == Some("supervise") && rest.len() <= 2 {
-        let restore = match rest.get(1).map(String::as_str) {
-            None => false,
-            Some("--restore-workspace") => true,
-            Some(_) => return login::command_help(),
-        };
-        return run_login_supervisor(paths, Supervision::Up { restore });
+    if rest.first().map(String::as_str) == Some("supervise") {
+        let mut args = rest[1..].iter();
+        let mut restore = false;
+        let mut program = Vec::new();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--restore-workspace" => restore = true,
+                "--" => program.extend(args.by_ref().cloned()),
+                _ => return login::command_help(),
+            }
+        }
+        return run_login_supervisor(paths, &Supervision::Up { restore, program });
     }
     if rest.len() != 1 {
         return login::command_help();
@@ -4160,7 +4185,7 @@ fn cmd_login(paths: &Paths, rest: &[String]) -> Result<()> {
         }
         "sync" => login::sync(&paths.socket, &executable),
         "status" => login::report(&paths.socket),
-        "run" => run_login_supervisor(paths, Supervision::LoginJob),
+        "run" => run_login_supervisor(paths, &Supervision::LoginJob),
         "print" => {
             #[cfg(target_os = "macos")]
             println!(
@@ -4185,13 +4210,14 @@ fn cmd_login(paths: &Paths, rest: &[String]) -> Result<()> {
 }
 
 /// Who runs the supervisor, which decides when it lets go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Supervision {
     /// The login job (`pmux login run`): it stops when login is turned off.
     LoginJob,
     /// `pmux up` (`pmux login supervise`): it keeps the daemon up whatever the
-    /// login preference, and its first start restores only when asked to.
-    Up { restore: bool },
+    /// login preference, starts it with the program `pmux up` was given, and
+    /// restores on its first start only when asked to.
+    Up { restore: bool, program: Vec<String> },
 }
 
 /// Keep one daemon for this socket running. A daemon that dies without an
@@ -4199,7 +4225,7 @@ enum Supervision {
 /// the saved workspace, after a delay that doubles with each quick crash. After
 /// [`crash_record::CRASH_LIMIT`] quick crashes in a row it stops and leaves
 /// the cause for `pmux up` and the app.
-fn run_login_supervisor(paths: &Paths, supervision: Supervision) -> Result<()> {
+fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> {
     use prismattyc_mux::crash_record::{self, Backoff, Ending, Next};
     #[cfg(windows)]
     unsafe {
@@ -4218,7 +4244,7 @@ fn run_login_supervisor(paths: &Paths, supervision: Supervision) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
         Err(error) => return Err(error.into()),
     }
-    let follows_login = supervision == Supervision::LoginJob;
+    let follows_login = *supervision == Supervision::LoginJob;
     let released =
         || -> Result<bool> { Ok(follows_login && !prismattyc_mux::login::enabled(&paths.socket)?) };
     // A supervisor `pmux up` started for a private socket directory that has
@@ -4231,9 +4257,9 @@ fn run_login_supervisor(paths: &Paths, supervision: Supervision) -> Result<()> {
         probe_socket_liveness(&paths.socket) == SocketLiveness::Live
             || prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(false)
     };
-    let mut restore = match supervision {
-        Supervision::LoginJob => true,
-        Supervision::Up { restore } => restore,
+    let (mut restore, program) = match supervision {
+        Supervision::LoginJob => (true, &[][..]),
+        Supervision::Up { restore, program } => (*restore, program.as_slice()),
     };
     let mut backoff = Backoff::default();
     let crashed = |backoff: &mut Backoff, ending: Ending, mark: u64, uptime: Duration| {
@@ -4303,6 +4329,9 @@ fn run_login_supervisor(paths: &Paths, supervision: Supervision) -> Result<()> {
         command.arg("--socket").arg(&paths.socket);
         if restore {
             command.arg("--restore-workspace");
+        }
+        if !program.is_empty() {
+            command.arg("--").args(program);
         }
         command
             .stdin(Stdio::null())

@@ -403,7 +403,6 @@ mod tests {
     use prismattyc_emulator::{CursorShape, PlacedImage};
     use prismattyc_gpu::{CellPaint, Decoration, FramePaint, Renderer};
     use std::sync::Arc;
-    use std::time::Instant;
 
     fn load_font() -> FontMetrics {
         FontMetrics::load(16.0).unwrap_or_else(|_| FontMetrics::load_baked(16.0).expect("font"))
@@ -513,7 +512,6 @@ mod tests {
                 height: height as u32,
                 reset: true,
                 panes: vec![pane],
-                chrome_rgba: None,
             })
             .expect("readback");
         Shot {
@@ -557,8 +555,10 @@ mod tests {
     #[test]
     fn gpu_panes_match_the_cpu_rasterizer() {
         let font = load_font();
-        let dir = std::path::PathBuf::from("/tmp/prismattyc-gpu-proof");
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = std::env::var_os("PRISMATTYC_GPU_PROOF_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = &dir {
+            std::fs::create_dir_all(dir).expect("proof directory");
+        }
         let mut shots = Vec::new();
 
         let mut ascii = Screen::new(24, 3, 0);
@@ -703,7 +703,9 @@ mod tests {
         for (name, shot) in &shots {
             let (_bad, worst) = compare(name, &shot.cpu, &shot.gpu);
             eprintln!("{name}: max channel delta {worst}");
-            write_pair(&dir, name, shot);
+            if let Some(dir) = &dir {
+                write_pair(dir, name, shot);
+            }
         }
     }
 
@@ -747,7 +749,6 @@ mod tests {
                 height: height as u32,
                 reset: true,
                 panes: vec![first],
-                chrome_rgba: None,
             })
             .expect("first");
         let uploaded_full = renderer.stats().rows_uploaded;
@@ -782,7 +783,6 @@ mod tests {
                 height: height as u32,
                 reset: false,
                 panes: vec![second],
-                chrome_rgba: None,
             })
             .expect("dirty");
         assert_eq!(
@@ -852,7 +852,6 @@ mod tests {
                 height: 16,
                 reset: true,
                 panes: vec![pane],
-                chrome_rgba: None,
             })
             .expect("strike");
         let mid = 8usize * 4;
@@ -867,182 +866,5 @@ mod tests {
             &[0, 0, 0, 255],
             "the cell top stays the background"
         );
-    }
-
-    #[test]
-    fn bench_pane_frame_against_the_cpu_rasterizer() {
-        let font = load_font();
-        let theme = default_theme();
-        let mut screen = Screen::new(80, 24, 0);
-        let line: String = "The quick brown fox jumps over the lazy dog. 0123456789 ".repeat(2);
-        for row in 0..24 {
-            screen.set_cursor_position(row, 0);
-            put_line(&mut screen, &line);
-        }
-        let width = screen.columns() * font.cell_w;
-        let height = screen.rows() * font.cell_h;
-        let rounds = 8u32;
-        let mut cpu_px = vec![0u32; width * height];
-        let cpu_start = Instant::now();
-        let cpu_before = proc_cpu_us();
-        for _ in 0..rounds {
-            raster::rasterize_screen_at_with_theme_options(
-                theme,
-                &screen,
-                &font,
-                true,
-                CursorShape::Block,
-                0,
-                None,
-                &mut cpu_px,
-                width,
-                0,
-                0,
-                width,
-                height,
-                false,
-                &[],
-                ScreenPaint::default(),
-                &[],
-                0,
-            );
-        }
-        let cpu_wall = cpu_start.elapsed().as_micros();
-        let cpu_proc = proc_cpu_us().saturating_sub(cpu_before);
-        let pane = record_pane(PaneSource {
-            screen: &screen,
-            font: &font,
-            theme,
-            paint: ScreenPaint::default(),
-            cursor_visible: true,
-            cursor_shape: CursorShape::Block,
-            scroll: 0,
-            selection: None,
-            images: &[],
-            scrolled_lines: 0,
-            ligatures: false,
-            features: &[],
-            origin_x: 0,
-            origin_y: 0,
-            clip_w: width as i32,
-            clip_h: height as i32,
-            dirty_rows: &[],
-            full: true,
-            id: 4,
-        });
-        let mut renderer = Renderer::open_headless().expect("headless GPU");
-        let gpu_start = Instant::now();
-        let gpu_before = proc_cpu_us();
-        for index in 0..rounds {
-            renderer
-                .draw(&FramePaint {
-                    width: width as u32,
-                    height: height as u32,
-                    reset: index == 0,
-                    panes: vec![pane.clone()],
-                    chrome_rgba: None,
-                })
-                .expect("bench draw");
-        }
-        let gpu_wall = gpu_start.elapsed().as_micros();
-        let gpu_proc = proc_cpu_us().saturating_sub(gpu_before);
-        screen.set_cursor_position(12, 10);
-        screen.put_char('X');
-        let dirty = [12usize];
-        let dirty_pane = record_pane(PaneSource {
-            screen: &screen,
-            font: &font,
-            theme,
-            paint: ScreenPaint::default(),
-            cursor_visible: true,
-            cursor_shape: CursorShape::Block,
-            scroll: 0,
-            selection: None,
-            images: &[],
-            scrolled_lines: 0,
-            ligatures: false,
-            features: &[],
-            origin_x: 0,
-            origin_y: 0,
-            clip_w: width as i32,
-            clip_h: height as i32,
-            dirty_rows: &dirty,
-            full: false,
-            id: 4,
-        });
-        let key_start = Instant::now();
-        let key_before = proc_cpu_us();
-        for _ in 0..rounds {
-            renderer
-                .draw(&FramePaint {
-                    width: width as u32,
-                    height: height as u32,
-                    reset: false,
-                    panes: vec![dirty_pane.clone()],
-                    chrome_rgba: None,
-                })
-                .expect("bench key");
-        }
-        let key_wall = key_start.elapsed().as_micros();
-        let key_proc = proc_cpu_us().saturating_sub(key_before);
-        let cpu_key_start = Instant::now();
-        let cpu_key_before = proc_cpu_us();
-        for _ in 0..rounds {
-            raster::rasterize_screen_at_with_theme_options(
-                theme,
-                &screen,
-                &font,
-                true,
-                CursorShape::Block,
-                0,
-                None,
-                &mut cpu_px,
-                width,
-                0,
-                0,
-                width,
-                height,
-                false,
-                &[],
-                ScreenPaint::default(),
-                &[],
-                0,
-            );
-        }
-        let cpu_key_wall = cpu_key_start.elapsed().as_micros();
-        let cpu_key_proc = proc_cpu_us().saturating_sub(cpu_key_before);
-        let per = |total: u128| total / u128::from(rounds);
-        let report = format!(
-            "platform linux x86_64 rounds {rounds}\nfull frame cpu wall us {} proc us {}\nfull frame gpu wall us {} proc us {}\nkeystroke cpu wall us {} proc us {}\nkeystroke gpu wall us {} proc us {}\n",
-            per(cpu_wall),
-            per(cpu_proc),
-            per(gpu_wall),
-            per(gpu_proc),
-            per(cpu_key_wall),
-            per(cpu_key_proc),
-            per(key_wall),
-            per(key_proc),
-        );
-        eprintln!("{report}");
-        let _ = std::fs::write("/tmp/prismattyc-gpu-bench.txt", &report);
-        assert!(cpu_wall > 0 && gpu_wall > 0);
-    }
-
-    fn proc_cpu_us() -> u128 {
-        #[cfg(target_os = "linux")]
-        {
-            let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
-            unsafe {
-                libc::getrusage(libc::RUSAGE_SELF, &mut usage);
-            }
-            usage.ru_utime.tv_sec as u128 * 1_000_000
-                + usage.ru_utime.tv_usec as u128
-                + usage.ru_stime.tv_sec as u128 * 1_000_000
-                + usage.ru_stime.tv_usec as u128
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            0
-        }
     }
 }

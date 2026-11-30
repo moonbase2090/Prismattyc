@@ -98,8 +98,6 @@ pub struct Renderer {
     chrome_pipeline: wgpu::RenderPipeline,
     chrome_tex: Option<wgpu::Texture>,
     chrome_bind: Option<wgpu::BindGroup>,
-    extra: wgpu::Buffer,
-    extra_count: u32,
     stats: FrameStats,
     present_format: wgpu::TextureFormat,
 }
@@ -174,12 +172,6 @@ impl Renderer {
         let blit_pipeline = pipeline(&device, &shader, "fs_blit", &blit_layout, format, false);
         let chrome_pipeline = pipeline(&device, &shader, "fs_chrome", &blit_layout, format, true);
         let atlas = Atlas::new(&device);
-        let extra = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pane extra quads"),
-            size: 256 * std::mem::size_of::<Quad>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Ok(Self {
             instance,
             device,
@@ -204,8 +196,6 @@ impl Renderer {
             chrome_pipeline,
             chrome_tex: None,
             chrome_bind: None,
-            extra,
-            extra_count: 0,
             stats: FrameStats::default(),
             present_format: format,
         })
@@ -264,7 +254,7 @@ impl Renderer {
             .output_view
             .as_ref()
             .ok_or_else(|| anyhow!("output view"))?;
-        self.composite(&mut encoder, view, frame);
+        self.composite(&mut encoder, view);
         self.queue.submit(Some(encoder.finish()));
         self.device
             .poll(wgpu::PollType::wait())
@@ -275,7 +265,7 @@ impl Renderer {
     pub fn render(&mut self, frame: &FramePaint, target: &wgpu::TextureView) -> Result<()> {
         self.prepare(frame)?;
         let mut encoder = self.encoder();
-        self.composite(&mut encoder, target, frame);
+        self.composite(&mut encoder, target);
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
@@ -290,7 +280,7 @@ impl Renderer {
             .clone();
         // Composite into the output texture, then copy it out.
         let mut encoder = self.encoder();
-        self.composite(&mut encoder, &view, frame);
+        self.composite(&mut encoder, &view);
         let width = frame.width.max(1);
         let height = frame.height.max(1);
         let padded = padded_stride(width);
@@ -347,6 +337,11 @@ impl Renderer {
 
     fn prepare(&mut self, frame: &FramePaint) -> Result<()> {
         self.stats = FrameStats::default();
+        if frame.reset {
+            self.atlas.clear();
+            self.panes
+                .retain(|id, _| frame.panes.iter().any(|p| p.id == *id));
+        }
         self.atlas.reset_frame_count();
         self.ensure_targets(frame.width.max(1), frame.height.max(1));
         self.queue.write_buffer(
@@ -360,9 +355,6 @@ impl Renderer {
         self.preload(frame)?;
         self.atlas_bind = Some(self.texture_bind(&self.atlas_layout, self.atlas.view()));
         self.stats.glyphs_uploaded = self.atlas.inserted;
-        if let Some(chrome) = frame.chrome_rgba.as_ref() {
-            self.upload_chrome(frame.width.max(1), frame.height.max(1), chrome);
-        }
         let mut encoder = self.encoder();
         {
             let view = self
@@ -397,25 +389,36 @@ impl Renderer {
     }
 
     fn preload(&mut self, frame: &FramePaint) -> Result<()> {
-        let mut encoder = self.encoder();
+        // Retained rows live in the pane texture. Only this frame's glyphs
+        // need to coexist in the atlas before we encode its draws.
+        let glyphs = frame.panes.iter().flat_map(|pane| {
+            pane.cells
+                .iter()
+                .flat_map(|cell| &cell.glyphs)
+                .chain(pane.cursor.iter().flat_map(|cursor| &cursor.glyphs))
+        });
+        let mut repacked = false;
+        while !glyphs
+            .clone()
+            .all(|ink| self.atlas.spot(&self.queue, ink).is_some())
+        {
+            if repacked {
+                let limit = self.device.limits().max_texture_dimension_2d.min(8192);
+                let next = self.atlas.side().saturating_mul(2).min(limit);
+                if next <= self.atlas.side() {
+                    anyhow::bail!("visible glyphs exceed the device atlas capacity");
+                }
+                self.atlas = Atlas::with_side(&self.device, next);
+            } else {
+                self.atlas.clear();
+                repacked = true;
+            }
+        }
         for pane in &frame.panes {
-            for cell in &pane.cells {
-                for ink in &cell.glyphs {
-                    self.atlas
-                        .spot(&self.device, &self.queue, &mut encoder, ink);
-                }
-            }
-            if let Some(cursor) = &pane.cursor {
-                for ink in &cursor.glyphs {
-                    self.atlas
-                        .spot(&self.device, &self.queue, &mut encoder, ink);
-                }
-            }
             for image in &pane.images {
                 self.preload_image(image);
             }
         }
-        self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
 
@@ -491,9 +494,9 @@ impl Renderer {
             }
         }
         if !extras.is_empty() {
-            self.upload_extra(&extras);
-            pass.set_vertex_buffer(0, self.extra.slice(..));
-            pass.draw(0..6, 0..self.extra_count);
+            let vertices = self.extra_buffer(&extras);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.draw(0..6, 0..extras.len() as u32);
         }
         if let Some(cursor) = &pane.cursor {
             let quads = cursor_quads(cursor, &mut |ink| {
@@ -503,9 +506,9 @@ impl Renderer {
                     color: false,
                 })
             });
-            self.upload_extra(&quads);
-            pass.set_vertex_buffer(0, self.extra.slice(..));
-            pass.draw(0..6, 0..self.extra_count);
+            let vertices = self.extra_buffer(&quads);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.draw(0..6, 0..quads.len() as u32);
         }
         for image in &pane.images {
             self.draw_image(pass, image)?;
@@ -601,18 +604,15 @@ impl Renderer {
         Ok(())
     }
 
-    fn upload_extra(&mut self, quads: &[Quad]) {
-        let bytes = bytemuck::cast_slice(quads);
-        if self.extra.size() < bytes.len() as u64 {
-            self.extra = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("pane extra quads"),
-                size: (bytes.len() as u64).next_power_of_two().max(256),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        self.queue.write_buffer(&self.extra, 0, bytes);
-        self.extra_count = quads.len() as u32;
+    // Each draw keeps its own vertex data until the submission reaches the GPU.
+    fn extra_buffer(&self, quads: &[Quad]) -> wgpu::Buffer {
+        use wgpu::util::DeviceExt;
+        self.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pane overlay quads"),
+                contents: bytemuck::cast_slice(quads),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
     }
 
     fn preload_image(&mut self, image: &ImagePaint) {
@@ -695,7 +695,7 @@ impl Renderer {
                 image.src_span_h.max(1),
             ],
         };
-        self.upload_extra(&[quad]);
+        let vertices = self.extra_buffer(&[quad]);
         pass.set_pipeline(&self.image_pipeline);
         let bind = &self
             .images
@@ -703,7 +703,7 @@ impl Renderer {
             .ok_or_else(|| anyhow!("image"))?
             .bind;
         pass.set_bind_group(0, bind, &[]);
-        pass.set_vertex_buffer(0, self.extra.slice(..));
+        pass.set_vertex_buffer(0, vertices.slice(..));
         pass.draw(0..6, 0..1);
         pass.set_pipeline(&self.atlas_pipeline);
         let atlas = self.atlas_bind.as_ref().ok_or_else(|| anyhow!("atlas"))?;
@@ -711,12 +711,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn composite(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        frame: &FramePaint,
-    ) {
+    fn composite(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
         let Some(pane) = self.pane_view.as_ref() else {
             return;
         };
@@ -739,63 +734,64 @@ impl Renderer {
         pass.set_pipeline(&self.blit_pipeline);
         pass.set_bind_group(0, &blit_bind, &[]);
         pass.draw(0..3, 0..1);
-        if frame.chrome_rgba.is_some() {
-            if let Some(bind) = &self.chrome_bind {
-                pass.set_pipeline(&self.chrome_pipeline);
-                pass.set_bind_group(0, bind, &[]);
-                pass.draw(0..3, 0..1);
-            }
+        if let Some(bind) = &self.chrome_bind {
+            pass.set_pipeline(&self.chrome_pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
         }
     }
 
-    fn upload_chrome(&mut self, width: u32, height: u32, rgba: &[u8]) {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pane chrome"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let padded = padded_stride(width) as usize;
-        let tight = width as usize * 4;
-        let bytes = if padded == tight && rgba.len() >= tight * height as usize {
-            rgba
-        } else {
-            // write_texture accepts a tight row when bytes_per_row matches.
-            rgba
-        };
-        let rows = height.min((bytes.len() / tight.max(1)) as u32);
-        if rows > 0 && tight > 0 {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &bytes[..tight * rows as usize],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(tight as u32),
-                    rows_per_image: Some(rows),
-                },
-                wgpu::Extent3d {
+    /// Update a tightly packed rectangle of the retained window overlay.
+    pub fn upload_chrome(
+        &mut self,
+        size: [u32; 2],
+        origin: [u32; 2],
+        extent: [u32; 2],
+        rgba: &[u8],
+    ) {
+        let [width, height] = size;
+        if self.chrome_tex.as_ref().map(|t| (t.width(), t.height())) != Some((width, height)) {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pane chrome"),
+                size: wgpu::Extent3d {
                     width,
-                    height: rows,
+                    height,
                     depth_or_array_layers: 1,
                 },
-            );
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.chrome_bind = Some(self.texture_bind(&self.blit_layout, &view));
+            self.chrome_tex = Some(texture);
         }
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.chrome_bind = Some(self.texture_bind(&self.blit_layout, &view));
-        self.chrome_tex = Some(texture);
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.chrome_tex.as_ref().unwrap(),
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: origin[0],
+                    y: origin[1],
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(extent[0] * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: extent[0],
+                height: extent[1],
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     fn ensure_targets(&mut self, width: u32, height: u32) {
@@ -1273,3 +1269,79 @@ fn fs_chrome(in: FullOut) -> @location(0) vec4<f32> {
     return vec4<f32>(texel.rgb * texel.a, texel.a);
 }
 "#;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod retention_tests {
+    use super::*;
+    use crate::{CellPaint, CoverageInk, Decoration, GlyphInk};
+    use std::sync::Arc;
+
+    fn row(color: u8) -> CellPaint {
+        CellPaint {
+            cols: 1,
+            bg: [0, 0, 0, 255],
+            fg: [255; 4],
+            glyphs: vec![GlyphInk::Coverage(CoverageInk {
+                pixels: Arc::from([color; 4]),
+                width: 2,
+                height: 2,
+                ox: 0,
+                oy: 0,
+                clip: [0, 0, 2, 2],
+            })],
+            underline: Decoration::None,
+            underline_rgb: [0; 3],
+            strike: false,
+        }
+    }
+
+    #[test]
+    fn atlas_pressure_rebuilds_the_current_draw_without_aliasing_glyphs() {
+        let mut r = Renderer::open_headless().expect("graphics adapter");
+        // One padded 2x2 glyph fits. The second requires a larger atlas.
+        r.atlas = Atlas::with_side(&r.device, 3);
+        let frame = FramePaint {
+            width: 2,
+            height: 4,
+            reset: true,
+            panes: vec![PanePaint {
+                id: 1,
+                origin_x: 0,
+                origin_y: 0,
+                cell_w: 2,
+                cell_h: 2,
+                columns: 1,
+                rows: 2,
+                dirty_rows: vec![0, 1],
+                full: true,
+                cells: vec![row(255), row(0)],
+                cursor: None,
+                images: vec![],
+            }],
+        };
+        let pixels = r.read_rgba(&frame).unwrap();
+        assert_eq!(&pixels[..4], &[255; 4]);
+        assert_eq!(&pixels[16..20], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_chrome_patch_keeps_the_pixels_outside_its_rectangle() {
+        let mut r = Renderer::open_headless().expect("graphics adapter");
+        let frame = FramePaint {
+            width: 2,
+            height: 1,
+            reset: true,
+            panes: vec![],
+        };
+        r.upload_chrome([2, 1], [0, 0], [2, 1], &[255, 0, 0, 255, 0, 255, 0, 255]);
+        assert_eq!(
+            r.read_rgba(&frame).unwrap(),
+            [255, 0, 0, 255, 0, 255, 0, 255]
+        );
+        r.upload_chrome([2, 1], [1, 0], [1, 1], &[0, 0, 255, 255]);
+        assert_eq!(
+            r.read_rgba(&frame).unwrap(),
+            [255, 0, 0, 255, 0, 0, 255, 255]
+        );
+    }
+}

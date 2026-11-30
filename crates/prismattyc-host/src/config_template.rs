@@ -93,9 +93,9 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey {
         name: "renderer",
         group: ConfigGroup::Appearance,
-        doc: "Terminal pane renderer. gpu draws cells on the GPU and falls back to softbuffer; cpu keeps the CPU rasterizer. Startup only",
+        doc: "Terminal pane renderer. gpu draws cells on the GPU and falls back to softbuffer; cpu keeps the CPU rasterizer (default). Startup only",
         range: "gpu|cpu",
-        value: ConfigValue::String("gpu"),
+        value: ConfigValue::String("cpu"),
     },
     ConfigKey {
         name: "macos_present",

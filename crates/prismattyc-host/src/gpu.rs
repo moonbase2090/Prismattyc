@@ -3,27 +3,19 @@
 //! pane layer shows through. Init failure is the caller's signal to fall
 //! back to softbuffer.
 
+use crate::frame_damage::{FrameDamage, PixelRect};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use winit::window::Window;
 
-/// CPU pixel layout is `0xAARRGGBB`.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UploadOrder {
-    Bgra,
-    /// Kept for the packing test and if the cpu texture ever becomes RGBA.
-    #[allow(dead_code)]
-    Rgba,
-}
-
 pub struct GpuPresent {
     surface: wgpu::Surface<'static>,
     renderer: prismattyc_gpu::Renderer,
     config: wgpu::SurfaceConfiguration,
     pixels: Vec<u32>,
+    chrome_bytes: Vec<u8>,
     panes: Vec<prismattyc_gpu::PanePaint>,
     reset: bool,
 }
@@ -47,7 +39,10 @@ pub fn start_warmup() {
         .name("warmup-gpu".into())
         .spawn(|| {
             let instance = new_instance(hardware_backends());
-            let adapter = request_adapter(&instance, None).ok()?;
+            let adapter = request_adapter(&instance, None, false).ok()?;
+            if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+                return None;
+            }
             let (device, queue) = request_device(&adapter).ok()?;
             Some(Warm {
                 instance,
@@ -80,11 +75,12 @@ fn hardware_backends() -> wgpu::Backends {
 fn request_adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
+    force_fallback_adapter: bool,
 ) -> Result<wgpu::Adapter> {
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: surface,
-        force_fallback_adapter: false,
+        force_fallback_adapter,
     }))
     .context("no wgpu adapter (Vulkan/GL)")
 }
@@ -93,7 +89,8 @@ fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("prismattyc-host"),
         required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
+        required_limits:
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
         memory_hints: wgpu::MemoryHints::default(),
         trace: wgpu::Trace::Off,
     }))
@@ -102,16 +99,21 @@ fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)
 
 impl GpuPresent {
     pub fn try_init(window: Arc<Window>) -> Result<Self> {
-        match Self::try_init_backends(window.clone(), hardware_backends()) {
+        match Self::try_init_backends(window.clone(), hardware_backends(), false) {
             Ok(present) => Ok(present),
             Err(error) => {
                 eprintln!("prismattyc-host: hardware GPU unavailable ({error:#}); trying GL");
-                Self::try_init_backends(window, wgpu::Backends::GL)
+                Self::try_init_backends(window.clone(), wgpu::Backends::GL, false)
+                    .or_else(|_| Self::try_init_backends(window, hardware_backends(), true))
             }
         }
     }
 
-    fn try_init_backends(window: Arc<Window>, backends: wgpu::Backends) -> Result<Self> {
+    fn try_init_backends(
+        window: Arc<Window>,
+        backends: wgpu::Backends,
+        allow_software: bool,
+    ) -> Result<Self> {
         let started = Instant::now();
         // Use the warmed device when its adapter can present to this window.
         let warmed = take_warm().and_then(|warm| {
@@ -131,7 +133,10 @@ impl GpuPresent {
                 let surface = instance
                     .create_surface(window.clone())
                     .map_err(|e| anyhow!("wgpu surface: {e}"))?;
-                let adapter = request_adapter(&instance, Some(&surface))?;
+                let adapter = request_adapter(&instance, Some(&surface), allow_software)?;
+                if !allow_software && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+                    anyhow::bail!("software adapter on hardware pass");
+                }
                 let (device, queue) = request_device(&adapter)?;
                 (surface, instance, adapter, device, queue)
             }
@@ -172,9 +177,10 @@ impl GpuPresent {
         )?;
 
         eprintln!(
-            "prismattyc-host: GPU panes {} / {:?} / {format:?} / {present_mode:?} in {:?}",
+            "prismattyc-host: GPU panes {} / {:?} / {:?} / {format:?} / {present_mode:?} in {:?}",
             info.name,
             info.backend,
+            info.device_type,
             started.elapsed()
         );
         if !info.driver.is_empty() {
@@ -186,6 +192,7 @@ impl GpuPresent {
             renderer,
             config,
             pixels: vec![0; width as usize * height as usize],
+            chrome_bytes: Vec::new(),
             panes: Vec::new(),
             reset: true,
         })
@@ -215,22 +222,33 @@ impl GpuPresent {
         Ok(())
     }
 
-    pub fn present(&mut self) -> Result<()> {
+    pub fn present(&mut self, damage: &FrameDamage) -> Result<(u32, usize)> {
         let width = self.config.width;
         let height = self.config.height;
-        let mut chrome = Vec::with_capacity(width as usize * height as usize * 4);
-        for pixel in &self.pixels {
-            chrome.push(((*pixel >> 16) & 0xff) as u8);
-            chrome.push(((*pixel >> 8) & 0xff) as u8);
-            chrome.push((*pixel & 0xff) as u8);
-            chrome.push(((*pixel >> 24) & 0xff) as u8);
+        let full = [PixelRect::new(0, 0, width as usize, height as usize)];
+        let rects = match damage {
+            FrameDamage::Full => &full[..],
+            FrameDamage::Rects(rects) => rects.as_slice(),
+        };
+        let mut uploaded = 0;
+        for rect in rects {
+            let Some(r) = rect.clipped(width as usize, height as usize) else {
+                continue;
+            };
+            pack_chrome(&self.pixels, width as usize, r, &mut self.chrome_bytes);
+            uploaded += self.chrome_bytes.len();
+            self.renderer.upload_chrome(
+                [width, height],
+                [r.x as u32, r.y as u32],
+                [r.width as u32, r.height as u32],
+                &self.chrome_bytes,
+            );
         }
         let frame = prismattyc_gpu::FramePaint {
             width,
             height,
             reset: self.reset,
             panes: std::mem::take(&mut self.panes),
-            chrome_rgba: Some(chrome),
         };
         self.reset = false;
         let gpu_frame = match self.surface.get_current_texture() {
@@ -248,8 +266,7 @@ impl GpuPresent {
             .create_view(&wgpu::TextureViewDescriptor::default());
         self.renderer.render(&frame, &view)?;
         gpu_frame.present();
-        let _ = self.renderer.device().poll(wgpu::PollType::Poll);
-        Ok(())
+        Ok((self.renderer.stats().rows_uploaded, uploaded))
     }
 }
 
@@ -286,21 +303,13 @@ fn pick_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
     wgpu::PresentMode::Fifo
 }
 
-#[cfg(test)]
-fn prepare_upload(pixels: &mut [u32], order: UploadOrder) {
-    match order {
-        UploadOrder::Bgra => {
-            for px in pixels {
-                *px |= 0xFF00_0000;
-            }
-        }
-        UploadOrder::Rgba => {
-            for px in pixels {
-                let r = (*px >> 16) & 0xFF;
-                let g = (*px >> 8) & 0xFF;
-                let b = *px & 0xFF;
-                *px = r | (g << 8) | (b << 16) | 0xFF00_0000;
-            }
+fn pack_chrome(pixels: &[u32], stride: usize, rect: PixelRect, bytes: &mut Vec<u8>) {
+    bytes.clear();
+    for y in rect.y..rect.y + rect.height {
+        let start = y * stride + rect.x;
+        for pixel in &pixels[start..start + rect.width] {
+            let [alpha, red, green, blue] = pixel.to_be_bytes();
+            bytes.extend_from_slice(&[red, green, blue, alpha]);
         }
     }
 }
@@ -310,18 +319,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xrgb_with_alpha_is_bgra_le_bytes() {
-        let mut px = [0x00AA_BBCC];
-        prepare_upload(&mut px, UploadOrder::Bgra);
-        assert_eq!(px[0], 0xFFAA_BBCC);
-        assert_eq!(px[0].to_le_bytes(), [0xCC, 0xBB, 0xAA, 0xFF]);
-    }
-
-    #[test]
-    fn rgba_swizzle_is_rgba_le_bytes() {
-        let mut px = [0x00AA_BBCC];
-        prepare_upload(&mut px, UploadOrder::Rgba);
-        assert_eq!(px[0].to_le_bytes(), [0xAA, 0xBB, 0xCC, 0xFF]);
+    fn chrome_upload_copies_only_the_damaged_column_and_preserves_alpha() {
+        let pixels = [0, 0x80112233, 0, 0, 0x00445566, 0];
+        let mut packed = vec![0xff; 40];
+        pack_chrome(&pixels, 3, PixelRect::new(1, 0, 1, 2), &mut packed);
+        assert_eq!(packed, [0x11, 0x22, 0x33, 0x80, 0x44, 0x55, 0x66, 0x00]);
     }
 
     #[test]

@@ -155,6 +155,4 @@ pub struct FramePaint {
     /// Drop the retained pane texture before drawing.
     pub reset: bool,
     pub panes: Vec<PanePaint>,
-    /// Straight RGBA over the pane layer. Alpha 0 keeps the pane pixel.
-    pub chrome_rgba: Option<Vec<u8>>,
 }

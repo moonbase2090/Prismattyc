@@ -55,8 +55,12 @@ fn open(backends: wgpu::Backends, fallback: bool) -> Result<GpuDevice> {
         force_fallback_adapter: fallback,
     }))
     .map_err(|error| anyhow!("{error}"))?;
+    let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    if software && !fallback && backends != wgpu::Backends::GL {
+        return Err(anyhow!("software adapter on hardware pass"));
+    }
     let (device, queue) = request_device(&adapter)?;
-    let kind = if fallback {
+    let kind = if software {
         BackendKind::Software
     } else if backends == wgpu::Backends::GL {
         BackendKind::Gl
@@ -74,14 +78,9 @@ fn open(backends: wgpu::Backends, fallback: bool) -> Result<GpuDevice> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)> {
-    let limits = wgpu::Limits::default();
-    match pollster::block_on(adapter.request_device(&descriptor(&limits))) {
-        Ok(device) => Ok(device),
-        Err(_) => pollster::block_on(
-            adapter.request_device(&descriptor(&wgpu::Limits::downlevel_webgl2_defaults())),
-        )
-        .map_err(|error| anyhow!("device: {error}")),
-    }
+    let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+    pollster::block_on(adapter.request_device(&descriptor(&limits)))
+        .map_err(|error| anyhow!("device: {error}"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

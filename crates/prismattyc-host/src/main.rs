@@ -411,6 +411,8 @@ struct RenderFrame {
     pump: pump_timing::PumpSummary,
     present: Option<present_timing::PresentTiming>,
     cells_painted: u64,
+    gpu_rows_uploaded: u32,
+    cpu_rows_painted: usize,
     rows_scrolled_as_blit: u64,
     full_repaint_reason: Option<FullRepaintReason>,
     guards: render_diagnostics::GuardMask,
@@ -923,26 +925,19 @@ fn seed_attach_focus(
     let _ = mux.seed_tab_and_focus(tab, pane);
 }
 
-/// GPU panes are the default in the shipped binary. `renderer = "cpu"` and
-/// `PRISMATTYC_RENDERER=cpu` keep the CPU rasterizer. `PRISMATTYC_RENDERER=gpu`
-/// forces the GPU even in tests.
-fn want_gpu_panes(cli_gpu: bool, config_cpu: bool) -> bool {
-    match std::env::var("PRISMATTYC_RENDERER")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        Some("cpu") => return false,
-        Some("gpu") => return true,
-        _ => {}
-    }
-    if config_cpu {
+fn want_gpu_panes(cli_gpu: bool, config: &config::ConfigFile, env: Option<&str>) -> bool {
+    if wants_alpha_visual(config) {
         return false;
     }
-    if cli_gpu {
-        return true;
+    match env.map(str::trim) {
+        Some("cpu") => false,
+        Some("gpu") => true,
+        _ => match config.renderer {
+            Some(config::RendererMode::Gpu) => true,
+            Some(config::RendererMode::Cpu) => false,
+            None => cli_gpu,
+        },
     }
-    !cfg!(test)
 }
 
 fn env_flag_enabled(name: &str) -> bool {
@@ -2119,11 +2114,6 @@ fn partial_raster_allowed(
     backend_supports_partial_raster(backend) && !render_timer.shows_osd()
 }
 
-#[cfg(target_os = "linux")]
-fn use_wayland_shm(want_alpha: bool, wayland: bool) -> bool {
-    want_alpha && wayland
-}
-
 /// The dump path for frame `seq`: `{seq}` in the path becomes the frame's
 /// zero-padded sequence, so every presented frame keeps its own file.
 fn numbered_dump_path(path: &Path, seq: u64) -> PathBuf {
@@ -2431,6 +2421,8 @@ impl PresentBackend {
 
     fn paint(&mut self, host: &mut HostState, width: u32, height: u32) -> Result<()> {
         host.render_frame.present = None;
+        host.render_frame.gpu_rows_uploaded = 0;
+        host.render_frame.cpu_rows_painted = 0;
         // The OSD rewrites a moving host-drawn rectangle after terminal
         // rasterization. Keep it on the conservative full-frame path until
         // its exact rectangle is part of FrameDamage.
@@ -2575,6 +2567,10 @@ impl PresentBackend {
                 buffer
                     .present()
                     .map_err(|e| anyhow::anyhow!("present: {e}"))?;
+                host.render_frame.present = Some(present_timing::PresentTiming {
+                    backend: "softbuffer",
+                    ..Default::default()
+                });
                 host.render_frame.timing.present_us = present_started.elapsed().as_micros() as u64;
             }
             #[cfg(target_os = "linux")]
@@ -2604,6 +2600,10 @@ impl PresentBackend {
                 );
                 let present_started = Instant::now();
                 shm.present(damage)?;
+                host.render_frame.present = Some(present_timing::PresentTiming {
+                    backend: "wayland-shm",
+                    ..Default::default()
+                });
                 host.render_frame.timing.present_us = present_started.elapsed().as_micros() as u64;
             }
             #[cfg(feature = "gpu")]
@@ -2639,7 +2639,13 @@ impl PresentBackend {
                     host.render_frame.full_repaint_reason,
                 );
                 let present_started = Instant::now();
-                gpu.present()?;
+                let (rows, bytes) = gpu.present(&damage)?;
+                host.render_frame.gpu_rows_uploaded = rows;
+                host.render_frame.present = Some(present_timing::PresentTiming {
+                    backend: "gpu",
+                    write_bytes: bytes,
+                    ..Default::default()
+                });
                 host.render_frame.timing.present_us = present_started.elapsed().as_micros() as u64;
             }
         }
@@ -4727,7 +4733,11 @@ impl App {
         let use_iosurface = false;
         let present = open_present_backend(
             window.clone(),
-            want_gpu_panes(self.cli.gpu, self.file_config.forces_cpu_renderer()),
+            want_gpu_panes(
+                self.cli.gpu,
+                &self.file_config,
+                std::env::var("PRISMATTYC_RENDERER").ok().as_deref(),
+            ),
             want_alpha,
             self.file_config.window_blur(),
             use_iosurface,
@@ -5166,7 +5176,7 @@ impl App {
                 .and_then(|present| present.changed_tiles)
                 .map_or_else(|| "-".to_string(), |count| count.to_string());
             eprintln!(
-                "prismattyc-host: render parse={}us damage={}us raster={}us present={}us pump={}us slowest={}:{}us present_backend={} present_write={}us present_commit={}us dirty_tiles={} changed_tiles={} write_bytes={} busy_surface_stalls={} cells_painted={} rows_scrolled_as_blit={} full_repaint_reason={} full_repaint_guards={}",
+                "prismattyc-host: render parse={}us damage={}us raster={}us present={}us pump={}us slowest={}:{}us present_backend={} present_write={}us present_commit={}us dirty_tiles={} changed_tiles={} write_bytes={} busy_surface_stalls={} gpu_rows={} cpu_rows={} cells_painted={} rows_scrolled_as_blit={} full_repaint_reason={} full_repaint_guards={}",
                 parse_us,
                 frame.timing.damage_us,
                 frame.timing.raster_us,
@@ -5181,6 +5191,8 @@ impl App {
                 changed_tiles,
                 present.write_bytes,
                 present.busy_surface_stalls,
+                frame.gpu_rows_uploaded,
+                frame.cpu_rows_painted,
                 frame.cells_painted,
                 frame.rows_scrolled_as_blit,
                 frame.full_repaint_reason.map_or("-", FullRepaintReason::as_str),
@@ -5205,6 +5217,24 @@ impl App {
             gpu_timing_enabled(),
             |present, width, height| present.paint(host, width, height),
         );
+        #[cfg(feature = "gpu")]
+        if let Err(error) = &result {
+            if matches!(present, PresentBackend::Gpu(_)) {
+                // The renderer may exhaust device resources after startup.
+                // Rasterize onto a fresh platform surface on the next paint.
+                if let Ok(cpu) = open_present_backend(
+                    host.window.clone(),
+                    false,
+                    host.alpha_visual,
+                    false,
+                    false,
+                ) {
+                    eprintln!("prismattyc-host: GPU present failed ({error:#}); switching to CPU");
+                    present = cpu;
+                    host.window.request_redraw();
+                }
+            }
+        }
         host.present = Some(present);
         if let Err(error) = result {
             // Raster consumes damage and advances view latches. A failed
@@ -5598,7 +5628,7 @@ fn prepare_config_reload<'a>(
     for panel in panels {
         panel.refresh();
     }
-    if newest.forces_cpu_renderer() != running.forces_cpu_renderer() {
+    if newest.renderer != running.renderer {
         eprintln!("prismattyc-host: renderer changes take effect after restart");
         newest.renderer = running.renderer;
     }
@@ -5926,7 +5956,7 @@ fn open_present_backend(
 ) -> Result<PresentBackend> {
     #[cfg(target_os = "linux")]
     let wayland = wayland_shm::is_wayland(&window);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let wayland = false;
 
     if want_gpu {
@@ -5936,19 +5966,16 @@ fn open_present_backend(
                 Ok(gpu) => return Ok(PresentBackend::Gpu(Box::new(gpu))),
                 Err(error) => {
                     eprintln!(
-                        "prismattyc-host: GPU init failed ({error:#}); falling back to softbuffer"
+                        "prismattyc-host: GPU init failed ({error:#}); using the platform presenter"
                     );
                 }
             }
         }
-        return PresentBackend::softbuffer(window, wayland);
+        // Continue through the platform presenter selection.
     }
-    // PT-118: on native Wayland softbuffer presents XRGB and drops alpha, so
-    // a transparency config needs our own ARGB8888 wl_shm present. On init
-    // failure fall back to softbuffer; the startup notice then tells the
-    // user why window_opacity is ignored.
+    // The retained Wayland framebuffer supports bounded updates and per-pixel alpha.
     #[cfg(target_os = "linux")]
-    if use_wayland_shm(want_alpha, wayland) {
+    if wayland {
         match wayland_shm::WaylandShmPresent::try_init(&window, want_blur) {
             Ok(shm) => {
                 let blur = if shm.blur_active() { " + blur" } else { "" };
@@ -5966,7 +5993,15 @@ fn open_present_backend(
     let _ = (want_alpha, want_blur, use_iosurface);
     #[cfg(target_os = "macos")]
     {
-        let mac = mac_present::MacPresent::new(window, use_iosurface)?;
+        let mac = match mac_present::MacPresent::new(window.clone(), use_iosurface) {
+            Ok(present) => present,
+            Err(error) => {
+                eprintln!(
+                    "prismattyc-host: Core Animation unavailable ({error:#}); using softbuffer"
+                );
+                return PresentBackend::softbuffer(window, false);
+            }
+        };
         eprintln!(
             "prismattyc-host: Core Animation present ({})",
             mac.backend()
@@ -7831,6 +7866,11 @@ fn rasterize_frame(
                         }
                     }
                 } else {
+                    host.render_frame.cpu_rows_painted += if pane_full {
+                        screen.rows()
+                    } else {
+                        paint_rows.len()
+                    };
                     rasterize_screen_at_with_theme_options_filtered(
                         &host.theme,
                         screen,
@@ -23805,7 +23845,11 @@ fn main() -> Result<()> {
             file_config.font.clone(),
             file_config.font_fallback.clone().unwrap_or_default(),
         ),
-        want_gpu_panes(cli.gpu, file_config.forces_cpu_renderer()),
+        want_gpu_panes(
+            cli.gpu,
+            &file_config,
+            std::env::var("PRISMATTYC_RENDERER").ok().as_deref(),
+        ),
         pmux_bin(),
         host_mux_socket(),
     );
@@ -23878,6 +23922,27 @@ mod tests {
             .iter()
             .find(|theme| theme.id == id)
             .unwrap()
+    }
+
+    #[test]
+    fn renderer_selection_honors_alpha_and_explicit_preferences() {
+        let opaque = config::ConfigFile::default();
+        assert!(!want_gpu_panes(false, &opaque, None));
+        assert!(want_gpu_panes(true, &opaque, None));
+        for setting in [
+            "window_opacity = 0.8",
+            "chrome_opacity = 0.7",
+            "window_blur = true",
+        ] {
+            let config: config::ConfigFile = toml::from_str(setting).unwrap();
+            assert!(!want_gpu_panes(true, &config, Some("gpu")));
+        }
+        let gpu = toml::from_str("renderer = 'gpu'").unwrap();
+        assert!(want_gpu_panes(false, &gpu, None));
+        assert!(!want_gpu_panes(true, &gpu, Some("cpu")));
+        let cpu = toml::from_str("renderer = 'cpu'").unwrap();
+        assert!(!want_gpu_panes(true, &cpu, None));
+        assert!(want_gpu_panes(false, &cpu, Some("gpu")));
     }
 
     #[test]
@@ -25874,15 +25939,6 @@ mod tests {
         ));
         #[cfg(feature = "gpu")]
         assert!(backend_supports_partial_raster(PartialRasterBackend::Gpu));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn wayland_shm_requires_alpha_and_native_wayland() {
-        assert!(!use_wayland_shm(false, false));
-        assert!(!use_wayland_shm(false, true));
-        assert!(!use_wayland_shm(true, false));
-        assert!(use_wayland_shm(true, true));
     }
 
     #[test]

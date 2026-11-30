@@ -39,12 +39,16 @@ pub(crate) struct Atlas {
 
 impl Atlas {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let (texture, view) = make_texture(device, 1024, 1024);
+        Self::with_side(device, 1024)
+    }
+
+    pub(crate) fn with_side(device: &wgpu::Device, side: u32) -> Self {
+        let (texture, view) = make_texture(device, side, side);
         Self {
             texture,
             view,
-            width: 1024,
-            height: 1024,
+            width: side,
+            height: side,
             shelves: Vec::new(),
             cursor_y: 0,
             map: HashMap::new(),
@@ -64,18 +68,12 @@ impl Atlas {
         self.map.get(&key_of(ink)).copied()
     }
 
-    pub(crate) fn spot(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        ink: &GlyphInk,
-    ) -> Spot {
+    pub(crate) fn spot(&mut self, queue: &wgpu::Queue, ink: &GlyphInk) -> Option<Spot> {
         let key = key_of(ink);
         if let Some(spot) = self.map.get(&key) {
-            return *spot;
+            return Some(*spot);
         }
-        let (x, y) = self.allocate(device, encoder, ink.width().max(1), ink.height().max(1));
+        let (x, y) = self.try_place(ink.width().max(1), ink.height().max(1))?;
         upload(queue, &self.texture, x, y, ink);
         let spot = Spot {
             x,
@@ -84,25 +82,18 @@ impl Atlas {
         };
         self.map.insert(key, spot);
         self.inserted += 1;
-        spot
+        Some(spot)
     }
 
-    fn allocate(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        width: u32,
-        height: u32,
-    ) -> (u32, u32) {
-        if let Some(pos) = self.try_place(width, height) {
-            return pos;
-        }
-        self.grow(device, encoder);
-        if let Some(pos) = self.try_place(width, height) {
-            return pos;
-        }
-        self.grow(device, encoder);
-        self.try_place(width, height).unwrap_or((0, 0))
+    pub(crate) fn side(&self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.shelves.clear();
+        self.cursor_y = 0;
+        self.map.clear();
+        self.inserted = 0;
     }
 
     fn try_place(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
@@ -129,28 +120,6 @@ impl Atlas {
         });
         self.cursor_y = self.cursor_y.saturating_add(height);
         Some(pos)
-    }
-
-    fn grow(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
-        let width = (self.width.saturating_mul(2)).min(8192).max(self.width);
-        let height = (self.height.saturating_mul(2)).min(8192).max(self.height);
-        if width == self.width && height == self.height {
-            return;
-        }
-        let (texture, view) = make_texture(device, width, height);
-        encoder.copy_texture_to_texture(
-            self.texture.as_image_copy(),
-            texture.as_image_copy(),
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.texture = texture;
-        self.view = view;
-        self.width = width;
-        self.height = height;
     }
 }
 

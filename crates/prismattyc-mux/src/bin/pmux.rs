@@ -1312,13 +1312,13 @@ fn up_supervised(
     let mut supervisor = start_supervisor(paths, restore, program)?;
     let mut retry_at = Instant::now() + Duration::from_secs(1);
     // A new record written after this start means the daemon we are waiting
-    // for has already crashed.
+    // for has already crashed. A daemon the supervisor adopted on its way
+    // (one that was still going away, as after a failed live update) is not
+    // that start: the supervisor starts a new one, so keep waiting unless it
+    // gave up.
     let fresh_crash = || {
-        crash_record::load(&paths.socket).filter(|record| {
-            record.restarted_at.is_none()
-                && record.at >= started_at
-                && previous.as_ref() != Some(record)
-        })
+        crash_record::load(&paths.socket)
+            .filter(|record| crash_record::ends_the_start(record, started_at, previous.as_ref()))
     };
     while Instant::now() < deadline {
         if probe_socket_liveness(&paths.socket) == SocketLiveness::Live {
@@ -4273,6 +4273,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             gave_up: next == Next::GiveUp,
             restarted_at: None,
             restored: None,
+            adopted: ending == Ending::Vanished,
         };
         if let Err(error) = crash_record::save(&paths.socket, &record) {
             eprintln!("pmux: could not record the pmuxd crash: {error:#}");

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.86] - 2026-11-30
+
 ### Added
 
 - The activity monitor's keys can be rebound under `[key_contexts."plugin.org.moonbase.activity-monitor.<view>"]`, for the `main`, `block` and `ascii` views. The defaults are the keys it used before; see [the monitor's keys](docs/activity-monitor-ui.md#keys). A key with Ctrl, Alt or Super held no longer acts as the plain key, and Left, `h` and Backspace now also cancel a removal prompt. The activity monitor package is now 1.5.0.
@@ -10,6 +12,11 @@
 ### Fixed
 
 - `pmux plugin update`, `pmux plugin discover --refresh` and the one-step plug-in update work again. They stopped with "no usable release" once the list of published releases grew past 4 MiB. The plug-in catalog is now looked up a page of 30 releases at a time, and a reply that is too large is reported as too large.
+- A stopped plug-in manager releases its journal lock right away, so the next one starts even while a process launched at that moment still shares the lock file. Before, it could fail with "another manager owns this plug-in journal".
+
+### Tests and documentation
+
+- The full plug-in runtime proof no longer reads the live plug-in catalog: on macOS and Linux a stand-in serves an empty published catalog to the one-step update, and Windows skips that step. It also expects the activity connector's wait tool.
 
 ## [0.3.85] - 2026-11-29
 

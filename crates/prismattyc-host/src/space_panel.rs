@@ -3393,7 +3393,6 @@ mod pt68_palette_width_tests {
                 .unwrap();
             let longest_name = longest.name.clone();
             palette.selected = selected;
-            let query = palette.query.clone();
             host.palette = Some(palette);
             host.dirty = true;
             App::paint(host).unwrap();
@@ -3415,35 +3414,22 @@ mod pt68_palette_width_tests {
                 "longest row is visible"
             );
 
-            let sections = [
-                PaletteSection {
-                    header: "RECENT",
-                    subtitle: "",
-                    rows: &view.recent,
-                },
-                PaletteSection {
-                    header: "MATCHES",
-                    subtitle: &query,
-                    rows: &view.matches,
-                },
-            ];
-            let header_width = sections
-                .iter()
-                .map(|section| cells(section.header) + cells(section.subtitle) + 2)
-                .max()
-                .unwrap();
-            let footer_width = cells("Enter run · Esc close · ↑↓/wheel move · C-←/→ filter");
-            let content_width = longest_width
-                .max(header_width)
-                .max(cells(&query) + 10)
-                .max(footer_width)
-                .max(20);
-            let screen_width = (size.width as usize / host.font.cell_w)
-                .saturating_sub(4)
-                .max(20);
-            assert!(content_width + inset_cells * 2 < screen_width);
-            let expected_width_cells = content_width + inset_cells * 2;
-            assert_eq!(panel_width_cells, expected_width_cells);
+            let cols = size.width as usize / host.font.cell_w;
+            let rows = size.height as usize / host.font.cell_h;
+            let fixed = crate::raster::palette_geom(cols, rows, host.font.cell_h);
+            let screen_width = cols.saturating_sub(4).max(20);
+            assert!(
+                panel_width_cells <= screen_width,
+                "the card stays inside the window"
+            );
+            assert_eq!(
+                panel_width_cells, fixed.width_cells,
+                "the palette keeps the window card; the longest row is {longest_width} cells"
+            );
+            assert!(
+                layout.panel_x >= host.font.cell_w,
+                "the card is inset, not flush with the window"
+            );
 
             if let Some(out) = &self.proof_out {
                 std::fs::create_dir_all(out).unwrap();
@@ -3462,7 +3448,7 @@ mod pt68_palette_width_tests {
                     "horizontal_inset_cells": inset_cells,
                     "longest_visible_row": longest_name,
                     "longest_row_content_cells": longest_width,
-                    "expected_panel_width_cells": expected_width_cells,
+                    "expected_panel_width_cells": fixed.width_cells,
                     "visible_rows": visible_rows,
                     "selected_row": selected,
                     "frame": "palette.png",

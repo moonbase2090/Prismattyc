@@ -419,11 +419,8 @@ mod tests {
         let mut backoff = Backoff::default();
         let quick = Duration::from_secs(2);
         let mut delays = Vec::new();
-        loop {
-            match backoff.crashed(quick) {
-                Next::RestartAfter(delay) => delays.push(delay.as_secs()),
-                Next::GiveUp => break,
-            }
+        while let Next::RestartAfter(delay) = backoff.crashed(quick) {
+            delays.push(delay.as_secs());
         }
         assert_eq!(delays, [1, 2, 4, 8]);
         assert_eq!(backoff.crashes, CRASH_LIMIT);

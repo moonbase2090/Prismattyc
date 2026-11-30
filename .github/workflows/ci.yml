@@ -131,6 +131,15 @@ jobs:
       - name: Exercise production archives through native adapters
         run: python scripts/test-plugin-runtime.py --bundle target/native-plugin-bundle --feature production
 
+      # Native runtime proof on each OS: a daemon started by plain `pmux up`
+      # comes back after it is killed, with its session and a crash record.
+      - name: Prove the supervised daemon comes back after a crash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/supervision-proof
+        run: |
+          cargo build --locked --release -p prismattyc-mux --bin pmux --bin pmuxd
+          python scripts/test-supervised-daemon.py --bins target/supervision-proof/release
+
       - name: Build the complete matched native installation
         if: runner.os != 'macOS'
         env:

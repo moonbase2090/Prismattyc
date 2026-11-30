@@ -1327,14 +1327,12 @@ fn up_supervised(
                 println!("  pid:    {pid}");
                 println!("  socket: {}", paths.socket.display());
                 println!("  log:    {}", paths.logfile.display());
-                println!(
-                    "  supervisor: {}",
-                    if supervisor.is_some() {
-                        "pmux login supervise"
-                    } else {
-                        "login job"
+                match &supervisor {
+                    Some(child) => {
+                        println!("  supervisor: pmux login supervise (pid {})", child.id());
                     }
-                );
+                    None => println!("  supervisor: login job"),
+                }
                 println!("  attach: pmux attach");
                 return Ok(());
             }

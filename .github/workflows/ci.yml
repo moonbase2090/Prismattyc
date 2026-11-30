@@ -140,6 +140,11 @@ jobs:
           cargo build --locked --release -p prismattyc-mux --bin pmux --bin pmuxd
           python scripts/test-supervised-daemon.py --bins target/supervision-proof/release
 
+      # Native proof on each OS: the server saves when the system ends it
+      # (SIGTERM on Linux and macOS, WM_ENDSESSION on Windows).
+      - name: Prove the server saves when the system ends it
+        run: python scripts/test-save-on-shutdown.py --bins target/supervision-proof/release
+
       - name: Build the complete matched native installation
         if: runner.os != 'macOS'
         env:

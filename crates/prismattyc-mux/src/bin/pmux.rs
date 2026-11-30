@@ -4260,6 +4260,12 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
         Supervision::Up { restore, program } => (*restore, program.as_slice()),
     };
     let mut backoff = Backoff::default();
+    // Whether the daemon being watched was started by this supervisor (or is
+    // the live-update successor of one), so it checkpointed its workspace.
+    let mut ours = false;
+    // The next daemon must start without the saved workspace, because the
+    // adopted one before it never kept that workspace current.
+    let mut fresh = false;
     let crashed = |backoff: &mut Backoff, ending: Ending, mark: u64, uptime: Duration| {
         let tail = crash_record::log_tail(&paths.logfile, mark, 20);
         let cause = crash_record::cause(ending, &tail);
@@ -4312,7 +4318,27 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
                     Next::GiveUp => return Ok(()),
                     Next::RestartAfter(delay) => std::thread::sleep(delay),
                 }
-                restore = true;
+                // A daemon started some other way checkpoints only while
+                // login restore is on. Otherwise the saved workspace is older
+                // than its sessions (a past Save and stop), and restoring it
+                // would bring back sessions the user had moved on from.
+                restore = ours || prismattyc_mux::login::enabled(&paths.socket).unwrap_or(false);
+                fresh = !restore;
+                if fresh {
+                    // The next daemon is told to start fresh, so it never
+                    // restores this file. Keep the file for the user, out of
+                    // the way; failing to move it changes nothing else.
+                    match prismattyc_mux::workspace::set_aside(&paths.socket) {
+                        Ok(Some(kept)) => eprintln!(
+                            "pmux: the stopped daemon did not keep the saved workspace current; moved it to {}",
+                            kept.display()
+                        ),
+                        Ok(None) => {}
+                        Err(error) => eprintln!(
+                            "pmux: could not move the out-of-date saved workspace aside ({error:#}); starting fresh without it"
+                        ),
+                    }
+                }
                 continue;
             }
             SocketLiveness::Foreign => bail!("login restore refused a foreign socket"),
@@ -4332,10 +4358,21 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             command.arg("--").args(program);
         }
         command
+            .env(
+                prismattyc_mux::workspace::SUPERVISED_ENV,
+                // Fresh even when moving the old workspace aside failed: the
+                // daemon must not restore it either way.
+                if fresh {
+                    prismattyc_mux::workspace::SUPERVISED_FRESH
+                } else {
+                    prismattyc_mux::workspace::SUPERVISED
+                },
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         let started = Instant::now();
+        let spawned_at = std::time::SystemTime::now();
         // spawn_detached keeps the caller's console handles private. detach
         // plus spawn still inherits them, and a new pmuxd on each retry looks
         // like a restart loop.
@@ -4351,9 +4388,17 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             }
             std::thread::sleep(Duration::from_millis(500));
         };
+        // A fresh start stays required until a fresh daemon has written a
+        // current workspace: one that failed before its first checkpoint
+        // leaves the old files, which the next attempt must not restore.
+        if fresh && prismattyc_mux::workspace::written_since(&paths.socket, spawned_at) {
+            fresh = false;
+        }
         // A daemon that lost the start to another one, or handed its
-        // sessions to a new process, leaves a live server to watch.
+        // sessions to a new process, leaves a live server to watch. Only the
+        // live-update successor (a clean exit) carries this supervisor's mark.
         if alive() {
+            ours = status.success();
             continue;
         }
         if status.success() || stopped() || abandoned() {

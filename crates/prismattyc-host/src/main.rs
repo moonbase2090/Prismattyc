@@ -1244,6 +1244,9 @@ struct HostState {
     toast_update_action: Option<update_flow::Action>,
     /// The pmux server's state, copied from the app each pump.
     server: server_state::ServerState,
+    /// What the pmux server said about its protocol and features, copied
+    /// from the app; `None` until the probe has asked.
+    server_compat: Option<prismattyc_mux::compat::ServerCompat>,
     /// The app is stopping and starting the server itself (update, restart).
     server_busy: bool,
     /// The user chose a local shell from the card; cleared when it runs again.
@@ -3285,6 +3288,10 @@ struct App {
     /// The pmux server as this app sees it; the card shows while it is down.
     server: server_state::ServerState,
     server_probe: Option<server_state::Probe>,
+    /// The server's last protocol answer, for windows opened later.
+    server_compat: Option<prismattyc_mux::compat::ServerCompat>,
+    /// The app's own update or restart flow was running at the last pump.
+    server_was_busy: bool,
     automatic_update_checks: bool,
     /// A menu Restart is previewing or running; a second click is ignored.
     #[cfg(target_os = "macos")]
@@ -3397,6 +3404,8 @@ impl App {
             idle_watch: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server: server_state::ServerState::Running,
             server_probe: None,
+            server_compat: None,
+            server_was_busy: false,
             automatic_update_checks,
             #[cfg(target_os = "macos")]
             safe_restart_inflight: false,
@@ -4823,6 +4832,7 @@ impl App {
                 suppress_left_release: false,
                 toast_update_action: None,
                 server: self.server.clone(),
+                server_compat: self.server_compat.clone(),
                 server_busy: false,
                 server_card_dismissed: false,
                 server_card_shown: false,
@@ -21826,15 +21836,36 @@ impl App {
                 self.server = next;
             }
         }
+        if let Some(compat) = self
+            .server_probe
+            .as_ref()
+            .and_then(server_state::Probe::take_compat)
+        {
+            self.server_answered(compat);
+        }
         let busy = self.idle_restart_commit
             || matches!(
                 self.full_update,
                 update_flow::Flow::Busy | update_flow::Flow::Installing(..)
             );
+        if self.server_was_busy && !busy {
+            // An update or restart may have replaced the server in place.
+            if let Some(probe) = &self.server_probe {
+                probe.recheck();
+            }
+        }
+        self.server_was_busy = busy;
         let program = self.cli.program.clone();
         let child_args = self.cli.child_args.clone();
         let mut start = false;
         let mut stop = false;
+        let update_server = matches!(
+            self.server,
+            server_state::ServerState::Incompatible {
+                update_server: true,
+                ..
+            }
+        );
         for host in self.windows.values_mut() {
             if host.server != self.server || host.server_busy != busy {
                 host.server = self.server.clone();
@@ -21847,6 +21878,12 @@ impl App {
                 host.dirty = true;
             }
             match host.server_card_request.take() {
+                // The card's primary action on an older server is the live
+                // update, which the update flow confirms and runs.
+                Some(server_state::CardAction::Start) if update_server => {
+                    host.toast_update_action = Some(update_flow::Action::StartOneConfirm);
+                    host.dirty = true;
+                }
                 Some(server_state::CardAction::Start) => start = true,
                 Some(server_state::CardAction::Stop) => stop = true,
                 Some(server_state::CardAction::LocalShell) => {
@@ -21951,6 +21988,33 @@ impl App {
                     .map_err(|error| format!("{error:#}"));
                 let _ = proxy.send_event(UserAction::ServerStartFinished(result));
             });
+    }
+
+    /// The probe heard which protocol the server speaks. Another generation
+    /// shows the card naming the side to update; a server of this generation
+    /// is used, with a notice for the features it lacks.
+    fn server_answered(&mut self, compat: prismattyc_mux::compat::ServerCompat) {
+        let next = server_state::answered(&self.server, &compat);
+        let notice = server_state::missing_notice(self.server_compat.as_ref(), &compat);
+        for host in self.windows.values_mut() {
+            match (&self.server, &next) {
+                (_, server_state::ServerState::Incompatible { .. }) => {
+                    host.server_card_dismissed = false;
+                }
+                // Space views reattach once the server is usable again.
+                (server_state::ServerState::Incompatible { .. }, _) => {
+                    host.last_space_refresh = None;
+                }
+                _ => {}
+            }
+            if let Some(notice) = &notice {
+                rail_toast(host, notice);
+            }
+            host.server_compat = Some(compat.clone());
+            host.dirty = true;
+        }
+        self.server = next;
+        self.server_compat = Some(compat);
     }
 
     fn server_start_finished(&mut self, result: Result<(), String>) {

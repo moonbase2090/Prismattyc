@@ -1284,12 +1284,12 @@ impl Manager {
             .capabilities
             .iter()
             .any(|capability| capability.name == "pmux:activity/read" && capability.available);
-        // A view gets key actions only when the host offers the interface in
-        // a range the plug-in accepts.
-        let keys_available = prepared_context
-            .capabilities
-            .iter()
-            .any(|capability| capability.name == super::KEYS_CAPABILITY && capability.available);
+        // A view gets key actions, or the chords bound to them, only when the
+        // host offers that interface in a range the plug-in accepts.
+        let keys_available = prepared_context.capabilities.iter().any(|capability| {
+            (capability.name == super::KEYS_CAPABILITY || capability.name == "pmux:keys/bindings")
+                && capability.available
+        });
         let requested = requested.map(|endpoints| -> Result<BTreeMap<String, (usize, String)>> {
             ensure!(!endpoints.is_empty() && endpoints.len() <= 32, "views require 1 to 32 endpoints");
             let mut labels = BTreeSet::new();
@@ -1840,6 +1840,17 @@ impl ActivityProvider for Provider {
     fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
         let keys = self.keys.as_ref().filter(|keys| keys.view == view)?;
         keys.answer(&crate::config::prism_config_path(), &key)
+    }
+
+    fn key_bindings(
+        &mut self,
+        view: u64,
+    ) -> Option<Vec<pmux_plugin_api::host::pmux::keys::bindings::Binding>> {
+        super::keys::worker_bindings(
+            self.keys.as_ref(),
+            view,
+            &crate::config::prism_config_path(),
+        )
     }
 
     fn remove_stopped(

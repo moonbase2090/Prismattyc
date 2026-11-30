@@ -269,6 +269,24 @@ fn refresh_meter(app: &mut App, change: impl FnOnce(&mut Meter) -> bool) {
     restart_modal::show_progress(app, &meter);
 }
 
+/// Restart now, the update notice and Plug-ins Restart ask for nothing when
+/// the running sessions move to the new pmux server and keep running: no
+/// session ends, so there is nothing to confirm. The command palette keeps
+/// its full review, and with live updates off the dialog still asks.
+fn confirm_needed(style: ConfirmStyle, hands_off: bool) -> bool {
+    !(style == ConfirmStyle::OneConfirm && hands_off)
+}
+
+/// Whether the restart hands the sessions to the new pmux server: unless
+/// `live_update = false`. Tests keep the dialog unless they ask otherwise.
+fn hands_off_expected() -> bool {
+    !cfg!(test)
+        && cfg!(any(unix, windows))
+        && prismattyc_mux::load_mux_section(&prismattyc_mux::prism_config_path())
+            .map(|section| section.live_update())
+            .unwrap_or(true)
+}
+
 fn check_again(app: &App) -> Action {
     match app.update_confirm {
         ConfirmStyle::OneConfirm => Action::StartOneConfirm,
@@ -519,6 +537,10 @@ pub(super) fn event(app: &mut App, event: Event) {
                 style,
             );
             app.full_update = Flow::Confirm(plan);
+            if !confirm_needed(style, hands_off_expected()) {
+                // The dialog turns straight into the update's progress.
+                action(app, Action::SaveAndContinue);
+            }
         }
         Event::Progress(progress) => refresh_meter(app, |meter| {
             meter.apply(&progress);
@@ -1586,6 +1608,16 @@ echo note >&2"#,
             "a CLI that did not restore"
         );
         assert_eq!(Restored::from_report("not json"), None);
+    }
+
+    #[test]
+    fn restart_now_and_the_update_notice_skip_the_dialog_when_sessions_are_handed_over() {
+        assert!(!confirm_needed(ConfirmStyle::OneConfirm, true));
+        // With live updates off, sessions would restart: the dialog asks.
+        assert!(confirm_needed(ConfirmStyle::OneConfirm, false));
+        // The command palette keeps its full review either way.
+        assert!(confirm_needed(ConfirmStyle::Review, true));
+        assert!(confirm_needed(ConfirmStyle::Review, false));
     }
 
     #[test]

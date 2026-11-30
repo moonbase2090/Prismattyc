@@ -2822,11 +2822,11 @@ fn draw_help(paint: &mut Painter<'_, '_>, area: Rect, bound: &crate::keys::Bound
         })
         .collect();
     let palette = *paint.palette;
-    // The key column fits the longest keys, so rebound chords are not cut;
-    // the built-in keys take 11 columns.
+    // The key column fits the longest keys and a space, so rebound chords
+    // are not cut; the built-in keys take 11 columns.
     let column = lines
         .iter()
-        .map(|(key, _)| key.chars().count() as u16)
+        .map(|(key, _)| key.chars().count() as u16 + 1)
         .max()
         .unwrap_or(0)
         .clamp(11, 24);

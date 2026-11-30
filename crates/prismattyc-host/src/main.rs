@@ -10306,6 +10306,26 @@ fn status_toast(host: &mut HostState, kind: ToastKind, label: &str) {
     host.dirty = true;
 }
 
+/// How long the crash notice stays unless it is clicked away.
+const CRASH_TOAST_LINGER: Duration = Duration::from_secs(30);
+
+/// The server came back by itself after a crash: say when, why and what came
+/// back. The chip never takes focus or keys; a click dismisses it, and it
+/// stays in Recent messages.
+fn crash_restart_toast(host: &mut HostState, text: &str) {
+    let label = format!(" {text} ");
+    status_toast(host, ToastKind::Notice, &label);
+    let until = Instant::now() + CRASH_TOAST_LINGER;
+    if let Some(toast) = host
+        .bell_toasts
+        .iter_mut()
+        .find(|toast| toast.label == label)
+    {
+        toast.until = toast.until.max(until);
+    }
+    host.window.request_redraw();
+}
+
 /// Show the update notice as a toast. A click opens one confirm that lists
 /// the sessions and can restart the pmux server. Nothing installs until then.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -21931,6 +21951,26 @@ impl App {
     /// Fold the probe's sample into the server state, copy it to every
     /// window, and carry out the card choices the windows made.
     fn sync_server(&mut self) {
+        match self
+            .server_probe
+            .as_ref()
+            .and_then(server_state::Probe::take_news)
+        {
+            Some(server_state::CrashNews::Restarted(text)) => {
+                for host in self.windows.values_mut() {
+                    crash_restart_toast(host, &text);
+                }
+            }
+            Some(server_state::CrashNews::GaveUp(reason)) => {
+                if self.server != server_state::ServerState::Running {
+                    self.server = server_state::ServerState::Failed(reason);
+                    for host in self.windows.values_mut() {
+                        host.server_card_dismissed = false;
+                    }
+                }
+            }
+            None => {}
+        }
         if let Some(live) = self
             .server_probe
             .as_ref()

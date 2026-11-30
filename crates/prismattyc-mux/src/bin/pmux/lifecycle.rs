@@ -68,8 +68,16 @@ fn parse(args: &[String]) -> Result<Options> {
 }
 
 fn stop_idle(paths: &Paths) -> Result<()> {
-    if probe_socket_liveness(&paths.socket) == SocketLiveness::Missing {
-        return Ok(());
+    match probe_socket_liveness(&paths.socket) {
+        SocketLiveness::Missing => return Ok(()),
+        // A crashed daemon leaves its socket file behind. With no process
+        // holding the instance lock there is nothing left to stop.
+        SocketLiveness::Stale
+            if !prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket)? =>
+        {
+            return Ok(());
+        }
+        _ => {}
     }
     let mut client = Client::connect(&paths.socket)?;
     let ControlResponseData::ClientRegistered { client_id } =
@@ -281,14 +289,25 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                 if kept.is_some() {
                     up.arg("--restore-workspace");
                 }
-                up.stdout(Stdio::null());
+                up.stdout(Stdio::null()).stderr(Stdio::piped());
                 if let Some(server) = prismattyc_mux::release_update::installed_binary("pmuxd") {
                     up.env("PMUX_SERVER", server);
                 }
-                anyhow::ensure!(
-                    prismattyc_process::status(&mut up)?.success(),
-                    "daemon up failed"
-                );
+                // `up` says why a dead daemon went down and, when the new one
+                // fails, why and with which log lines. Pass that on.
+                let output = prismattyc_process::spawn(&mut up)
+                    .and_then(std::process::Child::wait_with_output)
+                    .context("run pmux up")?;
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if !output.status.success() {
+                    if detail.is_empty() {
+                        anyhow::bail!("daemon up failed ({})", output.status);
+                    }
+                    anyhow::bail!("daemon up failed: {detail}");
+                }
+                if !detail.is_empty() {
+                    eprintln!("{detail}");
+                }
                 results.push(json!({"component":"daemon","status":"restarted"}));
             }
             if let Some(names) = kept {

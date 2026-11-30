@@ -52,6 +52,9 @@ class Failed(AssertionError):
     pass
 
 
+# A Windows pane holder's disconnect grace (pty_holder::DISCONNECT_GRACE_MS).
+PANE_HOLDER_GRACE_S = 3
+
 def monitor_cell_point(status, pane, frame, pixels, column, row):
     """Map a monitor cell to the native client's screen coordinates."""
     attachments = {item["pane_id"]: item["remote_pane_id"] for item in status["current_panes"]}
@@ -694,7 +697,16 @@ class Flow:
         for process in (self.host, self.daemon):
             if process and process.poll() is None:
                 kill_tree(process)
-        time.sleep(1)
+        # On Windows each pane's program lives in a holder (`pmuxd
+        # --pty-holder`). After an orderly stop the server is gone, so the
+        # holders are no longer in its process tree; each ends its program and
+        # exits once its disconnect grace (DISCONNECT_GRACE_MS, 3 s) runs out.
+        # Wait for that, bounded, and record how long it took.
+        started = time.monotonic()
+        deadline = started + PANE_HOLDER_GRACE_S + 5
+        while self.leftovers() and time.monotonic() < deadline:
+            time.sleep(0.25)
+        record["settled_after_s"] = round(time.monotonic() - started, 2)
         record["after_kill"] = self.leftovers(detail=True)
         # What is left and where it came from, so a failure names the process.
         (self.out / "teardown.json").write_text(json.dumps(record, indent=2) + "\n")

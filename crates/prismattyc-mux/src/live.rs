@@ -298,7 +298,7 @@ impl CursorRequest {
 
 /// How many pane I/O threads a close has joined. A close that detaches them
 /// leaves this unchanged, so the descriptor they hold stays open.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static PANE_IO_JOINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A pane's reader and writer threads on unix.

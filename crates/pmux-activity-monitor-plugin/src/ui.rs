@@ -350,6 +350,8 @@ pub struct Ui {
     detail_keys: Vec<Option<String>>,
     /// Details, last frame: first screen row, and the line index on each row.
     detail_hits: (u16, Vec<usize>),
+    /// The chords the host's keymap binds to each action, for the hints.
+    pub keys: crate::keys::Bound,
 }
 
 impl Default for Ui {
@@ -380,6 +382,7 @@ impl Default for Ui {
             flipped: std::collections::HashSet::new(),
             detail_keys: Vec::new(),
             detail_hits: (0, Vec::new()),
+            keys: Default::default(),
         }
     }
 }
@@ -1293,13 +1296,13 @@ pub fn render(
         draw_footer(&mut paint, area, ui, hosts, pixels_available);
     }
     if ui.help {
-        draw_help(&mut paint, area);
+        draw_help(&mut paint, area, &ui.keys);
     }
     if ui.command_palette {
-        draw_command_palette(&mut paint, area);
+        draw_command_palette(&mut paint, area, &ui.keys);
     }
     if let Some(prompt) = &ui.removal_prompt {
-        draw_removal_prompt(&mut paint, area, prompt);
+        draw_removal_prompt(&mut paint, area, prompt, &ui.keys);
     }
 }
 
@@ -2624,12 +2627,13 @@ impl Palette {
     }
 }
 
-/// The keycaps for a footer hint: the arrow pair is two keys.
+/// The keycaps for a footer hint: the arrow pair is two keys, and so is
+/// each chord of a pair the user rebound.
 fn keycaps(key: &str) -> Vec<&str> {
     if key == "↑↓" {
         vec!["↑", "↓"]
     } else {
-        vec![key]
+        key.split(' ').collect()
     }
 }
 
@@ -2653,47 +2657,57 @@ fn draw_footer(
         paint.text(area.x + 1, y, limit, notice, fg(paint.palette.focus));
         return;
     }
-    let hints: &[(&str, &str)] = match ui.screen {
-        _ if idle => &[("q", "quit")],
+    use crate::keys::Action as A;
+    type Hint = (&'static str, &'static str, &'static [A]);
+    let hints: &[Hint] = match ui.screen {
+        _ if idle => &[("q", "quit", &[A::Quit])],
         Screen::List => &[
-            ("x", "remove"),
-            ("X", "clear"),
-            (":", "commands"),
-            ("↑↓", "move"),
-            ("⏎", "timeline"),
-            ("d", "details"),
-            ("q", "quit"),
-            ("⇥", "host"),
-            ("f", "filter"),
-            ("?", "keys"),
-            ("R", "rescan"),
-            ("s", "sort"),
-            ("p", "pixels"),
-            ("i", "IDs"),
+            ("x", "remove", &[A::Remove]),
+            ("X", "clear", &[A::ClearStopped]),
+            (":", "commands", &[A::Palette]),
+            ("↑↓", "move", &[A::Up, A::Down]),
+            ("⏎", "timeline", &[A::Select]),
+            ("d", "details", &[A::Details]),
+            ("q", "quit", &[A::Quit]),
+            ("⇥", "host", &[A::NextHost]),
+            ("f", "filter", &[A::Filter]),
+            ("?", "keys", &[A::Help]),
+            ("R", "rescan", &[A::Rescan]),
+            ("s", "sort", &[A::Sort]),
+            ("p", "pixels", &[A::Pixels]),
+            ("i", "IDs", &[A::Ids]),
         ],
         Screen::Timeline => &[
-            ("↑↓", "scroll"),
-            ("esc", "back"),
-            ("i", "IDs"),
-            ("q", "quit"),
-            ("?", "keys"),
+            ("↑↓", "scroll", &[A::Up, A::Down]),
+            ("esc", "back", &[A::Back]),
+            ("i", "IDs", &[A::Ids]),
+            ("q", "quit", &[A::Quit]),
+            ("?", "keys", &[A::Help]),
         ],
         Screen::Details => &[
-            ("↑↓", "select"),
-            ("⏎", "expand"),
-            ("e", "all"),
-            ("esc", "back"),
-            ("i", "IDs"),
-            ("q", "quit"),
-            ("?", "keys"),
+            ("↑↓", "select", &[A::Up, A::Down]),
+            ("⏎", "expand", &[A::Select]),
+            ("e", "all", &[A::ToggleAll]),
+            ("esc", "back", &[A::Back]),
+            ("i", "IDs", &[A::Ids]),
+            ("q", "quit", &[A::Quit]),
+            ("?", "keys", &[A::Help]),
         ],
     };
+    // A rebound action shows the user's chords; an unbound one has no hint.
+    let keys: Vec<Option<String>> = hints
+        .iter()
+        .map(|(builtin, _, actions)| ui.keys.label(builtin, actions, true, " "))
+        .collect();
     // Keep the most important hints that fit, then show them in a stable order.
     let mut budget = usize::from(area.width.saturating_sub(2));
     let mut keep = Vec::new();
-    for (index, (key, label)) in hints.iter().enumerate() {
+    for (index, ((_, label, actions), key)) in hints.iter().zip(&keys).enumerate() {
+        let Some(key) = key else {
+            continue;
+        };
         let cost = usize::from(keycap_width(key)) + label.chars().count() + 3;
-        if *key == "p" && !pixels_available {
+        if actions.contains(&A::Pixels) && !pixels_available {
             continue;
         }
         if cost > budget {
@@ -2710,7 +2724,8 @@ fn draw_footer(
     };
     let mut x = area.x + 1;
     for index in order.iter().filter(|index| keep.contains(index)) {
-        let (key, label) = hints[*index];
+        let (_, label, _) = hints[*index];
+        let key = keys[*index].as_deref().unwrap_or_default();
         let keys = keycaps(key);
         let kbd = Kbd::new(&keys);
         let width = keycap_width(key);
@@ -2723,26 +2738,99 @@ fn draw_footer(
     }
 }
 
-fn draw_help(paint: &mut Painter<'_, '_>, area: Rect) {
-    let lines = [
-        ("↑ ↓  j k", "move, or scroll the timeline or details"),
-        ("PgUp PgDn", "move by a page"),
-        ("g G", "first or last"),
-        ("Tab", "next host (Shift-Tab: previous)"),
-        ("Enter → l", "open the timeline"),
-        ("d", "open details (Enter, e expand lines)"),
-        ("x / X / R", "remove / clear / rescan; no-agent rows hide"),
-        (":", "open monitor commands"),
-        ("i", "show or hide run and operation ids"),
-        ("Esc ← h", "back to the list"),
-        ("f", "filter: all, needs attention, working"),
-        ("s", "sort: name, most recent, state"),
-        ("p", "pixel lanes on or off, where supported"),
-        ("mouse", "click selects, again opens; wheel moves"),
-        ("q", "quit"),
+fn draw_help(paint: &mut Painter<'_, '_>, area: Rect, bound: &crate::keys::Bound) {
+    use crate::keys::Action as A;
+    // Keys, what they do, the actions behind them, and the description once
+    // the user rebinds them, when the built-in one names a key.
+    type Line = (
+        &'static str,
+        &'static str,
+        &'static [A],
+        Option<&'static str>,
+    );
+    let help: [Line; 15] = [
+        (
+            "↑ ↓  j k",
+            "move, or scroll the timeline or details",
+            &[A::Up, A::Down],
+            None,
+        ),
+        (
+            "PgUp PgDn",
+            "move by a page",
+            &[A::PageUp, A::PageDown],
+            None,
+        ),
+        ("g G", "first or last", &[A::First, A::Last], None),
+        (
+            "Tab",
+            "next host (Shift-Tab: previous)",
+            &[A::NextHost, A::PreviousHost],
+            Some("next or previous host"),
+        ),
+        (
+            "Enter → l",
+            "open the timeline",
+            &[A::Select, A::Open],
+            None,
+        ),
+        (
+            "d",
+            "open details (Enter, e expand lines)",
+            &[A::Details],
+            Some("open details"),
+        ),
+        (
+            "x / X / R",
+            "remove / clear / rescan; no-agent rows hide",
+            &[A::Remove, A::ClearStopped, A::Rescan],
+            None,
+        ),
+        (":", "open monitor commands", &[A::Palette], None),
+        ("i", "show or hide run and operation ids", &[A::Ids], None),
+        ("Esc ← h", "back to the list", &[A::Back], None),
+        (
+            "f",
+            "filter: all, needs attention, working",
+            &[A::Filter],
+            None,
+        ),
+        ("s", "sort: name, most recent, state", &[A::Sort], None),
+        (
+            "p",
+            "pixel lanes on or off, where supported",
+            &[A::Pixels],
+            None,
+        ),
+        (
+            "mouse",
+            "click selects, again opens; wheel moves",
+            &[],
+            None,
+        ),
+        ("q", "quit", &[A::Quit], None),
     ];
+    let lines: Vec<(String, &str)> = help
+        .iter()
+        .map(|(keys, action, actions, rebound)| {
+            let separator = if actions.len() == 3 { " / " } else { " " };
+            match bound.label(keys, actions, false, separator) {
+                Some(shown) if shown == *keys => (shown, *action),
+                Some(shown) => (shown, rebound.unwrap_or(action)),
+                None => ("none".to_owned(), rebound.unwrap_or(action)),
+            }
+        })
+        .collect();
     let palette = *paint.palette;
-    let width = 58.min(area.width.saturating_sub(2));
+    // The key column fits the longest keys, so rebound chords are not cut;
+    // the built-in keys take 11 columns.
+    let column = lines
+        .iter()
+        .map(|(key, _)| key.chars().count() as u16)
+        .max()
+        .unwrap_or(0)
+        .clamp(11, 24);
+    let width = (47 + column).min(area.width.saturating_sub(2));
     let height = (lines.len() as u16 + 4).min(area.height.saturating_sub(1));
     if width < 20 || height < 5 {
         return;
@@ -2780,16 +2868,31 @@ fn draw_help(paint: &mut Painter<'_, '_>, area: Rect) {
     );
     for (index, (key, action)) in lines.iter().enumerate().take(usize::from(height - 4)) {
         let row = y + 3 + index as u16;
-        paint.text(x + 2, row, x + 13, key, surface.fg(palette.text));
-        paint.text(x + 14, row, limit - 1, action, surface.fg(palette.muted));
+        paint.text(x + 2, row, x + 2 + column, key, surface.fg(palette.text));
+        paint.text(
+            x + 3 + column,
+            row,
+            limit - 1,
+            action,
+            surface.fg(palette.muted),
+        );
     }
 }
 
-fn draw_command_palette(paint: &mut Painter<'_, '_>, area: Rect) {
+fn draw_command_palette(paint: &mut Painter<'_, '_>, area: Rect, bound: &crate::keys::Bound) {
+    use crate::keys::Action as A;
     let lines = [
-        ("1", "Remove selected stopped session"),
-        ("2", "Clear all stopped sessions"),
-    ];
+        ("1", "Remove selected stopped session", A::PaletteRemove),
+        ("2", "Clear all stopped sessions", A::PaletteClear),
+    ]
+    .map(|(key, action, name)| {
+        (
+            bound
+                .label(key, &[name], true, " ")
+                .unwrap_or_else(|| "-".to_owned()),
+            action,
+        )
+    });
     let palette = *paint.palette;
     let width = 48.min(area.width.saturating_sub(2));
     let height = 7.min(area.height.saturating_sub(1));
@@ -2834,13 +2937,34 @@ fn draw_command_palette(paint: &mut Painter<'_, '_>, area: Rect) {
     }
 }
 
-fn draw_removal_prompt(paint: &mut Painter<'_, '_>, area: Rect, prompt: &RemovalPrompt) {
+fn draw_removal_prompt(
+    paint: &mut Painter<'_, '_>,
+    area: Rect,
+    prompt: &RemovalPrompt,
+    bound: &crate::keys::Bound,
+) {
+    use crate::keys::Action as A;
+    // Enter / y confirm, Esc / n cancel, as the user binds them.
+    let side = |builtin: &str, actions: &[A], word: &str| {
+        bound
+            .label(builtin, actions, true, " / ")
+            .map(|keys| format!("{keys} {word}"))
+    };
+    let answer = [
+        side("Enter / y", &[A::Select, A::Confirm], "confirm"),
+        side("Esc / n", &[A::Back, A::Deny], "cancel"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("    ");
     let detail = match prompt {
         RemovalPrompt::One(_) => "Remove the down row and clean up its dead pmux session?",
         RemovalPrompt::All { tracked, untracked } => {
             return draw_prompt_box(
                 paint,
                 area,
+                &answer,
                 "Clear stopped sessions",
                 &format!(
                     "Clean up {} tracked session(s); hide {} old row(s). Live sessions are refused.",
@@ -2850,10 +2974,16 @@ fn draw_removal_prompt(paint: &mut Painter<'_, '_>, area: Rect, prompt: &Removal
             );
         }
     };
-    draw_prompt_box(paint, area, "Remove stopped session", detail);
+    draw_prompt_box(paint, area, &answer, "Remove stopped session", detail);
 }
 
-fn draw_prompt_box(paint: &mut Painter<'_, '_>, area: Rect, title: &str, detail: &str) {
+fn draw_prompt_box(
+    paint: &mut Painter<'_, '_>,
+    area: Rect,
+    answer: &str,
+    title: &str,
+    detail: &str,
+) {
     let width = 68.min(area.width.saturating_sub(2));
     if width < 24 {
         return;
@@ -2906,7 +3036,7 @@ fn draw_prompt_box(paint: &mut Painter<'_, '_>, area: Rect, title: &str, detail:
         x + 2,
         y + height - 2,
         limit,
-        "Enter / y confirm    Esc / n cancel",
+        answer,
         surface.fg(paint.palette.muted),
     );
 }
@@ -4776,6 +4906,98 @@ mod tests {
         press(&mut monitor, KeyCode::Up);
         let (text, ..) = draw(&mut monitor, 40, 12);
         assert!(text.contains(" ls"), "{text}");
+        Ok(())
+    }
+
+    /// The bindings the host reports: the manifest defaults with `changes`
+    /// rebound.
+    fn rebound(changes: &[(&str, &[&str])]) -> crate::keys::Bound {
+        crate::keys::Bound::new(
+            crate::keys::tests_support::defaults("main")
+                .into_iter()
+                .map(
+                    |(action, defaults)| match changes.iter().find(|(name, _)| *name == action) {
+                        Some((_, chords)) => (
+                            action,
+                            chords.iter().map(|chord| chord.to_string()).collect(),
+                            true,
+                        ),
+                        None => (action, defaults, false),
+                    },
+                ),
+        )
+    }
+
+    #[test]
+    fn a_host_reporting_the_default_keys_draws_the_built_in_hints() -> Result<()> {
+        let mut monitor = fleet()?;
+        monitor.ui.help = true;
+        let (built_in, ..) = draw(&mut monitor, 160, 30);
+        monitor.ui.keys = rebound(&[]);
+        let (reported, ..) = draw(&mut monitor, 160, 30);
+        assert_eq!(reported, built_in);
+        Ok(())
+    }
+
+    #[test]
+    fn rebinding_quit_to_z_shows_z_in_the_footer_and_the_keys_panel() -> Result<()> {
+        let mut monitor = fleet()?;
+        monitor.ui.keys = rebound(&[("quit", &["z"]), ("up", &["ctrl+p"])]);
+        let (text, ..) = draw(&mut monitor, 160, 30);
+        let footer = text.lines().last().unwrap_or_default();
+        assert!(
+            footer.contains("z  quit") && !footer.contains("q  quit"),
+            "{footer}"
+        );
+        assert!(footer.contains("ctrl+p   ↓  move"), "{footer}");
+        monitor.ui.help = true;
+        let (text, ..) = draw(&mut monitor, 160, 30);
+        let quit = text
+            .lines()
+            .find(|line| line.contains("│ z ") && line.contains(" quit "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            column_of(quit, "│ z") + 14,
+            column_of(quit, "quit"),
+            "{quit}"
+        );
+        let moves = text
+            .lines()
+            .find(|line| line.contains("move, or scroll"))
+            .unwrap();
+        assert!(moves.contains("ctrl+p ↓ j"), "{moves}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unbound_action_loses_its_footer_hint_and_reads_none_in_the_panel() -> Result<()> {
+        let mut monitor = fleet()?;
+        monitor.ui.keys = rebound(&[("help", &[]), ("next_host", &["ctrl+n"])]);
+        let (text, ..) = draw(&mut monitor, 160, 30);
+        let footer = text.lines().last().unwrap_or_default();
+        assert!(!footer.contains("keys"), "{footer}");
+        monitor.ui.help = true;
+        let (text, ..) = draw(&mut monitor, 160, 30);
+        assert!(text.contains("ctrl+n shift+⇥"), "{text}");
+        assert!(
+            text.contains("next or previous host") && !text.contains("Shift-Tab: previous"),
+            "a rebound line drops the description that names the old key"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_removal_prompt_names_the_keys_that_answer_it() -> Result<()> {
+        let mut monitor = stopped_monitor();
+        press_char(&mut monitor, 'x');
+        let (text, ..) = draw(&mut monitor, 120, 30);
+        assert!(
+            text.contains("Enter / y confirm    Esc / n cancel"),
+            "{text}"
+        );
+        monitor.ui.keys = rebound(&[("confirm", &["o"]), ("deny", &[])]);
+        let (text, ..) = draw(&mut monitor, 120, 30);
+        assert!(text.contains("⏎ / o confirm    esc cancel"), "{text}");
         Ok(())
     }
 }

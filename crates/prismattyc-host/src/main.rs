@@ -1190,6 +1190,14 @@ struct HostState {
     last_transient_overlay_visible: bool,
     /// The dimmed, blurred layer under every open modal, and its fade.
     modal_scrim: modal_scrim::Scrim,
+    /// Counts changes to what the modal scrim blurs: pane cells, layout,
+    /// chrome and the paints between them and the scrim. The scrim builds a
+    /// new blur when it changes instead of reading the frame to find out.
+    backdrop_revision: u64,
+    /// What the hover labels, footer, toasts, server card and drag overlays
+    /// under the scrim showed last frame, as a signature; `None` when none
+    /// showed. A change in what they show, not their presence, is a change.
+    backdrop_extras: Option<u64>,
     last_frame_size: Option<(u32, u32)>,
     last_render_log: Option<Instant>,
     mux: mux::MuxRuntime,
@@ -4814,6 +4822,8 @@ impl App {
                 last_chrome_snapshot: None,
                 last_transient_overlay_visible: false,
                 modal_scrim: modal_scrim::Scrim::default(),
+                backdrop_revision: 0,
+                backdrop_extras: None,
                 last_frame_size: None,
                 last_render_log: None,
                 mux,
@@ -6457,6 +6467,27 @@ fn server_card_accepts_input(host: &HostState) -> bool {
 
 /// Paint the modal scrim when a modal is open, and keep frames coming while
 /// it fades in.
+/// What the paints between the panes and the modal scrim showed in one
+/// frame, folded into a signature.
+#[derive(Default)]
+struct BackdropExtras {
+    hasher: std::collections::hash_map::DefaultHasher,
+    any: bool,
+}
+
+impl BackdropExtras {
+    fn note(&mut self, shown: impl std::hash::Hash) {
+        self.any = true;
+        shown.hash(&mut self.hasher);
+    }
+
+    /// The signature, or `None` when nothing showed.
+    fn signature(&self) -> Option<u64> {
+        use std::hash::Hasher;
+        self.any.then(|| self.hasher.finish())
+    }
+}
+
 fn paint_modal_scrim(host: &mut HostState, buffer: &mut [u32], width: usize, height: usize) {
     let modal = open_modal(host).map(|name| modal_scrim::Dialog {
         name,
@@ -6476,7 +6507,10 @@ fn paint_modal_scrim(host: &mut HostState, buffer: &mut [u32], width: usize, hei
         return;
     };
     let look = modal_scrim::Look::new(host.theme.variant, host.window.scale_factor());
-    if host.modal_scrim.paint(buffer, width, height, look, level) {
+    if host
+        .modal_scrim
+        .paint(buffer, width, height, look, level, host.backdrop_revision)
+    {
         host.window.request_redraw();
     }
 }
@@ -7159,6 +7193,15 @@ fn rasterize_frame(
         rail_status_marker_changed(host.last_chrome_snapshot.as_ref(), &damage_snapshot.chrome);
     let layout_changed = damage_snapshot.layout_changed;
     let chrome_changed = damage_snapshot.chrome_changed;
+    // What the modal scrim blurs changed: pane cells, the layout or host
+    // chrome, or the frame repaints in full for its own reasons.
+    let backdrop_changed = reason.is_some()
+        || layout_changed
+        || chrome_changed
+        || damage_snapshot
+            .panes
+            .iter()
+            .any(|pane| !pane.dirty_rows.is_empty());
     let strip_changed = host
         .last_chrome_snapshot
         .as_ref()
@@ -8135,18 +8178,27 @@ fn rasterize_frame(
             &mut chrome_pass,
         );
     }
+    // These paints sit under the modal scrim. Each notes what it shows, so a
+    // change in that, not its mere presence, changes the backdrop.
+    let mut extras = BackdropExtras::default();
+    let pointer = host.pointer_px.map(|(x, y)| (x.to_bits(), y.to_bits()));
+    if let Some(drag) = host.space_reorder_drag.as_ref().filter(|drag| drag.active) {
+        extras.note(("space reorder", &drag.name, pointer));
+    }
     paint_space_reorder_overlay(host, buffer, width as usize, height as usize, geom);
     // Header-drag chip and dashed slot (issue #109, graphite only). The
     // drop itself reuses the strip drag-to-move routing.
     if geom.chrome.graphite {
         if let Some(drag) = host.strip_drag.as_ref().filter(|drag| drag.active) {
             if let StripDragKind::Pane { pane, .. } = drag.kind {
+                extras.note(("header drag", pane.get(), pointer));
                 paint_header_drag_overlay(host, buffer, width as usize, geom, pane);
             }
         }
     }
     // Arrange tooltip (#162), over the panes below the sidebar header.
     if let Some((button, name)) = arrange_tooltip(host) {
+        extras.note(("arrange", name, button.x, button.y, button.w, button.h));
         let below_header = graphite::Rect::new(
             button.x,
             button.y,
@@ -8163,6 +8215,7 @@ fn rasterize_frame(
         );
     }
     if let Some((anchor, label)) = sidebar_icon_tooltip(host) {
+        extras.note(("sidebar icon", &label, format!("{anchor:?}")));
         graphite::paint_tooltip(
             buffer,
             width as usize,
@@ -8173,6 +8226,7 @@ fn rasterize_frame(
         );
     }
     if let Some(label) = host.hyperlink_hover.label() {
+        extras.note(("link", &label));
         graphite::paint_tooltip(
             buffer,
             width as usize,
@@ -8183,6 +8237,7 @@ fn rasterize_frame(
         );
     }
     if let Some(label) = git_hover_label(host) {
+        extras.note(("git", &label));
         let cols = (width as usize / host.font.cell_w.max(1))
             .saturating_sub(2)
             .max(1);
@@ -8214,6 +8269,7 @@ fn rasterize_frame(
     // the same shortcuts as keycap chips; classic keeps the sentence.
     let footer_bottom = (height as usize).saturating_sub(host.mux.geom().chrome_bottom());
     if footer_visible {
+        extras.note(("footer", host.modifiers.bits()));
         let show_tabs = show_tab_strip(host);
         let graphite = host.spacing.chrome_style == config::ChromeStyle::Graphite;
         if geom.chrome.graphite {
@@ -8280,6 +8336,11 @@ fn rasterize_frame(
         }
     }
     if let (Some(view), Some(band)) = (walkthrough_caption_view(host), walkthrough_band(host)) {
+        extras.note((
+            "walkthrough",
+            format!("{view:?}"),
+            format!("{:?}", host.hover_target),
+        ));
         if geom.chrome.graphite {
             let hovered = match host.hover_target {
                 Some(HoverTarget::Caption(hit)) => hit,
@@ -8313,6 +8374,7 @@ fn rasterize_frame(
     // above a bottom rail, so it never covers the strip or the drop target.
     if host.drag_toaster {
         if let Some(label) = drag_toast_label(host, width as usize) {
+            extras.note(("drag toast", &label));
             let fill = focus_border_rgb(host.focus_border);
             let chip_h = host.font.cell_h.min(footer_bottom);
             let pad = host.mux.geom().window_pad;
@@ -8347,12 +8409,25 @@ fn rasterize_frame(
             host.server_busy,
         );
     if host.server_card_shown {
+        // One clock sample for what is painted and what the backdrop
+        // signature records, which is the card's text, not the raw age.
+        let now = SystemTime::now();
+        extras.note((
+            "server card",
+            server_state::shown(&host.server, now),
+            host.server_busy,
+        ));
         let server = host.server.clone();
         host.server_card_buttons =
-            server_state::paint(host, &server, buffer, width as usize, height as usize);
+            server_state::paint(host, &server, buffer, width as usize, height as usize, now);
     }
 
     // Everything above sits behind a modal; everything below is one.
+    let extras = extras.signature();
+    if backdrop_changed || extras != host.backdrop_extras {
+        host.backdrop_revision = host.backdrop_revision.wrapping_add(1);
+    }
+    host.backdrop_extras = extras;
     paint_modal_scrim(host, buffer, width as usize, height as usize);
     if let Some(picker) = host.theme_picker.as_ref() {
         let items = picker_items(picker.family.as_deref());
@@ -8436,7 +8511,7 @@ fn rasterize_frame(
             _ => "Enter run · Esc close · ↑↓/wheel move · C-←/→ filter",
         };
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&palette.query),
             query_focused: true,
             chips: Some((&chips, palette.chip_index())),
@@ -8647,7 +8722,7 @@ fn rasterize_frame(
                 })
         });
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&query),
             query_focused: picker.query_focused,
             chips: None,
@@ -8696,7 +8771,7 @@ fn rasterize_frame(
             rows: &rows,
         }];
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&query),
             query_focused: true,
             chips: None,
@@ -8775,7 +8850,7 @@ fn rasterize_frame(
                 .as_ref()
                 .is_some_and(space_panel::Panel::fixed_size)
             {
-                PaletteLayoutMode::FixedHeight
+                PaletteLayoutMode::FixedSize
             } else {
                 PaletteLayoutMode::ContentFit
             };

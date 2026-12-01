@@ -1,9 +1,10 @@
 //! Open-file budget for the installed daemon.
 //!
 //! Login services set the limit. This module does not call `setrlimit`. It
-//! counts open files when the daemon starts and after a pane is created, warns
-//! once at 80 percent of the soft limit, and publishes the count beside the
-//! socket for `pmux status`. A key delivered to a pane does not count.
+//! counts open files when the daemon starts, when a client connects or
+//! leaves, when a pane is created or removed, and when `pmux status` asks.
+//! It warns once at 80 percent of the soft limit and publishes the count
+//! beside the socket. A key delivered to a pane does not count.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -8018,6 +8018,21 @@ when the session has one pane.
     writer.finish()
 }
 
+/// Ask the daemon to sample, then read the published count before this
+/// connection closes. A key delivered to a pane does not come through here.
+fn sampled_fd_line(socket: &Path) -> Option<String> {
+    let mut client = Client::connect(socket).ok()?;
+    match client.request(|request_id| ControlRequest::Ping {
+        version: PROTOCOL_VERSION,
+        request_id,
+    }) {
+        Ok(prismattyc_mux::ControlResponseData::Pong) => {}
+        _ => return None,
+    }
+    let text = std::fs::read_to_string(prismattyc_mux::fd_budget::budget_path(socket)).ok()?;
+    prismattyc_mux::fd_budget::format_status(&text)
+}
+
 fn cmd_status(paths: &Paths) -> Result<()> {
     let liveness = probe_socket_liveness(&paths.socket);
     println!("socket: {}", paths.socket.display());
@@ -8030,10 +8045,7 @@ fn cmd_status(paths: &Paths) -> Result<()> {
             }
             println!("log:    {}", paths.logfile.display());
             let fds =
-                std::fs::read_to_string(prismattyc_mux::fd_budget::budget_path(&paths.socket))
-                    .ok()
-                    .and_then(|text| prismattyc_mux::fd_budget::format_status(&text))
-                    .unwrap_or_else(|| "fds:    unavailable".to_string());
+                sampled_fd_line(&paths.socket).unwrap_or_else(|| "fds:    unavailable".to_string());
             println!("{fds}");
         }
         SocketLiveness::Missing => {

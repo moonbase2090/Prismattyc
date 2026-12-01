@@ -4689,7 +4689,13 @@ impl ControlPlane {
                 package_version: env!("CARGO_PKG_VERSION").into(),
                 pid: std::process::id(),
             }),
-            ControlRequest::Ping { .. } => Ok(ControlResponseData::Pong),
+            ControlRequest::Ping { .. } => {
+                // Status asks with a ping. Sampling here is not on the input path.
+                if let Some(socket) = &self.mux_socket {
+                    crate::fd_budget::note(socket);
+                }
+                Ok(ControlResponseData::Pong)
+            }
             ControlRequest::PaneDirectory { pane_id, .. } => {
                 let directory = self
                     .live
@@ -7637,6 +7643,7 @@ impl ControlServer {
         let thread_plane = Arc::clone(&plane);
         let thread_shutdown = Arc::clone(&shutdown);
         let clients = Arc::new(AtomicUsize::new(0));
+        let accept_socket = path.clone();
         let accept_thread = match thread::Builder::new()
             .name("prism-control-accept".into())
             .spawn(move || {
@@ -7647,6 +7654,7 @@ impl ControlServer {
                     thread_shutdown,
                     clients,
                     thread_plugins,
+                    accept_socket,
                 )
             }) {
             Ok(thread) => thread,
@@ -7846,6 +7854,7 @@ fn accept_loop(
     shutdown: Arc<ShutdownGate>,
     clients: Arc<AtomicUsize>,
     plugins: Arc<crate::plugins::Service>,
+    socket: PathBuf,
 ) {
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
@@ -7860,10 +7869,14 @@ fn accept_loop(
                 let client_shutdown = Arc::clone(&shutdown);
                 let client_count = Arc::clone(&clients);
                 let client_plugins = plugins.clone();
+                let client_socket = socket.clone();
                 if thread::Builder::new()
                     .name("prism-control-client".into())
                     .spawn(move || {
                         let _guard = ClientCountGuard(client_count);
+                        // The accepted socket is already open. Sample again
+                        // after it closes so a departed client lowers the count.
+                        crate::fd_budget::note(&client_socket);
                         let _ = handle_client(
                             stream,
                             client_plane,
@@ -7871,6 +7884,7 @@ fn accept_loop(
                             client_shutdown,
                             client_plugins,
                         );
+                        crate::fd_budget::note(&client_socket);
                     })
                     .is_err()
                 {
@@ -9548,6 +9562,70 @@ function Read-Exact([int]$Count) {
                $stdout.Flush()\n\
              }\n",
         )
+    }
+
+    fn published_fd_used(path: &Path) -> u64 {
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{error} reading {}", path.display()));
+        text.split_whitespace()
+            .next()
+            .unwrap_or_else(|| panic!("empty open-file count {text:?}"))
+            .parse()
+            .unwrap_or_else(|error| panic!("{error} in {text:?}"))
+    }
+
+    #[test]
+    fn fd_budget_client_refreshes_the_count_without_a_new_pane() {
+        let (plane, _, _) = fixture(8);
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let budget = crate::fd_budget::budget_path(server.path());
+        let ping = ControlRequest::Ping {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        };
+
+        let mut first = UnixStream::connect(server.path()).unwrap();
+        let first_pong = request(&mut first, &ping);
+        assert!(matches!(
+            first_pong.body,
+            ControlResponseBody::Ok {
+                response: ControlResponseData::Pong
+            }
+        ));
+        let one_client = published_fd_used(&budget);
+
+        let mut second = UnixStream::connect(server.path()).unwrap();
+        let second_pong = request(&mut second, &ping);
+        assert!(matches!(
+            second_pong.body,
+            ControlResponseBody::Ok {
+                response: ControlResponseData::Pong
+            }
+        ));
+        let two_clients = published_fd_used(&budget);
+        assert!(
+            two_clients > one_client,
+            "one client published {one_client}, two published {two_clients}"
+        );
+
+        drop(second);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut after_drop = two_clients;
+        while Instant::now() < deadline {
+            after_drop = published_fd_used(&budget);
+            if after_drop < two_clients {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            after_drop < two_clients,
+            "dropping a client left the count at {after_drop}; two clients were {two_clients}"
+        );
+        assert!(after_drop > 0, "{after_drop}");
+        drop(first);
+        drop(server);
     }
 
     #[test]

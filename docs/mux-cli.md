@@ -878,8 +878,9 @@ fails with "not inside a pmux pane" when that variable is unset and
 The text is at most 64 bytes and must not contain control characters.
 `pmux status` is the daemon liveness verb. It does not set pane status.
 While the daemon is running it also prints open files in use against the
-soft limit (`fds: USED/LIMIT`). A daemon that has not published a count
-prints `fds: unavailable`.
+soft limit (`fds: USED/LIMIT`). The daemon samples when a client connects
+or leaves, when a pane is created or removed, and again when this command
+asks. A daemon that has not published a count prints `fds: unavailable`.
 
 ## Pane titles
 

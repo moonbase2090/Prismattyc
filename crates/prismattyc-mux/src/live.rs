@@ -1369,6 +1369,10 @@ impl LiveRuntime {
     pub(crate) fn remove_pane(&mut self, pane_id: u64) {
         if self.panes.remove(&pane_id).is_some() {
             self.watch.note();
+            // The pane's descriptors are closed by the drop above.
+            if let Some(socket) = &self.mux_socket {
+                crate::fd_budget::note(socket);
+            }
         }
     }
 

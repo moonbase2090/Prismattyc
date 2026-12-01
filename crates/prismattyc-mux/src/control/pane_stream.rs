@@ -193,6 +193,10 @@ impl ControlPlane {
         let Some(window) = window else {
             return;
         };
+        if let Ok(client) = self.require_active_client(client_raw) {
+            self.stream_clients.retain(|stream| *stream != client);
+            self.stream_clients.push(client);
+        }
         let _ = self.handle(ControlRequest::Resize {
             version: PROTOCOL_VERSION,
             request_id: 1,

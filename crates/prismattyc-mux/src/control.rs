@@ -2556,6 +2556,8 @@ pub struct ControlPlane {
     latest_client: HashMap<u64, ClientId>,
     /// Clients that sent `Resize { host: true }`.
     host_clients: HashSet<ClientId>,
+    /// Clients that opened a pane stream, least recently sized first.
+    stream_clients: Vec<ClientId>,
     /// `[mux] remote_size` policy.
     remote_size: RemoteSizePolicy,
     /// Per-pane inject hide/stuck watermark.
@@ -2689,6 +2691,7 @@ impl ControlPlane {
             host_viewports,
             latest_client: HashMap::new(),
             host_clients: HashSet::new(),
+            stream_clients: Vec::new(),
             remote_size: RemoteSizePolicy::Latest,
             mail_inject: HashMap::new(),
             mail_inject_last: HashMap::new(),
@@ -5054,6 +5057,7 @@ impl ControlPlane {
                 self.client_viewports.remove(&client);
                 self.client_agents.remove(&client);
                 self.host_clients.remove(&client);
+                self.stream_clients.retain(|stream| *stream != client);
                 for window_raw in viewport_windows {
                     let owner_before = self.size_owner_for(window_raw);
                     if self.latest_client.get(&window_raw) == Some(&client) {
@@ -6813,6 +6817,17 @@ impl ControlPlane {
             .map(Into::into)
     }
 
+    /// The viewport of the page stream that most recently sized this window
+    /// and is still connected.
+    fn remaining_stream_viewport(&self, window_raw: u64) -> Option<Viewport> {
+        self.stream_clients.iter().rev().find_map(|client| {
+            self.client_viewports
+                .get(client)
+                .and_then(|views| views.get(&window_raw))
+                .map(|view| (*view).into())
+        })
+    }
+
     fn remaining_viewport(&self, window_raw: u64) -> Option<Viewport> {
         if let Some(client) = self.latest_client.get(&window_raw) {
             if let Some(view) = self
@@ -6854,6 +6869,18 @@ impl ControlPlane {
     }
 
     fn apply_disconnect_viewport(&mut self, window_raw: u64) -> Result<(), ControlError> {
+        let host_present = self.host_clients.iter().any(|client| {
+            self.client_viewports
+                .get(client)
+                .is_some_and(|views| views.contains_key(&window_raw))
+        });
+        // A page stream still showing this window keeps its size when another
+        // viewer leaves, unless a desktop host shows it too.
+        if !host_present {
+            if let Some(view) = self.remaining_stream_viewport(window_raw) {
+                return self.apply_chosen_viewport(window_raw, view);
+            }
+        }
         let Some(view) = disconnect_decision(
             self.host_viewport(window_raw),
             self.remaining_viewport(window_raw),
@@ -19099,6 +19126,69 @@ function Read-Exact([int]$Count) {
                 .map(|frame| frame.is_none())
                 .unwrap_or(true),
             "the stream ends after its exit"
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn closing_one_stream_keeps_the_size_the_others_set() {
+        use crate::pane_stream::{ClientFrame, ServerFrame};
+        let (plane, _, pane) = live_fixture("streamsize");
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let snapshot_done = |frame: &ServerFrame| {
+            matches!(frame, ServerFrame::Snapshot { total, offset, data, .. }
+                if offset + data.len() as u64 == *total)
+        };
+        let open_at = |cols: u16, rows: u16| {
+            let mut stream = StreamClient::open(server.path(), pane, 0).0;
+            stream.until("the snapshot", snapshot_done);
+            stream.send(ClientFrame::Resize {
+                cols,
+                rows,
+                cell_px_w: 9,
+                cell_px_h: 18,
+            });
+            stream
+        };
+        let mut kept = open_at(120, 36);
+        kept.until("its size", |frame| {
+            matches!(
+                frame,
+                ServerFrame::Size {
+                    cols: 120,
+                    rows: 36,
+                    ..
+                }
+            )
+        });
+        let leaving = open_at(100, 30);
+        kept.until("the newer stream's size", |frame| {
+            matches!(
+                frame,
+                ServerFrame::Size {
+                    cols: 100,
+                    rows: 30,
+                    ..
+                }
+            )
+        });
+        // The newer stream leaves: the pane goes back to the size of the
+        // stream still showing it, not to its own starting size.
+        drop(leaving);
+        let seen = kept.until("the remaining stream's size", |frame| {
+            matches!(frame, ServerFrame::Size { .. })
+        });
+        assert!(
+            matches!(
+                seen.last(),
+                Some(ServerFrame::Size {
+                    cols: 120,
+                    rows: 36,
+                    ..
+                })
+            ),
+            "{seen:?}"
         );
         drop(server);
     }

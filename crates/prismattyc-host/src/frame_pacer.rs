@@ -42,6 +42,7 @@ impl FramePacer {
         self.interval = interval_for(millihertz);
     }
 
+    #[cfg(test)]
     pub(crate) fn interval(&self) -> Duration {
         self.interval
     }

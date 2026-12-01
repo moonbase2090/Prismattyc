@@ -181,6 +181,9 @@ is nothing, the step is wrong.
 
 Linux host tests require `Xvfb` and the X11 client libraries that winit loads.
 On Debian or Ubuntu, run `./scripts/install-render-test-deps.sh` to install them.
+CI sets `APT_DEBS_DIR` to a cached directory so the script installs from saved
+`.deb` files and downloads only what that directory lacks; leave it unset to
+download as usual.
 On Arch Linux, install `xorg-server-xvfb`, `libxcursor`, `libxi`, `libxrandr`,
 and `libxkbcommon-x11`. A missing executable or library fails the test.
 

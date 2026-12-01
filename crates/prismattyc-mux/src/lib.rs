@@ -13,6 +13,7 @@ pub mod attach_focus;
 mod attach_scan;
 pub mod attach_tabs;
 mod attention;
+pub mod compat;
 pub mod component_restart;
 pub mod config;
 mod control;

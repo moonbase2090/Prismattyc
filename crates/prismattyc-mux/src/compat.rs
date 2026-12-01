@@ -15,6 +15,8 @@
 //! the client then asks `server_info` for its release and takes its features
 //! from [`FEATURES`]' `since` versions.
 
+pub mod previous;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;

@@ -18736,4 +18736,46 @@ function Read-Exact([int]$Count) {
         );
         assert_eq!(server.plane().lock().unwrap().sequence(), 0);
     }
+
+    #[test]
+    fn the_previous_generations_update_requests_reach_todays_server() {
+        use crate::compat::previous::{Connection, Refused};
+        let (plane, _, _) = fixture(8);
+        let expected: Vec<(u64, String)> = plane
+            .domain
+            .sessions()
+            .map(|session| (session.id.get(), session.name.clone()))
+            .collect();
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let mut old = Connection::open(server.path(), Duration::from_secs(5)).unwrap();
+
+        let info = old.server_info().unwrap();
+        assert_eq!(info.package_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.pid, std::process::id());
+        let sessions: Vec<(u64, String)> = old
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .map(|session| (session.id, session.name))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(sessions, expected);
+
+        // A refusal comes back as the server worded it.
+        let error = old.shutdown_server(999).unwrap_err();
+        let refused = error.downcast_ref::<Refused>().expect("a refusal");
+        assert_eq!(refused.request, "shutdown_server");
+        assert!(!refused.code.is_empty(), "{refused:?}");
+        let error = old
+            .handoff_upgrade(999, Path::new("/nonexistent/pmuxd"))
+            .unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
+
+        // A registered client may stop the server.
+        let client = old.register_client().unwrap();
+        assert!(client > 0);
+        old.shutdown_server(client).unwrap();
+        drop(server);
+    }
 }

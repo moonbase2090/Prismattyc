@@ -236,6 +236,36 @@ impl Drop for LivePane {
     }
 }
 
+#[cfg(unix)]
+impl Drop for LivePane {
+    fn drop(&mut self) {
+        // Unblock a reader stuck on a full channel and a writer stuck on
+        // input, then end the child so a writer blocked in `write` returns.
+        // Join both threads so their PTY duplicates are closed with the pane.
+        let (_, closed_rx) = mpsc::sync_channel(0);
+        let _ = std::mem::replace(&mut self.from_pty_rx, closed_rx);
+        let (closed_tx, _) = mpsc::sync_channel::<Vec<u8>>(0);
+        self.to_child_tx = closed_tx;
+        if self.session.handed_off() {
+            // The next server owns the program. A writer blocked in a full
+            // PTY cannot be joined, and this process must not signal it.
+            self.io.request_stop();
+            if self.io.stopped() {
+                self.io.shutdown();
+            } else {
+                let _ = self.io.reader.take();
+                let _ = self.io.writer.take();
+            }
+            return;
+        }
+        // A child that has already exited is still ours. Kill only when it
+        // is running, so a writer blocked on a full PTY unblocks, then always
+        // join both threads. Their master duplicates close with the pane.
+        self.session.kill_and_reap();
+        self.io.shutdown();
+    }
+}
+
 /// What a console host asks for when it starts.
 #[cfg(any(windows, test))]
 const CURSOR_POSITION_REQUEST: &[u8] = b"\x1b[6n";
@@ -266,17 +296,24 @@ impl CursorRequest {
     }
 }
 
+/// How many pane I/O threads a close has joined. A close that detaches them
+/// leaves this unchanged, so the descriptor they hold stays open.
+#[cfg(all(test, unix))]
+static PANE_IO_JOINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// A pane's reader and writer threads on unix.
 ///
 /// The reader waits on the PTY and on a wake socket together, so a live update
 /// can stop it without reading more: output it has not read stays in the PTY
 /// for the next pmux server. Both threads own duplicates of the master, so
 /// stopping them never closes the pane's PTY or sends its program end of file.
+/// Closing the pane joins both threads so those duplicates are closed before
+/// the pane is gone.
 #[cfg(unix)]
 struct PaneIo {
     wake: std::os::unix::net::UnixStream,
-    reader: thread::JoinHandle<()>,
-    writer: thread::JoinHandle<()>,
+    reader: Option<thread::JoinHandle<()>>,
+    writer: Option<thread::JoinHandle<()>>,
 }
 
 /// A pane's output receiver, input sender and the threads behind them.
@@ -319,8 +356,8 @@ impl PaneIo {
             to_child_tx,
             Self {
                 wake,
-                reader,
-                writer,
+                reader: Some(reader),
+                writer: Some(writer),
             },
         ))
     }
@@ -332,7 +369,34 @@ impl PaneIo {
     }
 
     fn stopped(&self) -> bool {
-        self.reader.is_finished() && self.writer.is_finished()
+        self.reader_finished() && self.writer_finished()
+    }
+
+    fn reader_finished(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
+
+    fn writer_finished(&self) -> bool {
+        self.writer
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
+
+    /// Wake both threads and wait until their PTY duplicates are closed.
+    fn shutdown(&mut self) {
+        self.request_stop();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+            #[cfg(test)]
+            PANE_IO_JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+            #[cfg(test)]
+            PANE_IO_JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -726,6 +790,22 @@ impl LivePane {
     /// Start new reader and writer threads after a live update was abandoned.
     #[cfg(unix)]
     fn restart_io(&mut self, pane_id: u64) -> Result<()> {
+        // Drop the input sender so a writer waiting for more input exits.
+        let (closed, _) = mpsc::sync_channel::<Vec<u8>>(0);
+        self.to_child_tx = closed;
+        if self.io.stopped() {
+            // Both threads have left their PTY duplicates. Join them before
+            // opening a new pair.
+            self.io.shutdown();
+        } else {
+            // A writer blocked in a full PTY cannot be joined, and killing
+            // the program would lose the session the handoff just kept.
+            // Detach those threads; dropping the wake socket lets a polling
+            // reader exit. The blocked writer closes its duplicate when the
+            // write returns.
+            let _ = self.io.reader.take();
+            let _ = self.io.writer.take();
+        }
         let (from_pty_rx, to_child_tx, io) = PaneIo::start(&self.session, pane_id)?;
         self.from_pty_rx = from_pty_rx;
         self.to_child_tx = to_child_tx;
@@ -1245,8 +1325,88 @@ impl LivePane {
     }
 }
 
+/// A pane whose program could not be spawned. The session server stays up
+/// and the pane shows this text instead of taking the process down.
+struct SpawnFailure {
+    cols: u32,
+    rows: u32,
+    message: String,
+}
+
+impl SpawnFailure {
+    fn new(cols: u32, rows: u32, message: impl Into<String>) -> Self {
+        Self {
+            cols: cols.max(1),
+            rows: rows.max(1),
+            message: message.into(),
+        }
+    }
+
+    fn content(&self, pane_id: u64) -> PaneContent {
+        let width = self.cols.max(1) as usize;
+        let height = self.rows.max(1) as usize;
+        let mut lines = Vec::new();
+        for paragraph in self.message.lines() {
+            if paragraph.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let mut rest = paragraph;
+            while !rest.is_empty() {
+                let (head, tail) = split_at_width(rest, width);
+                lines.push(head.to_string());
+                rest = tail;
+            }
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.truncate(height);
+        while lines.len() < height {
+            lines.push(String::new());
+        }
+        PaneContent {
+            pane_id,
+            revision: 1,
+            cols: self.cols,
+            rows: self.rows,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: false,
+            alt_active: false,
+            child_alive: false,
+            child_pid: None,
+            lines,
+            cursor_shape: None,
+        }
+    }
+}
+
+/// Split `text` into a prefix of at most `width` bytes that ends on a char
+/// boundary, and the remainder.
+fn split_at_width(text: &str, width: usize) -> (&str, &str) {
+    if text.len() <= width {
+        return (text, "");
+    }
+    let mut end = width;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.split_at(end)
+}
+
+fn spawn_failure_message(error: &anyhow::Error) -> String {
+    format!("This pane did not start.\n{error:#}\nThe session server is still running.")
+}
+
+fn note_spawn_failure(pane_id: u64, error: &anyhow::Error) {
+    eprintln!("pmuxd: pane {pane_id} did not start ({error:#}); the server keeps running");
+}
+
 pub(crate) struct LiveRuntime {
     panes: HashMap<u64, LivePane>,
+    /// Panes whose spawn failed. They stay in the topology and show `message`.
+    failures: HashMap<u64, SpawnFailure>,
     mux_socket: Option<PathBuf>,
     watch: std::sync::Arc<PaneLogWatch>,
     pending_size_owner: Option<crate::remote_size::SizeOwner>,
@@ -1284,12 +1444,13 @@ impl LiveRuntime {
         watch: std::sync::Arc<PaneLogWatch>,
     ) -> Result<Self> {
         let mut panes = HashMap::new();
+        let mut failures = HashMap::new();
         for pane in geometry {
             let spawn = spawns
                 .get(&pane.pane_id)
                 .with_context(|| format!("missing spawn spec for pane {}", pane.pane_id))?;
             // Bootstrap panes belong to the unbound default session: no agent.
-            let runtime = LivePane::spawn(
+            match LivePane::spawn(
                 pane.pane_id,
                 spawn,
                 pane.cols as usize,
@@ -1301,11 +1462,22 @@ impl LiveRuntime {
                     agent_id: None,
                 },
                 std::sync::Arc::clone(&watch),
-            )?;
-            panes.insert(pane.pane_id, runtime);
+            ) {
+                Ok(runtime) => {
+                    panes.insert(pane.pane_id, runtime);
+                }
+                Err(error) => {
+                    note_spawn_failure(pane.pane_id, &error);
+                    failures.insert(
+                        pane.pane_id,
+                        SpawnFailure::new(pane.cols, pane.rows, spawn_failure_message(&error)),
+                    );
+                }
+            }
         }
         Ok(Self {
             panes,
+            failures,
             mux_socket,
             watch,
             pending_size_owner: None,
@@ -1325,7 +1497,7 @@ impl LiveRuntime {
         let (cell_w, cell_h) = sibling_id
             .and_then(|id| self.panes.get(&id).map(|pane| (pane.cell_w, pane.cell_h)))
             .unwrap_or((NOMINAL_CELL_W_PX, NOMINAL_CELL_H_PX));
-        let runtime = LivePane::spawn(
+        match LivePane::spawn(
             pane.pane_id,
             spawn,
             pane.cols as usize,
@@ -1337,9 +1509,26 @@ impl LiveRuntime {
                 agent_id,
             },
             std::sync::Arc::clone(&self.watch),
-        )?;
-        self.panes.insert(pane.pane_id, runtime);
+        ) {
+            Ok(runtime) => {
+                self.failures.remove(&pane.pane_id);
+                self.panes.insert(pane.pane_id, runtime);
+            }
+            Err(error) => {
+                // One pane's spawn error stays on that pane. The server keeps
+                // every other pane and keeps accepting clients.
+                note_spawn_failure(pane.pane_id, &error);
+                self.failures.insert(
+                    pane.pane_id,
+                    SpawnFailure::new(pane.cols, pane.rows, spawn_failure_message(&error)),
+                );
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn spawn_failed(&self, pane_id: u64) -> bool {
+        self.failures.contains_key(&pane_id)
     }
 
     /// The pane's working directory: what its shell last reported (OSC 7),
@@ -1364,7 +1553,9 @@ impl LiveRuntime {
     }
 
     pub(crate) fn remove_pane(&mut self, pane_id: u64) {
-        if self.panes.remove(&pane_id).is_some() {
+        let removed = self.panes.remove(&pane_id).is_some();
+        let failed = self.failures.remove(&pane_id).is_some();
+        if removed || failed {
             self.watch.note();
         }
     }
@@ -1469,7 +1660,7 @@ impl LiveRuntime {
     #[cfg(unix)]
     pub(crate) fn resume_after_handoff(&mut self) -> Result<()> {
         for (&id, pane) in &mut self.panes {
-            if pane.io.reader.is_finished() {
+            if pane.io.reader_finished() {
                 pane.restart_io(id)?;
             }
         }
@@ -1498,8 +1689,10 @@ impl LiveRuntime {
             out.push((pane.to_handoff(*id, master.as_raw_fd()), master));
         }
         for id in ids {
-            if let Some(pane) = self.panes.remove(&id) {
-                pane.session.abandon();
+            if let Some(mut pane) = self.panes.remove(&id) {
+                // The program keeps running for the next server. Drop joins
+                // the reader and writer so their master duplicates close.
+                pane.session.release_program();
             }
         }
         self.watch.note();
@@ -1551,6 +1744,7 @@ impl LiveRuntime {
     ) -> (Self, Vec<(u64, anyhow::Error)>) {
         let mut runtime = Self {
             panes: HashMap::new(),
+            failures: HashMap::new(),
             mux_socket,
             watch,
             pending_size_owner: None,
@@ -1580,6 +1774,7 @@ impl LiveRuntime {
     ) -> (Self, Vec<(u64, anyhow::Error)>) {
         let mut runtime = Self {
             panes: HashMap::new(),
+            failures: HashMap::new(),
             mux_socket,
             watch,
             pending_size_owner: None,
@@ -1617,6 +1812,11 @@ impl LiveRuntime {
     ) -> Result<()> {
         let mut resized = Vec::with_capacity(geometry.len());
         for pane in geometry {
+            if let Some(failure) = self.failures.get_mut(&pane.pane_id) {
+                failure.cols = pane.cols.max(1);
+                failure.rows = pane.rows.max(1);
+                continue;
+            }
             let runtime = self
                 .panes
                 .get_mut(&pane.pane_id)
@@ -1762,9 +1962,12 @@ impl LiveRuntime {
     }
 
     pub(crate) fn content(&self, pane_id: u64) -> Option<PaneContent> {
-        self.panes
+        if let Some(runtime) = self.panes.get(&pane_id) {
+            return Some(runtime.content(pane_id));
+        }
+        self.failures
             .get(&pane_id)
-            .map(|runtime| runtime.content(pane_id))
+            .map(|failure| failure.content(pane_id))
     }
 
     pub(crate) fn pane_state_snapshot(
@@ -1777,9 +1980,20 @@ impl LiveRuntime {
     }
 
     pub(crate) fn styled(&self, pane_id: u64, view_offset: Option<u32>) -> Option<PaneStyled> {
-        self.panes
-            .get(&pane_id)
-            .map(|runtime| runtime.styled(pane_id, view_offset))
+        if let Some(runtime) = self.panes.get(&pane_id) {
+            return Some(runtime.styled(pane_id, view_offset));
+        }
+        let failure = self.failures.get(&pane_id)?;
+        let content = failure.content(pane_id);
+        let runs = vec![Vec::new(); content.lines.len()];
+        Some(PaneStyled {
+            content,
+            runs,
+            view_offset,
+            max_view_scroll: Some(0),
+            child_mouse_tracking: Some(false),
+            child_mouse_sgr: Some(false),
+        })
     }
 
     /// Drain all panes. Returns Hive death notices plus per-pane output ticks
@@ -2674,6 +2888,7 @@ mod tests {
         let pane = spawn_test_pane(1, &sleep_spawn(BTreeMap::new()), None);
         let mut runtime = LiveRuntime {
             panes: HashMap::from([(1, pane)]),
+            failures: HashMap::new(),
             mux_socket: None,
             watch: PaneLogWatch::new(),
             pending_size_owner: None,
@@ -2715,6 +2930,7 @@ mod tests {
         let pane = spawn_test_pane(1, &sleep_spawn(BTreeMap::new()), None);
         let mut runtime = LiveRuntime {
             panes: HashMap::from([(1, pane)]),
+            failures: HashMap::new(),
             mux_socket: None,
             watch: PaneLogWatch::new(),
             pending_size_owner: None,
@@ -2866,6 +3082,7 @@ mod tests {
             });
             let mut runtime = LiveRuntime {
                 panes: HashMap::from([(1, pane)]),
+                failures: HashMap::new(),
                 mux_socket: None,
                 watch: PaneLogWatch::new(),
                 pending_size_owner: None,
@@ -2912,6 +3129,7 @@ mod tests {
         });
         let mut runtime = LiveRuntime {
             panes: HashMap::from([(1, pane)]),
+            failures: HashMap::new(),
             mux_socket: None,
             watch: PaneLogWatch::new(),
             pending_size_owner: None,
@@ -3327,5 +3545,59 @@ mod handoff_tests {
         assert!(error.to_string().contains("did not stop"), "{error}");
         old.resume_after_handoff().expect("resume");
         wait_for(&mut old, "after-abort");
+    }
+
+    /// Closing a pane whose child already exited must join a writer that was
+    /// blocked in the full PTY, instead of detaching it with its master dup.
+    #[test]
+    fn closing_a_reaped_pane_joins_the_writer_blocked_on_the_pty() {
+        let mut runtime = one_pane("exec sleep 30");
+        let pid = runtime.child_pid(1).expect("pid");
+        wait_until_writer_blocks(&runtime);
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.panes[&1].child_alive() && Instant::now() < deadline {
+            runtime.drain();
+            std::thread::yield_now();
+        }
+        assert!(
+            !runtime.panes[&1].child_alive(),
+            "the child must be reaped before the pane is closed"
+        );
+        let joined = PANE_IO_JOINS.load(std::sync::atomic::Ordering::Relaxed);
+        runtime.remove_pane(1);
+        let after = PANE_IO_JOINS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after >= joined + 2,
+            "closing a reaped pane must join its reader and writer, joined {joined} then {after}"
+        );
+    }
+
+    /// Fill the PTY until the writer is blocked in `write` and the input
+    /// queue stays full across yields. A fixed pause cannot see that.
+    fn wait_until_writer_blocks(runtime: &LiveRuntime) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match runtime.write(1, vec![b'x'; 4096]) {
+                Ok(()) => std::thread::yield_now(),
+                Err(LiveWriteError::Backpressure) if writer_stays_blocked(runtime) => return,
+                Err(LiveWriteError::Backpressure) => std::thread::yield_now(),
+                Err(error) => panic!("write failed while filling the PTY: {error:?}"),
+            }
+        }
+        panic!("the writer never blocked on the full PTY");
+    }
+
+    fn writer_stays_blocked(runtime: &LiveRuntime) -> bool {
+        for _ in 0..64 {
+            if !matches!(
+                runtime.write(1, vec![b'x'; 4096]),
+                Err(LiveWriteError::Backpressure)
+            ) {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
     }
 }

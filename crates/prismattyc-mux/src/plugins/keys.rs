@@ -6,7 +6,9 @@
 //! shared config. `pmux:keys/actions` asks which action a key the view
 //! received triggers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pmux_plugin_api::host::pmux::{keys::bindings::Binding, view::frame};
 use prismattyc_keys::{
@@ -105,8 +107,8 @@ impl ViewKeys {
     /// The bindings under the config at `path`, as the daemon gives them. A
     /// config that cannot be read or parsed fails closed: no chords.
     pub fn answer_bindings(&self, path: &Path) -> Vec<Binding> {
-        match user_contexts(path) {
-            Ok(user) => self.bindings(user.as_ref()),
+        match CONFIG.contexts(path) {
+            Ok(user) => self.bindings(user.as_deref()),
             Err(()) => self.unbound(),
         }
     }
@@ -114,8 +116,8 @@ impl ViewKeys {
     /// The action for `key` under the config at `path`, as the daemon asks.
     /// A config that cannot be read or parsed fails closed: no actions.
     pub fn answer(&self, path: &Path, key: &frame::Key) -> Option<String> {
-        let user = user_contexts(path).ok()?;
-        self.action(user.as_ref(), key)
+        let user = CONFIG.contexts(path).ok()?;
+        self.action(user.as_deref(), key)
     }
 }
 
@@ -159,6 +161,101 @@ pub(super) fn worker_answer(
 /// The `[key_contexts]` table of the config at `path`: none when there is
 /// no config or it has no such table, and an error when the file cannot be
 /// read or is not a config the keymap can read.
+/// The daemon's parsed `[key_contexts]`, shared by every view worker's key
+/// questions.
+static CONFIG: ConfigCache = ConfigCache::new();
+
+/// The `[key_contexts]` of the shared config, kept until the file changes.
+/// Views ask on every key and every frame, so the answer must not wait on a
+/// read and a parse; a stat of the file says whether the copy is current.
+pub(super) struct ConfigCache {
+    entry: Mutex<Option<Cached>>,
+    reads: AtomicUsize,
+}
+
+struct Cached {
+    path: PathBuf,
+    identity: Identity,
+    contexts: Result<Option<Arc<KeyContexts>>, ()>,
+}
+
+/// What changes when the config file is replaced or rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Identity {
+    /// The file's identity, none when there is no file, and an error when it
+    /// cannot be examined.
+    fn of(path: &Path) -> Result<Option<Self>, ()> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }))
+    }
+}
+
+impl ConfigCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            entry: Mutex::new(None),
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    /// The `[key_contexts]` at `path`, as [`user_contexts`] reads it, read
+    /// again only when the file's identity changed. No file means no table;
+    /// a file that cannot be examined, read or parsed is an error, so the
+    /// view fails closed.
+    pub(super) fn contexts(&self, path: &Path) -> Result<Option<Arc<KeyContexts>>, ()> {
+        let Some(identity) = Identity::of(path)? else {
+            return Ok(None);
+        };
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = entry.as_ref() {
+            if cached.path == path && cached.identity == identity {
+                return cached.contexts.clone();
+            }
+        }
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        // A change after the stat shows as a new identity next time, so the
+        // copy kept here is never trusted past it.
+        let contexts = user_contexts(path).map(|user| user.map(Arc::new));
+        *entry = Some(Cached {
+            path: path.to_owned(),
+            identity,
+            contexts: contexts.clone(),
+        });
+        contexts
+    }
+
+    /// How many times the file was read and parsed.
+    #[cfg(test)]
+    pub(super) fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
+    }
+}
+
 pub(super) fn user_contexts(path: &Path) -> Result<Option<KeyContexts>, ()> {
     #[derive(serde::Deserialize)]
     struct Tables {
@@ -557,5 +654,44 @@ default = ["space"]
             "another view"
         );
         assert_eq!(worker_answer(None, 7, &missing, &r), None, "no key actions");
+    }
+
+    #[test]
+    fn the_config_is_read_once_until_it_changes_and_still_fails_closed() {
+        let cache = ConfigCache::new();
+        let dir = std::env::temp_dir().join(format!("plugin-keys-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let quit = |cache: &ConfigCache| -> Result<Option<Vec<String>>, ()> {
+            Ok(cache
+                .contexts(&path)?
+                .map(|user| written(&user["plugin.org.moonbase.activity-monitor.main"]["quit"])))
+        };
+        assert_eq!(quit(&cache), Ok(None), "no config");
+        assert_eq!(cache.reads(), 0, "a missing file is not read");
+
+        let entry = |chord: &str| {
+            format!("[key_contexts.\"plugin.org.moonbase.activity-monitor.main\"]\nquit = [\"{chord}\"]\n")
+        };
+        std::fs::write(&path, entry("z")).unwrap();
+        for _ in 0..5 {
+            assert_eq!(quit(&cache), Ok(Some(vec!["z".to_string()])));
+        }
+        assert_eq!(cache.reads(), 1, "repeated questions read the file once");
+
+        std::fs::write(&path, entry("ctrl+q")).unwrap();
+        assert_eq!(quit(&cache), Ok(Some(vec!["ctrl+q".to_string()])));
+        assert_eq!(cache.reads(), 2, "a changed file is read again");
+
+        std::fs::write(&path, "[key_contexts\n").unwrap();
+        assert_eq!(quit(&cache), Err(()), "a broken file fails closed");
+        assert_eq!(quit(&cache), Err(()), "and stays closed while unchanged");
+        assert_eq!(cache.reads(), 3);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(quit(&cache), Err(()), "an unreadable path fails closed");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

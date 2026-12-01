@@ -39,7 +39,9 @@ use crate::{
     GeometryError, PaneId, PaneLayout, SessionId, WindowId, DEFAULT_MIN_COLS, DEFAULT_MIN_ROWS,
 };
 
-/// First public control-plane protocol version.
+/// The control protocol's generation. Within a generation requests and
+/// replies only grow, so clients and servers of different releases still
+/// connect; a request from another generation is refused. See [`crate::compat`].
 pub const PROTOCOL_VERSION: u16 = 1;
 const DEFAULT_EVENT_CAPACITY: usize = 256;
 const MAX_EVENT_CAPACITY: usize = 4096;
@@ -607,6 +609,13 @@ pub enum ControlRequest {
         version: u16,
         request_id: u64,
     },
+    /// The bootstrap question: the server's generation, release and features.
+    /// Always framed as generation 1 and answered whatever the client's
+    /// generation, so any client can learn which server it reached.
+    Hello {
+        version: u16,
+        request_id: u64,
+    },
     /// A pane's working directory, for the go-to-directory picker.
     PaneDirectory {
         version: u16,
@@ -1171,6 +1180,10 @@ impl ControlRequest {
                 version,
                 request_id,
             }
+            | Self::Hello {
+                version,
+                request_id,
+            }
             | Self::PaneDirectory {
                 version,
                 request_id,
@@ -1522,6 +1535,7 @@ impl ControlRequest {
             | Self::PublishActivity { .. }
             | Self::ReadActivity { .. }
             | Self::ServerInfo { .. }
+            | Self::Hello { .. }
             | Self::PaneDirectory { .. }
             | Self::Ping { .. }
             | Self::Snapshot { .. }
@@ -1625,6 +1639,12 @@ pub enum ControlResponseData {
     ServerInfo {
         package_version: String,
         pid: u32,
+    },
+    /// The answer to `hello`. A client ignores feature names it does not know.
+    Hello {
+        generation: u16,
+        package_version: String,
+        features: Vec<String>,
     },
     PaneDirectory {
         directory: crate::dir_list::PaneDirectory,
@@ -1868,7 +1888,7 @@ pub struct ControlError {
 }
 
 impl ControlError {
-    fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -4805,6 +4825,11 @@ impl ControlPlane {
                 ),
             );
         }
+        // Hello is answered across generations: it is how a client learns
+        // which side to update.
+        if let ControlRequest::Hello { .. } = request {
+            return ControlResponse::ok(request_id, crate::compat::hello());
+        }
         if version != PROTOCOL_VERSION {
             return ControlResponse::error(
                 request_id,
@@ -4854,6 +4879,7 @@ impl ControlPlane {
                 package_version: env!("CARGO_PKG_VERSION").into(),
                 pid: std::process::id(),
             }),
+            ControlRequest::Hello { .. } => Ok(crate::compat::hello()),
             ControlRequest::Ping { .. } => Ok(ControlResponseData::Pong),
             ControlRequest::PaneDirectory { pane_id, .. } => {
                 let directory = self
@@ -9781,6 +9807,33 @@ function Read-Exact([int]$Count) {
             error_code(&incompatible),
             ControlErrorCode::IncompatibleVersion
         );
+        // Hello is answered across generations, and its envelope carries the
+        // server's own generation, so a client of another one learns which
+        // side to update.
+        let hello = request(
+            &mut stream,
+            &ControlRequest::Hello {
+                version: 99,
+                request_id: 7,
+            },
+        );
+        assert_eq!(hello.version, PROTOCOL_VERSION);
+        let ControlResponseBody::Ok {
+            response:
+                ControlResponseData::Hello {
+                    generation,
+                    package_version,
+                    features,
+                },
+        } = &hello.body
+        else {
+            panic!("hello is answered whatever the client's generation: {hello:?}");
+        };
+        assert_eq!(*generation, PROTOCOL_VERSION);
+        assert_eq!(package_version, env!("CARGO_PKG_VERSION"));
+        assert!(features
+            .iter()
+            .any(|name| name == crate::compat::PANE_DIRECTORY));
         let stale = request(
             &mut stream,
             &ControlRequest::Ping {

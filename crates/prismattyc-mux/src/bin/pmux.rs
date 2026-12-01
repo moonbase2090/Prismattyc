@@ -4094,6 +4094,13 @@ fn cmd_doctor(paths: &Paths, key: Option<String>) -> Result<()> {
         "pmuxd running version: {daemon_version} (installed pmux: {})",
         env!("CARGO_PKG_VERSION")
     );
+    println!(
+        "{}",
+        protocol_report(prismattyc_mux::compat::negotiate(
+            &paths.socket,
+            std::time::Duration::from_secs(2),
+        ))
+    );
     let registered = client.request(|request_id| ControlRequest::RegisterClient {
         version: PROTOCOL_VERSION,
         request_id,
@@ -8804,6 +8811,35 @@ impl Client {
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(u64::from(timeout_ms) + 5_000)))?;
         Ok(())
+    }
+}
+
+/// `pmux doctor`'s line for the server's protocol generation and features.
+fn protocol_report(answer: Result<prismattyc_mux::compat::ServerCompat>) -> String {
+    use prismattyc_mux::compat::ServerCompat;
+    match answer {
+        Ok(ServerCompat::Compatible { features, .. }) => {
+            let missing: Vec<&str> = prismattyc_mux::compat::FEATURES
+                .iter()
+                .filter(|feature| !features.contains(feature.name))
+                .map(|feature| feature.label)
+                .collect();
+            if missing.is_empty() {
+                format!(
+                    "pmuxd protocol: generation {PROTOCOL_VERSION}, every feature this pmux uses"
+                )
+            } else {
+                format!(
+                    "pmuxd protocol: generation {PROTOCOL_VERSION}; it lacks {} (update it to use them)",
+                    missing.join(", ")
+                )
+            }
+        }
+        Ok(ServerCompat::Mismatch { server_generation }) => format!(
+            "pmuxd protocol: generation {server_generation}, not {PROTOCOL_VERSION}. {}",
+            prismattyc_mux::compat::mismatch_message(server_generation).0
+        ),
+        Err(error) => format!("pmuxd protocol: unknown ({error:#})"),
     }
 }
 

@@ -188,6 +188,55 @@ fn hyperlink_hover_respects_session_modal_and_view_lifetime() {
     std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
 }
 
+/// The modal scrim's backdrop revision, in its own window so its frames have
+/// their own time budget.
+#[test]
+fn modal_backdrop_follows_what_lies_under_it() {
+    const NAME: &str = "render_window_tests::modal_backdrop_follows_what_lies_under_it";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        run_in_private_display(NAME);
+        return;
+    }
+    struct Proof {
+        app: App,
+        completed: bool,
+    }
+    impl ApplicationHandler<UserAction> for Proof {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            let id = self.app.open_window(event_loop, false).unwrap();
+            let host = self.app.windows.get_mut(&id).unwrap();
+            App::paint(host).unwrap();
+            verify_modal_backdrop_revision(host);
+            self.completed = true;
+            self.app.windows.clear();
+            event_loop.exit();
+        }
+
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+    let event_loop = EventLoop::<UserAction>::with_user_event()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let cli = Cli::parse(["--no-splash", "/bin/cat"].into_iter().map(String::from)).unwrap();
+    let config = config::ConfigFile {
+        a11y: Some(config::A11ySection {
+            os_tree: Some(false),
+            announce: Some(false),
+        }),
+        ..Default::default()
+    };
+    let app = App::new(cli, config, None, event_loop.create_proxy()).unwrap();
+    let mut proof = Proof {
+        app,
+        completed: false,
+    };
+    event_loop.run_app(&mut proof).unwrap();
+    assert!(proof.completed);
+    std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
+}
+
 #[test]
 fn sidebar_keeps_blank_terminal_in_inactive_space() {
     const NAME: &str = "render_window_tests::sidebar_keeps_blank_terminal_in_inactive_space";
@@ -753,6 +802,87 @@ fn verify_restore_keeps_float(app: &mut App, event_loop: &ActiveEventLoop) {
     app.windows.clear();
 }
 
+/// The splash covers the restore card, and a click does not answer it.
+fn restore_card_is_hidden_while_the_splash_is_up(host: &mut HostState) {
+    host.splash.as_mut().expect("splash").animated = false;
+    let covered = frame(host);
+    let prompt = host.restore_prompt.take();
+    let splash_only = frame(host);
+    host.restore_prompt = prompt;
+    assert_eq!(
+        covered, splash_only,
+        "the restore card must not paint over the splash"
+    );
+    let device_id = winit::event::DeviceId::dummy();
+    host.pointer_px = Some((8.0, 8.0));
+    assert!(!restore_prompt::handle_pointer(
+        host,
+        &WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        }
+    ));
+    assert!(host.restore_prompt.is_some());
+}
+
+/// After the splash leaves, the first painted frame accepts Start fresh.
+fn click_start_fresh_on_the_first_frame(
+    app: &mut App,
+    event_loop: &ActiveEventLoop,
+    path: &std::path::Path,
+    saved: &attach_tabs::AttachTabsFile,
+) {
+    app.windows.clear();
+    let id = app.open_window(event_loop, false).unwrap();
+    {
+        let host = app.windows.get_mut(&id).unwrap();
+        assert!(host.splash.is_some() && host.restore_prompt.is_some());
+        restore_card_is_hidden_while_the_splash_is_up(host);
+        restore_prompt::test_expire_countdown(host);
+        host.splash = None;
+        let _first = frame(host);
+        let layout = host
+            .palette_layout
+            .clone()
+            .expect("the card is on the first frame after the splash");
+        assert!(
+            layout.panel_h < host.font.cell_h * crate::raster::PALETTE_FIXED_HEIGHT_CELLS,
+            "the prompt is {}px, the fixed card is {}px",
+            layout.panel_h,
+            host.font.cell_h * crate::raster::PALETTE_FIXED_HEIGHT_CELLS
+        );
+        let size = host.window.inner_size();
+        assert!(layout.panel_x > 0 && layout.panel_y > 0);
+        assert!(layout.panel_x + layout.panel_w < size.width as usize);
+        assert!(layout.panel_y + layout.panel_h < size.height as usize);
+        let row = layout
+            .rows
+            .iter()
+            .find(|row| row.global == 1)
+            .expect("Start fresh");
+        let x = layout.panel_x + layout.panel_w / 2;
+        let y = row.y + layout.geom.row_pitch_px / 2;
+        assert_eq!(palette_hit(&layout, x, y), Some(1));
+        host.pointer_px = Some((x as f64, y as f64));
+        let device_id = winit::event::DeviceId::dummy();
+        assert!(restore_prompt::handle_pointer(
+            host,
+            &WindowEvent::MouseInput {
+                device_id,
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+            }
+        ));
+        assert!(
+            host.restore_prompt.is_none(),
+            "Start fresh answers on the first frame"
+        );
+    }
+    app.windows.clear();
+    attach_tabs::persist_if_changed(path, &mut None, saved.clone()).unwrap();
+}
+
 /// Exercise the first-window cache boundary, not just the prompt's key map.
 fn verify_startup_restore(app: &mut App, event_loop: &ActiveEventLoop) {
     app.windows.clear();
@@ -805,6 +935,7 @@ fn verify_startup_restore(app: &mut App, event_loop: &ActiveEventLoop) {
             host.splash.is_some(),
             "a saved workspace still shows the splash"
         );
+        restore_card_is_hidden_while_the_splash_is_up(host);
         // The choice underneath is what the rest of this fixture drives.
         host.splash = None;
         assert_eq!(host.mux.pane_count(), 1);
@@ -937,6 +1068,7 @@ fn verify_startup_restore(app: &mut App, event_loop: &ActiveEventLoop) {
     assert_eq!(written.tabs[written.active_tab].title, "Locally renamed");
     assert_ne!(written, updated);
     attach_tabs::persist_if_changed(&path, &mut None, saved.clone()).unwrap();
+    click_start_fresh_on_the_first_frame(app, event_loop, &path, &saved);
 
     // Simulate another cold launch against the same intact saved layout.
     app.windows.clear();
@@ -1993,6 +2125,77 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
         thread::sleep(Duration::from_millis(70));
     }
     host.tab_strip_mode = prior_tab_strip_mode;
+}
+
+/// The modal scrim learns of a change under it from the frame's damage, not
+/// by reading pixels: an unchanged frame keeps the backdrop revision, and pane
+/// output under an open modal moves it, so the blur is built again.
+fn verify_modal_backdrop_revision(host: &mut HostState) {
+    host.palette = Some(Palette::default());
+    host.reduced_motion = true;
+    let _ = frame(host);
+    let _ = frame(host);
+    let settled = host.backdrop_revision;
+    let _ = frame(host);
+    assert_eq!(
+        host.backdrop_revision, settled,
+        "a frame with nothing new under the palette keeps the revision"
+    );
+    let _ = host
+        .emulator
+        .feed(b"\x1b[2;1Hpane output under the palette");
+    let _ = frame(host);
+    assert_ne!(
+        host.backdrop_revision, settled,
+        "pane output under the palette changes the revision"
+    );
+    let changed = host.backdrop_revision;
+    let _ = frame(host);
+    assert_eq!(host.backdrop_revision, changed, "and settles again");
+
+    // A still server card under the palette is not a change: frame after
+    // frame keeps the revision and builds no new blur.
+    let saved = host.server.clone();
+    host.server_card_dismissed = false;
+    host.server = crate::server_state::ServerState::Failed("first reason".into());
+    let _ = frame(host);
+    let _ = frame(host);
+    assert!(host.server_card_shown, "the card sits under the palette");
+    let still = host.backdrop_revision;
+    let builds = host.modal_scrim.blur_builds();
+    for _ in 0..10 {
+        let _ = frame(host);
+    }
+    assert_eq!(
+        host.backdrop_revision, still,
+        "a still card keeps the revision"
+    );
+    assert_eq!(
+        host.modal_scrim.blur_builds(),
+        builds,
+        "and builds no new blur"
+    );
+    // What it shows changing is a change.
+    host.server = crate::server_state::ServerState::Failed("second reason".into());
+    let _ = frame(host);
+    assert_ne!(
+        host.backdrop_revision, still,
+        "the card's new text changes it"
+    );
+    // So is one extra giving way to another in the same frame.
+    let card = host.backdrop_revision;
+    host.server = saved;
+    host.footer_until = Some(Instant::now() + Duration::from_secs(30));
+    let _ = frame(host);
+    assert!(!host.server_card_shown);
+    assert_ne!(
+        host.backdrop_revision, card,
+        "the card giving way to the footer changes it"
+    );
+    host.footer_until = None;
+    host.palette = None;
+    host.reduced_motion = false;
+    let _ = frame(host);
 }
 
 fn verify_render_guards(host: &mut HostState) {

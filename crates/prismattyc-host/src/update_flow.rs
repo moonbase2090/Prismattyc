@@ -893,7 +893,11 @@ fn install(
             (Some(file), !save, false)
         }
     };
-    let backup = file.clone().filter(|_| save && !restore_saved);
+    // A server one protocol generation behind gets a consent-only file: the
+    // sessions a live update may keep, with no layouts. It is not a backup,
+    // so nothing offers to restore it or says it is saved.
+    let consent_only = file.as_deref().is_some_and(is_consent_only);
+    let backup = restorable_backup(file.clone(), save, restore_saved, consent_only);
     let result = complete_install(
         &plan,
         &pmux,
@@ -920,7 +924,7 @@ fn install(
             }),
         }),
         Err(error) => {
-            if !save {
+            if !save || consent_only {
                 if let Some(path) = &file {
                     let _ = std::fs::remove_file(path);
                 }
@@ -929,6 +933,9 @@ fn install(
                 Some(path) => {
                     format!("Session configuration remains saved at {}", path.display())
                 }
+                None if consent_only => "The pmux server speaks an older protocol, so its \
+                    sessions were not saved as a backup; a refused live update stops nothing"
+                    .into(),
                 None if file.is_some() => {
                     "No restore backup was requested; the temporary session snapshot was discarded"
                         .into()
@@ -938,6 +945,28 @@ fn install(
             Err(error).context(context)
         }
     }
+}
+
+/// Whether the session configuration at `path` is consent only: written for
+/// a server of the previous protocol generation, with no layouts, and
+/// refused by `pmux session-config restore`.
+fn is_consent_only(path: &Path) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.get("consent_only").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// The saved file the user may restore later: one asked for (`save`), from
+/// this update's snapshot, and holding layouts.
+fn restorable_backup(
+    file: Option<PathBuf>,
+    save: bool,
+    restore_saved: bool,
+    consent_only: bool,
+) -> Option<PathBuf> {
+    file.filter(|_| save && !restore_saved && !consent_only)
 }
 
 /// Arguments for `pmux restart` of the session server.
@@ -1653,6 +1682,46 @@ pub(super) fn begin_idle_restart(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_consent_only_file_is_never_offered_as_a_backup() {
+        let dir = std::env::temp_dir().join(format!("consent-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let consent = dir.join("consent.json");
+        std::fs::write(
+            &consent,
+            r#"{"version":1,"consent_only":true,"session_ids":[1],"owners":[["work",null]],"space":{"version":1,"saved_at_unix":0,"sessions":[]}}"#,
+        )
+        .unwrap();
+        let saved = dir.join("saved.json");
+        std::fs::write(
+            &saved,
+            r#"{"version":1,"session_ids":[1],"owners":[["work",null]],"space":{"version":1,"saved_at_unix":0,"sessions":[]}}"#,
+        )
+        .unwrap();
+        assert!(is_consent_only(&consent));
+        assert!(!is_consent_only(&saved), "an ordinary saved configuration");
+        assert!(!is_consent_only(&dir.join("missing.json")));
+
+        // Save and restart with a server one generation behind: consent, no
+        // backup, so no Restore sessions prompt and no "saved at" line.
+        assert_eq!(
+            restorable_backup(Some(consent.clone()), true, false, true),
+            None
+        );
+        // The same choice with a server of this generation keeps the backup.
+        assert_eq!(
+            restorable_backup(Some(saved.clone()), true, false, false),
+            Some(saved.clone())
+        );
+        // Restart without saving, or restoring what was saved: no backup.
+        assert_eq!(
+            restorable_backup(Some(saved.clone()), false, false, false),
+            None
+        );
+        assert_eq!(restorable_backup(Some(saved), true, true, false), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[cfg(unix)]
     /// Tests that run commands through [`run`] hold this, so the check that

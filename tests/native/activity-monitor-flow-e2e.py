@@ -679,26 +679,12 @@ class Flow:
 
         Returns what was still running from this build's binaries after
         both trees were stopped, after killing it too.
-
-        The host's startup runs `pmux up`, which adopts this daemon under a
-        detached supervisor. Stop the host first so it cannot start another
-        daemon, then stop the daemon through the client. That shutdown is
-        intentional, so the supervisor leaves. Killing the daemon first looks
-        like a crash and the supervisor stays up.
         """
-        if self.host and self.host.poll() is None:
-            kill_tree(self.host)
-        try:
-            self.cli("stop", check=False, timeout=30)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        if self.daemon and self.daemon.poll() is None:
-            kill_tree(self.daemon)
-        deadline = time.monotonic() + 5
+        for process in (self.host, self.daemon):
+            if process and process.poll() is None:
+                kill_tree(process)
+        time.sleep(1)
         swept = self.leftovers()
-        while swept and time.monotonic() < deadline:
-            time.sleep(0.2)
-            swept = self.leftovers()
         for pid, command in swept:
             kill_pid(pid)
         if hasattr(getattr(self, "keys", None), "diagnostics"):

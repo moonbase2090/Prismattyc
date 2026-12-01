@@ -6579,34 +6579,6 @@ struct TransientOverlayState {
     transparency: bool,
 }
 
-/// Return whether host-drawn transient pixels are present in this frame.
-///
-/// Opening, closing, or swapping one of these forces a full frame. While the
-/// same set stays up, pane damage underneath still paints as a partial update
-/// and the overlay itself is drawn again. The live drag toast is gated before
-/// this pure predicate by its active drag label.
-fn transient_overlay_visible(state: TransientOverlayState) -> bool {
-    state.footer_visible
-        || state.splash
-        || state.restore_prompt
-        || state.palette
-        || state.theme_picker
-        || state.space_picker
-        || state.context_menu
-        || state.find_active
-        || state.tab_rename
-        || state.walkthrough
-        || state.drag_toast
-        || state.config_path
-        || state.config_error
-        || state.preedit
-        || state.bell_toasts
-        || state.title_notice
-        || state.hover_target
-        || state.save_space
-        || state.transparency
-}
-
 /// True when the `+` chip / `save_space` name prompt is the host-drawn overlay.
 ///
 /// The rail's `+` chip stays a compact glyph. Chrome snapshots therefore do
@@ -6690,6 +6662,12 @@ fn save_space_modal_open(edit: Option<&space_rail::RailEdit>) -> bool {
     edit.is_some_and(|edit| edit.target.is_none())
 }
 
+/// One bit per host-drawn transient overlay present in this frame.
+///
+/// Opening, closing, or swapping one of these forces a full frame. While the
+/// same set stays up, pane damage underneath still paints as a partial update
+/// and the overlay itself is drawn again. The live drag toast is gated before
+/// this pure function by its active drag label.
 fn overlay_bits(state: TransientOverlayState) -> u32 {
     let flags = [
         state.footer_visible,
@@ -26105,9 +26083,13 @@ mod tests {
                 },
             ),
         ];
-        assert!(!transient_overlay_visible(TransientOverlayState::default()));
+        assert_eq!(overlay_bits(TransientOverlayState::default()), 0);
+        let mut seen = 0u32;
         for (name, state) in cases {
-            assert!(transient_overlay_visible(state), "{name}");
+            let bits = overlay_bits(state);
+            assert_eq!(bits.count_ones(), 1, "{name}");
+            assert_eq!(seen & bits, 0, "{name} shares a bit with another overlay");
+            seen |= bits;
         }
     }
 

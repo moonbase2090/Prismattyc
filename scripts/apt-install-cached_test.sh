@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# The cached install uses saved .deb files when they cover the install, falls
+# back to a bounded download when they do not, and leaves the directory fit for
+# actions/cache. Fake sudo and apt-get stand in for the real ones.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+helper="$root/scripts/apt-install-cached.sh"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+failures=0
+mkdir -p "$work/bin"
+
+fail() {
+  echo "FAIL: $*" >&2
+  failures=$((failures + 1))
+}
+
+cat >"$work/bin/sudo" <<'S'
+#!/usr/bin/env bash
+exec "$@"
+S
+# Logs each call. FAKE_OFFLINE=fail makes --no-download installs fail, and
+# FAKE_UPDATE=fail makes every update fail. A download-only call saves a .deb
+# in the directory named by -o Dir::Cache::archives=.
+cat >"$work/bin/apt-get" <<'S'
+#!/usr/bin/env bash
+echo "$*" >>"$FAKE_LOG"
+dir=""
+for arg in "$@"; do
+  case "$arg" in Dir::Cache::archives=*) dir="${arg#Dir::Cache::archives=}" ;; esac
+done
+case " $* " in
+  *" update "*) [ "${FAKE_UPDATE:-ok}" = fail ] && exit 100; exit 0 ;;
+  *" --no-download "*) [ "${FAKE_OFFLINE:-ok}" = fail ] && exit 100; exit 0 ;;
+  *" --download-only "*) : >"$dir/pkg_1.0_amd64.deb"; exit 0 ;;
+  *) exit 0 ;;
+esac
+S
+chmod +x "$work/bin/sudo" "$work/bin/apt-get"
+
+run() {
+  local name="$1"
+  shift
+  : >"$work/$name.log"
+  FAKE_LOG="$work/$name.log" PATH="$work/bin:$PATH" "$helper" "$@" >"$work/$name.out" 2>"$work/$name.err"
+}
+
+# Warm: the saved packages cover the install, so nothing is downloaded.
+mkdir -p "$work/warm/partial"
+: >"$work/warm/lock"
+: >"$work/warm/pkg_1.0_amd64.deb"
+FAKE_OFFLINE=ok run warm "$work/warm" alpha beta || fail "warm: exit $?"
+[ "$(wc -l <"$work/warm.log" | tr -d ' ')" -eq 1 ] || fail "warm: want one apt-get call, got: $(cat "$work/warm.log")"
+grep -q -- "--no-download .*alpha beta" "$work/warm.log" || fail "warm: packages not passed in order: $(cat "$work/warm.log")"
+[ -f "$work/warm/pkg_1.0_amd64.deb" ] || fail "warm: saved package removed"
+[ ! -e "$work/warm/lock" ] && [ ! -e "$work/warm/partial" ] || fail "warm: lock or partial left behind"
+
+# Cold: the saved packages do not cover it, so update, download, then install.
+FAKE_OFFLINE=fail run cold "$work/cold" alpha beta || fail "cold: exit $?"
+want=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' --no-download alpha beta\n'
+want+=$'update -qq\n'
+want+=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' --download-only alpha beta\n'
+want+=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' alpha beta\n'
+[ "$(cat "$work/cold.log")" = "${want%$'\n'}" ] || fail "cold: calls differ: $(cat "$work/cold.log")"
+[ -f "$work/cold/pkg_1.0_amd64.deb" ] || fail "cold: downloaded package not kept for the cache"
+
+# An index that never updates stops the install before any package is installed.
+code=0
+FAKE_OFFLINE=fail FAKE_UPDATE=fail run broken "$work/broken" alpha || code=$?
+[ "$code" -eq 100 ] || fail "broken: exit $code, want 100"
+[ "$(grep -c '^update' "$work/broken.log")" -eq 3 ] || fail "broken: want 3 update attempts: $(cat "$work/broken.log")"
+if grep -q -e '--download-only' "$work/broken.log"; then
+  fail "broken: downloaded after the index failed"
+fi
+
+for args in "" "$work/x"; do
+  code=0
+  # shellcheck disable=SC2086
+  "$helper" $args 2>/dev/null || code=$?
+  [ "$code" -eq 2 ] || fail "usage '$args': exit $code, want 2"
+done
+
+if [ "$failures" -ne 0 ]; then
+  echo "$failures check(s) failed" >&2
+  exit 1
+fi
+echo "apt-install-cached: all checks passed"

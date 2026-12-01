@@ -350,6 +350,9 @@ jobs:
       - name: Check the install download time limit
         run: bash scripts/fetch-with-time-limit_test.sh
 
+      - name: Check the cached package install
+        run: bash scripts/apt-install-cached_test.sh
+
       - name: Check workspace
         run: |
           cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
@@ -629,6 +632,18 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
+      # The runner's package mirror stalls now and then. Keep the downloaded
+      # .deb files for a week at a time so a warm run installs without it.
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-windows-check-gcc-mingw-w64-x86-64-${{ steps.apt_week.outputs.week }}
+
       - name: Install Rust toolchain and MinGW
         run: |
           set -euo pipefail
@@ -647,8 +662,7 @@ jobs:
           rustup toolchain install 1.90.0 --profile minimal
           rustup default 1.90.0
           rustup target add x86_64-pc-windows-gnu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          ./scripts/apt-install-cached.sh "$RUNNER_TEMP/apt-debs" gcc-mingw-w64-x86-64
           if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
             echo "error: x86_64-w64-mingw32-gcc is missing after install" >&2
             exit 1
@@ -683,6 +697,18 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
+      # The runner's package mirror stalls now and then. Keep the downloaded
+      # .deb files for a week at a time so a warm run installs without it.
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-windows-test-gcc-mingw-w64-x86-64-wine64-${{ steps.apt_week.outputs.week }}
+
       - name: Install Rust toolchain, MinGW, and Wine
         run: |
           set -euo pipefail
@@ -703,9 +729,7 @@ jobs:
           # A stalled download here used to hang until the job limit.
           fetch=./scripts/fetch-with-time-limit.sh
           "$fetch" 180 3 rustup target add x86_64-pc-windows-gnu
-          "$fetch" 60 3 sudo apt-get update -qq
-          "$fetch" 240 3 sudo apt-get install -y -qq --download-only gcc-mingw-w64-x86-64 wine64
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 wine64
+          ./scripts/apt-install-cached.sh "$RUNNER_TEMP/apt-debs" gcc-mingw-w64-x86-64 wine64
           if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
             echo "error: x86_64-w64-mingw32-gcc is missing after install" >&2
             exit 1

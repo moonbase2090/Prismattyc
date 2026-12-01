@@ -487,7 +487,7 @@ fn wait_for_new_server(paths: &Paths, expected: String) -> LiveUpdate {
 /// Whether the running server speaks the protocol generation before this
 /// one. Its update requests then go in that generation's shapes; it refuses
 /// this generation's.
-fn previous_generation(paths: &Paths) -> bool {
+pub(super) fn previous_generation(paths: &Paths) -> bool {
     use prismattyc_mux::compat::{negotiate, previous, ServerCompat};
     // Before the first bump the previous generation is this one, so tests
     // drive the path against today's server.
@@ -506,7 +506,9 @@ fn previous_generation(paths: &Paths) -> bool {
     )
 }
 
-fn previous_sessions(paths: &Paths) -> Result<Vec<prismattyc_mux::compat::previous::Session>> {
+pub(super) fn previous_sessions(
+    paths: &Paths,
+) -> Result<Vec<prismattyc_mux::compat::previous::Session>> {
     prismattyc_mux::compat::previous::Connection::open(&paths.socket, Duration::from_secs(5))?
         .sessions()
 }
@@ -514,7 +516,7 @@ fn previous_sessions(paths: &Paths) -> Result<Vec<prismattyc_mux::compat::previo
 /// The consented sessions, checked against a previous-generation server.
 /// The consent file was written by that generation's pmux, so only its ids
 /// and names are read: the rest of it may have another shape.
-fn previous_consented(
+pub(super) fn previous_consented(
     file: &Path,
     running: &[prismattyc_mux::compat::previous::Session],
 ) -> Result<Vec<u64>> {

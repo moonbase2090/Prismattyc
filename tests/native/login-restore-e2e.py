@@ -591,10 +591,17 @@ def live_update_previous(f):
         return f.cli("save-buffer", pane_id, "-")
     f.cli("send", pane_id, "echo before-$$", "--enter")
     wait_for(lambda: f"before-{pid}" in screen(), "output before the update")
-    consent = f.root / "consent.json"
-    f.cli("session-config", "save", consent)
     f.env["PMUX_TEST_PREVIOUS_GENERATION"] = "1"
     try:
+        # Consent written and checked in the older server's shapes: ids,
+        # names and spaces only.
+        consent = f.root / "consent.json"
+        f.cli("session-config", "save", consent)
+        saved = json.loads(consent.read_text())
+        assert sorted(name for name, _ in saved["owners"]) == sorted(s["name"] for s in f.snapshot()), saved
+        assert saved["space"]["sessions"] == [], "the older server's layouts cannot be read"
+        f.cli("session-config", "check", consent)
+
         # The version check reads the older server in its shapes.
         daemon_report = json.loads(f.cli("versions"))["daemon"]
         assert daemon_report.get("generation") == 1 and daemon_report.get("pid"), daemon_report

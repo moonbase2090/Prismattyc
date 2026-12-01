@@ -26,6 +26,9 @@ pub(super) fn run(paths: &Paths, args: Vec<String>) -> Result<()> {
         matches!(verb.as_str(), "save" | "check" | "restore"),
         "use save, check, or restore"
     );
+    if verb != "restore" && super::lifecycle::previous_generation(paths) {
+        return previous_generation(verb, paths, Path::new(file));
+    }
     let mut client = Client::connect(&paths.socket)?;
     let ControlResponseData::ClientRegistered { client_id } =
         client.request(|request_id| ControlRequest::RegisterClient {
@@ -70,6 +73,44 @@ fn save(client: &mut Client, paths: &Paths, file: &Path) -> Result<()> {
     output.write_all(&serde_json::to_vec_pretty(&config)?)?;
     output.sync_all()?;
     println!("Saved {} sessions to {}.", sessions.len(), file.display());
+    Ok(())
+}
+
+/// Save or check the consent for a server one protocol generation behind.
+/// Only session ids, names and their spaces can be read from it in a fixed
+/// shape, so the file holds those and no layouts: it is consent for a live
+/// update, which keeps the sessions as they are, not a backup to restore.
+fn previous_generation(verb: &str, paths: &Paths, file: &Path) -> Result<()> {
+    let running = super::lifecycle::previous_sessions(paths)?;
+    if verb == "check" {
+        super::lifecycle::previous_consented(file, &running)?;
+        println!("Session configuration is unchanged.");
+        return Ok(());
+    }
+    let config = Configuration {
+        version: 1,
+        session_ids: running.iter().map(|session| session.id).collect(),
+        view: attach_tabs::load(&paths.space_view_path()),
+        space: from_sessions(&[]),
+        owners: running
+            .iter()
+            .map(|session| (session.name.clone(), session.space_id.clone()))
+            .collect(),
+    };
+    if let Some(parent) = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && !p.exists())
+    {
+        prismattyc_mux::private_fs::create_dir(parent)?;
+    }
+    let mut output =
+        prismattyc_mux::private_fs::open(file, OpenOptions::new().write(true).create_new(true))
+            .context(
+                "create session configuration; choose a new filename to keep an earlier backup",
+            )?;
+    output.write_all(&serde_json::to_vec_pretty(&config)?)?;
+    output.sync_all()?;
+    println!("Saved {} sessions to {}.", running.len(), file.display());
     Ok(())
 }
 

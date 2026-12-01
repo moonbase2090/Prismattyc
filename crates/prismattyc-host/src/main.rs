@@ -21860,6 +21860,13 @@ impl App {
         let mut start = false;
         let mut stop = false;
         let incompatible = matches!(self.server, server_state::ServerState::Incompatible { .. });
+        let live_update = matches!(
+            self.server,
+            server_state::ServerState::Incompatible {
+                server_generation,
+                update_server: true,
+            } if server_state::live_update_offered(server_generation)
+        );
         for host in self.windows.values_mut() {
             if host.server != self.server || host.server_busy != busy {
                 host.server = self.server.clone();
@@ -21874,6 +21881,13 @@ impl App {
             match host.server_card_request.take() {
                 // The server of another generation is running and refuses
                 // this app's requests; neither start nor a saving stop applies.
+                // The card's primary action on a server one generation behind
+                // is the live update, which the update flow confirms and runs
+                // in that generation's requests.
+                Some(server_state::CardAction::Start) if live_update => {
+                    host.toast_update_action = Some(update_flow::Action::StartOneConfirm);
+                    host.dirty = true;
+                }
                 Some(server_state::CardAction::Start | server_state::CardAction::Stop)
                     if incompatible => {}
                 Some(server_state::CardAction::Start) => start = true,

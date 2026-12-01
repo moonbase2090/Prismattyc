@@ -24,8 +24,9 @@ pub(crate) enum ServerState {
     Failed(String),
     /// The server answers but speaks another protocol generation, so the app
     /// cannot use it. `update_server` when the server is the older side.
-    /// The card offers no live update for it: the update flow's requests use
-    /// this app's generation, which the older server refuses.
+    /// The card offers the live update only for the generation just before
+    /// this one ([`live_update_offered`]), whose update requests the app
+    /// still speaks; an older server refuses this generation's.
     Incompatible {
         server_generation: u16,
         update_server: bool,
@@ -51,6 +52,22 @@ pub(crate) fn next(state: &ServerState, live: bool, now: SystemTime) -> ServerSt
         // Failed keeps its message until the next start or a live sample.
         (other, false) => other.clone(),
     }
+}
+
+/// Whether the app can update a server of `server` generation live: the
+/// server is older than the app (`app`) and speaks the one older generation
+/// whose update requests the app still sends (`dialect`).
+pub(crate) fn updatable(server: u16, app: u16, dialect: u16) -> bool {
+    server < app && server == dialect
+}
+
+/// [`updatable`] for this build.
+pub(crate) fn live_update_offered(server_generation: u16) -> bool {
+    updatable(
+        server_generation,
+        prismattyc_mux::PROTOCOL_VERSION,
+        prismattyc_mux::compat::previous::GENERATION,
+    )
 }
 
 /// The state after the server said which protocol it speaks: another
@@ -366,9 +383,10 @@ fn copy(state: &ServerState, now: SystemTime) -> CardCopy {
                 "It speaks an older protocol than this app, so the".into(),
                 "app cannot use it. Your sessions keep running.".into(),
             ],
-            // No live update to offer: the update flow's requests use this
-            // app's generation, which the older server refuses.
-            primary: None,
+            // A live update reaches only the generation just before this
+            // one: its update requests are the ones this app still speaks.
+            primary: live_update_offered(*server_generation)
+                .then_some("Update the pmux server now"),
             footer: generations(*server_generation),
         },
         ServerState::Incompatible {
@@ -615,6 +633,14 @@ pub(crate) fn card_key(state: &ServerState, overlay: Option<&str>) -> CardKey {
         {
             CardKey::Act(CardAction::Start)
         }
+        Some("activate")
+            if matches!(state, ServerState::Incompatible {
+                server_generation,
+                update_server: true,
+            } if live_update_offered(*server_generation)) =>
+        {
+            CardKey::Act(CardAction::Start)
+        }
         Some("activate") => CardKey::Swallow,
         _ => CardKey::Pass,
     }
@@ -820,6 +846,27 @@ mod tests {
     }
 
     #[test]
+    fn the_live_update_reaches_only_the_generation_just_before_the_apps() {
+        // An app at 2 that still speaks 1 updates a server at 1.
+        assert!(updatable(1, 2, 1));
+        // Two behind, or a dialect this app no longer keeps: no update.
+        assert!(!updatable(1, 3, 2));
+        assert!(!updatable(0, 2, 1));
+        // The same generation, or a newer server: nothing to update.
+        assert!(!updatable(2, 2, 1));
+        assert!(!updatable(1, 1, 1));
+        assert!(!updatable(3, 2, 1));
+        // This build: a server one generation behind is offered the update
+        // exactly when this build keeps that generation's requests.
+        let behind = prismattyc_mux::PROTOCOL_VERSION.saturating_sub(1);
+        assert_eq!(
+            live_update_offered(behind),
+            behind == prismattyc_mux::compat::previous::GENERATION
+                && behind < prismattyc_mux::PROTOCOL_VERSION
+        );
+    }
+
+    #[test]
     fn another_generation_gets_the_card_and_no_feature_notice() {
         // The card names the side to update; a feature notice beside it
         // would tell an app user to update the server instead.
@@ -863,13 +910,23 @@ mod tests {
         );
         let (title, buttons) = rows(&older);
         assert_eq!(title, "The pmux server needs an update");
-        assert_eq!(
-            buttons,
-            ["Open a local shell"],
-            "no live update: the older server refuses the update flow's requests"
-        );
+        // The live update is offered only when this build still speaks the
+        // older server's update requests (one generation behind).
         let enter = Some("activate");
-        assert_eq!(card_key(&older, enter), CardKey::Swallow);
+        if live_update_offered(prismattyc_mux::PROTOCOL_VERSION - 1) {
+            assert_eq!(
+                buttons,
+                ["Update the pmux server now", "Open a local shell"]
+            );
+            assert_eq!(card_key(&older, enter), CardKey::Act(CardAction::Start));
+        } else {
+            assert_eq!(
+                buttons,
+                ["Open a local shell"],
+                "no live update: the older server refuses the update flow's requests"
+            );
+            assert_eq!(card_key(&older, enter), CardKey::Swallow);
+        }
 
         let newer = answered(
             &ServerState::Running,

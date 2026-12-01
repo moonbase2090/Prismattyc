@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Test only, never in a release: build this crate one protocol generation
+# ahead, to prove an update of a server of the current generation.
+test-next-generation = []
+
 [dependencies]
 prismattyc-keys = { path = "../prismattyc-keys" }
 prismattyc-process = { path = "../prismattyc-process" }

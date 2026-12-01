@@ -42,7 +42,13 @@ use crate::{
 /// The control protocol's generation. Within a generation requests and
 /// replies only grow, so clients and servers of different releases still
 /// connect; a request from another generation is refused. See [`crate::compat`].
-pub const PROTOCOL_VERSION: u16 = 1;
+/// The `test-next-generation` feature (never in a release) builds one ahead,
+/// to prove updating a server of this generation.
+pub const PROTOCOL_VERSION: u16 = if cfg!(feature = "test-next-generation") {
+    2
+} else {
+    1
+};
 const DEFAULT_EVENT_CAPACITY: usize = 256;
 const MAX_EVENT_CAPACITY: usize = 4096;
 const MAX_EVENT_BATCH: usize = 256;
@@ -18740,6 +18746,12 @@ function Read-Exact([int]$Count) {
     #[test]
     fn the_previous_generations_update_requests_reach_todays_server() {
         use crate::compat::previous::{Connection, Refused};
+        // The server here is this build's. Built a generation ahead
+        // (`test-next-generation`) it rightly refuses the previous
+        // generation's requests; the cross-generation proof covers that.
+        if crate::compat::previous::GENERATION != PROTOCOL_VERSION {
+            return;
+        }
         let (plane, _, _) = fixture(8);
         let expected: Vec<(u64, String)> = plane
             .domain

@@ -370,3 +370,98 @@ fn a_program_that_opens_and_closes_the_alternate_screen_in_one_feed_leaves_the_p
     assert_eq!(terminal.view_offset(), 3);
     assert_eq!(terminal.selection_text(), "one");
 }
+
+/// The JSON a pane stream sends: the emulator's exported state.
+fn snapshot_of(bytes: &[u8], columns: usize, rows: usize, scrollback: usize) -> Vec<u8> {
+    let mut emulator = Emulator::new(columns, rows, scrollback);
+    emulator.feed(bytes);
+    serde_json::to_vec(&emulator.export_state().unwrap()).unwrap()
+}
+
+fn all_runs(terminal: &PageTerminal) -> Vec<(String, Vec<[u32; RUN_STRIDE]>)> {
+    (0..terminal.rows())
+        .map(|row| runs(terminal, row))
+        .collect()
+}
+
+#[test]
+fn a_restored_snapshot_then_the_rest_of_the_stream_matches_the_whole_stream() {
+    let mut before = Vec::new();
+    for line in 0..12 {
+        before.extend_from_slice(format!("\x1b[1;3{}mline {line}\x1b[0m\r\n", line % 8).as_bytes());
+    }
+    before.extend_from_slice(b"\x1b[?2004h\x1b[?1h\x1b[>1u\x1b[5 q$ ");
+    let after: &[u8] = b"ls\r\n\x1b[42mok\x1b[0m\r\n$ \x1b[3D";
+
+    let mut whole = PageTerminal::new(24, 6, 100);
+    whole.feed(&before);
+    whole.feed(after);
+
+    // The page starts at its own size; the snapshot brings the pane's.
+    let mut restored = PageTerminal::new(80, 24, 100);
+    restored.restore(&snapshot_of(&before, 24, 6, 100)).unwrap();
+    assert_eq!((restored.columns(), restored.rows()), (24, 6));
+    restored.feed(after);
+
+    assert_eq!(all_runs(&restored), all_runs(&whole));
+    assert_eq!(restored.cursor(), whole.cursor());
+    assert_eq!(restored.input_modes(), whole.input_modes());
+    assert!(restored.input_modes().bracketed_paste);
+    assert!(restored.input_modes().cursor_keys_app);
+    assert_eq!(restored.input_modes().kitty_flags, 1);
+    assert!(restored.cursor().blink);
+}
+
+#[test]
+fn a_restored_snapshot_keeps_the_panes_scrollback() {
+    let mut bytes = Vec::new();
+    for line in 0..30 {
+        bytes.extend_from_slice(format!("line {line}\r\n").as_bytes());
+    }
+    let mut terminal = PageTerminal::new(20, 5, 100);
+    terminal.restore(&snapshot_of(&bytes, 20, 5, 100)).unwrap();
+    assert!(terminal.scroll_view(1000));
+    assert!(runs(&terminal, 0).0.starts_with("line 0"));
+    terminal.scroll_to_bottom();
+    assert!(runs(&terminal, 3).0.starts_with("line 29"));
+}
+
+#[test]
+fn restore_returns_to_the_live_view_with_no_selection_and_redraws_every_row() {
+    let mut terminal = PageTerminal::new(20, 4, 100);
+    for line in 0..10 {
+        terminal.feed(format!("old {line}\r\n").as_bytes());
+    }
+    terminal.scroll_view(3);
+    terminal.select_start(0, 0);
+    terminal.select_extend(1, 3);
+    let _ = terminal.take_dirty_rows();
+
+    terminal
+        .restore(&snapshot_of(b"new screen", 20, 4, 100))
+        .unwrap();
+    assert_eq!(terminal.view_offset(), 0);
+    assert!(!terminal.has_selection());
+    assert_eq!(terminal.take_dirty_rows(), vec![0, 1, 2, 3]);
+    assert!(runs(&terminal, 0).0.starts_with("new screen"));
+}
+
+#[test]
+fn a_snapshot_that_does_not_import_leaves_the_terminal_as_it_was() {
+    let mut terminal = PageTerminal::new(20, 4, 100);
+    terminal.feed(b"keep me");
+    let before = all_runs(&terminal);
+
+    assert!(terminal.restore(b"{\"format_version\":").is_err());
+
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&snapshot_of(b"other", 30, 8, 100)).unwrap();
+    state["format_version"] = serde_json::json!(99);
+    let error = terminal
+        .restore(&serde_json::to_vec(&state).unwrap())
+        .unwrap_err();
+    assert!(error.contains("99"), "{error}");
+
+    assert_eq!((terminal.columns(), terminal.rows()), (20, 4));
+    assert_eq!(all_runs(&terminal), before);
+}

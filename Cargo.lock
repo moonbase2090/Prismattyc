@@ -3728,6 +3728,7 @@ version = "0.3.86"
 dependencies = [
  "prismattyc-core",
  "prismattyc-emulator",
+ "serde_json",
  "wasm-bindgen",
 ]
 

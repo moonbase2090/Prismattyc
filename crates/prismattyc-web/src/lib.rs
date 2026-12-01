@@ -7,7 +7,7 @@
 //! The `wasm_bindgen` surface is in [`wasm`] (wasm32 only).
 
 use prismattyc_core::{CellRange, Color, Style, UnderlineStyle};
-use prismattyc_emulator::{CursorShape, Emulator};
+use prismattyc_emulator::{CursorShape, Emulator, EmulatorStateV1};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -180,6 +180,24 @@ impl PageTerminal {
             saved_primary: None,
             all_dirty: false,
         }
+    }
+
+    /// Replace the screen with a snapshot: the JSON form of
+    /// [`EmulatorStateV1`] that pmuxd's pane stream sends. Scrollback, modes
+    /// and the cursor come from the snapshot; the view returns to the live
+    /// bottom with no selection, and every row is redrawn. On error the
+    /// terminal is unchanged.
+    pub fn restore(&mut self, json: &[u8]) -> Result<(), String> {
+        let state: EmulatorStateV1 =
+            serde_json::from_slice(json).map_err(|error| format!("snapshot: {error}"))?;
+        let emulator =
+            Emulator::import_state(state).map_err(|error| format!("snapshot: {error}"))?;
+        self.emulator = emulator;
+        self.view_offset = 0;
+        self.selection = None;
+        self.saved_primary = None;
+        self.all_dirty = true;
+        Ok(())
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {

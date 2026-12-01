@@ -18,6 +18,14 @@ impl Terminal {
         self.0.feed(bytes);
     }
 
+    /// Replace the screen with a pane-stream snapshot (JSON). Throws and
+    /// leaves the terminal unchanged when the snapshot does not import.
+    pub fn restore(&mut self, json: &[u8]) -> Result<(), JsError> {
+        self.0
+            .restore(json)
+            .map_err(|message| JsError::new(&message))
+    }
+
     pub fn resize(&mut self, columns: usize, rows: usize) {
         self.0.resize(columns, rows);
     }

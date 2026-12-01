@@ -14,6 +14,7 @@ STAGES = (
     "write_us",
     "commit_us",
     "dirty_tiles",
+    "changed_tiles",
     "total_us",
 )
 

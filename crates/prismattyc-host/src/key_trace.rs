@@ -26,6 +26,7 @@ pub(crate) struct Parts {
     pub(crate) write_us: u64,
     pub(crate) commit_us: u64,
     pub(crate) dirty_tiles: usize,
+    pub(crate) changed_tiles: usize,
 }
 
 /// Stage durations in microseconds for one finished keystroke.
@@ -128,7 +129,7 @@ pub(crate) fn committed(parts: Parts) {
     let stamps = OUTSTANDING.with(Cell::take);
     if let Some(stages) = stamps.stages(done) {
         eprintln!(
-            "prismattyc-host: key-trace input_to_write_us={} write_to_echo_us={} echo_to_frame_us={} frame_to_commit_us={} raster_us={} present_us={} write_us={} commit_us={} dirty_tiles={} total_us={}",
+            "prismattyc-host: key-trace input_to_write_us={} write_to_echo_us={} echo_to_frame_us={} frame_to_commit_us={} raster_us={} present_us={} write_us={} commit_us={} dirty_tiles={} changed_tiles={} total_us={}",
             stages.input_to_write_us,
             stages.write_to_echo_us,
             stages.echo_to_frame_us,
@@ -138,6 +139,7 @@ pub(crate) fn committed(parts: Parts) {
             parts.write_us,
             parts.commit_us,
             parts.dirty_tiles,
+            parts.changed_tiles,
             stages.total_us
         );
     }

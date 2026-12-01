@@ -5304,6 +5304,7 @@ impl App {
             write_us: present.write_us,
             commit_us: present.commit_us,
             dirty_tiles: present.dirty_tiles,
+            changed_tiles: present.changed_tiles.unwrap_or(present.dirty_tiles),
         };
         Self::finish_paint(host);
         key_trace::committed(parts);

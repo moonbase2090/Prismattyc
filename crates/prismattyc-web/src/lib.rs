@@ -155,8 +155,17 @@ pub struct PageTerminal {
     view_offset: usize,
     /// Selection in absolute history rows (scrollback then the grid).
     selection: Option<CellRange>,
+    /// The primary screen's view and selection, set aside while the
+    /// alternate screen is up and restored when it closes.
+    saved_primary: Option<PrimaryView>,
     /// Every visible row must be redrawn (view moved, selection changed).
     all_dirty: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PrimaryView {
+    offset: usize,
+    selection: Option<CellRange>,
 }
 
 impl PageTerminal {
@@ -168,29 +177,55 @@ impl PageTerminal {
             palette: Palette::default(),
             view_offset: 0,
             selection: None,
+            saved_primary: None,
             all_dirty: false,
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
         let screen = self.emulator.screen();
-        let (scrolled, history) = (screen.scrolled_lines(), screen.max_view_scroll());
+        let (scrolled, history, was_alt) = (
+            screen.scrolled_lines(),
+            screen.history_len(),
+            screen.alt_active(),
+        );
         self.emulator.feed(bytes);
         let screen = self.emulator.screen();
+        let alt = screen.alt_active();
+        if alt != was_alt {
+            // The alternate screen has no history and its own selection; the
+            // primary view comes back as it was when the program leaves.
+            if alt {
+                self.saved_primary = Some(PrimaryView {
+                    offset: std::mem::take(&mut self.view_offset),
+                    selection: self.selection.take(),
+                });
+            } else if let Some(saved) = self.saved_primary.take() {
+                self.view_offset = saved.offset.min(screen.max_view_scroll());
+                self.selection = saved.selection;
+            }
+            self.all_dirty = true;
+        }
+        // Only the primary screen scrolls into history.
         let lines = screen.scrolled_lines().saturating_sub(scrolled) as usize;
         if lines == 0 {
             return;
         }
         // Lines that fell off the top of a full history shift absolute rows down.
-        let dropped = lines.saturating_sub(screen.max_view_scroll().saturating_sub(history));
-        if self.view_offset > 0 {
+        let history_len = screen.history_len();
+        let dropped = lines.saturating_sub(history_len.saturating_sub(history));
+        let (offset, selection) = match self.saved_primary.as_mut() {
+            Some(saved) => (&mut saved.offset, &mut saved.selection),
+            None => (&mut self.view_offset, &mut self.selection),
+        };
+        if *offset > 0 {
             // Keep a scrolled-back view on the same lines.
-            self.view_offset = (self.view_offset + lines).min(screen.max_view_scroll());
+            *offset = (*offset + lines).min(history_len);
             self.all_dirty = true;
         }
-        if let Some(range) = self.selection.as_mut() {
+        if let Some(range) = selection.as_mut() {
             if dropped > range.start_row.min(range.end_row) {
-                self.selection = None;
+                *selection = None;
             } else {
                 range.start_row -= dropped;
                 range.end_row -= dropped;
@@ -301,8 +336,10 @@ impl PageTerminal {
         self.emulator.resize(columns.max(1), rows.max(1));
     }
 
+    /// Every visible row is redrawn in the new colours.
     pub fn set_palette(&mut self, palette: Palette) {
         self.palette = palette;
+        self.all_dirty = true;
     }
 
     pub fn columns(&self) -> usize {

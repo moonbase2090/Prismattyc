@@ -108,6 +108,19 @@ fn a_custom_palette_recolors_ansi_and_defaults() {
 }
 
 #[test]
+fn a_palette_change_redraws_rows_already_drawn() {
+    let mut terminal = PageTerminal::new(4, 2, 0);
+    terminal.feed(b"ab\r\ncd");
+    let _ = terminal.take_dirty_rows();
+    assert!(terminal.take_dirty_rows().is_empty());
+    let mut values = vec![0x11111111, 0x22222222];
+    values.extend((0..16).map(|i| 0x0100_0000 * (i + 1)));
+    terminal.set_palette(Palette::from_slice(&values).expect("18 entries"));
+    assert_eq!(terminal.take_dirty_rows(), vec![0, 1]);
+    assert_eq!(runs(&terminal, 0).1[0][4], 0x11111111);
+}
+
+#[test]
 fn cursor_follows_output_and_visibility_and_shape_modes() {
     let mut terminal = PageTerminal::new(10, 3, 0);
     terminal.feed(b"ab\r\nc");
@@ -292,4 +305,45 @@ fn selected_cells_match_the_native_selection_rule() {
             }
         }
     }
+}
+
+fn select_one_scrolled_back(terminal: &mut PageTerminal) {
+    terminal.feed(b"zero\r\none\r\ntwo\r\nthree\r\nfour\r\nfive\r\n$ ");
+    assert!(terminal.scroll_view(3));
+    assert_eq!(terminal.row_runs(0).0.trim_end(), "one");
+    assert!(terminal.select_word(0, 1));
+    assert_eq!(terminal.selection_text(), "one");
+}
+
+#[test]
+fn the_alternate_screen_starts_live_and_gives_back_the_primary_view() {
+    let mut terminal = PageTerminal::new(10, 3, 100);
+    select_one_scrolled_back(&mut terminal);
+    terminal.feed(b"\x1b[?1049h\x1b[Hvim\x1b[?25h");
+    assert_eq!(terminal.view_offset(), 0);
+    assert_eq!(terminal.row_runs(0).0.trim_end(), "vim");
+    assert!(terminal.cursor().visible, "the program's cursor shows");
+    assert!(!terminal.has_selection());
+    assert_eq!(terminal.selection_text(), "");
+    assert!(
+        !terminal.scroll_view(1),
+        "no history on the alternate screen"
+    );
+    let _ = terminal.take_dirty_rows();
+    terminal.feed(b"\x1b[?1049l");
+    assert_eq!(terminal.take_dirty_rows(), vec![0, 1, 2]);
+    assert_eq!(terminal.view_offset(), 3);
+    assert_eq!(terminal.row_runs(0).0.trim_end(), "one");
+    assert_eq!(terminal.selection_text(), "one");
+}
+
+#[test]
+fn primary_output_in_the_same_chunk_as_the_switch_keeps_the_saved_view_on_its_lines() {
+    let mut terminal = PageTerminal::new(10, 3, 100);
+    select_one_scrolled_back(&mut terminal);
+    terminal.feed(b"ls\r\nsix\r\n$ \x1b[?1049hvim");
+    terminal.feed(b"\x1b[?1049l");
+    assert_eq!(terminal.view_offset(), 5, "two primary lines arrived");
+    assert_eq!(terminal.row_runs(0).0.trim_end(), "one");
+    assert_eq!(terminal.selection_text(), "one");
 }

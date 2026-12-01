@@ -40,6 +40,7 @@ mod icon;
 mod instance;
 mod keybind;
 use keybind::KeyMapExt;
+mod frame_pacer;
 mod key_trace;
 mod keys;
 mod launch_timing;
@@ -1190,6 +1191,9 @@ struct HostState {
     frame_pace: present_pace::FramePace,
     /// The next redraw is the pacing callback for a commit that already happened.
     arm_pace_callback: bool,
+    /// Caps macOS paints to the display's refresh interval.
+    frame_pacer: frame_pacer::FramePacer,
+    last_refresh_query: Option<Instant>,
     /// Clean pixels from before the modal scrim, so a partial update can be
     /// scrimmed again without darkening the rest of the frame.
     pre_scrim: Vec<u32>,
@@ -4398,7 +4402,20 @@ impl App {
                     host.window.request_redraw();
                 }
             } else if should_request_redraw(host.dirty, redrawing == Some(id)) {
-                host.window.request_redraw();
+                // Damage inside the last frame's refresh interval waits for
+                // it. The wake time joins the loop's deadlines, so nothing
+                // spins on redraw requests that would only be deferred.
+                let deferred = if cfg!(target_os = "macos") {
+                    pace_deferral(host, Instant::now())
+                } else {
+                    None
+                };
+                match deferred {
+                    Some(due) => {
+                        next_deadline = Some(next_deadline.map_or(due, |known| known.min(due)));
+                    }
+                    None => host.window.request_redraw(),
+                }
             }
             if should_close_exited_host(
                 host.mux.all_children_exited(),
@@ -4935,6 +4952,8 @@ impl App {
                 last_painted_selection: HashMap::new(),
                 frame_pace: present_pace::FramePace::default(),
                 arm_pace_callback: false,
+                frame_pacer: frame_pacer::FramePacer::default(),
+                last_refresh_query: None,
                 pre_scrim: Vec::new(),
                 last_layout_snapshot: None,
                 last_chrome_snapshot: None,
@@ -5384,6 +5403,34 @@ impl App {
             }
         }
     }
+}
+
+/// When this host must wait before painting damage that arrived at `now`.
+/// The refresh rate is re-read about once a second so a window moved to
+/// another display follows it.
+fn pace_deferral(host: &mut HostState, now: Instant) -> Option<Instant> {
+    let stale = host
+        .last_refresh_query
+        .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+    if stale {
+        host.last_refresh_query = Some(now);
+        let millihertz = host
+            .window
+            .current_monitor()
+            .and_then(|monitor| monitor.refresh_rate_millihertz());
+        host.frame_pacer.set_refresh(millihertz);
+    }
+    host.frame_pacer.defer_until(now)
+}
+
+/// Make sure the loop wakes by `at`, keeping any earlier wake it already has.
+fn wake_no_later_than(event_loop: &ActiveEventLoop, at: Instant) {
+    let flow = match event_loop.control_flow() {
+        ControlFlow::Poll => ControlFlow::Poll,
+        ControlFlow::WaitUntil(existing) => ControlFlow::WaitUntil(existing.min(at)),
+        ControlFlow::Wait => ControlFlow::WaitUntil(at),
+    };
+    event_loop.set_control_flow(flow);
 }
 
 fn gpu_timing_enabled() -> bool {
@@ -22356,7 +22403,15 @@ impl ApplicationHandler<UserAction> for App {
                 host.arm_pace_callback = false;
                 let dirty = host.dirty;
                 let skip = pacing && !dirty;
-                if !skip {
+                let deferred = if cfg!(target_os = "macos") && dirty && !skip {
+                    pace_deferral(host, Instant::now())
+                } else {
+                    None
+                };
+                if let Some(due) = deferred {
+                    wake_no_later_than(event_loop, due);
+                } else if !skip {
+                    host.frame_pacer.painted(Instant::now());
                     if let Err(e) = Self::paint(host) {
                         eprintln!("prismattyc-host: paint error: {e:#}");
                     } else if dirty && host.a11y.is_some() {

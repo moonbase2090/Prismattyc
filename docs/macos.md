@@ -299,3 +299,18 @@ bound on key-to-photon time by up to one refresh.
 
 The script measures the main display's refresh rate with a display link and
 prints it first. Treat 120 Hz numbers as valid only when it reports 120.
+
+## Frame pacing and republished tiles
+
+The tile presenter keeps a copy of what the layers show and republishes only
+the damaged tiles whose pixels changed. The pane border ring is repainted on
+every frame, so one typed character used to damage about twenty tiles; it now
+republishes one or two. `changed_tiles` in the key trace is the republished
+count and `dirty_tiles` is what the rasterizer damaged.
+
+On macOS the host paints at most once per refresh interval while output keeps
+arriving: 8.3 ms on a 120 Hz display, 16.7 ms on 60 Hz, read from the display
+the window is on. A frame that follows idle time, including an animation frame
+a moment earlier, paints at once, so a typed key never waits for a frame
+boundary. The throttle starts only when the last two paints were less than two
+intervals apart.

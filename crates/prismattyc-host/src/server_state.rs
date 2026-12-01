@@ -23,8 +23,9 @@ pub(crate) enum ServerState {
     /// The last start failed with this message.
     Failed(String),
     /// The server answers but speaks another protocol generation, so the app
-    /// cannot use it. `update_server` when the server is the older side,
-    /// which the live update fixes.
+    /// cannot use it. `update_server` when the server is the older side.
+    /// The card offers no live update for it: the update flow's requests use
+    /// this app's generation, which the older server refuses.
     Incompatible {
         server_generation: u16,
         update_server: bool,
@@ -79,8 +80,21 @@ pub(crate) fn missing_notice(
     before: Option<&prismattyc_mux::compat::ServerCompat>,
     now: &prismattyc_mux::compat::ServerCompat,
 ) -> Option<String> {
+    // Another generation has the server card, which names the side to
+    // update; only a compatible server's missing features get a notice.
+    if !matches!(now, prismattyc_mux::compat::ServerCompat::Compatible { .. }) {
+        return None;
+    }
     let missing = now.missing();
-    if missing.is_empty() || before.map(|before| before.missing()) == Some(missing.clone()) {
+    let said = before
+        .filter(|before| {
+            matches!(
+                before,
+                prismattyc_mux::compat::ServerCompat::Compatible { .. }
+            )
+        })
+        .map(|before| before.missing());
+    if missing.is_empty() || said == Some(missing.clone()) {
         return None;
     }
     let labels: Vec<&str> = missing.iter().map(|feature| feature.label).collect();
@@ -352,7 +366,9 @@ fn copy(state: &ServerState, now: SystemTime) -> CardCopy {
                 "It speaks an older protocol than this app, so the".into(),
                 "app cannot use it. Your sessions keep running.".into(),
             ],
-            primary: Some("Update the pmux server now"),
+            // No live update to offer: the update flow's requests use this
+            // app's generation, which the older server refuses.
+            primary: None,
             footer: generations(*server_generation),
         },
         ServerState::Incompatible {
@@ -595,15 +611,7 @@ pub(crate) fn key(state: &ServerState, key: &Key) -> CardKey {
 pub(crate) fn card_key(state: &ServerState, overlay: Option<&str>) -> CardKey {
     match overlay {
         Some("activate")
-            if matches!(
-                state,
-                ServerState::Stopped { .. }
-                    | ServerState::Failed(_)
-                    | ServerState::Incompatible {
-                        update_server: true,
-                        ..
-                    }
-            ) =>
+            if matches!(state, ServerState::Stopped { .. } | ServerState::Failed(_)) =>
         {
             CardKey::Act(CardAction::Start)
         }
@@ -812,6 +820,24 @@ mod tests {
     }
 
     #[test]
+    fn another_generation_gets_the_card_and_no_feature_notice() {
+        // The card names the side to update; a feature notice beside it
+        // would tell an app user to update the server instead.
+        for server_generation in [0, prismattyc_mux::PROTOCOL_VERSION + 1] {
+            let mismatch = prismattyc_mux::compat::ServerCompat::Mismatch { server_generation };
+            assert_eq!(
+                missing_notice(None, &mismatch),
+                None,
+                "generation {server_generation}"
+            );
+            assert_eq!(missing_notice(Some(&older_server()), &mismatch), None);
+            // Back on an older server of this generation, the notice is due:
+            // nothing was said while the card showed.
+            assert!(missing_notice(Some(&mismatch), &older_server()).is_some());
+        }
+    }
+
+    #[test]
     fn another_generation_shows_the_card_naming_the_side_to_update() {
         let older = answered(
             &ServerState::Running,
@@ -839,10 +865,11 @@ mod tests {
         assert_eq!(title, "The pmux server needs an update");
         assert_eq!(
             buttons,
-            ["Update the pmux server now", "Open a local shell"]
+            ["Open a local shell"],
+            "no live update: the older server refuses the update flow's requests"
         );
         let enter = Some("activate");
-        assert_eq!(card_key(&older, enter), CardKey::Act(CardAction::Start));
+        assert_eq!(card_key(&older, enter), CardKey::Swallow);
 
         let newer = answered(
             &ServerState::Running,

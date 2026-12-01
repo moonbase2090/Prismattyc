@@ -27,9 +27,11 @@ reply's envelope carries the server's own generation.
 - Features a client checks: `pane_directory` (`PaneDirectory`, for Go to
   directory, since 0.3.84).
 - The app asks on its background server probe, when the server comes up, after
-  an update and once a minute. A missing feature is turned off with a notice;
-  another generation shows the server card, naming which side to update and
-  offering the live update when the server is the older side. `pmux doctor`
+  an update and once a minute. A compatible server's missing feature is turned
+  off with a notice; another generation shows the server card instead, naming
+  which side to update. The card offers no live update to an older server:
+  the update flow's own requests use the app's generation, which that server
+  refuses. `pmux doctor`
   prints the server's generation and any features it lacks.
 
 ### Transport and trust boundary

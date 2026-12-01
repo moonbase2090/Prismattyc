@@ -21859,13 +21859,7 @@ impl App {
         let child_args = self.cli.child_args.clone();
         let mut start = false;
         let mut stop = false;
-        let update_server = matches!(
-            self.server,
-            server_state::ServerState::Incompatible {
-                update_server: true,
-                ..
-            }
-        );
+        let incompatible = matches!(self.server, server_state::ServerState::Incompatible { .. });
         for host in self.windows.values_mut() {
             if host.server != self.server || host.server_busy != busy {
                 host.server = self.server.clone();
@@ -21878,12 +21872,9 @@ impl App {
                 host.dirty = true;
             }
             match host.server_card_request.take() {
-                // The card's primary action on an older server is the live
-                // update, which the update flow confirms and runs.
-                Some(server_state::CardAction::Start) if update_server => {
-                    host.toast_update_action = Some(update_flow::Action::StartOneConfirm);
-                    host.dirty = true;
-                }
+                // The server of another generation is running; the card offers
+                // no start for it.
+                Some(server_state::CardAction::Start) if incompatible => {}
                 Some(server_state::CardAction::Start) => start = true,
                 Some(server_state::CardAction::Stop) => stop = true,
                 Some(server_state::CardAction::LocalShell) => {

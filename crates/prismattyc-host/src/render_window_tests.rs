@@ -2020,7 +2020,8 @@ fn verify_server_protocol_cards(host: &mut HostState) {
     );
     assert_eq!(
         crate::server_state::rows(&host.server).1,
-        ["Update the pmux server now", "Open a local shell"]
+        ["Open a local shell"],
+        "no live update to offer an older generation"
     );
     host.server = ServerState::Incompatible {
         server_generation: prismattyc_mux::PROTOCOL_VERSION + 1,

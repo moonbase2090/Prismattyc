@@ -114,8 +114,26 @@ fn encode(text: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(text)
 }
 
-/// The report body before the MAC for `pid` at `time`.
-pub fn body(request: &Request, pid: u32, time: u64, cwd: &Path) -> String {
+/// The directory a set resumes in: `--cwd` made absolute against `cwd`, or
+/// `cwd` itself. It must carry in a report.
+pub fn resume_dir(request: &Request, cwd: &Path) -> Result<PathBuf> {
+    let dir = match request.cwd.as_deref() {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) => cwd.join(dir),
+        None => cwd.to_path_buf(),
+    };
+    if !dir.is_absolute() {
+        bail!("the directory {} is not absolute", dir.display());
+    }
+    if has_control(&dir.to_string_lossy()) {
+        bail!("the directory has a control character, which a resume report cannot carry");
+    }
+    Ok(dir)
+}
+
+/// The report body before the MAC for `pid` at `time`. `dir` comes from
+/// [`resume_dir`].
+pub fn body(request: &Request, pid: u32, time: u64, dir: &Path) -> String {
     if request.clear {
         return format!("pid={pid}:time={time}:clear=1");
     }
@@ -125,11 +143,6 @@ pub fn body(request: &Request, pid: u32, time: u64, cwd: &Path) -> String {
         .map(|arg| encode(arg))
         .collect::<Vec<_>>()
         .join(",");
-    let dir = match request.cwd.as_deref() {
-        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
-        Some(dir) => cwd.join(dir),
-        None => cwd.to_path_buf(),
-    };
     format!(
         "pid={pid}:time={time}:argv={argv}:cwd={}",
         encode(&dir.to_string_lossy())
@@ -218,10 +231,15 @@ pub fn sequences(
     if owners.is_empty() {
         bail!("no process to report for");
     }
+    let dir = if request.clear {
+        PathBuf::new()
+    } else {
+        resume_dir(request, cwd)?
+    };
     owners
         .into_iter()
         .map(|pid| {
-            let sequence = sequence(&body(request, pid, time, cwd), token);
+            let sequence = sequence(&body(request, pid, time, &dir), token);
             if sequence.len() > MAX_REPORT_BYTES {
                 bail!("the resume command is too long for one report ({MAX_REPORT_BYTES} bytes)");
             }
@@ -284,7 +302,8 @@ mod tests {
     }
 
     fn verdict_for(request: &Request, token: &str, signed_with: &str) -> Verdict {
-        let body = body(request, 4242, 1_000, work().as_path());
+        let dir = resume_dir(request, work().as_path()).unwrap();
+        let body = body(request, 4242, 1_000, &dir);
         let sequence = sequence(&body, signed_with);
         let text = String::from_utf8(sequence).unwrap();
         let inner = text
@@ -296,12 +315,21 @@ mod tests {
 
     #[test]
     fn a_set_report_decodes_to_the_command_and_directory_given() {
-        let request = request(&["--cwd", "/srv/app", "--", "nvim", "-S", "a b.vim", "é"]);
+        let app = work().join("app");
+        let request = request(&[
+            "--cwd",
+            app.to_str().unwrap(),
+            "--",
+            "nvim",
+            "-S",
+            "a b.vim",
+            "é",
+        ]);
         match verdict_for(&request, "tok", "tok") {
             Verdict::Set { pid, argv, cwd, .. } => {
                 assert_eq!(pid, 4242);
                 assert_eq!(argv, ["nvim", "-S", "a b.vim", "é"]);
-                assert_eq!(cwd.as_deref(), Some(Path::new("/srv/app")));
+                assert_eq!(cwd, Some(app));
             }
             other => panic!("expected a set, got {other:?}"),
         }
@@ -397,6 +425,23 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_that_cannot_be_carried_is_refused_even_when_it_is_the_current_one() {
+        let bad = work().join("a\nb");
+        let error = sequences(
+            &request(&["--", "nvim"]),
+            "tok",
+            1_000,
+            &bad,
+            10,
+            |_| None,
+            |_| Some(PathBuf::from("nvim")),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("control character"), "{error}");
+        assert!(resume_dir(&request(&["--", "nvim"]), Path::new("relative")).is_err());
+    }
+
+    #[test]
     fn a_clear_never_reports_more_than_the_terminal_keeps() {
         let sequences = sequences(
             &request(&["--clear"]),
@@ -424,7 +469,8 @@ mod tests {
         ] {
             assert!(parse(&args(list)).is_err(), "{list:?}");
         }
-        assert!(parse(&args(&["--", "/usr/bin/nvim", "-S", "a b"])).is_ok());
+        let absolute = std::env::current_exe().unwrap();
+        assert!(parse(&args(&["--", absolute.to_str().unwrap(), "-S", "a b"])).is_ok());
     }
 
     #[test]

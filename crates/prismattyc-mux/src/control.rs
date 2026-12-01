@@ -429,7 +429,8 @@ pub enum MailInjectOutcome {
     DeferredDirty,
     DeferredTyping,
     /// The pane's foreground is not a known agent CLI (a plain shell):
-    /// nothing was written; attention stays lit and the nudge retries (PT-94).
+    /// nothing was written. Attention stays lit. The nudge does not retry
+    /// until an agent CLI is the foreground (PT-94).
     DeferredNoAgent,
     DeferredHide,
     SkippedNoMail,
@@ -452,6 +453,80 @@ struct MailNudge {
     due_at_ms: u64,
     /// A post-write verification retry. It is bounded to one extra write.
     verification: bool,
+}
+
+/// How often a pane with no agent is checked again after inject stopped.
+const MAIL_AGENT_POLL_MS: u64 = 5_000;
+/// Unchanged deferred injects log again after this many repeats, with the count.
+const MAIL_INJECT_LOG_REPEAT: u32 = 20;
+/// Or after this long, whichever comes first.
+const MAIL_INJECT_LOG_WINDOW_MS: u64 = 60_000;
+
+#[derive(Clone, Copy)]
+struct MailInjectLog {
+    queue_rev: u64,
+    outcome: MailInjectOutcome,
+    suppressed: u32,
+    logged_at_ms: u64,
+}
+
+/// Whether this attempt should be written to the daemon log.
+///
+/// An unchanged deferred outcome for the same pane and queue revision is
+/// quiet. The next line, when one is due, carries how many were skipped.
+fn next_mail_inject_log(
+    previous: Option<MailInjectLog>,
+    queue_rev: u64,
+    outcome: MailInjectOutcome,
+    now: u64,
+) -> (bool, u32, MailInjectLog) {
+    let deferred = matches!(
+        outcome,
+        MailInjectOutcome::DeferredBusy
+            | MailInjectOutcome::DeferredDirty
+            | MailInjectOutcome::DeferredTyping
+            | MailInjectOutcome::DeferredNoAgent
+            | MailInjectOutcome::DeferredLease
+            | MailInjectOutcome::DeferredFocused
+            | MailInjectOutcome::DeferredHide
+    );
+    if let Some(previous) = previous {
+        if deferred && previous.queue_rev == queue_rev && previous.outcome == outcome {
+            let suppressed = previous.suppressed.saturating_add(1);
+            let due = suppressed >= MAIL_INJECT_LOG_REPEAT
+                || now.saturating_sub(previous.logged_at_ms) >= MAIL_INJECT_LOG_WINDOW_MS;
+            if due {
+                return (
+                    true,
+                    suppressed,
+                    MailInjectLog {
+                        queue_rev,
+                        outcome,
+                        suppressed: 0,
+                        logged_at_ms: now,
+                    },
+                );
+            }
+            return (
+                false,
+                0,
+                MailInjectLog {
+                    suppressed,
+                    ..previous
+                },
+            );
+        }
+    }
+    (
+        true,
+        0,
+        MailInjectLog {
+            queue_rev,
+            outcome,
+            suppressed: 0,
+            logged_at_ms: now,
+        },
+    )
 }
 
 /// Last mail doorbell attempt for operator diagnostics.
@@ -2442,6 +2517,13 @@ pub struct ControlPlane {
     mail_inject: HashMap<u64, MailInjectRecord>,
     /// Last inject attempt for operator diagnostics.
     mail_inject_last: HashMap<u64, MailInjectDiagnostic>,
+    /// Last inject line written to the log, so an unchanged deferral stays quiet.
+    mail_inject_log: HashMap<u64, MailInjectLog>,
+    /// Panes whose inject stopped because no agent is in the foreground.
+    /// The value is the queue revision to retry once an agent appears.
+    mail_awaiting_agent: HashMap<u64, u64>,
+    /// Last time those panes were checked. Zero means not yet.
+    mail_agent_poll_at_ms: u64,
     /// Delayed doorbell retries for unread native mail attention.
     mail_nudges: HashMap<u64, MailNudge>,
     /// Durable mailbox. In-memory until pmuxd binds the
@@ -2565,6 +2647,9 @@ impl ControlPlane {
             remote_size: RemoteSizePolicy::Latest,
             mail_inject: HashMap::new(),
             mail_inject_last: HashMap::new(),
+            mail_inject_log: HashMap::new(),
+            mail_awaiting_agent: HashMap::new(),
+            mail_agent_poll_at_ms: 0,
             mail_nudges: HashMap::new(),
             mail_store: crate::mailbox::Store::open_in_memory().map_err(|error| {
                 ControlError::new(
@@ -2983,6 +3068,7 @@ impl ControlPlane {
     }
 
     pub(crate) fn retry_mail_nudges(&mut self) {
+        self.poll_mail_awaiting_agent();
         let now = now_unix_ms();
         let due: Vec<(u64, MailNudge)> = self
             .mail_nudges
@@ -3007,13 +3093,22 @@ impl ControlPlane {
                 nudge.verification,
             );
             let retry = match result {
+                Ok(ControlResponseData::MailInject {
+                    outcome: MailInjectOutcome::DeferredNoAgent,
+                    ..
+                }) => {
+                    // A shell with no agent stays lit, but it is not retried
+                    // on every tick. poll_mail_awaiting_agent resumes once an
+                    // agent CLI is the foreground.
+                    self.mail_awaiting_agent.insert(pane_raw, nudge.queue_rev);
+                    false
+                }
                 Ok(ControlResponseData::MailInject { outcome, .. }) => {
                     matches!(
                         outcome,
                         MailInjectOutcome::DeferredBusy
                             | MailInjectOutcome::DeferredDirty
                             | MailInjectOutcome::DeferredTyping
-                            | MailInjectOutcome::DeferredNoAgent
                             | MailInjectOutcome::DeferredLease
                             | MailInjectOutcome::DeferredFocused
                     ) || (nudge.verification && outcome == MailInjectOutcome::DeferredHide)
@@ -3037,6 +3132,49 @@ impl ControlPlane {
                     },
                 );
             }
+        }
+    }
+
+    /// Resume inject for panes that were waiting on an agent CLI, once one
+    /// is the foreground. Unchanged "no agent" outcomes are not retried.
+    fn poll_mail_awaiting_agent(&mut self) {
+        if self.mail_awaiting_agent.is_empty() {
+            return;
+        }
+        let now = now_unix_ms();
+        if self.mail_agent_poll_at_ms != 0
+            && now.saturating_sub(self.mail_agent_poll_at_ms) < MAIL_AGENT_POLL_MS
+        {
+            return;
+        }
+        self.mail_agent_poll_at_ms = now;
+        let waiting: Vec<(u64, u64)> = self
+            .mail_awaiting_agent
+            .iter()
+            .map(|(&pane, &queue_rev)| (pane, queue_rev))
+            .collect();
+        for (pane_raw, queue_rev) in waiting {
+            let still_lit = self.mail_attention.get(&pane_raw).is_some_and(|attention| {
+                attention.depth > 0
+                    && attention.queue_rev == queue_rev
+                    && attention.wake == Some(MailWake::Armed)
+            });
+            if !still_lit {
+                self.mail_awaiting_agent.remove(&pane_raw);
+                continue;
+            }
+            if self.foreground_agent_for(pane_raw) == crate::InjectAgent::Unknown {
+                continue;
+            }
+            self.mail_awaiting_agent.remove(&pane_raw);
+            self.mail_nudges.insert(
+                pane_raw,
+                MailNudge {
+                    queue_rev,
+                    due_at_ms: now,
+                    verification: false,
+                },
+            );
         }
     }
 
@@ -3872,6 +4010,8 @@ impl ControlPlane {
         self.output_bytes.remove(&pane_raw);
         self.mail_inject.remove(&pane_raw);
         self.mail_inject_last.remove(&pane_raw);
+        self.mail_inject_log.remove(&pane_raw);
+        self.mail_awaiting_agent.remove(&pane_raw);
         self.client_pane_focus
             .retain(|_, focused| *focused != pane_raw);
         if had {
@@ -3912,9 +4052,24 @@ impl ControlPlane {
         let agent =
             crate::inject_agent_slug(self.foreground_agent_for(pane_raw)).unwrap_or("unknown");
         let at_ms = now_unix_ms();
-        eprintln!(
-            "INFO pmux_mail_inject agent={agent} pane={pane_raw} queue_rev={queue_rev} outcome={outcome:?} nbytes={nbytes}"
+        let (emit, repeated, logged) = next_mail_inject_log(
+            self.mail_inject_log.get(&pane_raw).copied(),
+            queue_rev,
+            outcome,
+            at_ms,
         );
+        self.mail_inject_log.insert(pane_raw, logged);
+        if emit {
+            if repeated > 0 {
+                eprintln!(
+                    "INFO pmux_mail_inject agent={agent} pane={pane_raw} queue_rev={queue_rev} outcome={outcome:?} nbytes={nbytes} repeated={repeated}"
+                );
+            } else {
+                eprintln!(
+                    "INFO pmux_mail_inject agent={agent} pane={pane_raw} queue_rev={queue_rev} outcome={outcome:?} nbytes={nbytes}"
+                );
+            }
+        }
         self.mail_inject_last.insert(
             pane_raw,
             MailInjectDiagnostic {
@@ -4274,6 +4429,7 @@ impl ControlPlane {
         self.mail_rev.insert(pane_raw, queue_rev);
         self.mail_attention.insert(pane_raw, next.clone());
         self.emit_mail_attention_changed(Some(&next), pane_raw, None);
+        self.mail_awaiting_agent.remove(&pane_raw);
         if next.wake == Some(MailWake::Armed) {
             self.mail_nudges.insert(
                 pane_raw,
@@ -4320,6 +4476,7 @@ impl ControlPlane {
         self.mail_rev.insert(pane_raw, queue_rev);
         self.mail_attention.remove(&pane_raw);
         self.mail_nudges.remove(&pane_raw);
+        self.mail_awaiting_agent.remove(&pane_raw);
         if had {
             self.emit_mail_attention_changed(None, pane_raw, Some(queue_rev));
         }
@@ -4374,6 +4531,7 @@ impl ControlPlane {
         self.mail_rev.insert(pane_raw, queue_rev);
         self.mail_attention.remove(&pane_raw);
         self.mail_nudges.remove(&pane_raw);
+        self.mail_awaiting_agent.remove(&pane_raw);
         self.emit_mail_attention_changed(None, pane_raw, Some(queue_rev));
         true
     }
@@ -4468,6 +4626,10 @@ impl ControlPlane {
             .live
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("restore requires a live runtime"))?;
+        if live.spawn_failed(pane) {
+            eprintln!("pmuxd: pane {pane} did not start; its saved command was not replayed");
+            return Ok(());
+        }
         live.write(pane, format!("{command}\r").into_bytes())
             .map_err(|error| anyhow::anyhow!("resume pane {pane}: {error:?}"))
     }
@@ -4494,6 +4656,9 @@ impl ControlPlane {
             ))
         });
         let live = self.live.as_mut()?;
+        if live.spawn_failed(pane) {
+            return None;
+        }
         live.restore_resume_record(pane, record, command.is_some(), not_resumed);
         let (command, id, program) = command?;
         self.resume_handoffs.insert(id, (pane, program));
@@ -7310,7 +7475,7 @@ pub fn probe_socket_liveness(path: impl AsRef<Path>) -> SocketLiveness {
     if !owned_socket(path, &metadata) {
         return SocketLiveness::Foreign;
     }
-    match UnixStream::connect(path) {
+    match connect_control(path) {
         // A successful connect is not proof of a live server: macOS keeps a
         // crashed server's socket connectable while its accept queue drains, so
         // connect lands in a backlog no one will ever accept. Require an
@@ -7320,11 +7485,30 @@ pub fn probe_socket_liveness(path: impl AsRef<Path>) -> SocketLiveness {
             SocketLiveness::Live
         }
         Ok(_) => SocketLiveness::Stale,
-        Err(error) if is_stale_connect_error(&error) => SocketLiveness::Stale,
+        // A full accept backlog never completes connect. That server is not
+        // running for a caller that has to decide within IO_TIMEOUT.
+        Err(error) if is_connect_timeout(&error) || is_stale_connect_error(&error) => {
+            SocketLiveness::Stale
+        }
         // Conservatively treat other connect failures as occupied so bind
         // does not steal a socket we could not diagnose.
         Err(_) => SocketLiveness::Live,
     }
+}
+
+fn is_connect_timeout(error: &io::Error) -> bool {
+    // A full listen queue comes back as `WouldBlock` at once. A connect that
+    // never finishes comes back as `TimedOut`. Neither is a running server.
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+/// Connect without waiting longer than `IO_TIMEOUT`. A blocking connect on a
+/// full accept backlog would hang the caller past that.
+fn connect_control(path: &Path) -> io::Result<UnixStream> {
+    crate::local_socket::connect_timeout(path, IO_TIMEOUT)
 }
 
 /// Whether a connected control socket answers the versioned handshake within
@@ -9786,6 +9970,47 @@ function Read-Exact([int]$Count) {
             "socket must be connectable"
         );
         assert_eq!(probe_socket_liveness(&path), SocketLiveness::Stale);
+        drop(listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_accept_backlog_is_not_running_and_does_not_wait_forever() {
+        use rustix::io::ioctl_fionbio;
+        use rustix::net::{connect, listen, socket, AddressFamily, SocketAddrUnix, SocketType};
+
+        let path = socket_path();
+        let listener = UnixListener::bind(&path).unwrap();
+        listen(&listener, 1).unwrap();
+        let addr = SocketAddrUnix::new(&path).unwrap();
+        let mut held = Vec::new();
+        let mut filled = false;
+        for _ in 0..64 {
+            let sock = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+            ioctl_fionbio(&sock, true).unwrap();
+            match connect(&sock, &addr) {
+                Ok(()) | Err(rustix::io::Errno::INPROGRESS) => held.push(sock),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(_) => {
+                    filled = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            filled,
+            "listen queue still accepted {} connections",
+            held.len()
+        );
+        let started = std::time::Instant::now();
+        let liveness = probe_socket_liveness(&path);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "probe waited {:?}",
+            started.elapsed()
+        );
+        assert_ne!(liveness, SocketLiveness::Live);
+        drop(held);
         drop(listener);
     }
 
@@ -13751,6 +13976,268 @@ function Read-Exact([int]$Count) {
         assert_eq!(err.code, ControlErrorCode::InvalidRequest);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_pane_spawn_leaves_the_server_up_and_shows_the_error() {
+        let (mut plane, pane) = live_inject_fixture("printf 'READY\\n'; exec sleep 999");
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        let window = plane.snapshot().unwrap().sessions[0].windows[0].id;
+        let split = plane.handle(ControlRequest::Split {
+            version: PROTOCOL_VERSION,
+            request_id: 2,
+            window_id: window,
+            target_pane_id: pane,
+            axis: AxisWire::Horizontal,
+            ratio: 0.5,
+            spawn: SpawnSpec {
+                program: "/no/such/prismattyc-pane".into(),
+                argv: Vec::new(),
+                cwd: Some(PathBuf::from("/tmp")),
+                env: BTreeMap::new(),
+            },
+            client_id: None,
+        });
+        assert!(
+            matches!(split.body, ControlResponseBody::Ok { .. }),
+            "a spawn error must not fail the server: {split:?}"
+        );
+        let failed = plane.snapshot().unwrap().sessions[0].windows[0]
+            .panes
+            .iter()
+            .find(|candidate| candidate.id != pane)
+            .unwrap()
+            .id;
+        let text = pane_content(plane.handle(ControlRequest::ReadPane {
+            version: PROTOCOL_VERSION,
+            request_id: 3,
+            client_id: client,
+            pane_id: failed,
+        }));
+        let shown = text.lines.join("\n");
+        assert!(
+            shown.contains("This pane did not start"),
+            "the pane should show the spawn error, got {shown:?}"
+        );
+        assert!(
+            shown.contains("still running"),
+            "the pane should say the server kept running, got {shown:?}"
+        );
+        assert!(!text.child_alive);
+        let kept = pane_content(plane.handle(ControlRequest::ReadPane {
+            version: PROTOCOL_VERSION,
+            request_id: 4,
+            client_id: client,
+            pane_id: pane,
+        }));
+        assert!(
+            kept.lines.join("\n").contains("READY"),
+            "the other pane keeps running"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restoring_a_session_keeps_the_server_up_when_one_pane_cannot_spawn() {
+        let mut domain = Domain::bootstrap("restore-partial").unwrap();
+        let session = domain.sessions().next().unwrap().id;
+        let window = domain.session(session).unwrap().windows[0];
+        let first = domain.window(window).unwrap().layout.panes()[0];
+        let second = domain
+            .split_pane(window, first, crate::layout::Axis::Vertical, 0.5, None)
+            .unwrap();
+        let mut plane = ControlPlane::new_live(
+            domain,
+            [WindowBounds {
+                window_id: window.get(),
+                cols: 80,
+                rows: 24,
+            }],
+            Some(32),
+            [
+                (first.get(), sh_c("printf 'READY\\n'; exec sleep 999")),
+                (
+                    second.get(),
+                    SpawnSpec {
+                        program: "/no/such/prismattyc-restore".into(),
+                        argv: Vec::new(),
+                        cwd: Some(PathBuf::from("/tmp")),
+                        env: BTreeMap::new(),
+                    },
+                ),
+            ],
+            None,
+        )
+        .expect("a pane that cannot spawn must not abort startup");
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        let failed = pane_content(plane.handle(ControlRequest::ReadPane {
+            version: PROTOCOL_VERSION,
+            request_id: 2,
+            client_id: client,
+            pane_id: second.get(),
+        }));
+        let shown = failed.lines.join("\n");
+        assert!(
+            shown.contains("This pane did not start"),
+            "the failed pane should show the error, got {shown:?}"
+        );
+        assert!(!failed.child_alive);
+        let ready = wait_live_text(&mut plane, client, first.get(), "READY");
+        assert!(ready.contains("READY"), "the pane that spawned stays up");
+        assert!(
+            plane.snapshot().is_ok(),
+            "the server must still answer after a partial restore"
+        );
+    }
+
+    #[cfg(unix)]
+    fn open_file_count() -> usize {
+        let dir = std::fs::read_dir("/proc/self/fd")
+            .or_else(|_| std::fs::read_dir("/dev/fd"))
+            .expect("file-descriptor table");
+        dir.filter(|entry| entry.is_ok()).count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_and_closing_many_panes_does_not_grow_the_file_descriptor_table() {
+        // The workspace suite runs this beside other tests in one process, so
+        // a process-wide count there includes their files. Measure in a
+        // process that runs only this test.
+        if std::env::var_os("PRISMATTYC_FD_ISOLATED").is_none() {
+            let name = std::thread::current()
+                .name()
+                .expect("the test thread is named")
+                .to_string();
+            let mut command = prismattyc_process::capture_command(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &name, "--test-threads=1"])
+                .env("PRISMATTYC_FD_ISOLATED", "1");
+            let output = prismattyc_process::spawn(&mut command)
+                .and_then(|child| child.wait_with_output())
+                .expect("re-run the descriptor test alone");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "isolated descriptor test failed\n{stdout}{stderr}"
+            );
+            return;
+        }
+        let _limit = crate::rlimit::nofile_test_lock();
+        let (mut plane, pane) = live_inject_fixture("exec sleep 999");
+        let window = plane.snapshot().unwrap().sessions[0].windows[0].id;
+        let mut request_id = 10u64;
+        let open_close = |plane: &mut ControlPlane, request_id: &mut u64, command: &str| {
+            let split = plane.handle(ControlRequest::Split {
+                version: PROTOCOL_VERSION,
+                request_id: *request_id,
+                window_id: window,
+                target_pane_id: pane,
+                axis: AxisWire::Horizontal,
+                ratio: 0.5,
+                spawn: sh_c(command),
+                client_id: None,
+            });
+            *request_id += 1;
+            assert!(
+                matches!(split.body, ControlResponseBody::Ok { .. }),
+                "split failed: {split:?}"
+            );
+            let opened = plane.snapshot().unwrap().sessions[0].windows[0]
+                .panes
+                .iter()
+                .find(|candidate| candidate.id != pane)
+                .expect("new pane")
+                .id;
+            (opened, *request_id)
+        };
+        let close_pane = |plane: &mut ControlPlane, request_id: &mut u64, opened: u64| {
+            let close = plane.handle(ControlRequest::Close {
+                version: PROTOCOL_VERSION,
+                request_id: *request_id,
+                window_id: window,
+                pane_id: opened,
+                prior_focus_id: pane,
+                client_id: None,
+            });
+            *request_id += 1;
+            assert!(
+                matches!(close.body, ControlResponseBody::Ok { .. }),
+                "close failed: {close:?}"
+            );
+        };
+        let (warm, _) = open_close(&mut plane, &mut request_id, "exec sleep 999");
+        close_pane(&mut plane, &mut request_id, warm);
+        let before = open_file_count();
+        for _ in 0..24 {
+            let (opened, _) = open_close(&mut plane, &mut request_id, "exec sleep 999");
+            close_pane(&mut plane, &mut request_id, opened);
+        }
+        let after = open_file_count();
+        assert!(
+            after <= before + 2,
+            "open files grew from {before} to {after} after opening and closing 24 panes"
+        );
+
+        // The child has already been reaped. Closing the pane must still
+        // join its reader and writer instead of leaving their master dup open.
+        let baseline = open_file_count();
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id,
+        }));
+        request_id += 1;
+        let (opened, _) = open_close(&mut plane, &mut request_id, "exec sleep 999");
+        let content = pane_content(plane.handle(ControlRequest::ReadPane {
+            version: PROTOCOL_VERSION,
+            request_id,
+            client_id: client,
+            pane_id: opened,
+        }));
+        request_id += 1;
+        let child = content.child_pid.expect("spawned child");
+        assert_eq!(unsafe { libc::kill(child as i32, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            plane.drain_for_test();
+            let now = pane_content(plane.handle(ControlRequest::ReadPane {
+                version: PROTOCOL_VERSION,
+                request_id,
+                client_id: client,
+                pane_id: opened,
+            }));
+            if !now.child_alive {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let reaped = pane_content(plane.handle(ControlRequest::ReadPane {
+            version: PROTOCOL_VERSION,
+            request_id,
+            client_id: client,
+            pane_id: opened,
+        }));
+        request_id += 1;
+        assert!(
+            !reaped.child_alive,
+            "the child must be reaped before the pane is closed"
+        );
+        close_pane(&mut plane, &mut request_id, opened);
+        let after_reaped = open_file_count();
+        assert!(
+            after_reaped <= baseline + 2,
+            "closing a pane whose child had exited left files open: {baseline} then {after_reaped}"
+        );
+        drop(plane);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_restored_record_is_handed_once_to_its_own_pane_and_dropped_on_failure() {
@@ -17234,6 +17721,78 @@ function Read-Exact([int]$Count) {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(saw_woke, "delayed nudge must reach the quiet pane");
+    }
+
+    #[test]
+    fn an_unchanged_deferred_inject_is_logged_once_until_it_repeats() {
+        let first = next_mail_inject_log(None, 7, MailInjectOutcome::DeferredNoAgent, 1_000);
+        assert!(first.0, "the first outcome is logged");
+        assert_eq!(first.1, 0);
+        let quiet = next_mail_inject_log(
+            Some(first.2),
+            7,
+            MailInjectOutcome::DeferredNoAgent,
+            1_000 + 1_000,
+        );
+        assert!(!quiet.0, "the same deferral is not logged again");
+        assert_eq!(quiet.2.suppressed, 1);
+        let mut state = quiet.2;
+        for _ in 0..(MAIL_INJECT_LOG_REPEAT - 2) {
+            let next =
+                next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredNoAgent, 2_000);
+            assert!(!next.0);
+            state = next.2;
+        }
+        let summary =
+            next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredNoAgent, 2_000);
+        assert!(summary.0, "a run of identical deferrals logs a count");
+        assert_eq!(summary.1, MAIL_INJECT_LOG_REPEAT);
+        let changed =
+            next_mail_inject_log(Some(summary.2), 7, MailInjectOutcome::DeferredBusy, 2_000);
+        assert!(changed.0, "a different outcome is logged");
+        assert_eq!(changed.1, 0);
+        let new_rev =
+            next_mail_inject_log(Some(changed.2), 8, MailInjectOutcome::DeferredBusy, 2_000);
+        assert!(new_rev.0, "a new queue revision is logged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_with_no_agent_is_not_retried_until_an_agent_appears() {
+        let (mut plane, pane) = live_inject_fixture("printf 'READY\\n'; exec sleep 999");
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        plane.set_inject_agent_override(Some(crate::InjectAgent::Unknown));
+        arm_mail(&mut plane, client, pane, 2);
+        quiet_unattended(&mut plane, pane);
+        plane.mail_nudges.get_mut(&pane).unwrap().due_at_ms = 0;
+        plane.retry_mail_nudges();
+        assert!(
+            !plane.mail_nudges.contains_key(&pane),
+            "no agent does not schedule another immediate retry"
+        );
+        assert_eq!(plane.mail_awaiting_agent.get(&pane), Some(&1));
+        assert_eq!(plane.mail_inject_writes(pane), 0);
+        plane.retry_mail_nudges();
+        assert_eq!(
+            plane.mail_inject_writes(pane),
+            0,
+            "a later tick does not retry"
+        );
+
+        plane.set_inject_agent_override(Some(crate::InjectAgent::Claude));
+        plane.mail_agent_poll_at_ms = 0;
+        quiet_unattended(&mut plane, pane);
+        plane.retry_mail_nudges();
+        assert_eq!(
+            plane.mail_inject_writes(pane),
+            1,
+            "an agent in the foreground resumes the inject"
+        );
+        assert!(!plane.mail_awaiting_agent.contains_key(&pane));
     }
 
     #[test]

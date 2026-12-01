@@ -8,6 +8,7 @@
 use super::*;
 use graphite::{Face, Rect};
 use std::sync::atomic::AtomicU8;
+use std::sync::Mutex;
 
 /// What the app knows about the pmux server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,33 +65,98 @@ pub(crate) fn shows_card(
     }
 }
 
+/// What the probe found in the supervisor's crash record
+/// (`<socket>.crash.json`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CrashNews {
+    /// The server came back after a crash: the banner's text.
+    Restarted(String),
+    /// The supervisor stopped restarting it: the reason the card shows.
+    GaveUp(String),
+}
+
+/// Crashes this recent are still news to an app that opens after them.
+pub(crate) const RECENT_CRASH: Duration = Duration::from_secs(5 * 60);
+
+/// What `record` tells an app that has shown everything up to `seen` (Unix
+/// seconds), and the new `seen`. Pure, so the rules are tested.
+pub(crate) fn crash_news(
+    record: &prismattyc_mux::crash_record::CrashRecord,
+    seen: u64,
+    live: bool,
+) -> Option<(CrashNews, u64)> {
+    if let Some(restarted) = record.restarted_at {
+        if !live || restarted <= seen {
+            return None;
+        }
+        let text = prismattyc_mux::crash_record::restart_notice(record)?;
+        return Some((CrashNews::Restarted(text), restarted));
+    }
+    if record.gave_up && !live && record.at > seen {
+        let reason = format!(
+            "It crashed {} times in a row: {}",
+            record.crashes, record.cause
+        );
+        return Some((CrashNews::GaveUp(reason), record.at));
+    }
+    None
+}
+
 /// 0 unknown, 1 live, 2 down: the probe thread's last sample.
 pub(crate) struct Probe {
     sample: Arc<AtomicU8>,
+    news: Arc<Mutex<Option<CrashNews>>>,
 }
 
 impl Probe {
     /// Probe `socket` once a second on a background thread, and wake the
-    /// event loop when the answer changes.
+    /// event loop when the answer changes. The same thread reads the crash
+    /// record when it or the answer changes, so no file is read on the event
+    /// loop.
     pub(crate) fn spawn(socket: PathBuf, wake: mux::Wake) -> Self {
         let sample = Arc::new(AtomicU8::new(0));
+        let news = Arc::new(Mutex::new(None));
         let shared = Arc::clone(&sample);
+        let posted = Arc::clone(&news);
         let _ = std::thread::Builder::new()
             .name("server-probe".into())
-            .spawn(move || loop {
-                let live = matches!(
-                    prismattyc_mux::probe_socket_liveness(&socket),
-                    prismattyc_mux::SocketLiveness::Live
-                );
-                let value = if live { 1 } else { 2 };
-                // While the server is down, wake every sample so the card
-                // appears after the grace and its age stays current.
-                if shared.swap(value, Ordering::Relaxed) != value || !live {
-                    wake();
+            .spawn(move || {
+                let record_path = prismattyc_mux::crash_record::path(&socket);
+                let mut seen =
+                    prismattyc_mux::crash_record::unix_now().saturating_sub(RECENT_CRASH.as_secs());
+                let mut read: Option<(Option<SystemTime>, bool)> = None;
+                loop {
+                    let live = matches!(
+                        prismattyc_mux::probe_socket_liveness(&socket),
+                        prismattyc_mux::SocketLiveness::Live
+                    );
+                    let value = if live { 1 } else { 2 };
+                    let changed = shared.swap(value, Ordering::Relaxed) != value;
+                    let modified = std::fs::metadata(&record_path)
+                        .and_then(|meta| meta.modified())
+                        .ok();
+                    let mut woke = false;
+                    if modified.is_some() && read != Some((modified, live)) {
+                        read = Some((modified, live));
+                        let found = prismattyc_mux::crash_record::load(&socket)
+                            .and_then(|record| crash_news(&record, seen, live));
+                        if let Some((found, at)) = found {
+                            seen = at;
+                            if let Ok(mut slot) = posted.lock() {
+                                *slot = Some(found);
+                            }
+                            woke = true;
+                        }
+                    }
+                    // While the server is down, wake every sample so the card
+                    // appears after the grace and its age stays current.
+                    if changed || !live || woke {
+                        wake();
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
                 }
-                std::thread::sleep(Duration::from_secs(1));
             });
-        Self { sample }
+        Self { sample, news }
     }
 
     /// The last sample, or `None` before the first one.
@@ -100,6 +166,11 @@ impl Probe {
             2 => Some(false),
             _ => None,
         }
+    }
+
+    /// Crash news the probe found since the last call.
+    pub(crate) fn take_news(&self) -> Option<CrashNews> {
+        self.news.lock().ok().and_then(|mut slot| slot.take())
     }
 }
 
@@ -416,6 +487,64 @@ mod tests {
 
     fn at(seconds: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    fn record(at: u64) -> prismattyc_mux::crash_record::CrashRecord {
+        prismattyc_mux::crash_record::CrashRecord {
+            at,
+            cause: "too many open files".into(),
+            crashes: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_restart_after_a_crash_is_news_once_the_server_answers() {
+        let mut answered = record(100);
+        answered.restarted_at = Some(103);
+        answered.restored = Some(126);
+        assert_eq!(
+            crash_news(&answered, 50, false),
+            None,
+            "wait for the server"
+        );
+        let (news, seen) = crash_news(&answered, 50, true).unwrap();
+        let CrashNews::Restarted(text) = news else {
+            panic!("expected a restart notice");
+        };
+        assert!(
+            text.starts_with("Server restarted after a crash at "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(" (too many open files); 126 sessions restored"),
+            "{text}"
+        );
+        assert_eq!(seen, 103);
+        assert_eq!(crash_news(&answered, seen, true), None, "shown once");
+        assert_eq!(crash_news(&answered, 200, true), None, "older than the app");
+    }
+
+    #[test]
+    fn an_unanswered_crash_is_not_a_restart() {
+        assert_eq!(crash_news(&record(100), 50, true), None);
+        assert_eq!(crash_news(&record(100), 50, false), None);
+    }
+
+    #[test]
+    fn giving_up_is_news_while_the_server_is_down() {
+        let mut gave_up = record(100);
+        gave_up.crashes = 5;
+        gave_up.gave_up = true;
+        assert_eq!(
+            crash_news(&gave_up, 50, false),
+            Some((
+                CrashNews::GaveUp("It crashed 5 times in a row: too many open files".into()),
+                100
+            ))
+        );
+        assert_eq!(crash_news(&gave_up, 50, true), None, "it was started again");
+        assert_eq!(crash_news(&gave_up, 100, false), None, "shown once");
     }
 
     #[test]

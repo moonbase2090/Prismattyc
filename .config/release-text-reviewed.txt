@@ -1,7 +1,10 @@
 # Release text lines reviewed as ordinary product text that a private denylist
-# term also matches. One entry per line: the SHA-256 of the line's exact text,
-# then the file it was reviewed in, for reference. scripts/check-release-text.sh
-# lets these lines pass the denylist only; editing a line makes it fail again.
+# term also matches. One entry per line: the full SHA-256 of the line's exact
+# text (without a trailing carriage return), then the file it was reviewed in,
+# for reference only. An entry covers that text in any scanned file, so a
+# reviewed changelog line also passes in the generated release notes.
+# scripts/check-release-text.sh lets these lines pass the denylist only;
+# editing a line makes it fail again.
 # Add an entry from scripts/check-release-text.sh --root . --review-hashes after
 # reading the line it names.
 072fe0ffbd6c8e82ceb25b41ac02889f85343aef158876950ae590d5fb899978  CHANGELOG.md

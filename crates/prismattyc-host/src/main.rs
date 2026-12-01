@@ -6886,6 +6886,33 @@ struct GraphitePaneChrome {
     dock: bool,
 }
 
+/// One Graphite chrome pass. The refresh is taken once, then tiles are
+/// stroked before floating panes so a later tile cannot cover a float.
+struct GraphiteChromePass {
+    refresh: Option<border_underlay::BorderRefresh>,
+    reset_first: bool,
+}
+
+impl GraphiteChromePass {
+    fn new() -> Self {
+        Self {
+            refresh: None,
+            reset_first: true,
+        }
+    }
+}
+
+/// What one pass of [`paint_retained_graphite_panes`] needs besides the host,
+/// the buffer and the geometry.
+#[derive(Clone, Copy)]
+struct GraphitePaneFrame {
+    frame_now: Instant,
+    cycle_progress: Option<f32>,
+    focused: PaneId,
+    /// Which layer this pass paints: tiles first, then the floating pane.
+    floating_layer: bool,
+}
+
 /// Capture the Graphite slots this frame is re-stroking, then stroke them.
 ///
 /// The hairline and focus ring blend. A second stroke on the retained buffer
@@ -6895,18 +6922,31 @@ struct GraphitePaneChrome {
 /// `selective_border_rings` off, every ring is restored and stroked. With it
 /// on, only rings that changed (focus, pulse, sweep, or damage under the
 /// ring) are restored; the others stay as already painted.
+///
+/// `floating_layer` selects the pass. Tiles run first. Floating panes run
+/// after their own content, so their title, border, and Dock button cover
+/// every tiled heading, border, and status mark underneath.
 fn paint_retained_graphite_panes(
     host: &mut HostState,
     buffer: &mut [u32],
     width: usize,
     geom: mux::HostGeom,
-    frame_now: Instant,
-    cycle_progress: Option<f32>,
-    focused: PaneId,
+    frame: GraphitePaneFrame,
+    pass: &mut GraphiteChromePass,
 ) {
-    let refresh = host.border_underlay.take_refresh();
+    let GraphitePaneFrame {
+        frame_now,
+        cycle_progress,
+        focused,
+        floating_layer,
+    } = frame;
     if !geom.chrome.graphite {
         return;
+    }
+    if pass.refresh.is_none() {
+        let refresh = host.border_underlay.take_refresh();
+        pass.reset_first = matches!(refresh, border_underlay::BorderRefresh::All);
+        pass.refresh = Some(refresh);
     }
     let multi = host.mux.pane_count() > 1;
     let hover_pane = match host.hover_target {
@@ -6916,6 +6956,9 @@ fn paint_retained_graphite_panes(
     let mut panes = Vec::new();
     let floated = host.mux.floated_pane();
     for (pane_id, pane, rect) in host.mux.panes_and_rects() {
+        if (floated == Some(pane_id)) != floating_layer {
+            continue;
+        }
         let (slot_x, slot_y, slot_width, slot_height) = geom.pane_slot_px(rect);
         let (name, meta) = host.mux.pane_header_text(pane_id);
         panes.push(GraphitePaneChrome {
@@ -6933,26 +6976,36 @@ fn paint_retained_graphite_panes(
     }
     let tok = graphite::bar_tokens(&host.theme, host.bar_color);
     let accent = graphite::accent(&tok, focus_border_rgb(host.focus_border));
-    let mut refresh = refresh;
-    if let border_underlay::BorderRefresh::Slots(slots) = &mut refresh {
+    if let Some(border_underlay::BorderRefresh::Slots(slots)) = pass.refresh.as_mut() {
         for pane in &panes {
             if !slots.contains(&pane.slot) && !host.border_underlay.has_slot(pane.slot) {
                 slots.push(pane.slot);
             }
         }
     }
-    let stroke_slot = |slot: PixelRect| match &refresh {
-        border_underlay::BorderRefresh::All => true,
-        border_underlay::BorderRefresh::Slots(slots) => slots.contains(&slot),
+    let refresh = pass
+        .refresh
+        .clone()
+        .expect("graphite chrome takes its refresh before the first stroke");
+    // A floating pane's content was just painted over the tiles. Stroke it
+    // even when the tile pass did not list the slot, or the title row stays
+    // blank. The slot was damaged before the ring restore, so this capture
+    // is the surface under the stroke.
+    let stroke_slot = |slot: PixelRect| {
+        floating_layer
+            || match &refresh {
+                border_underlay::BorderRefresh::All => true,
+                border_underlay::BorderRefresh::Slots(slots) => slots.contains(&slot),
+            }
     };
-    let mut reset = matches!(refresh, border_underlay::BorderRefresh::All);
     for pane in &panes {
         if !stroke_slot(pane.slot) {
             continue;
         }
+        let reset = pass.reset_first;
         host.border_underlay
             .capture_graphite(buffer, width, pane.slot, reset);
-        reset = false;
+        pass.reset_first = false;
     }
     for pane in &panes {
         if !stroke_slot(pane.slot) {
@@ -7055,6 +7108,31 @@ fn push_graphite_activity_damage(
             frame_damage.push_rect(PixelRect::new(x, 0, width, height as usize));
         }
     }
+}
+
+/// Publish the floating pane's slot, plus the ring that sits just outside it,
+/// so a partial frame restores that ring and repaints the pane after tiles.
+fn damage_floating_pane(host: &HostState, frame_damage: &mut FrameDamage) {
+    let Some(floated) = host.mux.floated_pane() else {
+        return;
+    };
+    let Some((_, rect)) = host.mux.rects().find(|(pane, _)| *pane == floated) else {
+        return;
+    };
+    let (x, y, width, height) = host.mux.geom().pane_slot_px(rect);
+    let outset = 3;
+    let left = x.saturating_sub(outset);
+    let top = y.saturating_sub(outset);
+    frame_damage.push_rect(PixelRect::new(
+        left,
+        top,
+        width
+            .saturating_add(x.saturating_sub(left))
+            .saturating_add(outset),
+        height
+            .saturating_add(y.saturating_sub(top))
+            .saturating_add(outset),
+    ));
 }
 
 fn rasterize_frame(
@@ -7196,6 +7274,10 @@ fn rasterize_frame(
     if empty_partial_skips_paint(full, &frame_damage, pane_damage_empty) {
         return frame_damage;
     }
+    // The floating pane is composited after every tiled layer. Include its
+    // slot so a partial tile update cannot leave a heading or border on top
+    // of it, and so its ring is restored before that layer is painted again.
+    damage_floating_pane(host, &mut frame_damage);
     if host.selective_border_rings {
         host.border_underlay
             .restore_changed(buffer, width as usize, &mut frame_damage);
@@ -7473,569 +7555,586 @@ fn rasterize_frame(
     if !sidebar_mode {
         paint_pane_header(host, buffer, width as usize, geom);
     }
-    for (pane_id, pane, rect) in host.mux.panes_and_rects() {
-        let displayed = pane.content();
-        let (slot_x, slot_y, slot_width, slot_height) = geom.pane_slot_px(rect);
-        let (content_x, content_y, content_w, content_h) = geom.pane_content_px(rect);
-        let pane_full = frame_damage_covers(
-            &frame_damage,
-            PixelRect::new(slot_x, slot_y, slot_width, slot_height),
-        );
-        if !full && pane_full {
-            host.render_frame.cells_painted = host
-                .render_frame
-                .cells_painted
-                .saturating_add(displayed.columns() as u64 * displayed.rows() as u64);
-        }
-        let surface_alpha = pane_surface_alpha(host, pane_id, focused, zoomed);
-        let damage = host.pane_damage.get(&pane_id);
-        let mut paint_rows = composed_paint_rows
-            .get(&pane_id)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(damage) = damage {
-            paint_rows.extend(damage_rows(damage));
-            paint_rows.sort_unstable();
-            paint_rows.dedup();
-        }
-        // Whole-slot damage must restore the surface as well as terminal rows.
-        // Otherwise old light-cycle heads remain inside the border padding.
-        if pane_full {
-            if host.background.is_none() && geom.chrome.graphite {
-                graphite::paint_pane_surface(
-                    buffer,
-                    width as usize,
-                    geom.chrome,
-                    graphite::Rect::new(slot_x, slot_y, slot_width, slot_height),
-                    graphite::bar_tokens(&host.theme, host.bar_color).ground,
-                    host.window_alpha,
-                    host.theme.default_bg,
-                    surface_alpha,
-                );
-                fill_rect_argb(
-                    buffer,
-                    width as usize,
-                    content_x,
-                    content_y,
-                    content_w,
-                    content_h,
-                    host.theme.pane_backdrop,
-                    surface_alpha,
-                );
-            } else if host.background.is_none() {
-                fill_rect_argb(
-                    buffer,
-                    width as usize,
-                    slot_x,
-                    slot_y,
-                    slot_width,
-                    slot_height,
-                    host.theme.default_bg,
-                    surface_alpha,
-                );
-                fill_rect_argb(
-                    buffer,
-                    width as usize,
-                    content_x,
-                    content_y,
-                    content_w,
-                    content_h,
-                    host.theme.pane_backdrop,
-                    surface_alpha,
-                );
-            } else {
-                set_rect_alpha(
-                    buffer,
-                    width as usize,
-                    slot_x,
-                    slot_y,
-                    slot_width,
-                    slot_height,
-                    surface_alpha,
-                );
+    // Tiles, then floating panes. Each layer finishes its content and its
+    // chrome before the next layer starts, so a tiled heading, border, or
+    // status mark cannot paint over a floating pane. The focused floating
+    // pane is the only one today and is last in the rect list.
+    let floated_pane = host.mux.floated_pane();
+    let mut chrome_pass = GraphiteChromePass::new();
+    for floating_layer in [false, true] {
+        for (pane_id, pane, rect) in host.mux.panes_and_rects() {
+            if (floated_pane == Some(pane_id)) != floating_layer {
+                continue;
             }
-        }
-        let scroll = displayed.scroll();
-        let caret_visible = if displayed.is_native() {
-            displayed.cursor().is_some()
-        } else {
-            live_caret_visible(
-                pane.emulator.cursor_visible(),
-                pane.emulator.cursor_blink(),
-                pane.caret_blink_latched(),
-                pane_id == focused,
-                host.window_focused,
-                host.window_occluded,
-                host.last_caret_phase_on,
-            )
-        };
-        let overlay = overlay_paint_decision(OverlayPaintContext {
-            pane_focused: pane_id == focused,
-            live_view: scroll == 0,
-            cursor_visible: caret_visible,
-            preedit_present: !host.preedit.text.is_empty(),
-            ime_modal,
-            footer_visible,
-            scroll_chip_enabled,
-            find_active: host.find.active,
-            palette_active: host.palette.is_some() || host.context_menu.is_some(),
-        });
-        let guest_y = content_y;
-        let guest_h = content_h;
-        let current_cursor_row = matches!(overlay.input, InputOverlay::Cursor)
-            .then(|| displayed.cursor().map(|cursor| cursor.row))
-            .flatten();
-        let mut blit_applied = false;
-        if !pane_full && !displayed.is_native() {
-            if let Some(damage) = damage {
-                let screen = pane.emulator.screen();
-                let pixel_width = damage.columns().checked_mul(host.font.cell_w);
-                let pixel_height = damage.rows().checked_mul(host.font.cell_h);
-                let blit_rect =
-                    pixel_width
-                        .zip(pixel_height)
-                        .and_then(|(pixel_width, pixel_height)| {
-                            scroll_blit_eligible(ScrollBlitEligibility {
-                                damage_rows: damage.rows(),
-                                screen_rows: screen.rows(),
-                                damage_columns: damage.columns(),
-                                screen_columns: screen.columns(),
-                                pixel_width,
-                                content_width: content_w,
-                                pixel_height,
-                                guest_height: guest_h,
-                                selection_active: pane.selection.range().is_some(),
-                                scroll_events_empty: damage.scroll_events().is_empty(),
-                            })
-                            .then_some(FramebufferScrollRect {
-                                x: content_x,
-                                y: guest_y,
-                                width: pixel_width,
-                                row_height: host.font.cell_h,
-                                rows: damage.rows(),
-                            })
-                        });
-                if let Some(rect) = blit_rect {
-                    if let Some(copied_rows) = apply_framebuffer_scroll_blits(
-                        buffer,
-                        width as usize,
-                        height as usize,
-                        rect,
-                        damage.scroll_events(),
-                        host.last_chrome_snapshot
-                            .as_ref()
-                            .map_or(&[], |chrome| chrome.boxes.as_slice()),
-                    ) {
-                        frame_damage.push_rect(PixelRect::new(
-                            rect.x,
-                            rect.y,
-                            rect.width,
-                            rect.rows.saturating_mul(rect.row_height),
-                        ));
-                        paint_rows = damage.dirty_rows().collect();
-                        if let Some(previous_row) = host
-                            .last_painted_cursor_rows
-                            .get(&pane_id)
-                            .copied()
-                            .flatten()
-                            .and_then(|row| {
-                                row_after_scrolls(row, damage.rows(), damage.scroll_events())
-                            })
-                        {
-                            insert_paint_row(&mut paint_rows, previous_row, damage.rows());
-                        }
-                        if let Some(row) = current_cursor_row {
-                            insert_paint_row(&mut paint_rows, row, damage.rows());
-                        }
-                        host.render_frame.rows_scrolled_as_blit = host
-                            .render_frame
-                            .rows_scrolled_as_blit
-                            .saturating_add(copied_rows);
-                        blit_applied = blit_was_applied(copied_rows);
-                    }
-                }
-                let painted_cells = painted_cells_for_rows(damage, &paint_rows);
+            let displayed = pane.content();
+            let (slot_x, slot_y, slot_width, slot_height) = geom.pane_slot_px(rect);
+            let (content_x, content_y, content_w, content_h) = geom.pane_content_px(rect);
+            let pane_full = frame_damage_covers(
+                &frame_damage,
+                PixelRect::new(slot_x, slot_y, slot_width, slot_height),
+            );
+            if !full && pane_full {
                 host.render_frame.cells_painted = host
                     .render_frame
                     .cells_painted
-                    .saturating_add(painted_cells);
+                    .saturating_add(displayed.columns() as u64 * displayed.rows() as u64);
             }
-            if !pane_paint_required(
-                paint_rows.is_empty(),
-                &frame_damage,
-                PixelRect::new(slot_x, slot_y, slot_width, slot_height),
+            let surface_alpha = pane_surface_alpha(host, pane_id, focused, zoomed);
+            let damage = host.pane_damage.get(&pane_id);
+            let mut paint_rows = composed_paint_rows
+                .get(&pane_id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(damage) = damage {
+                paint_rows.extend(damage_rows(damage));
+                paint_rows.sort_unstable();
+                paint_rows.dedup();
+            }
+            // Whole-slot damage must restore the surface as well as terminal rows.
+            // Otherwise old light-cycle heads remain inside the border padding.
+            if pane_full {
+                if host.background.is_none() && geom.chrome.graphite {
+                    graphite::paint_pane_surface(
+                        buffer,
+                        width as usize,
+                        geom.chrome,
+                        graphite::Rect::new(slot_x, slot_y, slot_width, slot_height),
+                        graphite::bar_tokens(&host.theme, host.bar_color).ground,
+                        host.window_alpha,
+                        host.theme.default_bg,
+                        surface_alpha,
+                    );
+                    fill_rect_argb(
+                        buffer,
+                        width as usize,
+                        content_x,
+                        content_y,
+                        content_w,
+                        content_h,
+                        host.theme.pane_backdrop,
+                        surface_alpha,
+                    );
+                } else if host.background.is_none() {
+                    fill_rect_argb(
+                        buffer,
+                        width as usize,
+                        slot_x,
+                        slot_y,
+                        slot_width,
+                        slot_height,
+                        host.theme.default_bg,
+                        surface_alpha,
+                    );
+                    fill_rect_argb(
+                        buffer,
+                        width as usize,
+                        content_x,
+                        content_y,
+                        content_w,
+                        content_h,
+                        host.theme.pane_backdrop,
+                        surface_alpha,
+                    );
+                } else {
+                    set_rect_alpha(
+                        buffer,
+                        width as usize,
+                        slot_x,
+                        slot_y,
+                        slot_width,
+                        slot_height,
+                        surface_alpha,
+                    );
+                }
+            }
+            let scroll = displayed.scroll();
+            let caret_visible = if displayed.is_native() {
+                displayed.cursor().is_some()
+            } else {
+                live_caret_visible(
+                    pane.emulator.cursor_visible(),
+                    pane.emulator.cursor_blink(),
+                    pane.caret_blink_latched(),
+                    pane_id == focused,
+                    host.window_focused,
+                    host.window_occluded,
+                    host.last_caret_phase_on,
+                )
+            };
+            let overlay = overlay_paint_decision(OverlayPaintContext {
+                pane_focused: pane_id == focused,
+                live_view: scroll == 0,
+                cursor_visible: caret_visible,
+                preedit_present: !host.preedit.text.is_empty(),
+                ime_modal,
+                footer_visible,
+                scroll_chip_enabled,
+                find_active: host.find.active,
+                palette_active: host.palette.is_some() || host.context_menu.is_some(),
+            });
+            let guest_y = content_y;
+            let guest_h = content_h;
+            let current_cursor_row = matches!(overlay.input, InputOverlay::Cursor)
+                .then(|| displayed.cursor().map(|cursor| cursor.row))
+                .flatten();
+            let mut blit_applied = false;
+            if !pane_full && !displayed.is_native() {
+                if let Some(damage) = damage {
+                    let screen = pane.emulator.screen();
+                    let pixel_width = damage.columns().checked_mul(host.font.cell_w);
+                    let pixel_height = damage.rows().checked_mul(host.font.cell_h);
+                    let blit_rect =
+                        pixel_width
+                            .zip(pixel_height)
+                            .and_then(|(pixel_width, pixel_height)| {
+                                scroll_blit_eligible(ScrollBlitEligibility {
+                                    damage_rows: damage.rows(),
+                                    screen_rows: screen.rows(),
+                                    damage_columns: damage.columns(),
+                                    screen_columns: screen.columns(),
+                                    pixel_width,
+                                    content_width: content_w,
+                                    pixel_height,
+                                    guest_height: guest_h,
+                                    selection_active: pane.selection.range().is_some(),
+                                    scroll_events_empty: damage.scroll_events().is_empty(),
+                                })
+                                .then_some(
+                                    FramebufferScrollRect {
+                                        x: content_x,
+                                        y: guest_y,
+                                        width: pixel_width,
+                                        row_height: host.font.cell_h,
+                                        rows: damage.rows(),
+                                    },
+                                )
+                            });
+                    if let Some(rect) = blit_rect {
+                        if let Some(copied_rows) = apply_framebuffer_scroll_blits(
+                            buffer,
+                            width as usize,
+                            height as usize,
+                            rect,
+                            damage.scroll_events(),
+                            host.last_chrome_snapshot
+                                .as_ref()
+                                .map_or(&[], |chrome| chrome.boxes.as_slice()),
+                        ) {
+                            frame_damage.push_rect(PixelRect::new(
+                                rect.x,
+                                rect.y,
+                                rect.width,
+                                rect.rows.saturating_mul(rect.row_height),
+                            ));
+                            paint_rows = damage.dirty_rows().collect();
+                            if let Some(previous_row) = host
+                                .last_painted_cursor_rows
+                                .get(&pane_id)
+                                .copied()
+                                .flatten()
+                                .and_then(|row| {
+                                    row_after_scrolls(row, damage.rows(), damage.scroll_events())
+                                })
+                            {
+                                insert_paint_row(&mut paint_rows, previous_row, damage.rows());
+                            }
+                            if let Some(row) = current_cursor_row {
+                                insert_paint_row(&mut paint_rows, row, damage.rows());
+                            }
+                            host.render_frame.rows_scrolled_as_blit = host
+                                .render_frame
+                                .rows_scrolled_as_blit
+                                .saturating_add(copied_rows);
+                            blit_applied = blit_was_applied(copied_rows);
+                        }
+                    }
+                    let painted_cells = painted_cells_for_rows(damage, &paint_rows);
+                    host.render_frame.cells_painted = host
+                        .render_frame
+                        .cells_painted
+                        .saturating_add(painted_cells);
+                }
+                if !pane_paint_required(
+                    paint_rows.is_empty(),
+                    &frame_damage,
+                    PixelRect::new(slot_x, slot_y, slot_width, slot_height),
+                ) {
+                    continue;
+                }
+            }
+            if !pane_full {
+                for row in &paint_rows {
+                    let y = guest_y.saturating_add(row.saturating_mul(host.font.cell_h));
+                    let row_height = host
+                        .font
+                        .cell_h
+                        .min(guest_y.saturating_add(guest_h).saturating_sub(y));
+                    frame_damage.push_rect(PixelRect::new(content_x, y, content_w, row_height));
+                    fill_rect_argb(
+                        buffer,
+                        width as usize,
+                        content_x,
+                        y,
+                        content_w,
+                        row_height,
+                        host.theme.pane_backdrop,
+                        surface_alpha,
+                    );
+                }
+            }
+            match displayed {
+                #[cfg(native_transport)]
+                content::Content::Native(scene) => {
+                    raster::native_raster::rasterize(
+                        raster::native_raster::Paint {
+                            scene,
+                            theme: &host.theme,
+                            font: &host.font,
+                            selection: pane.selection.range(),
+                            cursor: matches!(overlay.input, InputOverlay::Cursor),
+                            blink_on: host.native_blink.phase_on,
+                            background: pane_screen_paint(host, pane_id, focused, zoomed),
+                        },
+                        raster::native_raster::Target {
+                            buffer,
+                            stride: width as usize,
+                            rect: [content_x, guest_y, content_w, guest_h],
+                        },
+                    );
+                    frame_damage.push_rect(PixelRect::new(content_x, guest_y, content_w, guest_h));
+                }
+                content::Content::Classic { screen, .. } => {
+                    rasterize_screen_at_with_theme_options_filtered(
+                        &host.theme,
+                        screen,
+                        &host.font,
+                        matches!(overlay.input, InputOverlay::Cursor),
+                        pane.emulator.cursor_shape(),
+                        scroll,
+                        pane.selection.range(),
+                        buffer,
+                        width as usize,
+                        content_x,
+                        guest_y,
+                        content_w,
+                        guest_h,
+                        host.font_ligatures,
+                        &host.font_features,
+                        pane_screen_paint(host, pane_id, focused, zoomed),
+                        pane.emulator.images(),
+                        pane.emulator.screen().scrolled_lines(),
+                        (!pane_full).then_some(paint_rows.as_slice()),
+                    );
+                    // Unicode placeholders replace the U+10EEEE glyph (Ghostty skip + tile).
+                    blit_kitty_placeholders(
+                        &pane.emulator,
+                        &host.font,
+                        scroll,
+                        buffer,
+                        width as usize,
+                        content_x,
+                        guest_y,
+                        content_w,
+                        guest_h,
+                    );
+                    // Inline Kitty-graphics images for this pane (any mode).
+                    blit_direct_kitty_images(
+                        pane.emulator.images(),
+                        pane.emulator.screen().scrolled_lines(),
+                        scroll,
+                        &host.font,
+                        buffer,
+                        width as usize,
+                        content_x,
+                        guest_y,
+                        content_w,
+                        guest_h,
+                    );
+                }
+            }
+            let cursor_row_painted =
+                current_cursor_row.is_some_and(|row| paint_rows.binary_search(&row).is_ok());
+            if should_record_cursor_row(pane_full, blit_applied, cursor_row_painted) {
+                host.last_painted_cursor_rows
+                    .insert(pane_id, current_cursor_row);
+            }
+            if overlay.paint_ime_cursor_area {
+                if let Some(cursor) = displayed.cursor() {
+                    let cursor_width = displayed
+                        .cell(cursor.row, cursor.column)
+                        .map_or(1, |cell| cell.width().max(1));
+                    let area = ime_cursor_area(
+                        geom,
+                        rect,
+                        guest_y,
+                        (cursor.row, cursor.column),
+                        cursor_width,
+                    );
+                    if matches!(overlay.input, InputOverlay::Preedit) {
+                        rasterize_preedit_at(
+                            &host.theme,
+                            &host.font,
+                            &host.preedit.text,
+                            host.preedit.cursor,
+                            buffer,
+                            width as usize,
+                            area.0,
+                            area.1,
+                            content_w.saturating_sub(area.0.saturating_sub(content_x)),
+                            guest_h.saturating_sub(area.1.saturating_sub(guest_y)),
+                        );
+                    }
+                    host.window.set_ime_cursor_area(
+                        PhysicalPosition::new(area.0 as i32, area.1 as i32),
+                        PhysicalSize::new(area.2 as u32, area.3 as u32),
+                    );
+                }
+            }
+            let pane_box = ClipRect {
+                x: content_x,
+                y: guest_y,
+                w: content_w,
+                h: guest_h,
+            };
+            let footer_rows = if overlay.footer_visible {
+                CHROME_OVERLAY_ROWS
+            } else {
+                0
+            };
+            if overlay.paint_scroll_chip {
+                if let Some(clip) = overlay_clip(
+                    pane_box,
+                    footer_rows,
+                    host.font.cell_h,
+                    height as usize,
+                    pane_box,
+                ) {
+                    let max = pane.content().max_scroll();
+                    let label = if pane.scroll_new_output {
+                        format!(" {scroll}/{max} · new ")
+                    } else {
+                        format!(" {scroll}/{max} ")
+                    };
+                    if geom.chrome.graphite {
+                        let chip_w = label
+                            .chars()
+                            .count()
+                            .max(1)
+                            .saturating_mul(host.font.cell_w)
+                            .min(clip.w);
+                        let chip_h = host.font.cell_h.min(clip.h);
+                        graphite_overlays::toast(
+                            geom.chrome,
+                            &graphite::theme_tokens(&host.theme),
+                            &label,
+                            graphite::Rect::new(
+                                clip.x.saturating_add(clip.w.saturating_sub(chip_w)),
+                                clip.y.saturating_add(clip.h.saturating_sub(chip_h)),
+                                chip_w,
+                                chip_h,
+                            ),
+                            buffer,
+                            width as usize,
+                        );
+                    } else {
+                        rasterize_scroll_chip(
+                            &host.font,
+                            &label,
+                            buffer,
+                            width as usize,
+                            clip.x,
+                            clip.y,
+                            clip.w,
+                            clip.h,
+                            host.theme.default_fg,
+                            host.theme.default_bg,
+                        );
+                    }
+                }
+            }
+            if overlay.paint_find_prompt {
+                if let Some(clip) = overlay_clip(
+                    pane_box,
+                    footer_rows,
+                    host.font.cell_h,
+                    height as usize,
+                    pane_box,
+                ) {
+                    let chip_reserve = if scroll > 0 {
+                        host.font.cell_w.saturating_mul(14)
+                    } else {
+                        0
+                    };
+                    let label = find_prompt_label(&host.find.query, host.find.rank);
+                    if geom.chrome.graphite {
+                        let field_h = host.font.cell_h.min(clip.h);
+                        let field_w = clip.w.saturating_sub(chip_reserve).max(1);
+                        graphite_overlays::find_prompt(
+                            geom.chrome,
+                            &graphite::theme_tokens(&host.theme),
+                            &label,
+                            graphite::Rect::new(
+                                clip.x,
+                                clip.y.saturating_add(clip.h.saturating_sub(field_h)),
+                                field_w,
+                                field_h,
+                            ),
+                            buffer,
+                            width as usize,
+                        );
+                    } else {
+                        rasterize_find_prompt(
+                            &host.font,
+                            &label,
+                            buffer,
+                            width as usize,
+                            clip.x,
+                            clip.y,
+                            clip.w,
+                            clip.h,
+                            chip_reserve,
+                            host.theme.default_fg,
+                            host.theme.default_bg,
+                        );
+                    }
+                }
+            }
+            let (bar_x, _, bar_w, _) = geom.scrollbar_px(rect);
+            if let Some(bar) = scrollbar_layout(
+                bar_x,
+                guest_y,
+                bar_w,
+                guest_h,
+                scroll,
+                displayed.max_scroll(),
+                displayed.rows(),
             ) {
-                continue;
+                let thumb = mix_rgb(host.theme.default_bg, host.theme.default_fg, 160);
+                let thumb = if host.hover_target == Some(HoverTarget::ScrollbarThumb(pane_id)) {
+                    theme::hover_rgb(
+                        host.theme.variant,
+                        thumb,
+                        host.theme.chrome_fg,
+                        host.hover_blend,
+                    )
+                } else {
+                    thumb
+                };
+                rasterize_scrollbar(
+                    bar,
+                    buffer,
+                    width as usize,
+                    mix_rgb(host.theme.default_bg, host.theme.default_fg, 40),
+                    thumb,
+                );
             }
-        }
-        if !pane_full {
-            for row in &paint_rows {
-                let y = guest_y.saturating_add(row.saturating_mul(host.font.cell_h));
-                let row_height = host
-                    .font
-                    .cell_h
-                    .min(guest_y.saturating_add(guest_h).saturating_sub(y));
-                frame_damage.push_rect(PixelRect::new(content_x, y, content_w, row_height));
-                fill_rect_argb(
+            // Bell toast (PT-39): top-right HUD on the pane that rang, mirroring
+            // the pmux-attach "session is attached" toast.
+            let mut toast_rows = 0usize;
+            if let Some(toast) = host.bell_toasts.iter().find(|toast| toast.pane == pane_id) {
+                let fill = focus_border_rgb(host.focus_border);
+                paint_bell_toast_for_style(
+                    &host.font,
+                    geom.chrome,
+                    &host.theme,
+                    &toast.label,
                     buffer,
                     width as usize,
                     content_x,
-                    y,
+                    guest_y,
                     content_w,
-                    row_height,
-                    host.theme.pane_backdrop,
+                    guest_h,
+                    fill,
+                    contrast_ink(fill),
+                );
+                toast_rows = 1;
+            }
+            let replica = (
+                u32::try_from(pane.emulator.screen().columns()).unwrap_or(u32::MAX),
+                u32::try_from(pane.emulator.screen().rows()).unwrap_or(u32::MAX),
+            );
+            if let Some((w, h)) = prismattyc_mux::remote_size_chip(pane.size_owner, None, replica) {
+                let fill = focus_border_rgb(host.focus_border);
+                let chip_y = guest_y.saturating_add(toast_rows.saturating_mul(host.font.cell_h));
+                paint_bell_toast_for_style(
+                    &host.font,
+                    geom.chrome,
+                    &host.theme,
+                    &format!(" remote {w}x{h} "),
+                    buffer,
+                    width as usize,
+                    content_x,
+                    chip_y,
+                    content_w,
+                    guest_h.saturating_sub(toast_rows.saturating_mul(host.font.cell_h)),
+                    fill,
+                    contrast_ink(fill),
+                );
+            }
+            // No structural outline for a single full-window pane — only multi-pane
+            // layouts need focus/unfocused borders.
+            if !geom.chrome.graphite && host.mux.pane_count() > 1 {
+                if pane_id == focused && cycle_progress.is_some_and(|progress| progress < 1.0) {
+                    host.border_underlay.capture(
+                        buffer,
+                        width as usize,
+                        PixelRect::new(slot_x, slot_y, slot_width, slot_height),
+                    );
+                }
+                rasterize_pane_chrome_with_theme(
+                    &host.theme,
+                    buffer,
+                    width as usize,
+                    slot_x,
+                    slot_y,
+                    slot_width,
+                    slot_height,
+                    pane_id == focused,
+                    pane.unseen_output,
+                    pulse_phase_if(
+                        pane.is_active_at(frame_now)
+                            && pulse_live(host.window_focused, host.window_occluded),
+                        host.last_pulse_step,
+                    ),
+                    cycle_progress.filter(|_| pane_id == focused),
+                    host.light_cycle_head,
+                    focus_border_rgb(host.focus_border),
                     surface_alpha,
                 );
             }
-        }
-        match displayed {
-            #[cfg(native_transport)]
-            content::Content::Native(scene) => {
-                raster::native_raster::rasterize(
-                    raster::native_raster::Paint {
-                        scene,
-                        theme: &host.theme,
-                        font: &host.font,
-                        selection: pane.selection.range(),
-                        cursor: matches!(overlay.input, InputOverlay::Cursor),
-                        blink_on: host.native_blink.phase_on,
-                        background: pane_screen_paint(host, pane_id, focused, zoomed),
-                    },
-                    raster::native_raster::Target {
-                        buffer,
-                        stride: width as usize,
-                        rect: [content_x, guest_y, content_w, guest_h],
-                    },
-                );
-                frame_damage.push_rect(PixelRect::new(content_x, guest_y, content_w, guest_h));
-            }
-            content::Content::Classic { screen, .. } => {
-                rasterize_screen_at_with_theme_options_filtered(
+            if pane.mail_depth > 0 && !geom.chrome.graphite {
+                let (ox, oy, ow, oh) = if host.mux.pane_count() > 1 {
+                    (slot_x, slot_y, slot_width, slot_height)
+                } else {
+                    geom.pane_content_px(rect)
+                };
+                rasterize_mail_letter_with_theme(
                     &host.theme,
-                    screen,
-                    &host.font,
-                    matches!(overlay.input, InputOverlay::Cursor),
-                    pane.emulator.cursor_shape(),
-                    scroll,
-                    pane.selection.range(),
                     buffer,
                     width as usize,
-                    content_x,
-                    guest_y,
-                    content_w,
-                    guest_h,
-                    host.font_ligatures,
-                    &host.font_features,
-                    pane_screen_paint(host, pane_id, focused, zoomed),
-                    pane.emulator.images(),
-                    pane.emulator.screen().scrolled_lines(),
-                    (!pane_full).then_some(paint_rows.as_slice()),
-                );
-                // Unicode placeholders replace the U+10EEEE glyph (Ghostty skip + tile).
-                blit_kitty_placeholders(
-                    &pane.emulator,
-                    &host.font,
-                    scroll,
-                    buffer,
-                    width as usize,
-                    content_x,
-                    guest_y,
-                    content_w,
-                    guest_h,
-                );
-                // Inline Kitty-graphics images for this pane (any mode).
-                blit_direct_kitty_images(
-                    pane.emulator.images(),
-                    pane.emulator.screen().scrolled_lines(),
-                    scroll,
-                    &host.font,
-                    buffer,
-                    width as usize,
-                    content_x,
-                    guest_y,
-                    content_w,
-                    guest_h,
+                    ox,
+                    oy,
+                    ow,
+                    oh,
+                    true,
+                    pane_id == focused && focus_border_name(host.focus_border) == "amber",
                 );
             }
         }
-        let cursor_row_painted =
-            current_cursor_row.is_some_and(|row| paint_rows.binary_search(&row).is_ok());
-        if should_record_cursor_row(pane_full, blit_applied, cursor_row_painted) {
-            host.last_painted_cursor_rows
-                .insert(pane_id, current_cursor_row);
-        }
-        if overlay.paint_ime_cursor_area {
-            if let Some(cursor) = displayed.cursor() {
-                let cursor_width = displayed
-                    .cell(cursor.row, cursor.column)
-                    .map_or(1, |cell| cell.width().max(1));
-                let area = ime_cursor_area(
-                    geom,
-                    rect,
-                    guest_y,
-                    (cursor.row, cursor.column),
-                    cursor_width,
-                );
-                if matches!(overlay.input, InputOverlay::Preedit) {
-                    rasterize_preedit_at(
-                        &host.theme,
-                        &host.font,
-                        &host.preedit.text,
-                        host.preedit.cursor,
-                        buffer,
-                        width as usize,
-                        area.0,
-                        area.1,
-                        content_w.saturating_sub(area.0.saturating_sub(content_x)),
-                        guest_h.saturating_sub(area.1.saturating_sub(guest_y)),
-                    );
-                }
-                host.window.set_ime_cursor_area(
-                    PhysicalPosition::new(area.0 as i32, area.1 as i32),
-                    PhysicalSize::new(area.2 as u32, area.3 as u32),
-                );
-            }
-        }
-        let pane_box = ClipRect {
-            x: content_x,
-            y: guest_y,
-            w: content_w,
-            h: guest_h,
-        };
-        let footer_rows = if overlay.footer_visible {
-            CHROME_OVERLAY_ROWS
-        } else {
-            0
-        };
-        if overlay.paint_scroll_chip {
-            if let Some(clip) = overlay_clip(
-                pane_box,
-                footer_rows,
-                host.font.cell_h,
-                height as usize,
-                pane_box,
-            ) {
-                let max = pane.content().max_scroll();
-                let label = if pane.scroll_new_output {
-                    format!(" {scroll}/{max} · new ")
-                } else {
-                    format!(" {scroll}/{max} ")
-                };
-                if geom.chrome.graphite {
-                    let chip_w = label
-                        .chars()
-                        .count()
-                        .max(1)
-                        .saturating_mul(host.font.cell_w)
-                        .min(clip.w);
-                    let chip_h = host.font.cell_h.min(clip.h);
-                    graphite_overlays::toast(
-                        geom.chrome,
-                        &graphite::theme_tokens(&host.theme),
-                        &label,
-                        graphite::Rect::new(
-                            clip.x.saturating_add(clip.w.saturating_sub(chip_w)),
-                            clip.y.saturating_add(clip.h.saturating_sub(chip_h)),
-                            chip_w,
-                            chip_h,
-                        ),
-                        buffer,
-                        width as usize,
-                    );
-                } else {
-                    rasterize_scroll_chip(
-                        &host.font,
-                        &label,
-                        buffer,
-                        width as usize,
-                        clip.x,
-                        clip.y,
-                        clip.w,
-                        clip.h,
-                        host.theme.default_fg,
-                        host.theme.default_bg,
-                    );
-                }
-            }
-        }
-        if overlay.paint_find_prompt {
-            if let Some(clip) = overlay_clip(
-                pane_box,
-                footer_rows,
-                host.font.cell_h,
-                height as usize,
-                pane_box,
-            ) {
-                let chip_reserve = if scroll > 0 {
-                    host.font.cell_w.saturating_mul(14)
-                } else {
-                    0
-                };
-                let label = find_prompt_label(&host.find.query, host.find.rank);
-                if geom.chrome.graphite {
-                    let field_h = host.font.cell_h.min(clip.h);
-                    let field_w = clip.w.saturating_sub(chip_reserve).max(1);
-                    graphite_overlays::find_prompt(
-                        geom.chrome,
-                        &graphite::theme_tokens(&host.theme),
-                        &label,
-                        graphite::Rect::new(
-                            clip.x,
-                            clip.y.saturating_add(clip.h.saturating_sub(field_h)),
-                            field_w,
-                            field_h,
-                        ),
-                        buffer,
-                        width as usize,
-                    );
-                } else {
-                    rasterize_find_prompt(
-                        &host.font,
-                        &label,
-                        buffer,
-                        width as usize,
-                        clip.x,
-                        clip.y,
-                        clip.w,
-                        clip.h,
-                        chip_reserve,
-                        host.theme.default_fg,
-                        host.theme.default_bg,
-                    );
-                }
-            }
-        }
-        let (bar_x, _, bar_w, _) = geom.scrollbar_px(rect);
-        if let Some(bar) = scrollbar_layout(
-            bar_x,
-            guest_y,
-            bar_w,
-            guest_h,
-            scroll,
-            displayed.max_scroll(),
-            displayed.rows(),
-        ) {
-            let thumb = mix_rgb(host.theme.default_bg, host.theme.default_fg, 160);
-            let thumb = if host.hover_target == Some(HoverTarget::ScrollbarThumb(pane_id)) {
-                theme::hover_rgb(
-                    host.theme.variant,
-                    thumb,
-                    host.theme.chrome_fg,
-                    host.hover_blend,
-                )
-            } else {
-                thumb
-            };
-            rasterize_scrollbar(
-                bar,
-                buffer,
-                width as usize,
-                mix_rgb(host.theme.default_bg, host.theme.default_fg, 40),
-                thumb,
-            );
-        }
-        // Bell toast (PT-39): top-right HUD on the pane that rang, mirroring
-        // the pmux-attach "session is attached" toast.
-        let mut toast_rows = 0usize;
-        if let Some(toast) = host.bell_toasts.iter().find(|toast| toast.pane == pane_id) {
-            let fill = focus_border_rgb(host.focus_border);
-            paint_bell_toast_for_style(
-                &host.font,
-                geom.chrome,
-                &host.theme,
-                &toast.label,
-                buffer,
-                width as usize,
-                content_x,
-                guest_y,
-                content_w,
-                guest_h,
-                fill,
-                contrast_ink(fill),
-            );
-            toast_rows = 1;
-        }
-        let replica = (
-            u32::try_from(pane.emulator.screen().columns()).unwrap_or(u32::MAX),
-            u32::try_from(pane.emulator.screen().rows()).unwrap_or(u32::MAX),
+        paint_retained_graphite_panes(
+            host,
+            buffer,
+            width as usize,
+            geom,
+            GraphitePaneFrame {
+                frame_now,
+                cycle_progress,
+                focused,
+                floating_layer,
+            },
+            &mut chrome_pass,
         );
-        if let Some((w, h)) = prismattyc_mux::remote_size_chip(pane.size_owner, None, replica) {
-            let fill = focus_border_rgb(host.focus_border);
-            let chip_y = guest_y.saturating_add(toast_rows.saturating_mul(host.font.cell_h));
-            paint_bell_toast_for_style(
-                &host.font,
-                geom.chrome,
-                &host.theme,
-                &format!(" remote {w}x{h} "),
-                buffer,
-                width as usize,
-                content_x,
-                chip_y,
-                content_w,
-                guest_h.saturating_sub(toast_rows.saturating_mul(host.font.cell_h)),
-                fill,
-                contrast_ink(fill),
-            );
-        }
-        // No structural outline for a single full-window pane — only multi-pane
-        // layouts need focus/unfocused borders.
-        if !geom.chrome.graphite && host.mux.pane_count() > 1 {
-            if pane_id == focused && cycle_progress.is_some_and(|progress| progress < 1.0) {
-                host.border_underlay.capture(
-                    buffer,
-                    width as usize,
-                    PixelRect::new(slot_x, slot_y, slot_width, slot_height),
-                );
-            }
-            rasterize_pane_chrome_with_theme(
-                &host.theme,
-                buffer,
-                width as usize,
-                slot_x,
-                slot_y,
-                slot_width,
-                slot_height,
-                pane_id == focused,
-                pane.unseen_output,
-                pulse_phase_if(
-                    pane.is_active_at(frame_now)
-                        && pulse_live(host.window_focused, host.window_occluded),
-                    host.last_pulse_step,
-                ),
-                cycle_progress.filter(|_| pane_id == focused),
-                host.light_cycle_head,
-                focus_border_rgb(host.focus_border),
-                surface_alpha,
-            );
-        }
-        if pane.mail_depth > 0 && !geom.chrome.graphite {
-            let (ox, oy, ow, oh) = if host.mux.pane_count() > 1 {
-                (slot_x, slot_y, slot_width, slot_height)
-            } else {
-                geom.pane_content_px(rect)
-            };
-            rasterize_mail_letter_with_theme(
-                &host.theme,
-                buffer,
-                width as usize,
-                ox,
-                oy,
-                ow,
-                oh,
-                true,
-                pane_id == focused && focus_border_name(host.focus_border) == "amber",
-            );
-        }
     }
-    paint_retained_graphite_panes(
-        host,
-        buffer,
-        width as usize,
-        geom,
-        frame_now,
-        cycle_progress,
-        focused,
-    );
     paint_space_reorder_overlay(host, buffer, width as usize, height as usize, geom);
     // Header-drag chip and dashed slot (issue #109, graphite only). The
     // drop itself reuses the strip drag-to-move routing.
@@ -13023,16 +13122,17 @@ fn pointer_hover_blocked(host: &HostState) -> bool {
 
 /// Pane-header handle (dot and name) under the pointer, graphite only
 /// (issue #109). Classic keeps today's header behavior.
+///
+/// Only the topmost slot is considered. A tiled heading under a floating
+/// pane is not a hit.
 fn pane_handle_hit(host: &HostState, px: usize, py: usize) -> Option<PaneId> {
     if !host.mux.geom().chrome.graphite {
         return None;
     }
-    host.mux
-        .panes_and_rects()
-        .find_map(|(pane_id, pane, rect)| {
-            let zone = pane_handle_zone(host, pane_id, pane, rect)?;
-            zone.contains(px, py).then_some(pane_id)
-        })
+    let top = host.mux.pane_at_px(px, py)?;
+    let (pane_id, pane, rect) = host.mux.panes_and_rects().find(|(id, _, _)| *id == top)?;
+    let zone = pane_handle_zone(host, pane_id, pane, rect)?;
+    zone.contains(px, py).then_some(pane_id)
 }
 
 /// The Graphite pane-header handle rectangle for one pane, in window px.
@@ -13407,14 +13507,15 @@ fn sync_chrome_hover(host: &mut HostState) -> bool {
         divider_axis,
         hyperlink,
     );
+    let float_cursor = float_resize_cursor(host);
     let grip = host.sidebar_drag.is_some() || sidebar_resize::grip_hot(host);
-    host.window.set_cursor(
-        if rail_resize::at_edge(host) || host.rail_resizing || grip {
-            rail_grip_cursor(host.spacing.chrome_style == config::ChromeStyle::Graphite)
-        } else {
-            cursor
-        },
-    );
+    host.window.set_cursor(if let Some(icon) = float_cursor {
+        icon
+    } else if rail_resize::at_edge(host) || host.rail_resizing || grip {
+        rail_grip_cursor(host.spacing.chrome_style == config::ChromeStyle::Graphite)
+    } else {
+        cursor
+    });
     host.divider_cursor = divider_axis.is_some();
     let grip_changed = host.sidebar_grip_hot != grip;
     host.sidebar_grip_hot = grip;
@@ -14635,6 +14736,26 @@ fn handle_divider_drag_move(host: &mut HostState) -> bool {
         Err(error) => eprintln!("prismattyc-host: divider resize failed: {error:#}"),
     }
     true
+}
+
+fn float_resize_cursor(host: &HostState) -> Option<CursorIcon> {
+    let edge = host.mux.float_drag_edge().or_else(|| {
+        let (x, y) = host.pointer_px?;
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        host.mux.float_edge_at(x as usize, y as usize)
+    })?;
+    Some(match edge {
+        mux::FloatEdge::Left => CursorIcon::WResize,
+        mux::FloatEdge::Right => CursorIcon::EResize,
+        mux::FloatEdge::Top => CursorIcon::NResize,
+        mux::FloatEdge::Bottom => CursorIcon::SResize,
+        mux::FloatEdge::TopLeft => CursorIcon::NwResize,
+        mux::FloatEdge::TopRight => CursorIcon::NeResize,
+        mux::FloatEdge::BottomLeft => CursorIcon::SwResize,
+        mux::FloatEdge::BottomRight => CursorIcon::SeResize,
+    })
 }
 
 /// Left press on the overlay starts a drag. The tile underneath does not.
@@ -18265,8 +18386,9 @@ fn e2e_initial_window_cells() -> Option<(usize, usize)> {
 }
 
 /// Cell under `position` in the topmost pane whose terminal content box
-/// contains it, as `(pane, row, col)`. Later rectangles win when they
-/// overlap, so a floating pane takes the hit over the tile beneath it.
+/// contains it, as `(pane, row, col)`. A floating pane owns its whole slot:
+/// a tiled cell or heading under that slot is not a hit, including when the
+/// point is on the floating pane's title bar rather than its grid.
 fn cell_at_position(
     position: PhysicalPosition<f64>,
     font: &FontMetrics,
@@ -18278,7 +18400,11 @@ fn cell_at_position(
     let px = position.x as usize;
     let py = position.y as usize;
     let geom = mux.geom();
+    let top = mux.pane_at_px(px, py);
     mux.rects().rev().find_map(|(pane, rect)| {
+        if top.is_some_and(|top| top != pane) {
+            return None;
+        }
         let (x, y, width, height) = geom.pane_content_px(rect);
         let inside =
             px >= x && py >= y && px < x.saturating_add(width) && py < y.saturating_add(height);
@@ -18325,6 +18451,11 @@ enum MuxCommand {
     ZoomPane,
     /// Float the focused pane, or dock the floating one.
     FloatPane,
+    /// Grow or shrink the focused floating pane by `dcols` and `drows` cells.
+    ResizeFloat {
+        dcols: i32,
+        drows: i32,
+    },
     NewTab,
     CloseTab,
     NextTab,
@@ -18350,6 +18481,7 @@ enum MuxLayoutCommand {
     EvenQuadrants,
     ZoomPane,
     FloatPane,
+    ResizeFloat { dcols: i32, drows: i32 },
     Close,
 }
 
@@ -18400,6 +18532,12 @@ fn mux_command_plan(command: &MuxCommand) -> MuxCommandPlan {
         MuxCommand::EvenQuadrants => MuxCommandPlan::Layout(MuxLayoutCommand::EvenQuadrants),
         MuxCommand::ZoomPane => MuxCommandPlan::Layout(MuxLayoutCommand::ZoomPane),
         MuxCommand::FloatPane => MuxCommandPlan::Layout(MuxLayoutCommand::FloatPane),
+        MuxCommand::ResizeFloat { dcols, drows } => {
+            MuxCommandPlan::Layout(MuxLayoutCommand::ResizeFloat {
+                dcols: *dcols,
+                drows: *drows,
+            })
+        }
         MuxCommand::Arrange(_) => {
             unreachable!("arrange is applied directly in handle_mux_command")
         }
@@ -18481,6 +18619,16 @@ fn mux_command_for(action: keybind::Action) -> Option<MuxCommand> {
         Action::PresetMainHorizontal => MuxCommand::Preset(mux::LayoutPreset::MainHorizontal),
         Action::ZoomPane => MuxCommand::ZoomPane,
         Action::FloatPane => MuxCommand::FloatPane,
+        Action::ResizeFloat(0) => MuxCommand::ResizeFloat { dcols: 1, drows: 0 },
+        Action::ResizeFloat(1) => MuxCommand::ResizeFloat {
+            dcols: -1,
+            drows: 0,
+        },
+        Action::ResizeFloat(2) => MuxCommand::ResizeFloat { dcols: 0, drows: 1 },
+        Action::ResizeFloat(_) => MuxCommand::ResizeFloat {
+            dcols: 0,
+            drows: -1,
+        },
         Action::NewWindow
         | Action::Quit
         | Action::BarColorNext
@@ -18833,6 +18981,16 @@ fn apply_mux_layout_command_body(
             let before = host.mux.floated_pane();
             toggle_float_pane(host, pane);
             Ok(MuxApplyResult::Changed(host.mux.floated_pane() != before))
+        }
+        MuxLayoutCommand::ResizeFloat { dcols, drows } => {
+            let changed = host.mux.nudge_float(dcols as isize, drows as isize)?;
+            if changed {
+                store_current_float(host);
+                mark_layout_dirty(host);
+                host.dirty = true;
+                host.window.request_redraw();
+            }
+            Ok(MuxApplyResult::Changed(changed))
         }
         MuxLayoutCommand::Close => {
             let had_float = host.mux.floated_pane().is_some();
@@ -19791,7 +19949,11 @@ fn pane_scrollbar_at(
         return None;
     }
     let geom = host.mux.geom();
-    host.mux.rects().find_map(|(pane_id, rect)| {
+    let top = host.mux.pane_at_px(px, py);
+    host.mux.rects().rev().find_map(|(pane_id, rect)| {
+        if top.is_some_and(|top| top != pane_id) {
+            return None;
+        }
         let pane = host.mux.pane(pane_id)?;
         let (_, content_y, _, content_h) = geom.pane_content_px(rect);
         let (bar_x, _, bar_w, _) = geom.scrollbar_px(rect);
@@ -23589,6 +23751,10 @@ impl App {
 }
 
 fn main() -> Result<()> {
+    // The same soft open-file limit the session server raises. A host that
+    // keeps many pane readers hits the launchd default of 256 as well.
+    #[cfg(unix)]
+    prismattyc_mux::raise_nofile_limit();
     launch_timing::start();
     if prismattyc_mux::plugins::print_bundled_identity()? {
         return Ok(());

@@ -184,25 +184,32 @@ impl PageTerminal {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         let screen = self.emulator.screen();
-        let (scrolled, history, was_alt) = (
+        let (scrolled, history, was_alt, switches) = (
             screen.scrolled_lines(),
             screen.history_len(),
             screen.alt_active(),
+            screen.alt_switches(),
         );
         self.emulator.feed(bytes);
         let screen = self.emulator.screen();
         let alt = screen.alt_active();
-        if alt != was_alt {
-            // The alternate screen has no history and its own selection; the
-            // primary view comes back as it was when the program leaves.
-            if alt {
+        if screen.alt_switches() != switches {
+            // The alternate screen has no history, and a selection on it ends
+            // with it, even when the program leaves and re-enters in one feed.
+            // The primary view comes back as it was when the program leaves.
+            if was_alt {
+                self.selection = None;
+            }
+            if alt && !was_alt {
                 self.saved_primary = Some(PrimaryView {
                     offset: std::mem::take(&mut self.view_offset),
                     selection: self.selection.take(),
                 });
-            } else if let Some(saved) = self.saved_primary.take() {
-                self.view_offset = saved.offset.min(screen.max_view_scroll());
-                self.selection = saved.selection;
+            } else if !alt && was_alt {
+                if let Some(saved) = self.saved_primary.take() {
+                    self.view_offset = saved.offset.min(screen.max_view_scroll());
+                    self.selection = saved.selection;
+                }
             }
             self.all_dirty = true;
         }

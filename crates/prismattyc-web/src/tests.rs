@@ -347,3 +347,26 @@ fn primary_output_in_the_same_chunk_as_the_switch_keeps_the_saved_view_on_its_li
     assert_eq!(terminal.row_runs(0).0.trim_end(), "one");
     assert_eq!(terminal.selection_text(), "one");
 }
+
+#[test]
+fn a_selection_on_the_alternate_screen_ends_when_it_is_left_and_reentered_in_one_feed() {
+    let mut terminal = PageTerminal::new(10, 3, 100);
+    terminal.feed(b"\x1b[?1049h\x1b[Hfirst");
+    assert!(terminal.select_word(0, 1));
+    assert_eq!(terminal.selection_text(), "first");
+    terminal.feed(b"\x1b[?1049l\x1b[?1049h\x1b[Hsecond");
+    assert_eq!(terminal.row_runs(0).0.trim_end(), "second");
+    assert!(!terminal.has_selection());
+    assert_eq!(terminal.selection_text(), "");
+}
+
+#[test]
+fn a_program_that_opens_and_closes_the_alternate_screen_in_one_feed_leaves_the_primary_view() {
+    let mut terminal = PageTerminal::new(10, 3, 100);
+    select_one_scrolled_back(&mut terminal);
+    let _ = terminal.take_dirty_rows();
+    terminal.feed(b"\x1b[?1049hvim\x1b[?1049l");
+    assert_eq!(terminal.take_dirty_rows(), vec![0, 1, 2]);
+    assert_eq!(terminal.view_offset(), 3);
+    assert_eq!(terminal.selection_text(), "one");
+}

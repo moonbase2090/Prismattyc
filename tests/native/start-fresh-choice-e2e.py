@@ -301,7 +301,7 @@ def prepare(f):
         if len(files) != 1:
             return None
         saved = json.loads(files[0].read_text())
-        return files[0] if saved.get("view", {}).get("space") == "kept" else None
+        return files[0] if (saved.get("view") or {}).get("space") == "kept" else None
 
     wait_for(checkpoint_ready, "workspace checkpoint names the saved space")
     return {"pid": pid, "space_id": owner, "session_id": shelf["id"]}

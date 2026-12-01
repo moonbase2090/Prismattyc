@@ -421,7 +421,11 @@ fn window_child_command(scratch: &Scratch, number: u32, test_name: &str) -> Comm
         .process_group(0)
         .stdout(std::fs::File::create(scratch.0.join("test.stdout")).unwrap())
         .stderr(std::fs::File::create(scratch.0.join("test.stderr")).unwrap());
-    for name in ["PRISMATTYC_PROOF_SOURCE_SHA", "PRISMATTYC_PT68_PROOF_DIR"] {
+    for name in [
+        "PRISMATTYC_PROOF_SOURCE_SHA",
+        "PRISMATTYC_PT68_PROOF_DIR",
+        "PRISMATTYC_LAYER_DUMP",
+    ] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -3386,6 +3390,299 @@ fn lift_overlay_on_the_open_tab(host: &mut HostState) {
     let records = prismattyc_mux::load_floats(&prismattyc_mux::spaces_dir()).unwrap();
     assert_eq!(records.floats.len(), 1, "the overlay is saved");
     assert_eq!(records.floats[0].window_slot, slot);
+}
+
+/// A floating pane's body covers a tiled heading, and a press there hits the
+/// float. The single pane, the remaining tile, and the float each size their
+/// PTY to the visible grid, below the heading.
+#[test]
+fn a_floating_pane_covers_the_tiled_heading_under_it() {
+    const NAME: &str = "render_window_tests::a_floating_pane_covers_the_tiled_heading_under_it";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        run_in_private_display(NAME);
+        return;
+    }
+    struct Proof {
+        app: App,
+        completed: bool,
+    }
+    impl ApplicationHandler<UserAction> for Proof {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            let id = self.app.open_window(event_loop, false).unwrap();
+            let host = self.app.windows.get_mut(&id).unwrap();
+            assert!(
+                host.mux.geom().chrome.graphite,
+                "the default chrome draws pane headings"
+            );
+            assert_grid_starts_below_the_heading(host);
+
+            let _top = host.mux.focused_id();
+            let bottom = host
+                .mux
+                .split_focused("/bin/cat", &[], prismattyc_mux::Axis::Vertical, 0.5)
+                .unwrap();
+            assert!(host.mux.focus(bottom));
+            let corner = host
+                .mux
+                .split_focused("/bin/cat", &[], prismattyc_mux::Axis::Horizontal, 0.5)
+                .unwrap();
+            let cols = host.mux.cols();
+            let rows = host.mux.rows();
+            // A first placement lets the remaining tiles reflow. The lower
+            // tile's heading is then covered by the float's body.
+            assert!(host
+                .mux
+                .float_pane(
+                    corner,
+                    prismattyc_mux::CellRect {
+                        col: 0,
+                        row: 0,
+                        cols: cols / 2,
+                        rows: rows / 3,
+                    },
+                )
+                .unwrap());
+            let geom = host.mux.geom();
+            let header = geom.chrome.pane_header();
+            let lower = host
+                .mux
+                .panes_and_rects()
+                .filter(|(pane, _, _)| *pane != corner)
+                .max_by_key(|(_, _, rect)| geom.pane_slot_px(*rect).1)
+                .map(|(pane, _, rect)| (pane, rect))
+                .expect("a tiled pane remains");
+            let (tx, ty, tw, _) = geom.pane_slot_px(lower.1);
+            let origin_y = geom.window_pad + geom.slack_y + geom.chrome_top();
+            let target_y = ty + header / 2;
+            let slot_y = target_y.saturating_sub(header + geom.inner_pad + geom.cell_h);
+            let row = slot_y.saturating_sub(origin_y) / geom.cell_h.max(1);
+            let col =
+                (tx.saturating_sub(geom.window_pad + geom.chrome_left())) / geom.cell_w.max(1);
+            assert!(host
+                .mux
+                .float_pane(
+                    corner,
+                    prismattyc_mux::CellRect {
+                        col,
+                        row,
+                        cols: (tw / geom.cell_w.max(1) / 2).max(8),
+                        rows: (rows / 3).max(6),
+                    },
+                )
+                .unwrap());
+            let tiled = lower.0;
+            assert!(host.mux.focus(tiled));
+            assert_grid_starts_below_the_heading(host);
+
+            let geom = host.mux.geom();
+            let header = geom.chrome.pane_header();
+            assert!(header >= 8, "the heading is a real strip");
+            let float_rect = host
+                .mux
+                .rects()
+                .find(|(pane, _)| *pane == corner)
+                .map(|(_, rect)| rect)
+                .unwrap();
+            let tile_rect = host
+                .mux
+                .rects()
+                .find(|(pane, _)| *pane == tiled)
+                .map(|(_, rect)| rect)
+                .unwrap();
+            let (fx, fy, fw, fh) = geom.pane_slot_px(float_rect);
+            let (fcx, fcy, fcw, fch) = geom.pane_content_px(float_rect);
+            let (tx, ty, tw, _) = geom.pane_slot_px(tile_rect);
+            let overlap =
+                (fx.max(tx)..fx.saturating_add(fw).min(tx.saturating_add(tw))).find(|x| {
+                    let y = ty + header / 2;
+                    *x >= fx
+                        && *x < fx + fw
+                        && y >= fcy
+                        && y < fcy + fch
+                        && y >= ty
+                        && y < ty + header
+                });
+            let Some(x) = overlap else {
+                panic!(
+                    "float slot {fx},{fy} {fw}x{fh} content y {fcy} did not cover tile heading at {tx},{ty} header {header}"
+                );
+            };
+            let y = ty + header / 2;
+            let pixels = frame(host);
+            let stride = host.window.inner_size().width as usize;
+            let at = |x: usize, y: usize| pixels[y * stride + x];
+            let channel = |pixel: u32, shift: u32| ((pixel >> shift) & 0xff) as i32;
+            let distance = |left: u32, right: u32| {
+                (0..3)
+                    .map(|index| {
+                        (channel(left, index * 8) - channel(right, index * 8)).unsigned_abs()
+                    })
+                    .sum::<u32>()
+            };
+            let outside = (tx..tx + tw).find(|px| *px + 4 < fx || *px >= fx + fw + 4);
+            let Some(ref_x) = outside else {
+                panic!("the tiled heading is completely inside the float");
+            };
+            let heading = at(ref_x, y);
+            let body = at(fx + fw / 2, fy + fh - 8);
+            assert!(
+                distance(heading, body) > 12,
+                "heading {heading:#x} and float body {body:#x} are too close to compare"
+            );
+            let mut closer_to_float = 0u32;
+            let mut closer_to_heading = 0u32;
+            for sample_x in fx.max(tx) + 8
+                ..fx.saturating_add(fw)
+                    .min(tx.saturating_add(tw))
+                    .saturating_sub(8)
+            {
+                if !(y >= fcy && y < fcy + fch) {
+                    continue;
+                }
+                let sample = at(sample_x, y);
+                if distance(sample, body) + 20 < distance(sample, heading) {
+                    closer_to_float += 1;
+                } else if distance(sample, heading) + 20 < distance(sample, body) {
+                    closer_to_heading += 1;
+                }
+            }
+            assert!(
+                closer_to_float > closer_to_heading,
+                "the tiled heading was drawn over the floating pane ({closer_to_heading} heading pixels, {closer_to_float} float pixels)"
+            );
+            // The tab bar and the status line sit above the pane grid and are
+            // painted before floating panes. Their rows stay above the float,
+            // and a content row of the float is not a copy of either strip.
+            let tab_top = geom.tab_strip_y();
+            let tab_h = geom.top_chrome_px;
+            let status_h = geom.pane_header_px;
+            assert!(tab_h >= 8, "the tab bar is a real strip");
+            assert!(status_h >= 8, "the status line is a real strip");
+            let status_top = tab_top + tab_h;
+            let chrome_bottom = status_top + status_h;
+            assert!(
+                fy >= chrome_bottom,
+                "the floating pane starts under the status line (top {fy}, chrome ends {chrome_bottom})"
+            );
+            let luma = |pixel: u32| {
+                channel(pixel, 16) as u32 + channel(pixel, 8) as u32 + channel(pixel, 0) as u32
+            };
+            let strip_has_ink = |y0: usize, y1: usize, name: &str| {
+                let ink = (y0..y1)
+                    .any(|sample_y| (0..stride).any(|sample_x| luma(at(sample_x, sample_y)) > 180));
+                assert!(ink, "{name} was not painted");
+            };
+            strip_has_ink(tab_top, tab_top + tab_h, "the tab bar");
+            strip_has_ink(status_top, chrome_bottom, "the status line");
+            let row_gap = |chrome_y: usize, float_y: usize| {
+                let width = fcw.max(1) as u32;
+                let sum: u32 = (fcx..fcx.saturating_add(fcw))
+                    .map(|sample_x| distance(at(sample_x, chrome_y), at(sample_x, float_y)))
+                    .sum();
+                sum / width
+            };
+            let float_row = fcy + fch / 2;
+            assert!(
+                row_gap(tab_top + tab_h / 2, float_row) > 4,
+                "the tab bar was drawn across the floating pane"
+            );
+            assert!(
+                row_gap(status_top + status_h / 2, float_row) > 4,
+                "the status line was drawn across the floating pane"
+            );
+            assert_eq!(host.mux.pane_at_px(x, y), Some(corner));
+            assert_ne!(
+                super::pane_handle_hit(host, x, y),
+                Some(tiled),
+                "a tiled heading under the float must not take the click"
+            );
+            let cell = super::cell_at_position(
+                winit::dpi::PhysicalPosition::new(x as f64 + 0.5, y as f64 + 0.5),
+                &host.font,
+                &host.mux,
+            );
+            assert_ne!(
+                cell.map(|(pane, _, _)| pane),
+                Some(tiled),
+                "a click on the float must not land on the tiled pane under it"
+            );
+            let body_cell = super::cell_at_position(
+                winit::dpi::PhysicalPosition::new((fx + fw / 2) as f64, (fcy + fch / 2) as f64),
+                &host.font,
+                &host.mux,
+            );
+            assert_eq!(body_cell.map(|(pane, _, _)| pane), Some(corner));
+            if std::env::var_os("PRISMATTYC_LAYER_DUMP").is_some() {
+                dump_frame_png(
+                    std::path::Path::new("/tmp/float-after.png"),
+                    stride,
+                    pixels.len() / stride,
+                    &pixels,
+                );
+            }
+            self.completed = true;
+            self.app.windows.clear();
+            event_loop.exit();
+        }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+    let event_loop = EventLoop::<UserAction>::with_user_event()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let cli = Cli::parse(["--no-splash", "/bin/cat"].into_iter().map(String::from)).unwrap();
+    let config = config::ConfigFile {
+        a11y: Some(config::A11ySection {
+            os_tree: Some(false),
+            announce: Some(false),
+        }),
+        ..Default::default()
+    };
+    let app = App::new(cli, config, None, event_loop.create_proxy()).unwrap();
+    let mut proof = Proof {
+        app,
+        completed: false,
+    };
+    event_loop.run_app(&mut proof).unwrap();
+    assert!(proof.completed);
+    std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
+}
+
+fn assert_grid_starts_below_the_heading(host: &HostState) {
+    let geom = host.mux.geom();
+    let header = geom.chrome.pane_header();
+    for (pane, runtime, rect) in host.mux.panes_and_rects() {
+        let (cols, rows) = geom.content_cells(rect);
+        assert_eq!(
+            (runtime.cols, runtime.rows),
+            (cols, rows),
+            "pane {pane} PTY size must equal the visible grid"
+        );
+        let (_, slot_y, _, _) = geom.pane_slot_px(rect);
+        let (_, content_y, _, _) = geom.pane_content_px(rect);
+        assert!(
+            content_y >= slot_y + header,
+            "pane {pane} first row starts inside the heading"
+        );
+    }
+}
+
+fn dump_frame_png(path: &std::path::Path, width: usize, height: usize, pixels: &[u32]) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().unwrap();
+    let mut bytes = Vec::with_capacity(pixels.len() * 4);
+    for pixel in pixels {
+        bytes.extend_from_slice(&[
+            (pixel >> 16) as u8,
+            (pixel >> 8) as u8,
+            *pixel as u8,
+            (pixel >> 24) as u8,
+        ]);
+    }
+    writer.write_image_data(&bytes).unwrap();
 }
 
 fn assert_closed_overlay_stays_down(host: &mut HostState) {

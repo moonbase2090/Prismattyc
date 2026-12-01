@@ -2146,8 +2146,11 @@ pub struct PtySession {
     /// Output reader; `None` after [`take_reader`] (one-shot).
     reader: Option<Box<dyn Read + Send>>,
     /// True after a successful `wait` / `try_wait` / kill+wait so Drop must not
-    /// signal a recycled PID (dual-sign).
+    /// signal a recycled PID (dual-sign). An exited child is still this
+    /// process's pane: only [`Self::handed_off`] means another owner has it.
     reaped: bool,
+    /// The program was given to another process. Distinct from `reaped`.
+    handed_off: bool,
 }
 
 /// Parse OSC 0/2 title params. Semicolons in the title are rejoined.
@@ -2364,6 +2367,7 @@ impl PtySession {
             child,
             reader: Some(reader),
             reaped: false,
+            handed_off: false,
         })
     }
 
@@ -2381,6 +2385,7 @@ impl PtySession {
             child,
             reader: Some(reader),
             reaped: false,
+            handed_off: false,
         })
     }
 
@@ -2401,6 +2406,7 @@ impl PtySession {
             child: Box::new(AdoptedChild::new(pid)),
             reader: Some(reader),
             reaped: exited,
+            handed_off: false,
         })
     }
 
@@ -2440,6 +2446,7 @@ impl PtySession {
         let pid = self.child.process_id();
         // The program lives on in the next owner: Drop must not end it.
         self.reaped = true;
+        self.handed_off = true;
         pid
     }
 
@@ -2447,7 +2454,14 @@ impl PtySession {
     /// its owner: dropping it later leaves the program running.
     pub fn release_program(&mut self) -> Option<u32> {
         self.reaped = true;
+        self.handed_off = true;
         self.child.process_id()
+    }
+
+    /// The program was given to another owner. An exited child is not handed
+    /// off: its threads still have to be joined.
+    pub fn handed_off(&self) -> bool {
+        self.handed_off
     }
 
     /// A close-on-exec duplicate of the master for reading output, in place of

@@ -16,6 +16,7 @@ mod attention;
 pub mod component_restart;
 pub mod config;
 mod control;
+pub mod crash_record;
 pub mod daemon_lock;
 pub mod default_space;
 pub mod dir_list;
@@ -43,6 +44,9 @@ mod pane_log_persist;
 mod process_lock;
 pub mod procinfo;
 pub mod program_resume;
+mod rlimit;
+#[cfg(unix)]
+pub use rlimit::raise_nofile_limit;
 pub mod prompt_idle;
 pub mod pty_holder;
 pub mod pty_holder_frame;

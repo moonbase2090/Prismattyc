@@ -461,11 +461,11 @@ fn resize_needs_send(last_sent: Option<LocalWinsize>, size: LocalWinsize) -> boo
 }
 
 /// A client that only watches a pane another client drives (`lease_held`)
-/// must not change the pane's size: the status line takes a row, so its grid is
-/// shorter than the pane the lease holder sees. It sends its size once it
-/// holds the lease, or when the user asks to fit.
-fn may_send_resize(lease_held_by_other: bool, fit: bool) -> bool {
-    fit || !lease_held_by_other
+/// must not change the pane's size. The status line takes a row, so its grid
+/// is shorter than the pane the lease holder sees. Fit is the same rule:
+/// only the client holding the lease sends a size.
+fn may_send_resize(lease_held_by_other: bool, _fit: bool) -> bool {
+    !lease_held_by_other
 }
 
 const SUBSCRIBE_TIMEOUT_MS: u32 = 2_000;
@@ -4281,7 +4281,7 @@ fn run_interactive(
                     }
                     // Local scroll/copy state changes are host-owned and must
                     // repaint even when the server revision is unchanged.
-                    if !was_controller && controller {
+                    if !was_controller && controller && may_send_resize(lease_held, false) {
                         if let Some(size) = last_size {
                             let grid = content_grid(size, scroll.status_rows);
                             if keep_request_ok(
@@ -5238,6 +5238,9 @@ fn apply_session_route(
 }
 
 fn apply_fit(ctx: &mut InputCtx<'_>) {
+    if !may_send_resize(*ctx.lease_held, false) {
+        return;
+    }
     let Some(size) = local_winsize() else {
         return;
     };
@@ -8979,14 +8982,28 @@ mod tests {
     fn a_client_watching_a_pane_another_client_drives_does_not_send_a_size() {
         assert!(!may_send_resize(true, false), "a watcher must not resize");
         assert!(
-            may_send_resize(true, true),
-            "fit is the user's explicit ask"
+            !may_send_resize(true, true),
+            "a watcher must not resize to fit either"
         );
         assert!(
             may_send_resize(false, false),
             "the lease holder or an idle pane resizes"
         );
         assert!(may_send_resize(false, true));
+    }
+
+    #[test]
+    fn apply_fit_does_not_send_when_another_client_holds_the_lease() {
+        let mut bits = AttachBits::new();
+        bits.lease_held = true;
+        let _inject = InjectedWinsize::set(Some(LocalWinsize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        }));
+        apply_fit(&mut bits.ctx());
+        assert_peer_got_no_request(&mut bits.peer);
     }
 
     #[test]

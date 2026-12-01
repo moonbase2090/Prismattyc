@@ -3451,7 +3451,7 @@ fn a_floating_pane_covers_the_tiled_heading_under_it() {
                 .map(|(_, rect)| rect)
                 .unwrap();
             let (fx, fy, fw, fh) = geom.pane_slot_px(float_rect);
-            let (_, fcy, _, fch) = geom.pane_content_px(float_rect);
+            let (fcx, fcy, fcw, fch) = geom.pane_content_px(float_rect);
             let (tx, ty, tw, _) = geom.pane_slot_px(tile_rect);
             let overlap =
                 (fx.max(tx)..fx.saturating_add(fw).min(tx.saturating_add(tw))).find(|x| {
@@ -3510,6 +3510,46 @@ fn a_floating_pane_covers_the_tiled_heading_under_it() {
             assert!(
                 closer_to_float > closer_to_heading,
                 "the tiled heading was drawn over the floating pane ({closer_to_heading} heading pixels, {closer_to_float} float pixels)"
+            );
+            // The tab bar and the status line sit above the pane grid and are
+            // painted before floating panes. Their rows stay above the float,
+            // and a content row of the float is not a copy of either strip.
+            let tab_top = geom.tab_strip_y();
+            let tab_h = geom.top_chrome_px;
+            let status_h = geom.pane_header_px;
+            assert!(tab_h >= 8, "the tab bar is a real strip");
+            assert!(status_h >= 8, "the status line is a real strip");
+            let status_top = tab_top + tab_h;
+            let chrome_bottom = status_top + status_h;
+            assert!(
+                fy >= chrome_bottom,
+                "the floating pane starts under the status line (top {fy}, chrome ends {chrome_bottom})"
+            );
+            let luma = |pixel: u32| {
+                channel(pixel, 16) as u32 + channel(pixel, 8) as u32 + channel(pixel, 0) as u32
+            };
+            let strip_has_ink = |y0: usize, y1: usize, name: &str| {
+                let ink = (y0..y1)
+                    .any(|sample_y| (0..stride).any(|sample_x| luma(at(sample_x, sample_y)) > 180));
+                assert!(ink, "{name} was not painted");
+            };
+            strip_has_ink(tab_top, tab_top + tab_h, "the tab bar");
+            strip_has_ink(status_top, chrome_bottom, "the status line");
+            let row_gap = |chrome_y: usize, float_y: usize| {
+                let width = fcw.max(1) as u32;
+                let sum: u32 = (fcx..fcx.saturating_add(fcw))
+                    .map(|sample_x| distance(at(sample_x, chrome_y), at(sample_x, float_y)))
+                    .sum();
+                sum / width
+            };
+            let float_row = fcy + fch / 2;
+            assert!(
+                row_gap(tab_top + tab_h / 2, float_row) > 4,
+                "the tab bar was drawn across the floating pane"
+            );
+            assert!(
+                row_gap(status_top + status_h / 2, float_row) > 4,
+                "the status line was drawn across the floating pane"
             );
             assert_eq!(host.mux.pane_at_px(x, y), Some(corner));
             assert_ne!(

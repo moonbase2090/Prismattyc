@@ -122,6 +122,8 @@ pmux sync off [SESSION]  # stop fanning input
 pmux sync status [SESSION]
 pmux status-set TEXT     # set this pane's attach chrome status
 pmux status-set --clear  # clear it
+pmux resume set -- CMD [ARGS...]  # tell the server how to restart this pane's program
+pmux resume set --clear  # remove that record
 pmux send PANE TEXT [--enter] [--literal] [--force]  # write keys; no 750 ms lease
 pmux save-buffer PANE|SESSION FILE [--history]  # write screen text (`-` = stdout)
 pmux pipe-pane PANE|SESSION (FILE | --exec CMD)  # stream Output bytes until Ctrl-C or pane exit

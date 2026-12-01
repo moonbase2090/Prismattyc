@@ -533,6 +533,37 @@ def stale_save_set_aside(f, read_only=False, archived=False, fail_first_fresh=Fa
             "sessions_after": sorted(names), "set_aside": len(kept) == 1, "result": "PASS"}
 
 
+def adopted_daemon_gone_at_first_look(f):
+    """A daemon `pmux up` adopts can go away before the supervisor's first look.
+
+    `pmux up` sees the daemon running and starts a supervisor to adopt it; the
+    daemon dies before that supervisor looks. That daemon never kept the
+    saved workspace current, so the supervisor must still start fresh and set
+    the old Save aside, not restore it. The case makes the order certain: the
+    daemon is gone before the adopting supervisor starts.
+    """
+    login_off(f)
+    first = f.daemon()
+    f.cli("new", "--no-attach", "old", "--", "/bin/sh", "-c", "exec sleep 120")
+    f.cli("stop", "--save")
+    first.wait(timeout=20)
+    assert "old" in saved_names(f), "Save and stop wrote the old session"
+    second = f.daemon()
+    f.cli("new", "--no-attach", "current", "--", "/bin/sh", "-c", "exec sleep 120")
+    workspace_dir = next((f.root / "data/prismattyc/workspaces").glob("*/workspace.json")).parent
+    os.kill(second.pid, signal.SIGKILL)
+    second.wait(timeout=5)
+    f.spawn("pmux", "--socket", f.socket, "login", "supervise", "--adopt")
+    pidfile = f.socket.with_suffix(".pid")
+    wait_for(lambda: int(pidfile.read_text()) != second.pid and f.snapshot(), "the next daemon", timeout=40)
+    names = {s["name"] for s in f.snapshot()}
+    assert "old" not in names, f"an out-of-date saved workspace came back: {names}"
+    kept = list(workspace_dir.glob("workspace-set-aside-*.json"))
+    assert len(kept) == 1 and "old" in kept[0].read_text(), kept
+    f.cli("stop")
+    return {"case": "adopt-gone-first-look", "sessions_after": sorted(names), "set_aside": True,
+            "result": "PASS"}
+
 def new_install(f):
     config = f.root / "config/prismattyc/config.toml"
     config.write_text('# first CLI-only launch\n')
@@ -827,13 +858,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -849,6 +880,7 @@ def main():
                           "stale-save-read-only": lambda: stale_save_set_aside(fixture, read_only=True),
                           "stale-save-archived-space": lambda: stale_save_set_aside(fixture, archived=True),
                           "stale-save-fresh-retry": lambda: stale_save_set_aside(fixture, archived=True, fail_first_fresh=True),
+                          "adopt-gone-first-look": lambda: adopted_daemon_gone_at_first_look(fixture),
                           "migration": lambda: migration(fixture, args.host),
                           "corrupt": lambda: corrupt_checkpoint(fixture), "service": lambda: service(fixture),
                           "live-update": lambda: live_update(fixture),

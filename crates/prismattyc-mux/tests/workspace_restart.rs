@@ -105,6 +105,13 @@ fn a_fresh_start_survives_a_first_attempt_that_fails() {
 }
 
 #[test]
+fn an_adopted_daemon_gone_before_the_first_look_does_not_restore_an_old_save() {
+    let proof = run("adopt-gone-first-look");
+    assert_eq!(proof["sessions_after"], serde_json::json!(["default"]));
+    assert_eq!(proof["set_aside"], true);
+}
+
+#[test]
 fn a_crash_starts_fresh_when_the_out_of_date_save_cannot_be_moved() {
     let proof = run("stale-save-read-only");
     assert_eq!(proof["set_aside"], false);

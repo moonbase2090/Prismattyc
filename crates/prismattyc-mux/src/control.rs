@@ -9888,6 +9888,12 @@ function Read-Exact([int]$Count) {
         assert!(features
             .iter()
             .any(|name| name == crate::compat::PANE_DIRECTORY));
+        assert!(
+            features
+                .iter()
+                .any(|name| name == crate::compat::PANE_STREAM),
+            "page clients learn the pane stream from hello"
+        );
         let stale = request(
             &mut stream,
             &ControlRequest::Ping {

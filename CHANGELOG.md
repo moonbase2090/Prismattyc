@@ -14,6 +14,9 @@
 ### Fixed
 
 - Typing works again after the pmux server restarts under an open window. After Save and stop then Start, or a crash and restart, a Space pane showed the restored session but dropped every key typed into it: the pane's output reconnected to the new server but its input stayed on the old connection. The input now reconnects too, scoped to the pane's Space as before.
+- A floating pane, including its title, border, and Dock button, stays above every tiled pane. Clicks on the area it covers reach the floating pane.
+- The space and session line in a terminal attach sits on its own row above the grid. The pane is one row shorter, so that line no longer covers the first row or the cursor.
+- A floating pane can be resized from any edge or corner, or with the resize keys while it is focused. The size stays inside the window, is saved with the workspace, and comes back on the next launch.
 
 ### Tests and documentation
 

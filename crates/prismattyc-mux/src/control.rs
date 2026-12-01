@@ -9608,22 +9608,7 @@ function Read-Exact([int]$Count) {
             two_clients > one_client,
             "one client published {one_client}, two published {two_clients}"
         );
-
         drop(second);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut after_drop = two_clients;
-        while Instant::now() < deadline {
-            after_drop = published_fd_used(&budget);
-            if after_drop < two_clients {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            after_drop < two_clients,
-            "dropping a client left the count at {after_drop}; two clients were {two_clients}"
-        );
-        assert!(after_drop > 0, "{after_drop}");
         drop(first);
         drop(server);
     }

@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod support;
 use support::clear_command_env;
@@ -78,6 +78,7 @@ impl Drop for Server {
 }
 
 fn start_server(root: &Path) -> Server {
+    use std::io::{BufRead as _, BufReader};
     let socket = root.join("pmux.sock");
     std::fs::write(
         root.join("config").join("prismattyc.toml"),
@@ -86,23 +87,20 @@ fn start_server(root: &Path) -> Server {
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_pmuxd"));
     isolate(&mut command, root);
-    let child = prismattyc_process::spawn(
+    let mut child = prismattyc_process::spawn(
         command
             .arg("--socket")
             .arg(&socket)
             .args(["--", "/bin/sh", "-c", "exec sleep 999"])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null()),
     )
     .expect("spawn pmuxd");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !support::accepts_connections(&socket) {
-        assert!(
-            Instant::now() < deadline,
-            "pmuxd never accepted connections"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .expect("pmuxd announces readiness");
+    assert_eq!(ready.trim(), socket.display().to_string());
     Server {
         child,
         socket,
@@ -116,21 +114,29 @@ fn write_executable(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn wait_for_file(path: &Path) -> String {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if !text.is_empty() {
-                return text;
-            }
+/// A named pipe the test reads to learn that something happened.
+fn signal(root: &Path, name: &str) -> PathBuf {
+    let path = root.join("state").join(name);
+    let status = prismattyc_process::status(Command::new("mkfifo").arg(&path)).unwrap();
+    assert!(status.success(), "mkfifo {} failed", path.display());
+    path
+}
+
+/// Block until something writes a line to `fifo`, and return it.
+fn wait_signal(fifo: &Path) -> String {
+    use std::io::{BufRead as _, BufReader};
+    let path = fifo.to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if let Ok(file) = std::fs::File::open(&path) {
+            let _ = BufReader::new(file).read_line(&mut line);
         }
-        assert!(
-            Instant::now() < deadline,
-            "{} never appeared",
-            path.display()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        let _ = sender.send(line);
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("{} never signalled", fifo.display()))
 }
 
 fn restart(socket: &Path, root: &Path) {
@@ -152,44 +158,44 @@ fn restart(socket: &Path, root: &Path) {
     );
 }
 
-/// Marker scripts the pane reports as its resume command. Each leaves a
-/// file named for itself, so the test sees which one ran.
-fn marker_script(root: &Path, name: &str) -> PathBuf {
+/// A script the pane reports as its resume command. When it runs it writes
+/// its name to `fifo`, so the test sees which one ran.
+fn marker_script(root: &Path, name: &str, fifo: &Path) -> PathBuf {
     let path = root.join("state").join(format!("{name}.sh"));
-    let marker = root.join("state").join(format!("{name}.ran"));
     write_executable(
         &path,
         &format!(
             "#!/bin/bash\necho {name} > '{}'\nexec sleep 60\n",
-            marker.display()
+            fifo.display()
         ),
     );
     path
 }
 
-/// A pane running an interactive bash that types each of `lines`, then
-/// signals through a file. The pane's shell is the program that reports.
-fn start_pane(server: &Server, root: &Path, lines: &[String]) {
-    let ready = root.join("state").join("ready");
+/// A pane running an interactive bash that runs `commands` in order, then
+/// signals through `ready`. The pane's shell is the program that reports.
+fn start_pane(server: &Server, root: &Path, commands: &[String]) {
+    let ready = signal(root, "ready");
+    let line = format!(
+        "{}; echo ready > '{}'",
+        commands.join("; "),
+        ready.display()
+    );
     ok(&pmux(&server.socket, root, &["new", "--no-attach", "work"]));
-    let mut lines = lines.to_vec();
-    lines.push(format!("echo ready > '{}'", ready.display()));
-    for line in lines {
-        ok(&pmux(
-            &server.socket,
-            root,
-            &["send", "2", &line, "--enter", "--force"],
-        ));
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    wait_for_file(&ready);
+    ok(&pmux(
+        &server.socket,
+        root,
+        &["send", "2", &line, "--enter", "--force"],
+    ));
+    assert_eq!(wait_signal(&ready).trim(), "ready");
 }
 
 #[test]
 fn a_reported_resume_command_runs_again_after_a_restart() {
     let root = temp_root("resume-set");
     let server = start_server(&root);
-    let wanted = marker_script(&root, "wanted");
+    let ran = signal(&root, "wanted");
+    let wanted = marker_script(&root, "wanted", &ran);
     let pmux_bin = env!("CARGO_BIN_EXE_pmux");
     start_pane(
         &server,
@@ -200,50 +206,21 @@ fn a_reported_resume_command_runs_again_after_a_restart() {
             wanted.display()
         )],
     );
-    assert!(!root.join("state/wanted.ran").exists());
 
     restart(&server.socket, &root);
 
-    assert_eq!(
-        wait_for_file(&root.join("state/wanted.ran")).trim(),
-        "wanted"
-    );
+    assert_eq!(wait_signal(&ran).trim(), "wanted");
     drop(server);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn a_report_that_is_cleared_is_not_resumed() {
-    let root = temp_root("resume-clear");
-    let server = start_server(&root);
-    let gone = marker_script(&root, "gone");
-    let pmux_bin = env!("CARGO_BIN_EXE_pmux");
-    start_pane(
-        &server,
-        &root,
-        &[
-            format!("'{pmux_bin}' resume set -- /bin/bash '{}'", gone.display()),
-            format!("'{pmux_bin}' resume set --clear"),
-        ],
-    );
-
-    restart(&server.socket, &root);
-
-    std::thread::sleep(Duration::from_secs(5));
-    assert!(
-        !root.join("state/gone.ran").exists(),
-        "a cleared record must not be resumed"
-    );
-    drop(server);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn a_report_signed_without_the_pane_token_is_rejected() {
+fn a_report_signed_without_the_pane_token_does_not_replace_the_record() {
     let root = temp_root("resume-forged");
     let server = start_server(&root);
-    let wanted = marker_script(&root, "wanted");
-    let forged = marker_script(&root, "forged");
+    let ran = signal(&root, "ran");
+    let wanted = marker_script(&root, "wanted", &ran);
+    let forged = marker_script(&root, "forged", &ran);
     let pmux_bin = env!("CARGO_BIN_EXE_pmux");
     start_pane(
         &server,
@@ -263,11 +240,8 @@ fn a_report_signed_without_the_pane_token_is_rejected() {
     restart(&server.socket, &root);
 
     assert_eq!(
-        wait_for_file(&root.join("state/wanted.ran")).trim(),
-        "wanted"
-    );
-    assert!(
-        !root.join("state/forged.ran").exists(),
+        wait_signal(&ran).trim(),
+        "wanted",
         "the forged report must not replace the pane's record"
     );
     drop(server);

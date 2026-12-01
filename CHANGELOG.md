@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- The activity monitor's removal prompt says which key answers it when its usual keys are unbound: `q cancel` when Esc and `n` are unbound, or that no key answers when quit is unbound too. Its line used to be empty. The activity monitor package is now 1.6.1, and the bundled plug-in catalog is pmux-plugins-v1.7.0.
 - A floating pane, including its title, border, and Dock button, stays above every tiled pane. Clicks on the area it covers reach the floating pane.
 - The space and session line in a terminal attach sits on its own row above the grid. The pane is one row shorter, so that line no longer covers the first row or the cursor.
 - A floating pane can be resized from any edge or corner, or with the resize keys while it is focused. The size stays inside the window, is saved with the workspace, and comes back on the next launch.

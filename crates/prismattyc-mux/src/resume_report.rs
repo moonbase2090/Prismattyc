@@ -92,10 +92,14 @@ pub fn body(request: &Request, pid: u32, time: u64, cwd: &Path) -> String {
         .map(|arg| encode(arg))
         .collect::<Vec<_>>()
         .join(",");
-    let cwd = request.cwd.as_deref().unwrap_or(cwd);
+    let dir = match request.cwd.as_deref() {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) => cwd.join(dir),
+        None => cwd.to_path_buf(),
+    };
     format!(
         "pid={pid}:time={time}:argv={argv}:cwd={}",
-        encode(&cwd.to_string_lossy())
+        encode(&dir.to_string_lossy())
     )
 }
 
@@ -258,6 +262,16 @@ mod tests {
                 assert_eq!(pid, 4242);
                 assert_eq!(argv, ["nvim", "-S", "a b.vim", "é"]);
                 assert_eq!(cwd.as_deref(), Some(Path::new("/srv/app")));
+            }
+            other => panic!("expected a set, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_relative_directory_is_reported_as_an_absolute_one() {
+        match verdict_for(&request(&["--cwd", "sub/dir", "--", "nvim"]), "tok", "tok") {
+            Verdict::Set { cwd, .. } => {
+                assert_eq!(cwd.as_deref(), Some(Path::new("/work/sub/dir")));
             }
             other => panic!("expected a set, got {other:?}"),
         }

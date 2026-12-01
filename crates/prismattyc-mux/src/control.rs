@@ -19049,6 +19049,94 @@ function Read-Exact([int]$Count) {
         drop(server);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_stream_snapshot_carries_only_the_newest_scrollback() {
+        use super::pane_stream::SNAPSHOT_SCROLLBACK_ROWS;
+        use crate::pane_stream::ServerFrame;
+        const LINES: usize = 3 * SNAPSHOT_SCROLLBACK_ROWS;
+        let domain = Domain::bootstrap("live").unwrap();
+        let session = domain.sessions().next().unwrap();
+        let window = session.windows[0];
+        let pane = domain.window(window).unwrap().layout.panes()[0];
+        let plane = ControlPlane::new_live(
+            domain,
+            [WindowBounds {
+                window_id: window.get(),
+                cols: 80,
+                rows: 24,
+            }],
+            Some(32),
+            [(
+                pane.get(),
+                sh_c(&format!("seq -f 'line-%g' 1 {LINES}; exec cat")),
+            )],
+            None,
+        )
+        .unwrap();
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let number = |row: &prismattyc_core::RowStateV1| -> Option<usize> {
+            row.text.trim_end().strip_prefix("line-")?.parse().ok()
+        };
+
+        // Open streams until the snapshot shows the last line printed.
+        let started = Instant::now();
+        let state = loop {
+            let (mut stream, _) = StreamClient::open(server.path(), pane.get(), 0);
+            let mut bytes = Vec::new();
+            loop {
+                if let ServerFrame::Snapshot { total, data, .. } = stream.next() {
+                    bytes.extend_from_slice(&data);
+                    if bytes.len() as u64 == total {
+                        break;
+                    }
+                }
+            }
+            let state: EmulatorStateV1 = serde_json::from_slice(&bytes).unwrap();
+            if state
+                .screen
+                .primary
+                .rows
+                .iter()
+                .any(|row| number(row) == Some(LINES))
+            {
+                break state;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the pane never printed line-{LINES}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        };
+
+        // The pane holds all the history (its limit is 10,000 rows); the
+        // snapshot carries the newest rows only, in order, right above the
+        // screen.
+        let first_on_screen = number(&state.screen.primary.rows[0]).expect("a line on top");
+        let carried: Vec<usize> = state
+            .screen
+            .scrollback
+            .iter()
+            .map(|row| number(row).expect("a numbered line"))
+            .collect();
+        assert_eq!(carried.len(), SNAPSHOT_SCROLLBACK_ROWS);
+        assert_eq!(
+            carried,
+            (first_on_screen - SNAPSHOT_SCROLLBACK_ROWS..first_on_screen).collect::<Vec<_>>()
+        );
+        assert!(
+            first_on_screen > SNAPSHOT_SCROLLBACK_ROWS + 1,
+            "the pane has more history than a snapshot carries"
+        );
+        // A client rebuilds the pane from it.
+        let rebuilt = prismattyc_emulator::Emulator::import_state(state).unwrap();
+        assert_eq!(
+            rebuilt.screen().scrollback().len(),
+            SNAPSHOT_SCROLLBACK_ROWS
+        );
+    }
+
     #[test]
     fn a_pane_stream_reports_who_holds_the_lease_and_ends_when_the_shell_exits() {
         use crate::pane_stream::{ClientFrame, ServerFrame};

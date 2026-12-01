@@ -276,6 +276,8 @@ little-endian.
   longer in the pane log, a `SNAPSHOT` follows; after it, no `OUTPUT` carries
   a seq at or below its through seq. Otherwise output resumes after
   `from_seq`.
+- A `SNAPSHOT` carries the pane's newest 1,000 scrollback rows at most. The
+  pane keeps its whole history; only the copy sent to the stream is shorter.
 - A client more than 1 MiB of output past its last `ACK` gets no more
   `OUTPUT` until it acknowledges. If the log moves past it meanwhile, it gets a
   fresh `SNAPSHOT`. The pane's program is never paused for a slow client.

@@ -24,6 +24,9 @@ const WINDOW_BYTES: usize = 1024 * 1024;
 const LEASE_IDLE: Duration = Duration::from_millis(750);
 /// The status a stream ends with when its pane disappears without an exit.
 const GONE_STATUS: i32 = -1;
+/// Scrollback rows a stream snapshot carries, the newest ones. The pane
+/// keeps its whole history; a page catching up needs only the recent part.
+pub(super) const SNAPSHOT_SCROLLBACK_ROWS: usize = 1_000;
 
 /// A stream that opened: what the reply says and what serving needs.
 pub(super) struct Opened {
@@ -55,6 +58,15 @@ pub(super) enum Step {
     Events(Vec<PaneLogFrame>),
     Snapshot { through_seq: u64, state: Vec<u8> },
     Gone,
+}
+
+/// Drop all but the newest `rows` scrollback rows. Retained alternate-screen
+/// rows are the newest ones, so their count shrinks only when fewer rows remain.
+fn keep_newest_scrollback(state: &mut EmulatorStateV1, rows: usize) {
+    let screen = &mut state.screen;
+    let dropped = screen.scrollback.len().saturating_sub(rows);
+    screen.scrollback.drain(..dropped);
+    screen.alt_history_rows = screen.alt_history_rows.min(screen.scrollback.len() as u64);
 }
 
 impl ControlPlane {
@@ -125,7 +137,8 @@ impl ControlPlane {
                 None => return Ok(Step::Gone),
             };
         debug_assert!(snapshot);
-        let (through_seq, state) = self.pane_state_snapshot(client_raw, pane_raw)?;
+        let (through_seq, mut state) = self.pane_state_snapshot(client_raw, pane_raw)?;
+        keep_newest_scrollback(&mut state, SNAPSHOT_SCROLLBACK_ROWS);
         let state = serde_json::to_vec(&state).map_err(|error| {
             ControlError::new(
                 ControlErrorCode::Internal,

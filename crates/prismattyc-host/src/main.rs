@@ -21872,9 +21872,10 @@ impl App {
                 host.dirty = true;
             }
             match host.server_card_request.take() {
-                // The server of another generation is running; the card offers
-                // no start for it.
-                Some(server_state::CardAction::Start) if incompatible => {}
+                // The server of another generation is running and refuses
+                // this app's requests; neither start nor a saving stop applies.
+                Some(server_state::CardAction::Start | server_state::CardAction::Stop)
+                    if incompatible => {}
                 Some(server_state::CardAction::Start) => start = true,
                 Some(server_state::CardAction::Stop) => stop = true,
                 Some(server_state::CardAction::LocalShell) => {

@@ -201,9 +201,11 @@ impl Panel {
             return None;
         }
         match self.server {
-            ServerState::Running | ServerState::Incompatible { .. } => Some(CardAction::Stop),
+            ServerState::Running => Some(CardAction::Stop),
             ServerState::Stopped { .. } | ServerState::Failed(_) => Some(CardAction::Start),
-            ServerState::Starting => None,
+            // Stop saves every session first, with requests of this app's
+            // generation, which a server of another generation refuses.
+            ServerState::Starting | ServerState::Incompatible { .. } => None,
         }
     }
 

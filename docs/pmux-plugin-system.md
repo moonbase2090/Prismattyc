@@ -359,7 +359,7 @@ Keep these versions separate:
 | --- | --- |
 | Manifest version | Package metadata grammar: 1, and 2, which adds key actions. |
 | Plug-in API | Component lifecycle/event/reply contract, now `pmux:plugin@2.0.0`. |
-| Capability version | Each typed host contract: activity read, frame view, theme colors, key actions and tool call. Frame view is at 2.0.0; theme colors and key actions are at 1.0.0. |
+| Capability version | Each typed host contract: activity read, frame view, theme colors, key actions, key bindings and tool call. Frame view is at 2.0.0; theme colors, key actions and key bindings are at 1.0.0. |
 | Activity schema | Existing metadata record schema 1. |
 | Query JSON schema | Connector/CLI result contract, initially the held connector's schema 1. |
 | Core protocol and package release | Existing control protocol and independently versioned app/plug-in releases. Neither implies component compatibility. |
@@ -412,6 +412,21 @@ that context (an unknown action, a bad chord, two actions on one key), leaves
 the view with no actions rather than silently using its defaults; with no
 config at all, the defaults apply. A view gets actions only when the
 interface is negotiated as available for it.
+
+`pmux:keys/bindings@1.0.0` lets a view show the keys bound to its own key
+actions. `chords(view)` lists each of the view's key actions, in manifest
+order, with the chords bound to it in the keymap's config syntax (`q`,
+`shift+g`, `escape`) and `rebound`, which is true when the user's
+`[key_contexts]` entry replaces the manifest's defaults for that action. An
+action the user unbinds has no chords. It returns none when the view has no
+key actions. When the config cannot be read, or the keymap refuses it for
+that view, every action comes back with no chords and `rebound` set, just
+as `action-for` then gives no action. It is a separate interface of the
+`pmux:keys` package, so `pmux:keys/actions` is unchanged and components
+that only use actions keep working; a package that requires bindings is
+incompatible with cores that do not offer it. The activity monitor reads it
+on every frame and keeps its built-in label for any action that is not
+rebound.
 
 A typed character matches by the character itself, because terminals differ
 in whether they report the Shift that produced it: an uppercase letter is

@@ -175,12 +175,15 @@ def main():
             cli('session-config', 'restore', str(root / 'consent-2.json'))
             assert_back('second_update_restart_restores_programs', 3)
 
-            # Space reopen after a plain daemon restart: stop everything, start
-            # a new daemon and open the saved Space.
+            # A plain stop and start: the supervised server keeps its workspace
+            # whether or not start at login is on (it is off here), so the
+            # sessions come back with `pmux up`. Opening the Space then must
+            # not start a second copy of any program (assert_back checks).
             cli('stop')
             assert not sock.exists(), 'the daemon is still running'
             cli('up')
-            assert snapshot() == {} or 'alpha' not in snapshot(), 'sessions survived a stop'
+            wait(lambda: 'alpha' in snapshot(), 'the sessions came back after a plain stop and start')
+            checks.append('plain_stop_and_up_restores_the_sessions')
             cli('space', 'open', 'desk', '--no-attach')
             assert_back('space_reopen_after_daemon_restart_runs_programs', 4)
             status = 'PASS'

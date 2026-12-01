@@ -78,6 +78,7 @@ pub(super) enum Request {
     RemovedStopped(Result<pmux_plugin_api::host::pmux::activity::manage::Removal, String>),
     Theme(Option<pmux_plugin_api::host::pmux::theme::colors::Theme>),
     KeyAction(Option<String>),
+    KeyBindings(Option<Vec<pmux_plugin_api::host::pmux::keys::bindings::Binding>>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,6 +104,9 @@ pub(super) enum Response {
     KeyAction {
         view: u64,
         key: pmux_plugin_api::host::pmux::view::frame::Key,
+    },
+    KeyBindings {
+        view: u64,
     },
 }
 
@@ -160,6 +164,35 @@ mod tests {
             read(&mut answer.as_slice()).unwrap(),
             Request::KeyAction(Some(action)) if action == "ping"
         ));
+    }
+
+    #[test]
+    fn a_views_bindings_question_and_answer_cross_the_worker_wire() {
+        use pmux_plugin_api::host::pmux::keys::bindings::Binding;
+        let mut bytes = Vec::new();
+        write(&mut bytes, &Response::KeyBindings { view: 7 }).unwrap();
+        assert!(matches!(
+            read(&mut bytes.as_slice()).unwrap(),
+            Response::KeyBindings { view: 7 }
+        ));
+        let bindings = vec![
+            Binding {
+                action: "quit".into(),
+                chords: vec!["z".into(), "shift+q".into()],
+                rebound: true,
+            },
+            Binding {
+                action: "help".into(),
+                chords: vec![],
+                rebound: false,
+            },
+        ];
+        let mut answer = Vec::new();
+        write(&mut answer, &Request::KeyBindings(Some(bindings.clone()))).unwrap();
+        let Request::KeyBindings(Some(read_back)) = read(&mut answer.as_slice()).unwrap() else {
+            panic!("expected bindings");
+        };
+        assert_eq!(read_back, bindings);
     }
 
     #[test]

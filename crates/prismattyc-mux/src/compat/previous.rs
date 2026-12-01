@@ -23,6 +23,14 @@ use serde_json::Value;
 /// so the path is exercised against today's server.
 pub const GENERATION: u16 = 1;
 
+// The dialect is the generation just left behind, or this one before the
+// first bump. Bumping further without moving this module (and the previous
+// generation's files under tests/fixtures) fails to build.
+const _: () = assert!(
+    GENERATION == crate::PROTOCOL_VERSION || GENERATION + 1 == crate::PROTOCOL_VERSION,
+    "compat::previous must speak the generation before PROTOCOL_VERSION"
+);
+
 /// Requests of the previous generation, exactly as it parses them.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

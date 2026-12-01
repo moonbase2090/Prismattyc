@@ -18778,4 +18778,85 @@ function Read-Exact([int]$Count) {
         old.shutdown_server(client).unwrap();
         drop(server);
     }
+
+    /// The previous protocol generation's saved workspace and live-update
+    /// record, written once from a live pane by
+    /// `write_the_previous_generations_files`. Replace them only when the
+    /// previous generation moves on; never to make a reader change pass.
+    #[cfg(unix)]
+    fn previous_generation_file(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/previous-generation")
+            .join(name)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "writes the previous generation's files; run only when the generation is bumped"]
+    fn write_the_previous_generations_files() {
+        let (mut plane, _, _) = live_fixture("previous-generation");
+        let workspace = plane.saved_workspace().unwrap();
+        let live = plane.live.as_mut().unwrap();
+        live.quiesce_for_handoff(crate::handoff::QUIESCE_TIMEOUT)
+            .unwrap();
+        let panes = live.export_handoff().unwrap();
+        let record = crate::handoff::HandoffRecord {
+            format: crate::handoff::HANDOFF_FORMAT,
+            from_version: env!("CARGO_PKG_VERSION").into(),
+            listener_fd: 3,
+            lock_fd: 4,
+            workspace: workspace.clone(),
+            panes: panes.iter().map(|(pane, _)| pane.clone()).collect(),
+        };
+        let dir = previous_generation_file("");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            previous_generation_file("workspace.json"),
+            serde_json::to_vec_pretty(&workspace).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            previous_generation_file(&format!(
+                "handoff-format-{}.json",
+                crate::handoff::HANDOFF_FORMAT
+            )),
+            serde_json::to_vec_pretty(&record).unwrap(),
+        )
+        .unwrap();
+        let _ = plane.live.as_mut().unwrap().resume_after_handoff();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn this_build_takes_over_from_the_previous_generations_files() {
+        let workspace = crate::workspace::load_from(&previous_generation_file("workspace.json"))
+            .unwrap()
+            .expect("the previous generation's workspace");
+        assert!(!workspace.sessions.is_empty());
+        assert!(workspace.sessions.iter().any(|session| session
+            .windows
+            .iter()
+            .any(|window| !window.panes.is_empty())));
+
+        // The record's format is one this build lists in its probe, so the
+        // previous server hands over, and the record reads.
+        let formats = crate::handoff::READABLE_HANDOFF_FORMATS;
+        let mut read = 0;
+        for format in formats {
+            let path = previous_generation_file(&format!("handoff-format-{format}.json"));
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let record: crate::handoff::HandoffRecord = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            crate::handoff::check_format(record.format).unwrap();
+            assert!(!record.panes.is_empty(), "a live pane was handed over");
+            assert_eq!(record.workspace.sessions.len(), workspace.sessions.len());
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "no previous-generation record among formats {formats:?}"
+        );
+    }
 }

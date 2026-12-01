@@ -3040,10 +3040,10 @@ impl ControlPlane {
         }
     }
 
-    fn drain_live(&mut self) {
-        let (notices, activity) = match self.live.as_mut() {
+    fn drain_live(&mut self) -> bool {
+        let (notices, activity, more) = match self.live.as_mut() {
             Some(live) => live.drain(),
-            None => return,
+            None => return false,
         };
         if let Some(sink) = self.supervisor.as_ref() {
             for notice in notices {
@@ -3060,6 +3060,7 @@ impl ControlPlane {
             }
             self.emit_output_activity(tick.pane_id, tick.revision, tick.child_alive, tick.nbytes);
         }
+        more
     }
 
     pub fn sequence(&self) -> u64 {
@@ -7580,6 +7581,9 @@ pub struct ControlServer {
     attention_thread: Option<thread::JoinHandle<()>>,
     plane: Arc<Mutex<ControlPlane>>,
     plugins: Arc<crate::plugins::Service>,
+    /// Wakes a blocked `accept` when the server stops.
+    #[cfg(unix)]
+    accept_wake: Option<UnixStream>,
 }
 
 impl ControlServer {
@@ -7637,6 +7641,14 @@ impl ControlServer {
         let thread_plane = Arc::clone(&plane);
         let thread_shutdown = Arc::clone(&shutdown);
         let clients = Arc::new(AtomicUsize::new(0));
+        #[cfg(unix)]
+        let (accept_wake_read, accept_wake_write) = match UnixStream::pair() {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+        };
         let accept_thread = match thread::Builder::new()
             .name("prism-control-accept".into())
             .spawn(move || {
@@ -7647,6 +7659,8 @@ impl ControlServer {
                     thread_shutdown,
                     clients,
                     thread_plugins,
+                    #[cfg(unix)]
+                    accept_wake_read,
                 )
             }) {
             Ok(thread) => thread,
@@ -7661,19 +7675,44 @@ impl ControlServer {
             match thread::Builder::new()
                 .name("prism-server-runtime".into())
                 .spawn(move || {
+                    // Idle, mail, and pane-log persistence are periodic. Output
+                    // delivery waits on the reader instead of this interval.
+                    const PERIODIC: Duration = Duration::from_millis(100);
+                    let watch = {
+                        let guard = maintenance_plane
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.pane_log_watch()
+                    };
+                    let mut last_periodic = Instant::now();
                     while !maintenance_stop.load(Ordering::Acquire) {
-                        let watch = {
-                            let mut guard = maintenance_plane
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.drain_live();
-                            guard.maybe_persist_pane_logs();
-                            guard.retry_mail_nudges();
-                            guard.check_pane_idle();
-                            guard.pane_log_watch()
+                        let waited = last_periodic.elapsed();
+                        let timeout = if waited >= PERIODIC {
+                            Duration::ZERO
+                        } else {
+                            PERIODIC.saturating_sub(waited)
                         };
-                        watch.ring_pending();
-                        thread::sleep(Duration::from_millis(4));
+                        let _ = watch.wait_output(timeout);
+                        if maintenance_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut more = true;
+                        while more && !maintenance_stop.load(Ordering::Acquire) {
+                            let ring = {
+                                let mut guard = maintenance_plane
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                more = guard.drain_live();
+                                if last_periodic.elapsed() >= PERIODIC {
+                                    guard.maybe_persist_pane_logs();
+                                    guard.retry_mail_nudges();
+                                    guard.check_pane_idle();
+                                    last_periodic = Instant::now();
+                                }
+                                guard.pane_log_watch()
+                            };
+                            ring.ring_pending();
+                        }
                     }
                 }) {
                 Ok(thread) => Some(thread),
@@ -7699,6 +7738,8 @@ impl ControlServer {
             attention_thread,
             plane,
             plugins,
+            #[cfg(unix)]
+            accept_wake: Some(accept_wake_write),
         })
     }
 
@@ -7789,7 +7830,16 @@ impl Drop for ControlServer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pane_log_watch();
+        watch.notify_output();
         watch.ring();
+        #[cfg(unix)]
+        if let Some(wake) = self.accept_wake.take() {
+            let _ = (&wake).write_all(&[1]);
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::local_socket::connect_timeout(&self.path, Duration::from_millis(250));
+        }
         if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
         }
@@ -7846,42 +7896,91 @@ fn accept_loop(
     shutdown: Arc<ShutdownGate>,
     clients: Arc<AtomicUsize>,
     plugins: Arc<crate::plugins::Service>,
+    #[cfg(unix)] wake: UnixStream,
 ) {
-    while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
-                    clients.fetch_sub(1, Ordering::AcqRel);
-                    drop(stream);
-                    continue;
-                }
-                let client_plane = Arc::clone(&plane);
-                let client_stop = Arc::clone(&stop);
-                let client_shutdown = Arc::clone(&shutdown);
-                let client_count = Arc::clone(&clients);
-                let client_plugins = plugins.clone();
-                if thread::Builder::new()
-                    .name("prism-control-client".into())
-                    .spawn(move || {
-                        let _guard = ClientCountGuard(client_count);
-                        let _ = handle_client(
-                            stream,
-                            client_plane,
-                            client_stop,
-                            client_shutdown,
-                            client_plugins,
-                        );
-                    })
-                    .is_err()
-                {
-                    clients.fetch_sub(1, Ordering::AcqRel);
+    #[cfg(unix)]
+    {
+        use rustix::event::{PollFd, PollFlags};
+        use rustix::io::Errno;
+        let _ = listener.set_nonblocking(true);
+        while !stop.load(Ordering::Acquire) {
+            let mut fds = [
+                PollFd::new(&listener, PollFlags::IN),
+                PollFd::new(&wake, PollFlags::IN),
+            ];
+            match rustix::event::poll(&mut fds, None) {
+                Ok(_) => {}
+                Err(Errno::INTR) => continue,
+                Err(_) => break,
+            }
+            if stop.load(Ordering::Acquire)
+                || fds[1].revents().intersects(PollFlags::IN | PollFlags::HUP)
+            {
+                break;
+            }
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        spawn_client(stream, &plane, &stop, &shutdown, &clients, &plugins)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => break,
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = listener.set_nonblocking(false);
+        while !stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    spawn_client(stream, &plane, &stop, &shutdown, &clients, &plugins);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn spawn_client(
+    stream: UnixStream,
+    plane: &Arc<Mutex<ControlPlane>>,
+    stop: &Arc<AtomicBool>,
+    shutdown: &Arc<ShutdownGate>,
+    clients: &Arc<AtomicUsize>,
+    plugins: &Arc<crate::plugins::Service>,
+) {
+    if clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+        clients.fetch_sub(1, Ordering::AcqRel);
+        drop(stream);
+        return;
+    }
+    let client_plane = Arc::clone(plane);
+    let client_stop = Arc::clone(stop);
+    let client_shutdown = Arc::clone(shutdown);
+    let client_count = Arc::clone(clients);
+    let client_plugins = plugins.clone();
+    if thread::Builder::new()
+        .name("prism-control-client".into())
+        .spawn(move || {
+            let _guard = ClientCountGuard(client_count);
+            let _ = handle_client(
+                stream,
+                client_plane,
+                client_stop,
+                client_shutdown,
+                client_plugins,
+            );
+        })
+        .is_err()
+    {
+        clients.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -13345,6 +13444,97 @@ function Read-Exact([int]$Count) {
         // The fixture child is a shell; inject tests model an agent pane.
         plane.set_inject_agent_override(Some(crate::InjectAgent::Claude));
         (plane, window.get(), pane.get())
+    }
+
+    #[test]
+    fn burst_input_is_echoed_in_order_and_shutdown_wakes() {
+        let (plane, _, pane) = live_fixture("burst");
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let mut stream = UnixStream::connect(server.path()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let client = registered_client(request(
+            &mut stream,
+            &ControlRequest::RegisterClient {
+                version: PROTOCOL_VERSION,
+                request_id: 1,
+            },
+        ));
+        let lease = request(
+            &mut stream,
+            &ControlRequest::AcquireLease {
+                version: PROTOCOL_VERSION,
+                request_id: 2,
+                client_id: client,
+                pane_id: pane,
+            },
+        );
+        assert!(matches!(lease.body, ControlResponseBody::Ok { .. }));
+        let lines = ["alpha", "beta", "gamma", "delta"];
+        for (index, line) in lines.iter().enumerate() {
+            let wrote = request(
+                &mut stream,
+                &ControlRequest::WritePane {
+                    version: PROTOCOL_VERSION,
+                    request_id: 3 + index as u64,
+                    client_id: client,
+                    pane_id: pane,
+                    data: format!("{line}\n"),
+                },
+            );
+            assert!(
+                matches!(wrote.body, ControlResponseBody::Ok { .. }),
+                "write {line}: {:?}",
+                wrote.body
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut text = String::new();
+        let mut read_id = 20u64;
+        while Instant::now() < deadline {
+            read_id += 1;
+            let response = request(
+                &mut stream,
+                &ControlRequest::ReadPane {
+                    version: PROTOCOL_VERSION,
+                    request_id: read_id,
+                    client_id: client,
+                    pane_id: pane,
+                },
+            );
+            if let ControlResponseBody::Ok {
+                response: ControlResponseData::PaneContent { content },
+            } = response.body
+            {
+                text = content.lines.join("\n");
+                if lines
+                    .iter()
+                    .all(|line| text.contains(&format!("ECHO:{line}")))
+                {
+                    break;
+                }
+            }
+        }
+        let mut cursor = 0;
+        for line in lines {
+            let needle = format!("ECHO:{line}");
+            let found = text[cursor..].find(&needle).unwrap_or_else(|| {
+                panic!("missing {needle} in order, screen:\n{text}");
+            });
+            cursor += found + needle.len();
+        }
+        let started = Instant::now();
+        drop(stream);
+        drop(server);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown must wake the accept and runtime threads"
+        );
     }
 
     /// Pseudoconsole hosts this process started for a console `cols` wide.

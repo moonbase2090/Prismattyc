@@ -2437,6 +2437,10 @@ impl PaneRuntime {
                         eprintln!("prismattyc-host: attach write failed: {reason}");
                         self.log_write_notice = Some(attach_log::WRITE_FAILED_TOAST.to_string());
                     }
+                    Ok(LogMessage::InputDropped { reason }) => {
+                        eprintln!("prismattyc-host: attach keys dropped: {reason}");
+                        self.log_write_notice = Some(attach_log::INPUT_DROPPED_TOAST.to_string());
+                    }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.child_alive = false;
                         return (true, content_changed, false);
@@ -2783,15 +2787,205 @@ struct FloatPlacement {
     rect: CellRect,
 }
 
-/// Pixel drag of one overlay. `origin_*` is the visible place when the press
-/// landed, and `start_*` is that press. Later motion is measured from the
-/// press, in whole cells.
+/// Which border of a floating pane a pointer is resizing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Pixels inside and outside a floating pane's border that start a resize.
+pub(crate) const FLOAT_RESIZE_BAND: usize = 6;
+
+/// How often a resize drag may change the PTY. The frame follows every cell;
+/// the child is updated on this cadence and again when the button is released.
+const FLOAT_PTY_THROTTLE: Duration = Duration::from_millis(50);
+
+/// Edge under `(x, y)` for a slot, or `None` in the body.
+///
+/// The band is `band` pixels on each side of the border, and it shrinks on a
+/// tiny slot so the center stays a move target.
+pub(crate) fn float_border_edge(
+    x: usize,
+    y: usize,
+    slot_x: usize,
+    slot_y: usize,
+    slot_w: usize,
+    slot_h: usize,
+    band: usize,
+) -> Option<FloatEdge> {
+    if slot_w == 0 || slot_h == 0 {
+        return None;
+    }
+    let band_x = band.min(slot_w.saturating_sub(1) / 2);
+    let band_y = band.min(slot_h.saturating_sub(1) / 2);
+    let right = slot_x.saturating_add(slot_w);
+    let bottom = slot_y.saturating_add(slot_h);
+    let inside = |pos: usize, start: usize, end: usize, band: usize| {
+        pos >= start.saturating_sub(band) && pos < end.saturating_add(band)
+    };
+    if !inside(x, slot_x, right, band_x) || !inside(y, slot_y, bottom, band_y) {
+        return None;
+    }
+    let near = |pos: usize, edge: usize, band: usize| {
+        band > 0 && pos >= edge.saturating_sub(band) && pos < edge.saturating_add(band)
+    };
+    let left = near(x, slot_x, band_x);
+    let right_edge = near(x, right, band_x);
+    let top = near(y, slot_y, band_y);
+    let bottom_edge = near(y, bottom, band_y);
+    let horizontal = match (left, right_edge) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        (true, true) => Some(x.saturating_sub(slot_x) > right.saturating_sub(x)),
+        (false, false) => None,
+    };
+    let vertical = match (top, bottom_edge) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        (true, true) => Some(y.saturating_sub(slot_y) > bottom.saturating_sub(y)),
+        (false, false) => None,
+    };
+    match (horizontal, vertical) {
+        (Some(false), Some(false)) => Some(FloatEdge::TopLeft),
+        (Some(true), Some(false)) => Some(FloatEdge::TopRight),
+        (Some(false), Some(true)) => Some(FloatEdge::BottomLeft),
+        (Some(true), Some(true)) => Some(FloatEdge::BottomRight),
+        (Some(false), None) => Some(FloatEdge::Left),
+        (Some(true), None) => Some(FloatEdge::Right),
+        (None, Some(false)) => Some(FloatEdge::Top),
+        (None, Some(true)) => Some(FloatEdge::Bottom),
+        (None, None) => None,
+    }
+}
+
+/// Move the edges `edge` names by `dcol`/`drow` cells. The opposite edge stays
+/// put. The result stays inside `bounds` and at least `min_cols` by `min_rows`.
+pub(crate) fn anchored_float_rect(
+    origin: CellRect,
+    bounds: CellRect,
+    min_cols: usize,
+    min_rows: usize,
+    edge: FloatEdge,
+    dcol: isize,
+    drow: isize,
+) -> CellRect {
+    let min_cols = min_cols.max(1).min(bounds.cols.max(1));
+    let min_rows = min_rows.max(1).min(bounds.rows.max(1));
+    let mut left = origin.col as isize;
+    let mut top = origin.row as isize;
+    let mut right = left + origin.cols as isize;
+    let mut bottom = top + origin.rows as isize;
+    let b_left = bounds.col as isize;
+    let b_top = bounds.row as isize;
+    let b_right = b_left + bounds.cols as isize;
+    let b_bottom = b_top + bounds.rows as isize;
+    let move_left = matches!(
+        edge,
+        FloatEdge::Left | FloatEdge::TopLeft | FloatEdge::BottomLeft
+    );
+    let move_right = matches!(
+        edge,
+        FloatEdge::Right | FloatEdge::TopRight | FloatEdge::BottomRight
+    );
+    let move_top = matches!(
+        edge,
+        FloatEdge::Top | FloatEdge::TopLeft | FloatEdge::TopRight
+    );
+    let move_bottom = matches!(
+        edge,
+        FloatEdge::Bottom | FloatEdge::BottomLeft | FloatEdge::BottomRight
+    );
+    if move_left {
+        left += dcol;
+    }
+    if move_right {
+        right += dcol;
+    }
+    if move_top {
+        top += drow;
+    }
+    if move_bottom {
+        bottom += drow;
+    }
+    if right - left < min_cols as isize {
+        if move_left && !move_right {
+            left = right - min_cols as isize;
+        } else {
+            right = left + min_cols as isize;
+        }
+    }
+    if bottom - top < min_rows as isize {
+        if move_top && !move_bottom {
+            top = bottom - min_rows as isize;
+        } else {
+            bottom = top + min_rows as isize;
+        }
+    }
+    if left < b_left {
+        left = b_left;
+        if right - left < min_cols as isize {
+            right = (left + min_cols as isize).min(b_right);
+        }
+    }
+    if right > b_right {
+        right = b_right;
+        if right - left < min_cols as isize {
+            left = (right - min_cols as isize).max(b_left);
+        }
+    }
+    if top < b_top {
+        top = b_top;
+        if bottom - top < min_rows as isize {
+            bottom = (top + min_rows as isize).min(b_bottom);
+        }
+    }
+    if bottom > b_bottom {
+        bottom = b_bottom;
+        if bottom - top < min_rows as isize {
+            top = (bottom - min_rows as isize).max(b_top);
+        }
+    }
+    if right - left > (b_right - b_left) {
+        left = b_left;
+        right = b_right;
+    }
+    if bottom - top > (b_bottom - b_top) {
+        top = b_top;
+        bottom = b_bottom;
+    }
+    CellRect {
+        col: left.max(b_left) as usize,
+        row: top.max(b_top) as usize,
+        cols: (right - left).max(min_cols as isize) as usize,
+        rows: (bottom - top).max(min_rows as isize) as usize,
+    }
+}
+
+/// Pixel drag of one overlay. `origin` is the visible rectangle when the
+/// press landed. Later motion is measured from the press, in whole cells.
+/// A resize keeps the new rectangle on screen immediately and changes the
+/// PTY on [`FLOAT_PTY_THROTTLE`], then once more when the button is released.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FloatDrag {
-    origin_col: usize,
-    origin_row: usize,
+    gesture: FloatGesture,
+    origin: CellRect,
     start_x: usize,
     start_y: usize,
+    last_pty: Instant,
+    pty_pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatGesture {
+    Move,
+    Resize(FloatEdge),
 }
 
 /// Domain topology plus one live runtime per pane leaf.
@@ -3965,28 +4159,61 @@ impl MuxRuntime {
         Ok(true)
     }
 
-    /// Arm a drag when the topmost pane at `(x, y)` is the overlay. Focus
-    /// follows that pane. A press on the tile underneath returns `false`.
+    /// The resize edge under `(x, y)`, including the band just outside the slot.
+    pub(crate) fn float_edge_at(&self, x: usize, y: usize) -> Option<FloatEdge> {
+        let pane = self.floated_here()?;
+        let (_, rect) = self.rects.iter().find(|(id, _)| *id == pane)?;
+        let (sx, sy, sw, sh) = self.geom.pane_slot_px(*rect);
+        float_border_edge(x, y, sx, sy, sw, sh, FLOAT_RESIZE_BAND)
+    }
+
+    /// The edge being dragged, when the armed gesture is a resize.
+    pub(crate) fn float_drag_edge(&self) -> Option<FloatEdge> {
+        match self.float_drag?.gesture {
+            FloatGesture::Resize(edge) => Some(edge),
+            FloatGesture::Move => None,
+        }
+    }
+
+    /// Arm a move or a resize when the press is on the overlay. A press in
+    /// the border band resizes; a press in the body moves. Focus follows.
+    /// A press on the tile underneath returns `false`.
     pub(crate) fn begin_float_drag(&mut self, x: usize, y: usize) -> bool {
         let Some(placement) = self.floated else {
             return false;
         };
-        if self.pane_at_px(x, y) != Some(placement.pane) {
+        if self.floated_here() != Some(placement.pane) {
             return false;
         }
+        let gesture = if let Some(edge) = self.float_edge_at(x, y) {
+            FloatGesture::Resize(edge)
+        } else if self.pane_at_px(x, y) == Some(placement.pane) {
+            FloatGesture::Move
+        } else {
+            return false;
+        };
         self.float_drag = Some(FloatDrag {
-            origin_col: placement.rect.col,
-            origin_row: placement.rect.row,
+            gesture,
+            origin: placement.rect,
             start_x: x,
             start_y: y,
+            last_pty: Instant::now()
+                .checked_sub(FLOAT_PTY_THROTTLE)
+                .unwrap_or_else(Instant::now),
+            pty_pending: false,
         });
         self.focus(placement.pane);
         true
     }
 
-    /// Move the overlay by the whole cells between the press and `(x, y)`.
-    /// The size stays. `Ok(false)` when no drag is armed.
+    /// Move or resize the overlay by the whole cells since the press.
+    /// A resize shows the new rectangle immediately and resizes the PTY at
+    /// most every [`FLOAT_PTY_THROTTLE`]. `Ok(false)` when no drag is armed.
     pub(crate) fn update_float_drag(&mut self, x: usize, y: usize) -> Result<bool> {
+        self.update_float_drag_at(x, y, Instant::now())
+    }
+
+    fn update_float_drag_at(&mut self, x: usize, y: usize, now: Instant) -> Result<bool> {
         let Some(drag) = self.float_drag else {
             return Ok(false);
         };
@@ -3994,15 +4221,188 @@ impl MuxRuntime {
         let cell_h = self.geom.cell_h.max(1);
         let dcol = (x as isize).saturating_sub(drag.start_x as isize) / cell_w as isize;
         let drow = (y as isize).saturating_sub(drag.start_y as isize) / cell_h as isize;
-        let col = (drag.origin_col as isize).saturating_add(dcol).max(0) as usize;
-        let row = (drag.origin_row as isize).saturating_add(drow).max(0) as usize;
-        self.move_float(col, row)?;
+        let gesture = drag.gesture;
+        let origin = drag.origin;
+        let due = now.saturating_duration_since(drag.last_pty) >= FLOAT_PTY_THROTTLE;
+        match gesture {
+            FloatGesture::Move => {
+                let col = (origin.col as isize).saturating_add(dcol).max(0) as usize;
+                let row = (origin.row as isize).saturating_add(drow).max(0) as usize;
+                self.move_float(col, row)?;
+            }
+            FloatGesture::Resize(edge) => {
+                let bounds = CellRect {
+                    col: 0,
+                    row: 0,
+                    cols: self.cols,
+                    rows: self.rows,
+                };
+                let next = anchored_float_rect(
+                    origin,
+                    bounds,
+                    self.geom.min_cols(),
+                    self.geom.min_rows(),
+                    edge,
+                    dcol,
+                    drow,
+                );
+                self.preview_float_rect(next)?;
+                let visible = self.floated.map(|placement| placement.rect).unwrap_or(next);
+                let pane = self.floated.map(|placement| placement.pane);
+                let size_changed = pane.is_some_and(|pane| {
+                    self.panes.get(&pane).is_some_and(|runtime| {
+                        let (cols, rows) = self.geom.content_cells(visible);
+                        runtime.cols != cols || runtime.rows != rows
+                    })
+                });
+                if let Some(drag) = self.float_drag.as_mut() {
+                    drag.pty_pending = size_changed;
+                }
+                if size_changed && due {
+                    self.commit_float_pty_at(now)?;
+                }
+            }
+        }
         Ok(true)
     }
 
-    /// Drop the armed overlay drag. `true` when one was armed.
+    /// Show `rect` without changing the child. The stored placement is the
+    /// rectangle after clamping it into the window.
+    fn preview_float_rect(&mut self, rect: CellRect) -> Result<()> {
+        let Some(prior) = self.floated else {
+            return Ok(());
+        };
+        let drag = self.float_drag;
+        self.floated = Some(FloatPlacement {
+            pane: prior.pane,
+            rect,
+        });
+        let rects = match self.window_rects(self.active_window()) {
+            Ok(rects) => rects,
+            Err(error) => {
+                self.floated = Some(prior);
+                return Err(error);
+            }
+        };
+        self.rects = rects;
+        self.float_drag = drag;
+        if let Some(visible) = self
+            .rects
+            .iter()
+            .rev()
+            .find_map(|(pane, rect)| (*pane == prior.pane).then_some(*rect))
+        {
+            self.floated = Some(FloatPlacement {
+                pane: prior.pane,
+                rect: visible,
+            });
+        }
+        Ok(())
+    }
+
+    /// Resize the floating pane's PTY to the rectangle already on screen.
+    fn commit_float_pty_at(&mut self, now: Instant) -> Result<()> {
+        let Some(placement) = self.floated else {
+            return Ok(());
+        };
+        let drag = self.float_drag;
+        let rects = self.window_rects(self.active_window())?;
+        self.float_drag = drag;
+        self.apply_rects(rects, self.geom)?;
+        self.float_drag = drag;
+        if let Some(visible) = self
+            .rects
+            .iter()
+            .rev()
+            .find_map(|(pane, rect)| (*pane == placement.pane).then_some(*rect))
+        {
+            self.floated = Some(FloatPlacement {
+                pane: placement.pane,
+                rect: visible,
+            });
+        }
+        if let Some(drag) = self.float_drag.as_mut() {
+            drag.pty_pending = false;
+            drag.last_pty = now;
+        }
+        Ok(())
+    }
+
+    /// Grow or shrink the focused floating pane by whole cells from its right
+    /// and bottom edges. `Ok(false)` when nothing is floating, another pane
+    /// has focus, or the rectangle cannot change.
+    pub(crate) fn nudge_float(&mut self, dcols: isize, drows: isize) -> Result<bool> {
+        let Some(placement) = self.floated else {
+            return Ok(false);
+        };
+        if self.floated_here() != Some(placement.pane) || self.focused_id() != placement.pane {
+            return Ok(false);
+        }
+        if dcols == 0 && drows == 0 {
+            return Ok(false);
+        }
+        let edge = match (dcols != 0, drows != 0) {
+            (true, false) => FloatEdge::Right,
+            (false, true) => FloatEdge::Bottom,
+            _ => FloatEdge::BottomRight,
+        };
+        let bounds = CellRect {
+            col: 0,
+            row: 0,
+            cols: self.cols,
+            rows: self.rows,
+        };
+        let next = anchored_float_rect(
+            placement.rect,
+            bounds,
+            self.geom.min_cols(),
+            self.geom.min_rows(),
+            edge,
+            dcols,
+            drows,
+        );
+        if next == placement.rect {
+            return Ok(false);
+        }
+        self.floated = Some(FloatPlacement {
+            pane: placement.pane,
+            rect: next,
+        });
+        let rects = match self.window_rects(self.active_window()) {
+            Ok(rects) => rects,
+            Err(error) => {
+                self.floated = Some(placement);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.apply_rects(rects, self.geom) {
+            self.floated = Some(placement);
+            return Err(error);
+        }
+        if let Some(visible) = self
+            .rects
+            .iter()
+            .rev()
+            .find_map(|(pane, rect)| (*pane == placement.pane).then_some(*rect))
+        {
+            self.floated = Some(FloatPlacement {
+                pane: placement.pane,
+                rect: visible,
+            });
+        }
+        Ok(true)
+    }
+
+    /// Drop the armed overlay drag. A resize that has not yet reached the
+    /// child is applied now. `true` when a drag was armed.
     pub(crate) fn end_float_drag(&mut self) -> bool {
-        self.float_drag.take().is_some()
+        let Some(drag) = self.float_drag.take() else {
+            return false;
+        };
+        if drag.pty_pending {
+            let _ = self.commit_float_pty_at(Instant::now());
+        }
+        true
     }
 
     /// True while an overlay drag is armed.
@@ -4584,13 +4984,16 @@ impl MuxRuntime {
 
     #[cfg(test)]
     pub(crate) fn pane_at_cell(&self, col: usize, row: usize) -> Option<(PaneId, usize, usize)> {
-        self.rects.iter().rev().find_map(|(pane, rect)| {
-            let inside = col >= rect.col
-                && row >= rect.row
-                && col < rect.col.saturating_add(rect.cols)
-                && row < rect.row.saturating_add(rect.rows);
-            inside.then(|| (*pane, row - rect.row, col - rect.col))
-        })
+        self.rects_back_to_front()
+            .into_iter()
+            .rev()
+            .find_map(|(pane, rect)| {
+                let inside = col >= rect.col
+                    && row >= rect.row
+                    && col < rect.col.saturating_add(rect.cols)
+                    && row < rect.row.saturating_add(rect.rows);
+                inside.then(|| (pane, row - rect.row, col - rect.col))
+            })
     }
 
     pub(crate) const fn cols(&self) -> usize {
@@ -5711,22 +6114,37 @@ impl MuxRuntime {
     }
 
     /// Every split of the active window as a draggable divider, in
-    /// depth-first order. Empty when zoomed or single-pane.
+    /// depth-first order. Empty when zoomed or single-pane. A floating pane
+    /// leaves the tile, so only the splits between the tiled panes that remain
+    /// are listed; a click under the floating pane is not theirs (see
+    /// [`Self::divider_at`]).
     pub(crate) fn dividers(&self) -> Vec<Divider> {
-        if self.zoomed.is_some() || self.floated_here().is_some() {
+        if self.zoomed.is_some() {
             return Vec::new();
         }
         let Some(window) = self.domain.window(self.active_window()) else {
             return Vec::new();
         };
-        let rects: HashMap<PaneId, CellRect> = self.rects.iter().copied().collect();
+        let floated = self.floated_here();
+        let rects: HashMap<PaneId, CellRect> = self
+            .rects
+            .iter()
+            .copied()
+            .filter(|(pane, _)| Some(*pane) != floated)
+            .collect();
         let mut out = Vec::new();
         collect_dividers(&window.layout, &rects, &mut Vec::new(), &mut out);
         out
     }
 
     /// The divider under a window pixel, if any.
+    ///
+    /// A floating pane owns every pixel of its slot, so a divider that runs
+    /// underneath it is not a hit.
     pub(crate) fn divider_at(&self, px: usize, py: usize, slop: usize) -> Option<Divider> {
+        if self.float_owns_px(px, py) {
+            return None;
+        }
         self.dividers().into_iter().find(|divider| {
             let (x, y, w, h) = self.geom.divider_px(divider, slop);
             px >= x && px < x.saturating_add(w) && py >= y && py < y.saturating_add(h)
@@ -5810,15 +6228,43 @@ impl MuxRuntime {
         self.replace_layout(next)
     }
 
-    /// The topmost pane in the active window whose full slot, chrome
-    /// included, contains the pixel. Later rectangles win, so an overlay is
-    /// hit instead of the tile underneath. Used by a pane-header drag
-    /// released over another pane's body.
+    /// Back to front. Tiled panes keep layout order. Floating panes are a
+    /// layer above every tile, and the focused floating pane is last so it
+    /// paints and hits above the others.
+    fn rects_back_to_front(&self) -> Vec<(PaneId, CellRect)> {
+        let floated = self.floated_here();
+        let focused = self.focused_id();
+        let mut tiled = Vec::new();
+        let mut floating = Vec::new();
+        for (pane, rect) in self.rects() {
+            if Some(pane) == floated {
+                floating.push((pane, rect));
+            } else {
+                tiled.push((pane, rect));
+            }
+        }
+        floating.sort_by_key(|(pane, _)| u8::from(*pane == focused));
+        tiled.extend(floating);
+        tiled
+    }
+
+    /// The topmost pane whose full slot, chrome included, contains the
+    /// pixel. Floating panes sit above every tiled heading, border, divider
+    /// and status mark. Among floating panes the focused one is on top.
     pub(crate) fn pane_at_px(&self, x: usize, y: usize) -> Option<PaneId> {
-        self.rects.iter().rev().find_map(|(pane, rect)| {
-            let (sx, sy, sw, sh) = self.geom.pane_slot_px(*rect);
-            (x >= sx && x < sx + sw && y >= sy && y < sy + sh).then_some(*pane)
-        })
+        self.rects_back_to_front()
+            .into_iter()
+            .rev()
+            .find_map(|(pane, rect)| {
+                let (sx, sy, sw, sh) = self.geom.pane_slot_px(rect);
+                (x >= sx && x < sx + sw && y >= sy && y < sy + sh).then_some(pane)
+            })
+    }
+
+    /// True when the topmost slot at this pixel is the floating pane.
+    pub(crate) fn float_owns_px(&self, x: usize, y: usize) -> bool {
+        self.pane_at_px(x, y)
+            .is_some_and(|pane| self.floated_here() == Some(pane))
     }
 
     /// Exchange two panes of the active window; focus stays where it was.
@@ -9167,6 +9613,181 @@ mod tests {
     }
 
     #[test]
+    fn float_edges_cover_a_band_inside_and_outside_the_border() {
+        let band = FLOAT_RESIZE_BAND;
+        assert!(band >= 4, "the resize zone is at least a few pixels");
+        let (x, y, w, h) = (100, 80, 200, 120);
+        assert_eq!(
+            float_border_edge(x + w / 2, y + h / 2, x, y, w, h, band),
+            None
+        );
+        assert_eq!(
+            float_border_edge(x + 2, y + h / 2, x, y, w, h, band),
+            Some(FloatEdge::Left)
+        );
+        assert_eq!(
+            float_border_edge(x.saturating_sub(3), y + h / 2, x, y, w, h, band),
+            Some(FloatEdge::Left),
+            "the band reaches outside the border"
+        );
+        assert_eq!(
+            float_border_edge(x.saturating_sub(band + 1), y + h / 2, x, y, w, h, band),
+            None
+        );
+        assert_eq!(
+            float_border_edge(x + w - 2, y + h / 2, x, y, w, h, band),
+            Some(FloatEdge::Right)
+        );
+        assert_eq!(
+            float_border_edge(x + w / 2, y + 2, x, y, w, h, band),
+            Some(FloatEdge::Top)
+        );
+        assert_eq!(
+            float_border_edge(x + w / 2, y + h + 2, x, y, w, h, band),
+            Some(FloatEdge::Bottom)
+        );
+        assert_eq!(
+            float_border_edge(x + 2, y + 2, x, y, w, h, band),
+            Some(FloatEdge::TopLeft)
+        );
+        assert_eq!(
+            float_border_edge(x + w + 2, y + h - 2, x, y, w, h, band),
+            Some(FloatEdge::BottomRight)
+        );
+    }
+
+    #[test]
+    fn resizing_a_float_keeps_the_anchored_edge_and_the_minimum() {
+        let bounds = CellRect {
+            col: 0,
+            row: 0,
+            cols: 80,
+            rows: 24,
+        };
+        let origin = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        let wider = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Right, 5, 0);
+        assert_eq!(wider.col, 10, "the left edge stays");
+        assert_eq!(wider.cols, 35);
+        let past = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Right, 100, 0);
+        assert_eq!(past.col, 10);
+        assert_eq!(
+            past.col + past.cols,
+            80,
+            "the right edge clamps to the window"
+        );
+        let narrow = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Right, -100, 0);
+        assert_eq!(narrow.cols, 2, "the pane does not shrink below the minimum");
+        assert_eq!(narrow.col, 10);
+        let left = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Left, -4, 0);
+        assert_eq!(left.col, 6);
+        assert_eq!(left.col + left.cols, origin.col + origin.cols);
+        let left_wall = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Left, -100, 0);
+        assert_eq!(left_wall.col, 0);
+        assert_eq!(left_wall.col + left_wall.cols, origin.col + origin.cols);
+        let corner = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::BottomRight, 2, 3);
+        assert_eq!((corner.cols, corner.rows), (32, 11));
+        assert_eq!((corner.col, corner.row), (10, 4));
+    }
+
+    #[test]
+    fn resizing_a_float_updates_the_pty_on_release_and_the_saved_size() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let left = runtime.focused_id();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 10,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        let before = (runtime.panes[&right].cols, runtime.panes[&right].rows);
+        let geom = runtime.geom();
+        let (sx, sy, sw, sh) = geom.pane_slot_px(overlay);
+        let on_right = (sx + sw - 1, sy + sh / 2);
+        assert_eq!(
+            runtime.float_edge_at(on_right.0, on_right.1),
+            Some(FloatEdge::Right)
+        );
+        assert!(runtime.begin_float_drag(on_right.0, on_right.1));
+        let started = Instant::now();
+        assert!(runtime
+            .update_float_drag_at(on_right.0 + geom.cell_w * 4, on_right.1, started)
+            .unwrap());
+        let preview = runtime
+            .rects()
+            .find(|(pane, _)| *pane == right)
+            .map(|(_, rect)| rect)
+            .unwrap();
+        assert!(
+            preview.cols > overlay.cols,
+            "the frame grows during the drag"
+        );
+        let mid_pty = (runtime.panes[&right].cols, runtime.panes[&right].rows);
+        assert!(runtime
+            .update_float_drag_at(
+                on_right.0 + geom.cell_w * 6,
+                on_right.1,
+                started + Duration::from_millis(10),
+            )
+            .unwrap());
+        assert_eq!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            mid_pty,
+            "a second nudge inside the throttle does not resize the PTY again"
+        );
+        assert!(runtime.end_float_drag());
+        let visible = runtime
+            .rects()
+            .find(|(pane, _)| *pane == right)
+            .map(|(_, rect)| rect)
+            .unwrap();
+        let (cols, rows) = geom.content_cells(visible);
+        assert_eq!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            (cols, rows),
+            "release sizes the PTY to the visible grid"
+        );
+        assert_ne!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            before
+        );
+        let record = runtime.float_record("work").unwrap();
+        assert_eq!(
+            (record.cols as usize, record.rows as usize),
+            (visible.cols, visible.rows)
+        );
+        assert!(runtime.dock_float().unwrap());
+        assert!(runtime.restore_float(&record).unwrap());
+        let restored = runtime
+            .rects()
+            .find(|(pane, _)| *pane == right)
+            .map(|(_, rect)| rect)
+            .unwrap();
+        assert_eq!(restored, visible, "relaunch keeps the resized overlay");
+        assert_eq!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            (cols, rows)
+        );
+        runtime.focus(right);
+        assert!(runtime.nudge_float(-1, 0).unwrap());
+        assert_eq!(runtime.floated_rect().unwrap().1.cols, visible.cols - 1);
+        assert!(!runtime.nudge_float(0, 0).unwrap());
+        runtime.focus(left);
+        assert!(
+            !runtime.nudge_float(1, 0).unwrap(),
+            "another pane's keys do not resize it"
+        );
+    }
+
+    #[test]
     fn dragging_the_overlay_moves_it_and_a_press_on_the_tile_does_not() {
         let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
         assert!(!runtime.begin_float_drag(12, 6));
@@ -9197,9 +9818,9 @@ mod tests {
         );
         assert_eq!(runtime.focused_id(), left);
 
-        assert!(runtime.begin_float_drag(12, 6));
+        assert!(runtime.begin_float_drag(25, 8));
         assert_eq!(runtime.focused_id(), right);
-        assert!(runtime.update_float_drag(17, 8).unwrap());
+        assert!(runtime.update_float_drag(30, 10).unwrap());
         let moved = CellRect {
             col: 15,
             row: 6,
@@ -9211,12 +9832,12 @@ mod tests {
             vec![(left, full_rect(&runtime)), (right, moved)],
             "a drag moves the overlay by whole cells"
         );
-        assert!(runtime.update_float_drag(17, 8).unwrap());
+        assert!(runtime.update_float_drag(30, 10).unwrap());
         assert_eq!(
             runtime.rects().collect::<Vec<_>>(),
             vec![(left, full_rect(&runtime)), (right, moved)]
         );
-        assert!(runtime.update_float_drag(0, 0).unwrap());
+        assert!(runtime.update_float_drag(13, 2).unwrap());
         assert_eq!(
             runtime.rects().collect::<Vec<_>>(),
             vec![
@@ -9261,7 +9882,7 @@ mod tests {
             vec![(left, full_rect(&runtime)), (right, clamped)]
         );
 
-        assert!(runtime.begin_float_drag(52, 18));
+        assert!(runtime.begin_float_drag(65, 20));
         assert!(runtime.dock_float().unwrap());
         assert!(!runtime.update_float_drag(60, 20).unwrap());
         assert_eq!(runtime.rects().collect::<Vec<_>>(), tiled);
@@ -11402,6 +12023,80 @@ mod tests {
         assert_eq!(order(&runtime), vec![c, b, a]);
         assert_eq!(runtime.focused_id(), b);
         assert!(!runtime.swap_panes(a, a).unwrap(), "same pane is a no-op");
+    }
+
+    #[test]
+    fn a_floating_pane_owns_a_point_on_the_divider_under_it() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let _top = runtime.focused_id();
+        let bottom = runtime
+            .split_focused("/bin/sh", &[], Axis::Vertical, 0.5)
+            .unwrap();
+        assert!(runtime.focus(bottom));
+        let corner = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 0,
+            row: 6,
+            cols: 50,
+            rows: 14,
+        };
+        assert!(runtime.float_pane(corner, overlay).unwrap());
+        let geom = HostGeom {
+            cell_w: 10,
+            cell_h: 20,
+            window_pad: 0,
+            slack_x: 0,
+            slack_y: 0,
+            pane_gap: 4,
+            rail_gap: 0,
+            inner_pad: 0,
+            top_chrome_px: 0,
+            pane_header_px: 0,
+            scrollbar_gutter_px: 0,
+            rail_side: RailSide::Off,
+            rail_px: 0,
+            rail_chip_cols: 0,
+            sidebar_px: 0,
+            chrome: ChromeGeom::CLASSIC,
+        };
+        runtime.set_geom(geom).unwrap();
+        assert!(
+            !runtime.dividers().is_empty(),
+            "hiding one pane of three leaves a split"
+        );
+        let float_rect = runtime
+            .rects()
+            .find(|(pane, _)| *pane == corner)
+            .map(|(_, rect)| rect)
+            .expect("the overlay is laid out");
+        let (fx, fy, fw, fh) = geom.pane_slot_px(float_rect);
+        let inside = (fx + fw / 2, fy + fh / 2);
+        assert_eq!(runtime.pane_at_px(inside.0, inside.1), Some(corner));
+        assert!(runtime.float_owns_px(inside.0, inside.1));
+        let divider = runtime
+            .dividers()
+            .into_iter()
+            .find(|divider| {
+                let (x, y, w, h) = geom.divider_px(divider, 3);
+                let sx = x + w / 2;
+                let sy = y + h / 2;
+                sx >= fx && sx < fx + fw && sy >= fy && sy < fy + fh
+            })
+            .expect("the overlay covers a tiled divider");
+        let (x, y, w, h) = geom.divider_px(&divider, 3);
+        let (sx, sy) = (x + w / 2, y + h / 2);
+        assert_eq!(
+            runtime.divider_at(sx, sy, 3),
+            None,
+            "a click on the floating pane must not grab the divider under it"
+        );
+        assert_eq!(runtime.pane_at_px(sx, sy), Some(corner));
+        assert_eq!(
+            runtime.pane_at_cell(float_rect.col + 1, float_rect.row + 1),
+            Some((corner, 1, 1))
+        );
     }
 
     #[test]

@@ -2,14 +2,26 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The sessions come back after a crash even when start at login is off. A daemon its supervisor started (the default since the server is supervised) now saves its workspace and starts from it, as a daemon with start at login on always has; start at login only decides whether the server starts when you log in. After a plain stop, the next `pmux up` brings the sessions back too. If the supervisor adopted a daemon that never kept the workspace current and it crashes, an older Save and stop is moved to `workspace-set-aside-<time>.json` instead of being restored.
+
 ### Added
 
+- The app keeps working with an older pmux server instead of failing on a newer request. It asks the server which protocol generation and features it has, in the background when the server comes up. A feature the server lacks is turned off with one notice: Go to directory on a server older than 0.3.84 says so at once instead of waiting. A server that speaks another generation shows the server card naming which side to update, and no feature notice. `pmux doctor` prints the server's generation and any features it lacks.
+- The pmux server saves before the system ends it: SIGTERM and SIGHUP (logout and power-off on macOS, a service stop or shutdown with systemd, a plain `kill`), a systemd-logind shutdown inhibitor on Linux that is held only until the save is written, and the session-end message on Windows. The layout and every pane's scrollback come back with the next restore. See [Saving when the system ends the server](docs/login-restore.md#saving-when-the-system-ends-the-server).
+- The server keeps a rolling layout history: a copy of the saved workspace at most every 15 minutes, the newest 48 kept. `pmux workspace snapshots` lists them and `pmux workspace snapshots restore ID` makes one the saved workspace. See [Layout history](docs/login-restore.md#layout-history).
 - The pmux server now runs under a supervisor by default, on macOS, Linux and Windows. `pmux up` and the app start it through the login service when one is registered, otherwise through `pmux login supervise`, and a server started some other way is adopted. After a crash the server comes back within seconds with the saved workspace, and the app shows a notice that does not take focus, such as "Server restarted after a crash at 6:06 (too many open files); 126 sessions restored". Restarts back off from 1 to 30 seconds and stop after 5 quick crashes in a row. `pmux up` and `pmux restart` then print the cause and the server's last log lines, and the app's server card shows the cause. See [Crash supervision](docs/login-restore.md#crash-supervision).
 - The activity monitor's footer, keys panel, command picker and removal prompt show the keys you bound: moving `quit` to `z` makes the footer read `z quit`. Keys you did not rebind keep their usual labels. Plug-in views get this from the new `pmux:keys/bindings` interface. The activity monitor package is now 1.6.0 and needs a core that offers that interface.
 
 ### Fixed
 
 - `pmux up` no longer reports "server exited during start — stopped unexpectedly" when the server it found was still going away, for example right after a failed live update. The supervisor starts a new server, and `pmux up` now waits for it.
+- Typing works again after the pmux server restarts under an open window. After Save and stop then Start, or a crash and restart, a Space pane showed the restored session but dropped every key typed into it: the pane's output reconnected to the new server but its input stayed on the old connection. The input now reconnects too, scoped to the pane's Space as before.
+- The activity monitor's removal prompt says which key answers it when its usual keys are unbound: `q cancel` when Esc and `n` are unbound, or that no key answers when quit is unbound too. Its line used to be empty. The activity monitor package is now 1.6.1, and the bundled plug-in catalog is pmux-plugins-v1.7.0.
+- A floating pane, including its title, border, and Dock button, stays above every tiled pane. Clicks on the area it covers reach the floating pane.
+- The space and session line in a terminal attach sits on its own row above the grid. The pane is one row shorter, so that line no longer covers the first row or the cursor.
+- A floating pane can be resized from any edge or corner, or with the resize keys while it is focused. The size stays inside the window, is saved with the workspace, and comes back on the next launch.
 
 ### Tests and documentation
 

@@ -22,7 +22,20 @@ pub(crate) enum ServerState {
     },
     /// The last start failed with this message.
     Failed(String),
+    /// The server answers but speaks another protocol generation, so the app
+    /// cannot use it. `update_server` when the server is the older side.
+    /// The card offers no live update for it: the update flow's requests use
+    /// this app's generation, which the older server refuses.
+    Incompatible {
+        server_generation: u16,
+        update_server: bool,
+    },
 }
+
+/// Samples between protocol checks of a running server.
+const COMPAT_RECHECK_SAMPLES: u32 = 60;
+/// How long the probe waits on one protocol answer.
+const COMPAT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A brief gap (a restart, an update) does not show the card.
 pub(crate) const STOPPED_GRACE: Duration = Duration::from_secs(2);
@@ -30,12 +43,66 @@ pub(crate) const STOPPED_GRACE: Duration = Duration::from_secs(2);
 /// The state after a liveness sample. Pure, so the rules are tested.
 pub(crate) fn next(state: &ServerState, live: bool, now: SystemTime) -> ServerState {
     match (state, live) {
+        // Only the probe's protocol answer clears it.
+        (ServerState::Incompatible { .. }, true) => state.clone(),
         (_, true) => ServerState::Running,
         (ServerState::Running, false) => ServerState::Stopped { since: now },
         // Starting waits for its start to finish; Stopped keeps its time and
         // Failed keeps its message until the next start or a live sample.
         (other, false) => other.clone(),
     }
+}
+
+/// The state after the server said which protocol it speaks: another
+/// generation is `Incompatible`, offering the live update when the server is
+/// the older side; this generation clears an earlier mismatch.
+pub(crate) fn answered(
+    state: &ServerState,
+    compat: &prismattyc_mux::compat::ServerCompat,
+) -> ServerState {
+    match compat {
+        prismattyc_mux::compat::ServerCompat::Mismatch { server_generation } => {
+            ServerState::Incompatible {
+                server_generation: *server_generation,
+                update_server: *server_generation < prismattyc_mux::PROTOCOL_VERSION,
+            }
+        }
+        prismattyc_mux::compat::ServerCompat::Compatible { .. } => match state {
+            ServerState::Incompatible { .. } => ServerState::Running,
+            other => other.clone(),
+        },
+    }
+}
+
+/// The notice for features a server of this generation lacks, when that
+/// list changed since the `before` answer.
+pub(crate) fn missing_notice(
+    before: Option<&prismattyc_mux::compat::ServerCompat>,
+    now: &prismattyc_mux::compat::ServerCompat,
+) -> Option<String> {
+    // Another generation has the server card, which names the side to
+    // update; only a compatible server's missing features get a notice.
+    if !matches!(now, prismattyc_mux::compat::ServerCompat::Compatible { .. }) {
+        return None;
+    }
+    let missing = now.missing();
+    let said = before
+        .filter(|before| {
+            matches!(
+                before,
+                prismattyc_mux::compat::ServerCompat::Compatible { .. }
+            )
+        })
+        .map(|before| before.missing());
+    if missing.is_empty() || said == Some(missing.clone()) {
+        return None;
+    }
+    let labels: Vec<&str> = missing.iter().map(|feature| feature.label).collect();
+    // Short enough for a toast in a narrow pane.
+    Some(format!(
+        " Update the pmux server to use {} ",
+        labels.join(", ")
+    ))
 }
 
 /// Whether a window shows the card. `local_live` is true when the window
@@ -55,7 +122,7 @@ pub(crate) fn shows_card(
     match state {
         ServerState::Running => false,
         ServerState::Starting => !local_live,
-        ServerState::Failed(_) => true,
+        ServerState::Failed(_) | ServerState::Incompatible { .. } => true,
         ServerState::Stopped { since } => {
             !local_live
                 && now
@@ -106,6 +173,10 @@ pub(crate) fn crash_news(
 pub(crate) struct Probe {
     sample: Arc<AtomicU8>,
     news: Arc<Mutex<Option<CrashNews>>>,
+    /// The server's protocol answer when it changes, for the event loop.
+    compat: Arc<Mutex<Option<prismattyc_mux::compat::ServerCompat>>>,
+    /// Ask the server again on the next sample (after a live update).
+    recheck: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Probe {
@@ -116,8 +187,12 @@ impl Probe {
     pub(crate) fn spawn(socket: PathBuf, wake: mux::Wake) -> Self {
         let sample = Arc::new(AtomicU8::new(0));
         let news = Arc::new(Mutex::new(None));
+        let compat = Arc::new(Mutex::new(None));
+        let recheck = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shared = Arc::clone(&sample);
         let posted = Arc::clone(&news);
+        let answered = Arc::clone(&compat);
+        let asked = Arc::clone(&recheck);
         let _ = std::thread::Builder::new()
             .name("server-probe".into())
             .spawn(move || {
@@ -125,6 +200,8 @@ impl Probe {
                 let mut seen =
                     prismattyc_mux::crash_record::unix_now().saturating_sub(RECENT_CRASH.as_secs());
                 let mut read: Option<(Option<SystemTime>, bool)> = None;
+                let mut known: Option<prismattyc_mux::compat::ServerCompat> = None;
+                let mut since_asked = 0u32;
                 loop {
                     let live = matches!(
                         prismattyc_mux::probe_socket_liveness(&socket),
@@ -132,6 +209,32 @@ impl Probe {
                     );
                     let value = if live { 1 } else { 2 };
                     let changed = shared.swap(value, Ordering::Relaxed) != value;
+                    // Ask which protocol the server speaks when it comes up,
+                    // after a live update, and once a minute in case it was
+                    // replaced in place.
+                    since_asked = since_asked.saturating_add(1);
+                    let mut answer_changed = false;
+                    if live
+                        && (changed
+                            || known.is_none()
+                            || asked.swap(false, Ordering::Relaxed)
+                            || since_asked >= COMPAT_RECHECK_SAMPLES)
+                    {
+                        since_asked = 0;
+                        if let Ok(answer) =
+                            prismattyc_mux::compat::negotiate(&socket, COMPAT_TIMEOUT)
+                        {
+                            if known.as_ref() != Some(&answer) {
+                                known = Some(answer.clone());
+                                if let Ok(mut slot) = answered.lock() {
+                                    *slot = Some(answer);
+                                }
+                                answer_changed = true;
+                            }
+                        }
+                    } else if !live {
+                        known = None;
+                    }
                     let modified = std::fs::metadata(&record_path)
                         .and_then(|meta| meta.modified())
                         .ok();
@@ -150,13 +253,18 @@ impl Probe {
                     }
                     // While the server is down, wake every sample so the card
                     // appears after the grace and its age stays current.
-                    if changed || !live || woke {
+                    if changed || !live || woke || answer_changed {
                         wake();
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 }
             });
-        Self { sample, news }
+        Self {
+            sample,
+            news,
+            compat,
+            recheck,
+        }
     }
 
     /// The last sample, or `None` before the first one.
@@ -171,6 +279,16 @@ impl Probe {
     /// Crash news the probe found since the last call.
     pub(crate) fn take_news(&self) -> Option<CrashNews> {
         self.news.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// The server's protocol answer, once each time it changes.
+    pub(crate) fn take_compat(&self) -> Option<prismattyc_mux::compat::ServerCompat> {
+        self.compat.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// Ask the server's protocol again on the next sample.
+    pub(crate) fn recheck(&self) {
+        self.recheck.store(true, Ordering::Relaxed);
     }
 }
 
@@ -238,7 +356,53 @@ fn copy(state: &ServerState, now: SystemTime) -> CardCopy {
             primary: Some("Try again"),
             footer: "Run pmux doctor in a local shell for details".into(),
         },
+        ServerState::Incompatible {
+            server_generation,
+            update_server: true,
+        } => CardCopy {
+            dot: |tok| tok.attention,
+            title: "The pmux server needs an update",
+            body: [
+                "It speaks an older protocol than this app, so the".into(),
+                "app cannot use it. Your sessions keep running.".into(),
+            ],
+            // No live update to offer: the update flow's requests use this
+            // app's generation, which the older server refuses.
+            primary: None,
+            footer: generations(*server_generation),
+        },
+        ServerState::Incompatible {
+            server_generation,
+            update_server: false,
+        } => CardCopy {
+            dot: |tok| tok.attention,
+            title: "Prismattyc needs an update",
+            body: [
+                "The pmux server speaks a newer protocol than this".into(),
+                "app. Update Prismattyc to use it.".into(),
+            ],
+            primary: None,
+            footer: generations(*server_generation),
+        },
     }
+}
+
+fn generations(server: u16) -> String {
+    format!(
+        "Server protocol {server}, app protocol {}",
+        prismattyc_mux::PROTOCOL_VERSION
+    )
+}
+
+/// What the card shows at `now`, for the modal backdrop's signature: it
+/// changes when the painted text does, so an age that reads in hours does
+/// not count as a change every minute.
+pub(crate) fn shown(state: &ServerState, now: SystemTime) -> String {
+    let copy = copy(state, now);
+    format!(
+        "{}|{}|{}|{:?}|{}",
+        copy.title, copy.body[0], copy.body[1], copy.primary, copy.footer
+    )
 }
 
 /// The card's labels, for accessibility and render status.
@@ -260,11 +424,12 @@ pub(crate) fn paint(
     buffer: &mut [u32],
     width: usize,
     height: usize,
+    now: SystemTime,
 ) -> [Rect; 2] {
     let tok = graphite::theme_tokens(&host.theme);
     let chrome = host.mux.geom().chrome;
     let s = |d: f32| d * chrome.scale_milli as f32 / 1000.0;
-    let copy = copy(state, SystemTime::now());
+    let copy = copy(state, now);
     // Dead panes behind the card show nothing, not their error screens.
     let geom = host.mux.geom();
     for (_, _, rect) in host.mux.panes_and_rects() {
@@ -489,6 +654,19 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
+    #[test]
+    fn the_card_changes_its_backdrop_only_when_its_text_does() {
+        let stopped = ServerState::Stopped { since: at(0) };
+        let minutes = |n: u64| shown(&stopped, at(n * 60));
+        assert_ne!(minutes(1), minutes(2), "minutes read as they pass");
+        assert_ne!(minutes(119), minutes(120), "the switch to hours");
+        // After two hours the label reads in hours: a minute passing paints
+        // nothing new, so the backdrop is not blurred again.
+        assert_eq!(minutes(130), minutes(131));
+        assert_eq!(minutes(121), minutes(179));
+        assert_ne!(minutes(179), minutes(180));
+    }
+
     fn record(at: u64) -> prismattyc_mux::crash_record::CrashRecord {
         prismattyc_mux::crash_record::CrashRecord {
             at,
@@ -639,5 +817,97 @@ mod tests {
         assert_eq!(hit(&buttons, 115, 20), None);
         let no_primary = [Rect::new(0, 0, 0, 0), Rect::new(120, 10, 100, 30)];
         assert_eq!(hit(&no_primary, 0, 0), None);
+    }
+
+    fn older_server() -> prismattyc_mux::compat::ServerCompat {
+        prismattyc_mux::compat::ServerCompat::Compatible {
+            package_version: Some("0.3.83".into()),
+            features: Default::default(),
+        }
+    }
+
+    #[test]
+    fn an_older_server_of_this_generation_stays_running_with_a_notice() {
+        let running = ServerState::Running;
+        assert_eq!(answered(&running, &older_server()), ServerState::Running);
+        let notice = missing_notice(None, &older_server()).expect("a notice");
+        assert_eq!(notice, " Update the pmux server to use Go to directory ");
+        assert_eq!(
+            missing_notice(Some(&older_server()), &older_server()),
+            None,
+            "said once per change"
+        );
+        let current = prismattyc_mux::compat::ServerCompat::Compatible {
+            package_version: Some("9.9.9".into()),
+            features: [prismattyc_mux::compat::PANE_DIRECTORY.to_string()].into(),
+        };
+        assert_eq!(missing_notice(None, &current), None);
+    }
+
+    #[test]
+    fn another_generation_gets_the_card_and_no_feature_notice() {
+        // The card names the side to update; a feature notice beside it
+        // would tell an app user to update the server instead.
+        for server_generation in [0, prismattyc_mux::PROTOCOL_VERSION + 1] {
+            let mismatch = prismattyc_mux::compat::ServerCompat::Mismatch { server_generation };
+            assert_eq!(
+                missing_notice(None, &mismatch),
+                None,
+                "generation {server_generation}"
+            );
+            assert_eq!(missing_notice(Some(&older_server()), &mismatch), None);
+            // Back on an older server of this generation, the notice is due:
+            // nothing was said while the card showed.
+            assert!(missing_notice(Some(&mismatch), &older_server()).is_some());
+        }
+    }
+
+    #[test]
+    fn another_generation_shows_the_card_naming_the_side_to_update() {
+        let older = answered(
+            &ServerState::Running,
+            &prismattyc_mux::compat::ServerCompat::Mismatch {
+                server_generation: prismattyc_mux::PROTOCOL_VERSION - 1,
+            },
+        );
+        assert_eq!(
+            older,
+            ServerState::Incompatible {
+                server_generation: prismattyc_mux::PROTOCOL_VERSION - 1,
+                update_server: true
+            }
+        );
+        assert!(
+            shows_card(&older, at(0), true, false, false),
+            "even over a local shell"
+        );
+        assert_eq!(
+            next(&older, true, at(1)),
+            older,
+            "liveness does not clear it"
+        );
+        let (title, buttons) = rows(&older);
+        assert_eq!(title, "The pmux server needs an update");
+        assert_eq!(
+            buttons,
+            ["Open a local shell"],
+            "no live update: the older server refuses the update flow's requests"
+        );
+        let enter = Some("activate");
+        assert_eq!(card_key(&older, enter), CardKey::Swallow);
+
+        let newer = answered(
+            &ServerState::Running,
+            &prismattyc_mux::compat::ServerCompat::Mismatch {
+                server_generation: prismattyc_mux::PROTOCOL_VERSION + 1,
+            },
+        );
+        let (title, buttons) = rows(&newer);
+        assert_eq!(title, "Prismattyc needs an update");
+        assert_eq!(buttons, ["Open a local shell"], "no server update to offer");
+        assert_eq!(card_key(&newer, enter), CardKey::Swallow);
+
+        // Once the server speaks this generation, the app uses it again.
+        assert_eq!(answered(&older, &older_server()), ServerState::Running);
     }
 }

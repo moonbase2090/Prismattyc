@@ -13,6 +13,7 @@ pub mod attach_focus;
 mod attach_scan;
 pub mod attach_tabs;
 mod attention;
+pub mod compat;
 pub mod component_restart;
 pub mod config;
 mod control;
@@ -37,6 +38,8 @@ mod layout;
 mod layout_file;
 mod live;
 pub mod login;
+#[cfg(all(target_os = "linux", feature = "logind"))]
+pub mod logind_inhibit;
 pub mod mail_liveness;
 pub mod mailbox;
 mod pane_log;
@@ -44,13 +47,19 @@ mod pane_log_persist;
 mod process_lock;
 pub mod procinfo;
 pub mod program_resume;
+mod rlimit;
+#[cfg(unix)]
+pub use rlimit::raise_nofile_limit;
 pub mod prompt_idle;
 pub mod pty_holder;
 pub mod pty_holder_frame;
 pub mod release_update;
 pub mod remote_catalog;
 mod remote_size;
+#[cfg(windows)]
+pub mod session_end;
 pub mod session_name;
+pub mod shutdown_signals;
 pub mod space_autosave;
 pub mod space_team;
 pub mod space_template;
@@ -60,6 +69,7 @@ pub mod uninstall;
 pub mod update;
 pub mod walkthrough;
 pub mod workspace;
+pub mod workspace_snapshots;
 
 pub use attach_scan::{
     attach_targets_session, classify_attach, parse_attach_client, scan_attach_clients,
@@ -75,7 +85,7 @@ pub use control::{
     MailAttentionState, MailInjectDiagnostic, MailInjectOutcome, MailWake, MutationAck,
     OverlayKind, OverlayRun, PaneContent, PaneEvent, PaneGeometry, PaneInputLedger, PaneLogFrame,
     PaneOverlay, PaneSnapshot, PaneStyled, PaneWriteSubmit, RuntimeDirMiss, SessionSnapshot,
-    Snapshot, SocketLiveness, SpawnSpec, StyleRun, WindowBounds, WindowSnapshot,
+    ShutdownTrigger, Snapshot, SocketLiveness, SpawnSpec, StyleRun, WindowBounds, WindowSnapshot,
     CONTROL_STALE_SKIP_MAX, MAIL_ATTENTION_CELL, MAIL_INJECT_DIRTY_IDLE_MS,
     MAIL_INJECT_INPUT_IDLE_MS, MAIL_INJECT_NUDGE_DELAY_MS, MAIL_INJECT_PAYLOAD,
     MAX_PANE_STATE_BYTES, PMUX_MAIL_NOTIFICATION, PROTOCOL_VERSION,

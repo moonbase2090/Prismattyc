@@ -38,7 +38,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-26, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -139,6 +139,16 @@ jobs:
         run: |
           cargo build --locked --release -p prismattyc-mux --bin pmux --bin pmuxd
           python scripts/test-supervised-daemon.py --bins target/supervision-proof/release
+
+      # Native proof on each OS: the server saves when the system ends it
+      # (SIGTERM on Linux and macOS, WM_ENDSESSION on Windows).
+      - name: Prove the server saves when the system ends it
+        run: python scripts/test-save-on-shutdown.py --bins target/supervision-proof/release
+
+      # Native proof on each OS: an app pane's input follows the server
+      # through a restart instead of dropping every key.
+      - name: Prove pane input follows a restarted server
+        run: cargo test --locked -p prismattyc-host --bin prismattyc-host -- --exact attach_log::tests::writer_follows_the_server_through_a_restart attach_log::tests::a_write_whose_reply_was_lost_is_never_sent_twice
 
       - name: Build the complete matched native installation
         if: runner.os != 'macOS'

@@ -142,7 +142,7 @@ pub(crate) fn paint_palette(window: &Window) -> (Vec<u32>, Option<PaletteLayout>
         },
     ];
     let frame = PaletteFrame {
-        layout_mode: PaletteLayoutMode::FixedHeight,
+        layout_mode: PaletteLayoutMode::FixedSize,
         query: Some(&palette.query),
         query_focused: true,
         chips: Some((&chips, palette.chip_index())),

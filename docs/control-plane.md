@@ -6,10 +6,38 @@ for the command-line interface.
 `prismattyc-mux::control` owns the display-free v0 protocol and reference server.
 The transport is newline-delimited JSON over a Unix socket.
 
+### Generations and features
+
+The protocol version is its generation. Within one generation requests and
+replies only grow: new requests, new reply kinds and new fields, never a
+changed meaning. A client and a server from different releases of one
+generation work together, and a client turns off what an older server lacks.
+A request from another generation is refused with `incompatible_version`. The
+reply's envelope carries the server's own generation.
+
+- `Hello { version, request_id }` is the bootstrap question. Its shape never
+  changes, a client always sends it with `version` `1`, and the server answers
+  it whatever the client's generation:
+  `Hello { generation, package_version, features }`. A client ignores feature
+  names it does not know.
+- A server from before `Hello` answers it as an unknown request
+  (`invalid_json` with `request_id` 0). The client then asks `ServerInfo` for
+  the server's release and takes its features from the release each one first
+  shipped in (`prismattyc_mux::compat::FEATURES`).
+- Features a client checks: `pane_directory` (`PaneDirectory`, for Go to
+  directory, since 0.3.84).
+- The app asks on its background server probe, when the server comes up, after
+  an update and once a minute. A compatible server's missing feature is turned
+  off with a notice; another generation shows the server card instead, naming
+  which side to update. The card offers no live update to an older server:
+  the update flow's own requests use the app's generation, which that server
+  refuses. `pmux doctor`
+  prints the server's generation and any features it lacks.
+
 ### Transport and trust boundary
 
 - Protocol version is `1`; every request carries `version` and a non-zero
-  `request_id`.
+  `request_id`. The version is the protocol's generation, described below.
 - Request IDs increase monotonically per connection. Replays or reordering are
   rejected as `stale_request_id`.
 - The socket is chmod `0600`. On Linux, every accepted connection is also

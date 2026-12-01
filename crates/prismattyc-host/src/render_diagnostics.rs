@@ -459,6 +459,9 @@ impl App {
                 crate::server_state::ServerState::Starting => "starting".into(),
                 crate::server_state::ServerState::Stopped { .. } => "stopped".into(),
                 crate::server_state::ServerState::Failed(message) => format!("failed: {message}").into(),
+                crate::server_state::ServerState::Incompatible { server_generation, .. } => {
+                    format!("incompatible: generation {server_generation}").into()
+                }
             };
             status["server_card"] = host.server_card_shown.into();
             status["restore_prompt"] = crate::restore_prompt::status(host);

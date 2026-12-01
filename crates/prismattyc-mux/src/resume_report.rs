@@ -116,7 +116,7 @@ fn encode(text: &str) -> String {
 
 /// The directory a set resumes in: `--cwd` made absolute against `cwd`, or
 /// `cwd` itself. It must carry in a report.
-pub fn resume_dir(request: &Request, cwd: &Path) -> Result<PathBuf> {
+pub fn resume_dir(request: &Request, cwd: &Path) -> Result<String> {
     let dir = match request.cwd.as_deref() {
         Some(dir) if dir.is_absolute() => dir.to_path_buf(),
         Some(dir) => cwd.join(dir),
@@ -125,15 +125,18 @@ pub fn resume_dir(request: &Request, cwd: &Path) -> Result<PathBuf> {
     if !dir.is_absolute() {
         bail!("the directory {} is not absolute", dir.display());
     }
-    if has_control(&dir.to_string_lossy()) {
+    let Some(text) = dir.to_str() else {
+        bail!("the directory is not valid UTF-8, which a resume report cannot carry");
+    };
+    if has_control(text) {
         bail!("the directory has a control character, which a resume report cannot carry");
     }
-    Ok(dir)
+    Ok(text.to_string())
 }
 
 /// The report body before the MAC for `pid` at `time`. `dir` comes from
 /// [`resume_dir`].
-pub fn body(request: &Request, pid: u32, time: u64, dir: &Path) -> String {
+pub fn body(request: &Request, pid: u32, time: u64, dir: &str) -> String {
     if request.clear {
         return format!("pid={pid}:time={time}:clear=1");
     }
@@ -143,10 +146,7 @@ pub fn body(request: &Request, pid: u32, time: u64, dir: &Path) -> String {
         .map(|arg| encode(arg))
         .collect::<Vec<_>>()
         .join(",");
-    format!(
-        "pid={pid}:time={time}:argv={argv}:cwd={}",
-        encode(&dir.to_string_lossy())
-    )
+    format!("pid={pid}:time={time}:argv={argv}:cwd={}", encode(dir))
 }
 
 /// The escape sequence that carries `body`, signed with `token`.
@@ -232,7 +232,7 @@ pub fn sequences(
         bail!("no process to report for");
     }
     let dir = if request.clear {
-        PathBuf::new()
+        String::new()
     } else {
         resume_dir(request, cwd)?
     };
@@ -439,6 +439,26 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("control character"), "{error}");
         assert!(resume_dir(&request(&["--", "nvim"]), Path::new("relative")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_is_not_utf8_is_refused_not_signed_as_another_one() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/bad\xff"));
+        let error = resume_dir(&request(&["--", "nvim"]), &bad).unwrap_err();
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+        let error = sequences(
+            &request(&["--", "nvim"]),
+            "tok",
+            1_000,
+            &bad,
+            10,
+            |_| None,
+            |_| Some(PathBuf::from("nvim")),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("UTF-8"), "{error}");
     }
 
     #[test]

@@ -2734,7 +2734,7 @@ struct BellToast {
 
 /// Writer-death chip text is not a BEL toast (PT-119).
 fn is_write_fail_toast(label: &str) -> bool {
-    label == attach_log::WRITE_FAILED_TOAST
+    label == attach_log::WRITE_FAILED_TOAST || label == attach_log::INPUT_DROPPED_TOAST
 }
 
 /// Enqueue log-backed WriteFailed chips. Not gated on `bell_toaster`.
@@ -27488,6 +27488,10 @@ mod tests {
     #[test]
     fn write_fail_toast_is_not_a_bell() {
         assert!(is_write_fail_toast(attach_log::WRITE_FAILED_TOAST));
+        assert!(
+            is_write_fail_toast(attach_log::INPUT_DROPPED_TOAST),
+            "the dropped-keys notice survives bell_toaster = false too"
+        );
         assert!(!is_write_fail_toast(BELL_TOAST_LABEL));
         assert!(!is_write_fail_toast(" pasted image → shot.png "));
     }

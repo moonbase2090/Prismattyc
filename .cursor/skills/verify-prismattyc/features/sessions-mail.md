@@ -51,6 +51,15 @@ attach_stops_instead_of_driving_a_replacement_daemon`: a different daemon at the
 same socket must end the attach with `attach server was replaced`, and the keys
 typed into that attach must not reach it.
 
+The app's panes are different: after the server restarts (Save and stop then
+Start, or a crash its supervisor recovers from), each pane's reader and writer
+both reconnect to the server at the same socket, and a Space pane's writer is
+scoped to its Space again before it sends a key. To prove typing still reaches
+a restored session, run under Xvfb on Linux
+`python3 tests/native/server-restart-keys-e2e.py --bins "$verify_bins" --out DIR`
+and again with `--crash`. Both require PASS for "typing reaches the restored
+session after the restart" and for the new-tab key acting after the restart.
+
 ## Linux test portability
 
 When changing fake foreground-process metadata or the Linux CI runner, run:

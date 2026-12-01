@@ -704,6 +704,23 @@ impl Client {
         Ok(request_id)
     }
 
+    /// Whether the server has closed this connection. Never waits: on a live
+    /// connection with nothing to read the check returns at once.
+    fn peer_closed(&mut self) -> bool {
+        if self.reader.get_ref().set_nonblocking(true).is_err() {
+            return false;
+        }
+        let closed = match self.reader.fill_buf() {
+            Ok(buffered) => buffered.is_empty(),
+            Err(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ),
+        };
+        let _ = self.reader.get_ref().set_nonblocking(false);
+        closed
+    }
+
     fn request(&mut self, make: impl FnOnce(u64) -> ControlRequest) -> Result<ControlResponseData> {
         let request_id = self.next_id()?;
         let request = make(request_id);
@@ -784,6 +801,30 @@ fn transient_read_error(error: &anyhow::Error) -> bool {
                 | std::io::ErrorKind::TimedOut
                 | std::io::ErrorKind::Interrupted
                 | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::NotConnected
+        )
+    )
+}
+
+/// The writer's connection is gone: the server closed it or exited. Unlike
+/// [`transient_read_error`], a timeout is not a lost link, because a write
+/// that timed out may still have reached the pane and must not be sent twice.
+fn writer_link_lost(error: &anyhow::Error) -> bool {
+    let kind = error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
+        .or_else(|| {
+            error
+                .downcast_ref::<serde_json::Error>()
+                .and_then(serde_json::Error::io_error_kind)
+        });
+    matches!(
+        kind,
+        Some(
+            std::io::ErrorKind::UnexpectedEof
                 | std::io::ErrorKind::BrokenPipe
                 | std::io::ErrorKind::ConnectionAborted
                 | std::io::ErrorKind::ConnectionReset
@@ -892,6 +933,9 @@ pub(crate) enum LogMessage {
     Ended { reason: Option<String> },
     /// Writer `WritePane` failed. Pane stays read-only; toast the host.
     WriteFailed { reason: String },
+    /// Keys were dropped because the server went away while they were being
+    /// written; it may or may not have received them. Input goes on.
+    InputDropped { reason: String },
 }
 
 impl std::fmt::Debug for LogMessage {
@@ -903,6 +947,7 @@ impl std::fmt::Debug for LogMessage {
             Self::Reset => "Reset",
             Self::Ended { .. } => "Ended",
             Self::WriteFailed { .. } => "WriteFailed",
+            Self::InputDropped { .. } => "InputDropped",
         };
         f.write_str(variant)
     }
@@ -911,6 +956,11 @@ impl std::fmt::Debug for LogMessage {
 /// Toast chip after [`LogMessage::WriteFailed`]. Not a BEL; not gated on
 /// `bell_toaster` (PT-119). Spaces match other chips.
 pub(crate) const WRITE_FAILED_TOAST: &str = " input disconnected — reopen the pane ";
+
+/// Toast chip after [`LogMessage::InputDropped`]: typing still works, but the
+/// last keys may not have arrived.
+pub(crate) const INPUT_DROPPED_TOAST: &str =
+    " the pmux server restarted while you typed — check the last keys ";
 
 /// Host geometry waiting to go to the server as `Resize`. Latest wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1634,19 +1684,14 @@ fn writer_loop(
     events_tx: &mpsc::Sender<LogMessage>,
     wake: Option<&crate::mux::Wake>,
 ) {
-    let Ok(mut client) = Client::connect(socket, REQUEST_TIMEOUT) else {
-        // Drain so senders never block on a dead writer.
-        while to_child_rx.recv().is_ok() {}
-        return;
-    };
-    let client_id = client.client_id;
-    if let Some(space_id) = space_id {
-        if let Err(error) = client.request(|request_id| ControlRequest::SetClientSpace {
-            version: PROTOCOL_VERSION,
-            request_id,
-            client_id,
-            space_id: space_id.to_string(),
-        }) {
+    let mut client = match open_writer(socket, space_id) {
+        Ok(client) => client,
+        Err(WriterOpen::Unreachable) => {
+            // Drain so senders never block on a dead writer.
+            while to_child_rx.recv().is_ok() {}
+            return;
+        }
+        Err(WriterOpen::SpaceGuard(error)) => {
             let _ = events_tx.send(LogMessage::WriteFailed {
                 reason: format!("Space ownership guard: {error}"),
             });
@@ -1657,7 +1702,8 @@ fn writer_loop(
             while to_child_rx.recv().is_ok() {}
             return;
         }
-    }
+    };
+    let mut client_id = client.client_id;
     let mut controller = false;
     let mut last_typed: Option<Instant> = None;
     let mut last_host_size: Option<PendingResize> = None;
@@ -1678,12 +1724,56 @@ fn writer_loop(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if !pending.is_empty() {
-            if !controller && acquire_lease(&mut client, client_id, pane_id) {
-                controller = true;
+            // The server went away (a restart, or a crash its supervisor
+            // recovered from) and closed this connection. Nothing was sent on
+            // it, so follow the reader to the server now at the socket before
+            // any key goes out.
+            if client.peer_closed() {
+                controller = false;
+                if !reconnect_writer(socket, space_id, &mut client, &mut client_id) {
+                    pending.clear();
+                    pastes.incomplete(SERVER_NOT_ANSWERING);
+                    report_input_dropped(events_tx, wake, SERVER_NOT_ANSWERING);
+                    continue;
+                }
+            }
+            if !controller {
+                controller = match lease(&mut client, client_id, pane_id) {
+                    Ok(()) => true,
+                    // The link broke while asking for the lease. No input was
+                    // sent, so asking again on a new connection is safe.
+                    Err(error) if writer_link_lost(&error) => {
+                        if !reconnect_writer(socket, space_id, &mut client, &mut client_id) {
+                            pending.clear();
+                            pastes.incomplete(SERVER_NOT_ANSWERING);
+                            report_input_dropped(events_tx, wake, SERVER_NOT_ANSWERING);
+                            continue;
+                        }
+                        acquire_lease(&mut client, client_id, pane_id)
+                    }
+                    Err(_) => false,
+                };
             }
             if controller {
                 while let Some(chunk) = take_utf8_prefix(&mut pending) {
                     let mut result = write_pane(&mut client, client_id, pane_id, chunk.clone());
+                    if result.as_ref().is_err_and(writer_link_lost) {
+                        // The link broke during the write: the server may
+                        // have applied it and lost only the reply. Sending it
+                        // again could type it twice (a command run twice), so
+                        // it is reported as not delivered, and the next keys
+                        // go to a new connection.
+                        pending.clear();
+                        pastes.incomplete("the pmux server went away during the write");
+                        report_input_dropped(
+                            events_tx,
+                            wake,
+                            "the pmux server went away during a write",
+                        );
+                        controller = false;
+                        reconnect_writer(socket, space_id, &mut client, &mut client_id);
+                        break;
+                    }
                     if result
                         .as_ref()
                         .is_err_and(|error| error_code(error) == Some(ControlErrorCode::InputDirty))
@@ -1786,6 +1876,10 @@ impl PendingPastes {
 }
 
 fn acquire_lease(client: &mut Client, client_id: u64, pane_id: u64) -> bool {
+    lease(client, client_id, pane_id).is_ok()
+}
+
+fn lease(client: &mut Client, client_id: u64, pane_id: u64) -> Result<()> {
     client
         .request(|request_id| ControlRequest::AcquireLease {
             version: PROTOCOL_VERSION,
@@ -1793,7 +1887,69 @@ fn acquire_lease(client: &mut Client, client_id: u64, pane_id: u64) -> bool {
             client_id,
             pane_id,
         })
-        .is_ok()
+        .map(|_| ())
+}
+
+/// Why a pane writer could not open its control connection.
+enum WriterOpen {
+    /// No server answered.
+    Unreachable,
+    /// The server refused to scope this writer to its Space.
+    SpaceGuard(anyhow::Error),
+}
+
+/// Connect a pane writer and scope it to its Space, if it has one.
+fn open_writer(socket: &Path, space_id: Option<&str>) -> Result<Client, WriterOpen> {
+    let mut client =
+        Client::connect(socket, REQUEST_TIMEOUT).map_err(|_| WriterOpen::Unreachable)?;
+    if let Some(space_id) = space_id {
+        let client_id = client.client_id;
+        client
+            .request(|request_id| ControlRequest::SetClientSpace {
+                version: PROTOCOL_VERSION,
+                request_id,
+                client_id,
+                space_id: space_id.to_string(),
+            })
+            .map_err(WriterOpen::SpaceGuard)?;
+    }
+    Ok(client)
+}
+
+/// Why keys are dropped when the server is gone and none answers yet.
+const SERVER_NOT_ANSWERING: &str = "the pmux server is not answering";
+
+/// Tell the pane that typed keys did not reach the server, so it can show
+/// [`INPUT_DROPPED_TOAST`]. Never silent: the user has to know to retype.
+fn report_input_dropped(
+    events_tx: &mpsc::Sender<LogMessage>,
+    wake: Option<&crate::mux::Wake>,
+    reason: &str,
+) {
+    let _ = events_tx.send(LogMessage::InputDropped {
+        reason: reason.to_string(),
+    });
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+/// Replace a writer connection the server dropped. One attempt per call:
+/// the next key tries again while the server is still starting.
+fn reconnect_writer(
+    socket: &Path,
+    space_id: Option<&str>,
+    client: &mut Client,
+    client_id: &mut u64,
+) -> bool {
+    match open_writer(socket, space_id) {
+        Ok(fresh) => {
+            *client_id = fresh.client_id;
+            *client = fresh;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -3458,6 +3614,168 @@ mod tests {
     }
 
     #[test]
+    fn writer_follows_the_server_through_a_restart() {
+        let socket = test_socket("writer-restart");
+        let _guard = UnlinkOnDrop(socket.clone());
+        let listener = prismattyc_mux::local_socket::UnixListener::bind(&socket).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        // The first server takes one write and goes away; the server that
+        // replaces it at the same path must get the next key.
+        let server = thread::spawn(move || {
+            serve_writes_then_close(&listener, 1, 1, &seen_tx);
+            let _ = closed_tx.send(());
+            serve_writes_then_close(&listener, 2, 1, &seen_tx);
+        });
+        let (to_tx, to_rx) = mpsc::sync_channel(4);
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let writer_socket = socket.clone();
+        let writer = thread::spawn(move || {
+            writer_loop(
+                &writer_socket,
+                7,
+                1,
+                "t",
+                None,
+                &to_rx,
+                &Arc::new(Mutex::new(None)),
+                &ev_tx,
+                None,
+            );
+        });
+        to_tx.send(ChildWrite::bytes(b"a".to_vec())).unwrap();
+        assert_eq!(
+            seen_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            ("a".to_string(), 1)
+        );
+        closed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the first server closed its connection");
+        to_tx.send(ChildWrite::bytes(b"b".to_vec())).unwrap();
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the key typed after the restart reaches the new server"),
+            ("b".to_string(), 2)
+        );
+        assert!(
+            !matches!(ev_rx.try_recv(), Ok(LogMessage::WriteFailed { .. })),
+            "a restart is not a failed write"
+        );
+        drop(to_tx);
+        writer.join().expect("writer thread");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn a_write_whose_reply_was_lost_is_never_sent_twice() {
+        let socket = test_socket("writer-lost-ack");
+        let _guard = UnlinkOnDrop(socket.clone());
+        let listener = prismattyc_mux::local_socket::UnixListener::bind(&socket).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        // The first server applies "a" and goes away before it answers; the
+        // server that replaces it must get the next key, and never "a".
+        let server = thread::spawn(move || {
+            serve_writes_answering(&listener, 1, 1, false, &seen_tx);
+            serve_writes_then_close(&listener, 2, 1, &seen_tx);
+        });
+        let (to_tx, to_rx) = mpsc::sync_channel(4);
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let writer_socket = socket.clone();
+        let writer = thread::spawn(move || {
+            writer_loop(
+                &writer_socket,
+                7,
+                1,
+                "t",
+                None,
+                &to_rx,
+                &Arc::new(Mutex::new(None)),
+                &ev_tx,
+                None,
+            );
+        });
+        to_tx.send(ChildWrite::bytes(b"a".to_vec())).unwrap();
+        assert_eq!(
+            seen_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            ("a".to_string(), 1)
+        );
+        to_tx.send(ChildWrite::bytes(b"b".to_vec())).unwrap();
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the next key reaches the new server"),
+            ("b".to_string(), 2),
+            "the write whose reply was lost must not be sent again"
+        );
+        // The user is told the keys may not have arrived; input goes on.
+        let notices: Vec<_> = ev_rx
+            .try_iter()
+            .map(|message| format!("{message:?}"))
+            .collect();
+        assert_eq!(notices, ["InputDropped"], "{notices:?}");
+        drop(to_tx);
+        writer.join().expect("writer thread");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn keys_typed_while_no_server_answers_are_reported_not_lost_silently() {
+        let socket = test_socket("writer-no-server");
+        let _guard = UnlinkOnDrop(socket.clone());
+        let listener = prismattyc_mux::local_socket::UnixListener::bind(&socket).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (to_tx, to_rx) = mpsc::sync_channel(4);
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let writer_socket = socket.clone();
+        let writer = thread::spawn(move || {
+            writer_loop(
+                &writer_socket,
+                7,
+                1,
+                "t",
+                None,
+                &to_rx,
+                &Arc::new(Mutex::new(None)),
+                &ev_tx,
+                None,
+            );
+        });
+        // The server takes one key and goes away, and nothing listens at its
+        // path while the next key is typed.
+        let first_seen = seen_tx.clone();
+        let first = thread::spawn(move || serve_writes_then_close(&listener, 1, 1, &first_seen));
+        to_tx.send(ChildWrite::bytes(b"a".to_vec())).unwrap();
+        assert_eq!(
+            seen_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            ("a".to_string(), 1)
+        );
+        first.join().expect("first server thread");
+        std::fs::remove_file(&socket).expect("no server at the path");
+        to_tx.send(ChildWrite::bytes(b"b".to_vec())).unwrap();
+        let notice = ev_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the dropped key is reported");
+        assert!(
+            matches!(&notice, LogMessage::InputDropped { reason } if reason == SERVER_NOT_ANSWERING),
+            "{notice:?}"
+        );
+        // A server comes back: the next key reaches it, the dropped one never.
+        let listener = prismattyc_mux::local_socket::UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || serve_writes_then_close(&listener, 2, 1, &seen_tx));
+        to_tx.send(ChildWrite::bytes(b"c".to_vec())).unwrap();
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the next key reaches the new server"),
+            ("c".to_string(), 2)
+        );
+        drop(to_tx);
+        writer.join().expect("writer thread");
+        server.join().expect("server thread");
+    }
+
+    #[test]
     fn writer_error_still_releases_lease() {
         let socket = test_socket("writer-lease");
         let _guard = UnlinkOnDrop(socket.clone());
@@ -4032,6 +4350,85 @@ mod tests {
                     break;
                 }
                 _ => break,
+            }
+        }
+    }
+
+    /// One server life: answer registration, lease and writes on one
+    /// connection, report each write's text with this life's client id, and
+    /// close the connection after `writes` writes, as a crashed or stopped
+    /// server would.
+    fn serve_writes_then_close(
+        listener: &prismattyc_mux::local_socket::UnixListener,
+        client_id: u64,
+        writes: usize,
+        seen: &mpsc::Sender<(String, u64)>,
+    ) {
+        serve_writes_answering(listener, client_id, writes, true, seen);
+    }
+
+    /// As [`serve_writes_then_close`]; with `answer_last` false the last write
+    /// is applied (reported on `seen`) but its reply is never sent, as when a
+    /// server goes away between applying a write and answering it.
+    fn serve_writes_answering(
+        listener: &prismattyc_mux::local_socket::UnixListener,
+        client_id: u64,
+        writes: usize,
+        answer_last: bool,
+        seen: &mpsc::Sender<(String, u64)>,
+    ) {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut written = 0;
+        while written < writes {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let Ok(request) = serde_json::from_str::<ControlRequest>(&line) else {
+                return;
+            };
+            match request {
+                ControlRequest::RegisterClient { request_id, .. } => write_ok(
+                    &mut writer,
+                    request_id,
+                    ControlResponseData::ClientRegistered { client_id },
+                ),
+                ControlRequest::AcquireLease {
+                    request_id,
+                    pane_id,
+                    ..
+                } => write_ok(
+                    &mut writer,
+                    request_id,
+                    ControlResponseData::Lease {
+                        pane_id,
+                        controller_id: Some(client_id),
+                        previous_controller_id: None,
+                    },
+                ),
+                ControlRequest::WritePane {
+                    request_id,
+                    pane_id,
+                    client_id: writer_id,
+                    data,
+                    ..
+                } => {
+                    written += 1;
+                    let nbytes = data.len();
+                    let _ = seen.send((data, writer_id));
+                    if written < writes || answer_last {
+                        write_ok(
+                            &mut writer,
+                            request_id,
+                            ControlResponseData::WriteQueued { pane_id, nbytes },
+                        );
+                    }
+                }
+                _ => return,
             }
         }
     }

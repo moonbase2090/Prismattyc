@@ -394,6 +394,17 @@ fn generations(server: u16) -> String {
     )
 }
 
+/// What the card shows at `now`, for the modal backdrop's signature: it
+/// changes when the painted text does, so an age that reads in hours does
+/// not count as a change every minute.
+pub(crate) fn shown(state: &ServerState, now: SystemTime) -> String {
+    let copy = copy(state, now);
+    format!(
+        "{}|{}|{}|{:?}|{}",
+        copy.title, copy.body[0], copy.body[1], copy.primary, copy.footer
+    )
+}
+
 /// The card's labels, for accessibility and render status.
 pub(crate) fn rows(state: &ServerState) -> (String, Vec<String>) {
     let copy = copy(state, SystemTime::now());
@@ -413,11 +424,12 @@ pub(crate) fn paint(
     buffer: &mut [u32],
     width: usize,
     height: usize,
+    now: SystemTime,
 ) -> [Rect; 2] {
     let tok = graphite::theme_tokens(&host.theme);
     let chrome = host.mux.geom().chrome;
     let s = |d: f32| d * chrome.scale_milli as f32 / 1000.0;
-    let copy = copy(state, SystemTime::now());
+    let copy = copy(state, now);
     // Dead panes behind the card show nothing, not their error screens.
     let geom = host.mux.geom();
     for (_, _, rect) in host.mux.panes_and_rects() {
@@ -640,6 +652,19 @@ mod tests {
 
     fn at(seconds: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn the_card_changes_its_backdrop_only_when_its_text_does() {
+        let stopped = ServerState::Stopped { since: at(0) };
+        let minutes = |n: u64| shown(&stopped, at(n * 60));
+        assert_ne!(minutes(1), minutes(2), "minutes read as they pass");
+        assert_ne!(minutes(119), minutes(120), "the switch to hours");
+        // After two hours the label reads in hours: a minute passing paints
+        // nothing new, so the backdrop is not blurred again.
+        assert_eq!(minutes(130), minutes(131));
+        assert_eq!(minutes(121), minutes(179));
+        assert_ne!(minutes(179), minutes(180));
     }
 
     fn record(at: u64) -> prismattyc_mux::crash_record::CrashRecord {

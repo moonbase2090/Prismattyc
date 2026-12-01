@@ -66,6 +66,8 @@ enum Request {
 pub struct Session {
     pub id: u64,
     pub name: String,
+    #[serde(default)]
+    pub space_id: Option<String>,
 }
 
 /// What `server_info` says.

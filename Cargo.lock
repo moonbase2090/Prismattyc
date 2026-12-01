@@ -3701,6 +3701,7 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
  "wit-component",
+ "zbus",
 ]
 
 [[package]]

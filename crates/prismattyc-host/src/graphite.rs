@@ -3647,6 +3647,15 @@ pub(crate) fn paint_tooltip(
     if chip.w == 0 || chip.h == 0 {
         return chip;
     }
+    crate::modal_scrim::frost_around(
+        buffer,
+        stride,
+        chip.x,
+        chip.y,
+        chip.w,
+        chip.h,
+        chrome.px(6.0),
+    );
     outlined_round_rect(
         buffer,
         stride,

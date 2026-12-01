@@ -1732,7 +1732,8 @@ fn writer_loop(
                 controller = false;
                 if !reconnect_writer(socket, space_id, &mut client, &mut client_id) {
                     pending.clear();
-                    pastes.incomplete("the pmux server is not answering");
+                    pastes.incomplete(SERVER_NOT_ANSWERING);
+                    report_input_dropped(events_tx, wake, SERVER_NOT_ANSWERING);
                     continue;
                 }
             }
@@ -1742,8 +1743,13 @@ fn writer_loop(
                     // The link broke while asking for the lease. No input was
                     // sent, so asking again on a new connection is safe.
                     Err(error) if writer_link_lost(&error) => {
-                        reconnect_writer(socket, space_id, &mut client, &mut client_id)
-                            && acquire_lease(&mut client, client_id, pane_id)
+                        if !reconnect_writer(socket, space_id, &mut client, &mut client_id) {
+                            pending.clear();
+                            pastes.incomplete(SERVER_NOT_ANSWERING);
+                            report_input_dropped(events_tx, wake, SERVER_NOT_ANSWERING);
+                            continue;
+                        }
+                        acquire_lease(&mut client, client_id, pane_id)
                     }
                     Err(_) => false,
                 };
@@ -1759,12 +1765,11 @@ fn writer_loop(
                         // go to a new connection.
                         pending.clear();
                         pastes.incomplete("the pmux server went away during the write");
-                        let _ = events_tx.send(LogMessage::InputDropped {
-                            reason: "the pmux server went away during a write".into(),
-                        });
-                        if let Some(wake) = wake {
-                            wake();
-                        }
+                        report_input_dropped(
+                            events_tx,
+                            wake,
+                            "the pmux server went away during a write",
+                        );
                         controller = false;
                         reconnect_writer(socket, space_id, &mut client, &mut client_id);
                         break;
@@ -1909,6 +1914,24 @@ fn open_writer(socket: &Path, space_id: Option<&str>) -> Result<Client, WriterOp
             .map_err(WriterOpen::SpaceGuard)?;
     }
     Ok(client)
+}
+
+/// Why keys are dropped when the server is gone and none answers yet.
+const SERVER_NOT_ANSWERING: &str = "the pmux server is not answering";
+
+/// Tell the pane that typed keys did not reach the server, so it can show
+/// [`INPUT_DROPPED_TOAST`]. Never silent: the user has to know to retype.
+fn report_input_dropped(
+    events_tx: &mpsc::Sender<LogMessage>,
+    wake: Option<&crate::mux::Wake>,
+    reason: &str,
+) {
+    let _ = events_tx.send(LogMessage::InputDropped {
+        reason: reason.to_string(),
+    });
+    if let Some(wake) = wake {
+        wake();
+    }
 }
 
 /// Replace a writer connection the server dropped. One attempt per call:
@@ -3691,6 +3714,62 @@ mod tests {
             .map(|message| format!("{message:?}"))
             .collect();
         assert_eq!(notices, ["InputDropped"], "{notices:?}");
+        drop(to_tx);
+        writer.join().expect("writer thread");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn keys_typed_while_no_server_answers_are_reported_not_lost_silently() {
+        let socket = test_socket("writer-no-server");
+        let _guard = UnlinkOnDrop(socket.clone());
+        let listener = prismattyc_mux::local_socket::UnixListener::bind(&socket).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (to_tx, to_rx) = mpsc::sync_channel(4);
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let writer_socket = socket.clone();
+        let writer = thread::spawn(move || {
+            writer_loop(
+                &writer_socket,
+                7,
+                1,
+                "t",
+                None,
+                &to_rx,
+                &Arc::new(Mutex::new(None)),
+                &ev_tx,
+                None,
+            );
+        });
+        // The server takes one key and goes away, and nothing listens at its
+        // path while the next key is typed.
+        let first_seen = seen_tx.clone();
+        let first = thread::spawn(move || serve_writes_then_close(&listener, 1, 1, &first_seen));
+        to_tx.send(ChildWrite::bytes(b"a".to_vec())).unwrap();
+        assert_eq!(
+            seen_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            ("a".to_string(), 1)
+        );
+        first.join().expect("first server thread");
+        std::fs::remove_file(&socket).expect("no server at the path");
+        to_tx.send(ChildWrite::bytes(b"b".to_vec())).unwrap();
+        let notice = ev_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the dropped key is reported");
+        assert!(
+            matches!(&notice, LogMessage::InputDropped { reason } if reason == SERVER_NOT_ANSWERING),
+            "{notice:?}"
+        );
+        // A server comes back: the next key reaches it, the dropped one never.
+        let listener = prismattyc_mux::local_socket::UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || serve_writes_then_close(&listener, 2, 1, &seen_tx));
+        to_tx.send(ChildWrite::bytes(b"c".to_vec())).unwrap();
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the next key reaches the new server"),
+            ("c".to_string(), 2)
+        );
         drop(to_tx);
         writer.join().expect("writer thread");
         server.join().expect("server thread");

@@ -9,32 +9,43 @@
 //! cargo run --release -p prismattyc-mux --example key-latency
 //! ```
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use prismattyc_emulator::Emulator;
+#[cfg(unix)]
 use prismattyc_mux::{
     ControlPlane, ControlRequest, ControlResponse, ControlResponseBody, ControlResponseData,
     ControlServer, Domain, PaneEvent, SpawnSpec, WindowBounds, PROTOCOL_VERSION,
 };
 
+#[cfg(unix)]
 const SAMPLES: usize = 80;
+#[cfg(unix)]
 const COLS: usize = 80;
+#[cfg(unix)]
 const ROWS: usize = 24;
 /// The old drain slept 4 ms per wake, so a median under 2 ms means that sleep
 /// is gone. Shutdown used the same sleep and sat at about 4 ms.
+#[cfg(unix)]
 const SERVER_P50_BUDGET_US: u64 = 2_000;
+#[cfg(unix)]
 const SHUTDOWN_BUDGET_US: u64 = 2_000;
 
+#[cfg(not(unix))]
 fn main() {
-    #[cfg(not(unix))]
-    {
-        println!("key-latency measures a private session socket on unix");
-        return;
-    }
-    #[cfg(unix)]
+    println!("key-latency measures a private session socket on unix");
+}
+
+#[cfg(unix)]
+fn main() {
     unix_main();
 }
 

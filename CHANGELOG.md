@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The sessions come back after a crash even when start at login is off. A daemon its supervisor started (the default since the server is supervised) now saves its workspace and starts from it, as a daemon with start at login on always has; start at login only decides whether the server starts when you log in. After a plain stop, the next `pmux up` brings the sessions back too. If the supervisor adopted a daemon that never kept the workspace current and it crashes, an older Save and stop is moved to `workspace-set-aside-<time>.json` instead of being restored.
+
+### Added
+
+- The pmux server now runs under a supervisor by default, on macOS, Linux and Windows. `pmux up` and the app start it through the login service when one is registered, otherwise through `pmux login supervise`, and a server started some other way is adopted. After a crash the server comes back within seconds with the saved workspace, and the app shows a notice that does not take focus, such as "Server restarted after a crash at 6:06 (too many open files); 126 sessions restored". Restarts back off from 1 to 30 seconds and stop after 5 quick crashes in a row. `pmux up` and `pmux restart` then print the cause and the server's last log lines, and the app's server card shows the cause. See [Crash supervision](docs/login-restore.md#crash-supervision).
+- The activity monitor's footer, keys panel, command picker and removal prompt show the keys you bound: moving `quit` to `z` makes the footer read `z quit`. Keys you did not rebind keep their usual labels. Plug-in views get this from the new `pmux:keys/bindings` interface. The activity monitor package is now 1.6.0 and needs a core that offers that interface.
+
+### Fixed
+
+- A floating pane, including its title, border, and Dock button, stays above every tiled pane. Clicks on the area it covers reach the floating pane.
+- The space and session line in a terminal attach sits on its own row above the grid. The pane is one row shorter, so that line no longer covers the first row or the cursor.
+- A floating pane can be resized from any edge or corner, or with the resize keys while it is focused. The size stays inside the window, is saved with the workspace, and comes back on the next launch.
+
 ### Tests and documentation
 
 - The release text check passes on the repository with a private denylist loaded. Product text that a denylist term also matches, such as a documented command, passes once a maintainer has reviewed that exact line, and `--review-hashes` lists the lines still to review. Stored proof logs and two notes no longer carry local build paths or pane and reviewer names.

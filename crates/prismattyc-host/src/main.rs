@@ -2682,10 +2682,10 @@ impl PresentBackend {
                 let damage =
                     rasterize_frame(host, gpu.pixels_mut(), width, height, partial_allowed);
                 host.capture_gpu_panes = false;
-                gpu.set_chrome_damage(&damage);
-                // The retained pane texture survives a full chrome frame.
-                // Resize sets the reset bit itself.
-                gpu.set_panes(std::mem::take(&mut host.gpu_panes), false);
+                gpu.set_panes(
+                    std::mem::take(&mut host.gpu_panes),
+                    matches!(damage, frame_damage::FrameDamage::Full),
+                );
                 if host.render_timer.shows_osd() {
                     rasterize_render_timer(
                         gpu.pixels_mut(),

@@ -412,7 +412,7 @@ jobs:
       - name: Install CJK test font
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          sudo apt-get install -y -qq fonts-noto-cjk mesa-vulkan-drivers
           fc-cache -f
 
       - name: Test workspace
@@ -491,7 +491,7 @@ jobs:
       - name: Install CJK test font
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          sudo apt-get install -y -qq fonts-noto-cjk mesa-vulkan-drivers
           fc-cache -f
 
       - name: Test workspace

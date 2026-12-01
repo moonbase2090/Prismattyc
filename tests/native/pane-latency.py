@@ -139,6 +139,8 @@ def trial(bins, mode, samples, key_events=False):
                     break
                 if line is None:
                     raise RuntimeError(f"{mode} host exited: {history[-8:]}")
+                if mode == "gpu" and "GPU init failed" in line:
+                    raise RuntimeError(f"gpu-fallback {line}")
                 if "render-status" not in line:
                     history.append(line)
                 if os.getenv("PANE_BENCH_TRACE") and "present_backend=" in line:
@@ -156,7 +158,12 @@ def trial(bins, mode, samples, key_events=False):
             if after_update:
                 return None
             raise RuntimeError(f"missing {mode} presented frame: {history[-8:]}")
-        first = frame(False)
+        try:
+            first = frame(False)
+        except RuntimeError as error:
+            if mode == "gpu" and str(error).startswith("gpu-fallback"):
+                return {"renderer": "gpu", "fallback": "cpu", "reason": str(error)}
+            raise
         if key_events:
             return count_key_presents(host, peer, logs, mode, adapter, samples)
         full_chrome_bytes = int(first["write_bytes"]) if mode == "gpu" else None

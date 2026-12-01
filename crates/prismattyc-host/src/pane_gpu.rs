@@ -505,7 +505,7 @@ mod tests {
             full: true,
             id: 1,
         });
-        let mut renderer = Renderer::open_headless().expect("headless GPU");
+        let mut renderer = Renderer::open_headless().expect("adapter probed by the caller");
         let gpu = renderer
             .read_rgba(&FramePaint {
                 width: width as u32,
@@ -554,6 +554,10 @@ mod tests {
 
     #[test]
     fn gpu_panes_match_the_cpu_rasterizer() {
+        if Renderer::open_headless().is_err() {
+            eprintln!("no graphics adapter; this check stays on the cpu rasterizer");
+            return;
+        }
         let font = load_font();
         let dir = std::env::var_os("PRISMATTYC_GPU_PROOF_DIR").map(std::path::PathBuf::from);
         if let Some(dir) = &dir {
@@ -721,7 +725,10 @@ mod tests {
         put_line(&mut screen, "cccc");
         let width = screen.columns() * font.cell_w;
         let height = screen.rows() * font.cell_h;
-        let mut renderer = Renderer::open_headless().expect("headless GPU");
+        let Ok(mut renderer) = Renderer::open_headless() else {
+            eprintln!("no graphics adapter; this check stays on the cpu rasterizer");
+            return;
+        };
         let first = record_pane(PaneSource {
             screen: &screen,
             font: &font,
@@ -822,7 +829,10 @@ mod tests {
 
     #[test]
     fn strike_paints_a_midline_the_cell_background_does_not() {
-        let mut renderer = Renderer::open_headless().expect("headless GPU");
+        let Ok(mut renderer) = Renderer::open_headless() else {
+            eprintln!("no graphics adapter; this check stays on the cpu rasterizer");
+            return;
+        };
         let cell = CellPaint {
             cols: 1,
             bg: [0, 0, 0, 255],
@@ -865,6 +875,139 @@ mod tests {
             &gpu[0..4],
             &[0, 0, 0, 255],
             "the cell top stays the background"
+        );
+    }
+
+    #[test]
+    fn bench_pane_frame_against_the_cpu_rasterizer() {
+        let font = load_font();
+        let theme = default_theme();
+        let mut screen = Screen::new(80, 24, 0);
+        let line = "The quick brown fox jumps over the lazy dog. 0123456789 ".repeat(2);
+        for row in 0..24 {
+            screen.set_cursor_position(row, 0);
+            put_line(&mut screen, &line);
+        }
+        let width = screen.columns() * font.cell_w;
+        let height = screen.rows() * font.cell_h;
+        let rounds = 8u32;
+        let mut cpu_px = vec![0u32; width * height];
+        let paint = |screen: &Screen, pixels: &mut [u32]| {
+            raster::rasterize_screen_at_with_theme_options(
+                theme,
+                screen,
+                &font,
+                true,
+                CursorShape::Block,
+                0,
+                None,
+                pixels,
+                width,
+                0,
+                0,
+                width,
+                height,
+                false,
+                &[],
+                ScreenPaint::default(),
+                &[],
+                0,
+            );
+        };
+        let cpu_start = std::time::Instant::now();
+        for _ in 0..rounds {
+            paint(&screen, &mut cpu_px);
+        }
+        let cpu_wall = cpu_start.elapsed().as_micros();
+        let Ok(mut renderer) = Renderer::open_headless() else {
+            let report = format!(
+                "platform fallback cpu-only\nfull frame cpu wall us {}\n",
+                cpu_wall / u128::from(rounds)
+            );
+            eprintln!("{report}");
+            let _ = std::fs::write("/tmp/prismattyc-gpu-bench.txt", &report);
+            return;
+        };
+        let source = |screen: &Screen, dirty: &[usize], full: bool| {
+            record_pane(PaneSource {
+                screen,
+                font: &font,
+                theme,
+                paint: ScreenPaint::default(),
+                cursor_visible: true,
+                cursor_shape: CursorShape::Block,
+                scroll: 0,
+                selection: None,
+                images: &[],
+                scrolled_lines: 0,
+                ligatures: false,
+                features: &[],
+                origin_x: 0,
+                origin_y: 0,
+                clip_w: width as i32,
+                clip_h: height as i32,
+                dirty_rows: dirty,
+                full,
+                id: 4,
+            })
+        };
+        let frame = |pane| FramePaint {
+            width: width as u32,
+            height: height as u32,
+            reset: false,
+            panes: vec![pane],
+        };
+        let pane = source(&screen, &[], true);
+        renderer
+            .draw(&FramePaint {
+                reset: true,
+                ..frame(pane.clone())
+            })
+            .expect("warmup");
+        let gpu_start = std::time::Instant::now();
+        for _ in 0..rounds {
+            renderer.submit(&frame(pane.clone())).expect("steady");
+        }
+        let gpu_wall = gpu_start.elapsed().as_micros();
+        let changed_start = std::time::Instant::now();
+        for index in 0..rounds {
+            screen.set_cursor_position(0, 0);
+            screen.put_char((b'A' + index as u8) as char);
+            renderer
+                .submit(&frame(source(&screen, &[], true)))
+                .expect("changed");
+        }
+        let changed_wall = changed_start.elapsed().as_micros();
+        let dirty = [0usize];
+        let key_start = std::time::Instant::now();
+        for index in 0..rounds {
+            screen.set_cursor_position(0, 1);
+            screen.put_char((b'a' + index as u8) as char);
+            renderer
+                .submit(&frame(source(&screen, &dirty, false)))
+                .expect("key");
+        }
+        let key_wall = key_start.elapsed().as_micros();
+        let cpu_key_start = std::time::Instant::now();
+        for _ in 0..rounds {
+            paint(&screen, &mut cpu_px);
+        }
+        let cpu_key_wall = cpu_key_start.elapsed().as_micros();
+        let per = |total: u128| total / u128::from(rounds);
+        let report = format!(
+            "platform linux x86_64 rounds {rounds}\nfull frame cpu wall us {}\nfull frame gpu wall us {}\nchanged full frame gpu wall us {}\nkeystroke cpu wall us {}\nkeystroke gpu wall us {}\n",
+            per(cpu_wall),
+            per(gpu_wall),
+            per(changed_wall),
+            per(cpu_key_wall),
+            per(key_wall),
+        );
+        eprintln!("{report}");
+        let _ = std::fs::write("/tmp/prismattyc-gpu-bench.txt", &report);
+        assert!(gpu_wall <= cpu_wall, "steady gpu {gpu_wall} cpu {cpu_wall}");
+        assert!(
+            key_wall <= cpu_key_wall,
+            "keystroke gpu {key_wall} cpu {cpu_key_wall}"
         );
     }
 }

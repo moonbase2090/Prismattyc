@@ -2779,7 +2779,7 @@ fn unread_input_bytes_on_tty(tty_name: &Path) -> Option<usize> {
     usize::try_from(queued).ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pty"))]
 mod from_parts_tests {
     use super::PtySession;
     use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
@@ -2936,7 +2936,7 @@ mod tests {
     static TERMINFO_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// True if `pid` still exists. Linux uses `/proc`; other Unix uses `kill -0`.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     fn test_pid_alive(pid: u32) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -3882,6 +3882,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn pty_size_with_cell_pixels_is_window_not_per_cell() {
         let size = pty_size_with_cell_pixels(80, 24, 10, 23);
@@ -4100,7 +4101,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn real_pty_captures_child_output() {
         let mut session = PtySession::spawn(
@@ -4121,7 +4122,7 @@ mod tests {
     }
 
     /// second take_reader must error (not silent empty EOF cursor).
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn take_reader_is_one_shot() {
         let mut session = PtySession::spawn(
@@ -4149,7 +4150,7 @@ mod tests {
         session.wait().ok();
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn real_pty_resize_updates_child_winsize() {
         // Child prints TIOCGWINSZ rows/cols after a short wait so the host can resize first.
@@ -4199,7 +4200,7 @@ mod tests {
     }
 
     /// Drop/kill_and_reap must terminate an abandoned child (no zombies).
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn pty_session_drop_kills_and_reaps_child() {
         let size = PtySize {
@@ -4222,7 +4223,7 @@ mod tests {
     }
 
     // dual-sign: successful wait then Drop must not call kill again.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn pty_session_wait_then_drop_does_not_re_kill() {
         let size = PtySize {
@@ -4240,6 +4241,7 @@ mod tests {
         drop(session);
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn apply_child_term_env_forces_prism_identity() {
         let _guard = TERMINFO_ENV_LOCK.lock().expect("lock");
@@ -4298,6 +4300,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn apply_child_term_env_strips_inherited_color_suppressors() {
         let mut command = CommandBuilder::new("/bin/sh");
@@ -4347,6 +4350,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn prism_color_env_selects_256_and_16() {
         let _guard = TERMINFO_ENV_LOCK.lock().expect("lock");
@@ -4556,7 +4560,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&xdg);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn spawned_child_terminfo_uses_stable_xdg_path() {
         let _guard = TERMINFO_ENV_LOCK.lock().expect("lock");
@@ -4630,7 +4634,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&xdg);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn real_pty_child_sees_prism_term_not_outer() {
         // Even if the host process env looks like a richer outer terminal, the
@@ -5114,7 +5118,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "pty"))]
 mod child_fd_tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -5542,7 +5546,7 @@ mod child_fd_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "pty"))]
 mod handoff_tests {
     use super::*;
     use std::time::{Duration, Instant};

@@ -19080,35 +19080,52 @@ function Read-Exact([int]$Count) {
             row.text.trim_end().strip_prefix("line-")?.parse().ok()
         };
 
-        // Open streams until the snapshot shows the last line printed.
-        let started = Instant::now();
-        let state = loop {
-            let (mut stream, _) = StreamClient::open(server.path(), pane.get(), 0);
-            let mut bytes = Vec::new();
-            loop {
-                if let ServerFrame::Snapshot { total, data, .. } = stream.next() {
-                    bytes.extend_from_slice(&data);
-                    if bytes.len() as u64 == total {
-                        break;
-                    }
-                }
+        // One stream waits until the pane printed its last line: as output,
+        // or in a fresh snapshot if the log moved past that stream meanwhile.
+        let last = format!("line-{LINES}");
+        let (mut watcher, _) = StreamClient::open(server.path(), pane.get(), 0);
+        let (mut output, mut snapshot) = (String::new(), Vec::new());
+        watcher.until(&last, |frame| match frame {
+            ServerFrame::Output { bytes, .. } => {
+                output.push_str(&String::from_utf8_lossy(bytes));
+                output.contains(&last)
             }
-            let state: EmulatorStateV1 = serde_json::from_slice(&bytes).unwrap();
-            if state
+            ServerFrame::Snapshot {
+                total,
+                offset,
+                data,
+                ..
+            } => {
+                if *offset == 0 {
+                    snapshot.clear();
+                }
+                snapshot.extend_from_slice(data);
+                snapshot.len() as u64 == *total
+                    && String::from_utf8_lossy(&snapshot).contains(&last)
+            }
+            _ => false,
+        });
+
+        // A stream opened after that starts from a snapshot holding it all.
+        let (mut stream, _) = StreamClient::open(server.path(), pane.get(), 0);
+        let mut bytes = Vec::new();
+        stream.until("the snapshot", |frame| match frame {
+            ServerFrame::Snapshot { total, data, .. } => {
+                bytes.extend_from_slice(data);
+                bytes.len() as u64 == *total
+            }
+            _ => false,
+        });
+        let state: EmulatorStateV1 = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            state
                 .screen
                 .primary
                 .rows
                 .iter()
-                .any(|row| number(row) == Some(LINES))
-            {
-                break state;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(20),
-                "the pane never printed line-{LINES}"
-            );
-            thread::sleep(Duration::from_millis(100));
-        };
+                .any(|row| number(row) == Some(LINES)),
+            "the snapshot shows {last}"
+        );
 
         // The pane holds all the history (its limit is 10,000 rows); the
         // snapshot carries the newest rows only, in order, right above the

@@ -23,8 +23,9 @@ pub(crate) enum ServerState {
     /// The last start failed with this message.
     Failed(String),
     /// The server answers but speaks another protocol generation, so the app
-    /// cannot use it. `update_server` when the server is the older side,
-    /// which the live update fixes.
+    /// cannot use it. `update_server` when the server is the older side.
+    /// The card offers no live update for it: the update flow's requests use
+    /// this app's generation, which the older server refuses.
     Incompatible {
         server_generation: u16,
         update_server: bool,
@@ -79,8 +80,21 @@ pub(crate) fn missing_notice(
     before: Option<&prismattyc_mux::compat::ServerCompat>,
     now: &prismattyc_mux::compat::ServerCompat,
 ) -> Option<String> {
+    // Another generation has the server card, which names the side to
+    // update; only a compatible server's missing features get a notice.
+    if !matches!(now, prismattyc_mux::compat::ServerCompat::Compatible { .. }) {
+        return None;
+    }
     let missing = now.missing();
-    if missing.is_empty() || before.map(|before| before.missing()) == Some(missing.clone()) {
+    let said = before
+        .filter(|before| {
+            matches!(
+                before,
+                prismattyc_mux::compat::ServerCompat::Compatible { .. }
+            )
+        })
+        .map(|before| before.missing());
+    if missing.is_empty() || said == Some(missing.clone()) {
         return None;
     }
     let labels: Vec<&str> = missing.iter().map(|feature| feature.label).collect();
@@ -352,7 +366,9 @@ fn copy(state: &ServerState, now: SystemTime) -> CardCopy {
                 "It speaks an older protocol than this app, so the".into(),
                 "app cannot use it. Your sessions keep running.".into(),
             ],
-            primary: Some("Update the pmux server now"),
+            // No live update to offer: the update flow's requests use this
+            // app's generation, which the older server refuses.
+            primary: None,
             footer: generations(*server_generation),
         },
         ServerState::Incompatible {
@@ -378,6 +394,17 @@ fn generations(server: u16) -> String {
     )
 }
 
+/// What the card shows at `now`, for the modal backdrop's signature: it
+/// changes when the painted text does, so an age that reads in hours does
+/// not count as a change every minute.
+pub(crate) fn shown(state: &ServerState, now: SystemTime) -> String {
+    let copy = copy(state, now);
+    format!(
+        "{}|{}|{}|{:?}|{}",
+        copy.title, copy.body[0], copy.body[1], copy.primary, copy.footer
+    )
+}
+
 /// The card's labels, for accessibility and render status.
 pub(crate) fn rows(state: &ServerState) -> (String, Vec<String>) {
     let copy = copy(state, SystemTime::now());
@@ -397,11 +424,12 @@ pub(crate) fn paint(
     buffer: &mut [u32],
     width: usize,
     height: usize,
+    now: SystemTime,
 ) -> [Rect; 2] {
     let tok = graphite::theme_tokens(&host.theme);
     let chrome = host.mux.geom().chrome;
     let s = |d: f32| d * chrome.scale_milli as f32 / 1000.0;
-    let copy = copy(state, SystemTime::now());
+    let copy = copy(state, now);
     // Dead panes behind the card show nothing, not their error screens.
     let geom = host.mux.geom();
     for (_, _, rect) in host.mux.panes_and_rects() {
@@ -595,15 +623,7 @@ pub(crate) fn key(state: &ServerState, key: &Key) -> CardKey {
 pub(crate) fn card_key(state: &ServerState, overlay: Option<&str>) -> CardKey {
     match overlay {
         Some("activate")
-            if matches!(
-                state,
-                ServerState::Stopped { .. }
-                    | ServerState::Failed(_)
-                    | ServerState::Incompatible {
-                        update_server: true,
-                        ..
-                    }
-            ) =>
+            if matches!(state, ServerState::Stopped { .. } | ServerState::Failed(_)) =>
         {
             CardKey::Act(CardAction::Start)
         }
@@ -632,6 +652,19 @@ mod tests {
 
     fn at(seconds: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn the_card_changes_its_backdrop_only_when_its_text_does() {
+        let stopped = ServerState::Stopped { since: at(0) };
+        let minutes = |n: u64| shown(&stopped, at(n * 60));
+        assert_ne!(minutes(1), minutes(2), "minutes read as they pass");
+        assert_ne!(minutes(119), minutes(120), "the switch to hours");
+        // After two hours the label reads in hours: a minute passing paints
+        // nothing new, so the backdrop is not blurred again.
+        assert_eq!(minutes(130), minutes(131));
+        assert_eq!(minutes(121), minutes(179));
+        assert_ne!(minutes(179), minutes(180));
     }
 
     fn record(at: u64) -> prismattyc_mux::crash_record::CrashRecord {
@@ -812,6 +845,24 @@ mod tests {
     }
 
     #[test]
+    fn another_generation_gets_the_card_and_no_feature_notice() {
+        // The card names the side to update; a feature notice beside it
+        // would tell an app user to update the server instead.
+        for server_generation in [0, prismattyc_mux::PROTOCOL_VERSION + 1] {
+            let mismatch = prismattyc_mux::compat::ServerCompat::Mismatch { server_generation };
+            assert_eq!(
+                missing_notice(None, &mismatch),
+                None,
+                "generation {server_generation}"
+            );
+            assert_eq!(missing_notice(Some(&older_server()), &mismatch), None);
+            // Back on an older server of this generation, the notice is due:
+            // nothing was said while the card showed.
+            assert!(missing_notice(Some(&mismatch), &older_server()).is_some());
+        }
+    }
+
+    #[test]
     fn another_generation_shows_the_card_naming_the_side_to_update() {
         let older = answered(
             &ServerState::Running,
@@ -839,10 +890,11 @@ mod tests {
         assert_eq!(title, "The pmux server needs an update");
         assert_eq!(
             buttons,
-            ["Update the pmux server now", "Open a local shell"]
+            ["Open a local shell"],
+            "no live update: the older server refuses the update flow's requests"
         );
         let enter = Some("activate");
-        assert_eq!(card_key(&older, enter), CardKey::Act(CardAction::Start));
+        assert_eq!(card_key(&older, enter), CardKey::Swallow);
 
         let newer = answered(
             &ServerState::Running,

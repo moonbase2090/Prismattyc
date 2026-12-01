@@ -7816,6 +7816,17 @@ struct ShutdownGate {
     cvar: Condvar,
 }
 
+/// Ends a running server's [`ControlServer::wait_shutdown`]; see
+/// [`ControlServer::shutdown_trigger`].
+#[derive(Clone)]
+pub struct ShutdownTrigger(Arc<ShutdownGate>);
+
+impl ShutdownTrigger {
+    pub fn request(&self) {
+        self.0.request();
+    }
+}
+
 impl ShutdownGate {
     fn request(&self) {
         let mut requested = self
@@ -7995,6 +8006,13 @@ impl ControlServer {
     /// Block until a flushed `ShutdownAccepted` has requested process exit.
     pub fn wait_shutdown(&self) {
         self.shutdown.wait();
+    }
+
+    /// A handle that ends [`ControlServer::wait_shutdown`] from another
+    /// thread, as an accepted shutdown request does: for a signal or the
+    /// system's shutdown or logout notice.
+    pub fn shutdown_trigger(&self) -> ShutdownTrigger {
+        ShutdownTrigger(Arc::clone(&self.shutdown))
     }
 
     /// Whether the shutdown that ended [`ControlServer::wait_shutdown`] was an

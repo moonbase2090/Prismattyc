@@ -38,7 +38,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-26, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -139,6 +139,11 @@ jobs:
         run: |
           cargo build --locked --release -p prismattyc-mux --bin pmux --bin pmuxd
           python scripts/test-supervised-daemon.py --bins target/supervision-proof/release
+
+      # Native proof on each OS: the server saves when the system ends it
+      # (SIGTERM on Linux and macOS, WM_ENDSESSION on Windows).
+      - name: Prove the server saves when the system ends it
+        run: python scripts/test-save-on-shutdown.py --bins target/supervision-proof/release
 
       - name: Build the complete matched native installation
         if: runner.os != 'macOS'

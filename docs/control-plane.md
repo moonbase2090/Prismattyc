@@ -29,9 +29,11 @@ reply's envelope carries the server's own generation.
   stream](#binary-pane-stream)). `pane_stream` is reported by `Hello` alone,
   so a server from before `Hello` never has it.
 - The app asks on its background server probe, when the server comes up, after
-  an update and once a minute. A missing feature is turned off with a notice;
-  another generation shows the server card, naming which side to update and
-  offering the live update when the server is the older side. `pmux doctor`
+  an update and once a minute. A compatible server's missing feature is turned
+  off with a notice; another generation shows the server card instead, naming
+  which side to update. The card offers no live update to an older server:
+  the update flow's own requests use the app's generation, which that server
+  refuses. `pmux doctor`
   prints the server's generation and any features it lacks.
 
 ### Transport and trust boundary

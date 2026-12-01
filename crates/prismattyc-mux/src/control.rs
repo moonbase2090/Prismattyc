@@ -19210,4 +19210,47 @@ function Read-Exact([int]$Count) {
         );
         drop(server);
     }
+
+    #[test]
+    fn a_first_key_that_cannot_be_written_still_gives_the_lease_back() {
+        use crate::pane_stream::{ClientFrame, ServerFrame};
+        // The pane's input queue is full and stays full.
+        let (mut plane, _, pane) = live_fixture("backpressure");
+        plane
+            .live
+            .as_mut()
+            .unwrap()
+            .force_write_backpressure_for_test(pane);
+
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let (mut stream, opened) = StreamClient::open(server.path(), pane, 0);
+        let ControlResponseBody::Ok {
+            response: ControlResponseData::PaneStreamOpened { client_id, .. },
+        } = opened.body
+        else {
+            panic!("{opened:?}")
+        };
+        stream.until("the snapshot", |frame| {
+            matches!(frame, ServerFrame::Snapshot { total, offset, data, .. }
+                if offset + data.len() as u64 == *total)
+        });
+        // The key takes the lease, but its write is refused for backpressure.
+        let typed = Instant::now();
+        stream.send(ClientFrame::Input {
+            bytes: b"k".to_vec(),
+        });
+        stream.until("the stream's lease", |frame| {
+            *frame == ServerFrame::Lease { holder: client_id }
+        });
+        stream.until("the lease given back", |frame| {
+            *frame == ServerFrame::Lease { holder: 0 }
+        });
+        assert!(
+            typed.elapsed() < Duration::from_secs(3),
+            "the lease came back after {:?}",
+            typed.elapsed()
+        );
+        drop(server);
+    }
 }

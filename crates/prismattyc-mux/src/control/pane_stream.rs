@@ -486,7 +486,20 @@ fn receive(
                         Ok(Some(holder)) => {
                             write_frames(output, &[ServerFrame::Lease { holder }], stop)?
                         }
-                        Err(_) => {}
+                        // The write failed (a full input queue, say) after the
+                        // key took the lease: the idle deadline still starts,
+                        // so the lease goes back instead of staying until the
+                        // page disconnects.
+                        Err(_) => {
+                            let holds = plane
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .stream_lease(pane)
+                                == Some(client);
+                            if holds {
+                                last_input = Some(Instant::now());
+                            }
+                        }
                     }
                 }
                 ClientFrame::Resize {

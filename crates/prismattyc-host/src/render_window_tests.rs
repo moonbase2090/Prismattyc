@@ -2018,10 +2018,17 @@ fn verify_server_protocol_cards(host: &mut HostState) {
         host.server_card_shown,
         "an older server's generation shows the card"
     );
+    // The live update is offered only for the generation just before this
+    // build's, whose update requests the app still speaks.
+    let offered = crate::server_state::live_update_offered(prismattyc_mux::PROTOCOL_VERSION - 1);
     assert_eq!(
         crate::server_state::rows(&host.server).1,
-        ["Open a local shell"],
-        "no live update to offer an older generation"
+        if offered {
+            vec!["Update the pmux server now", "Open a local shell"]
+        } else {
+            vec!["Open a local shell"]
+        },
+        "the older generation's card"
     );
     host.server = ServerState::Incompatible {
         server_generation: prismattyc_mux::PROTOCOL_VERSION + 1,

@@ -7,7 +7,7 @@
 /// What a key press asks the monitor to do. Each screen reads the action in
 /// its own way: `select` opens the timeline from the list, expands a line in
 /// the details and confirms a removal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
     Quit,
     Interrupt,
@@ -113,6 +113,98 @@ impl Action {
     pub fn from_name(name: &str) -> Option<Action> {
         Action::ALL.into_iter().find(|action| action.name() == name)
     }
+}
+
+/// The chords the user's keymap binds to each action, as the host reports
+/// them, for the hints. An action the user did not rebind keeps the hint's
+/// built-in label, so the default look does not depend on the host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bound(std::collections::BTreeMap<Action, (Vec<String>, bool)>);
+
+impl Bound {
+    /// From the host's `(action, chords, rebound)` list; a name this build
+    /// does not know is left out.
+    pub fn new(bindings: impl IntoIterator<Item = (String, Vec<String>, bool)>) -> Self {
+        Self(
+            bindings
+                .into_iter()
+                .filter_map(|(name, chords, rebound)| {
+                    Some((Action::from_name(&name)?, (chords, rebound)))
+                })
+                .collect(),
+        )
+    }
+
+    /// The keys a hint about `actions` shows: `builtin` unless one of them is
+    /// rebound, otherwise each action's chords (only its first with `first`)
+    /// joined by `separator`. None when the user bound none of them.
+    pub fn label(
+        &self,
+        builtin: &str,
+        actions: &[Action],
+        first: bool,
+        separator: &str,
+    ) -> Option<String> {
+        if !actions
+            .iter()
+            .any(|action| self.0.get(action).is_some_and(|(_, rebound)| *rebound))
+        {
+            return Some(builtin.to_owned());
+        }
+        let shown: Vec<String> = actions
+            .iter()
+            .filter_map(|action| self.0.get(action))
+            .flat_map(|(chords, _)| chords.iter().take(if first { 1 } else { usize::MAX }))
+            .map(|chord| display(chord))
+            .collect();
+        (!shown.is_empty()).then(|| shown.join(separator))
+    }
+}
+
+/// A chord in the keymap's config syntax as a hint shows it: arrows and
+/// Enter as glyphs, a shifted letter as its capital, other modifiers named.
+pub fn display(chord: &str) -> String {
+    let lower = chord.to_lowercase();
+    let mut parts: Vec<&str> = lower.split('+').collect();
+    // "+" itself is the last part of "ctrl++" or a bare "+".
+    let key = match parts.pop() {
+        Some("") if chord.ends_with('+') => {
+            parts.pop();
+            "+"
+        }
+        Some(key) => key,
+        None => "",
+    };
+    let shift = parts.iter().position(|part| *part == "shift");
+    let letter = key.chars().count() == 1 && key.chars().all(char::is_alphabetic);
+    let key = match key {
+        "up" => "↑".to_owned(),
+        "down" => "↓".to_owned(),
+        "left" => "←".to_owned(),
+        "right" => "→".to_owned(),
+        "enter" | "return" => "⏎".to_owned(),
+        "escape" | "esc" => "esc".to_owned(),
+        "tab" => "⇥".to_owned(),
+        "backspace" => "⌫".to_owned(),
+        "pageup" => "PgUp".to_owned(),
+        "pagedown" => "PgDn".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "delete" => "Del".to_owned(),
+        "insert" => "Ins".to_owned(),
+        key if key.len() > 1 && key.starts_with('f') && key[1..].parse::<u8>().is_ok() => {
+            key.to_uppercase()
+        }
+        key if letter && shift.is_some() => key.to_uppercase(),
+        key => key.to_owned(),
+    };
+    if letter {
+        if let Some(index) = shift {
+            parts.remove(index);
+        }
+    }
+    parts.push(&key);
+    parts.join("+")
 }
 
 #[cfg(test)]
@@ -275,6 +367,78 @@ mod tests {
             );
             assert_eq!(press(view, user, "n", ctrl), None);
         }
+    }
+
+    #[test]
+    fn chords_show_as_hint_keys() {
+        use super::display;
+        for (chord, shown) in [
+            ("q", "q"),
+            ("shift+g", "G"),
+            ("Shift+X", "X"),
+            ("ctrl+c", "ctrl+c"),
+            ("ctrl+shift+c", "ctrl+C"),
+            ("up", "↑"),
+            ("enter", "⏎"),
+            ("escape", "esc"),
+            ("shift+tab", "shift+⇥"),
+            ("pagedown", "PgDn"),
+            ("f5", "F5"),
+            (":", ":"),
+            ("space", "space"),
+            ("ctrl++", "ctrl++"),
+        ] {
+            assert_eq!(display(chord), shown, "{chord}");
+        }
+    }
+
+    #[test]
+    fn a_hint_keeps_its_label_until_an_action_is_rebound() {
+        use super::Bound;
+        let bound = Bound::new([
+            ("quit".to_string(), vec!["q".to_string()], false),
+            (
+                "up".to_string(),
+                vec!["ctrl+p".to_string(), "up".to_string()],
+                true,
+            ),
+            (
+                "down".to_string(),
+                vec!["down".to_string(), "j".to_string()],
+                false,
+            ),
+            ("help".to_string(), vec![], true),
+            ("launch".to_string(), vec!["l".to_string()], true),
+        ]);
+        assert_eq!(
+            bound.label("q", &[Action::Quit], true, " ").as_deref(),
+            Some("q")
+        );
+        assert_eq!(
+            bound
+                .label("↑↓", &[Action::Up, Action::Down], true, " ")
+                .as_deref(),
+            Some("ctrl+p ↓"),
+            "one rebound action shows the pair's own chords"
+        );
+        assert_eq!(
+            bound
+                .label("↑ ↓  j k", &[Action::Up, Action::Down], false, " ")
+                .as_deref(),
+            Some("ctrl+p ↑ ↓ j")
+        );
+        assert_eq!(
+            bound.label("?", &[Action::Help], true, " "),
+            None,
+            "unbound"
+        );
+        assert_eq!(
+            Bound::default()
+                .label("x", &[Action::Remove], true, " ")
+                .as_deref(),
+            Some("x"),
+            "a host that reports nothing keeps the built-in label"
+        );
     }
 
     #[test]

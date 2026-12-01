@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, ensure, Context as _, Result};
 use pmux_plugin_api::host::pmux::{
     activity::{arrivals, manage, read},
+    keys::bindings,
     plugin::host,
     plugin::lifecycle,
     theme::colors,
@@ -50,6 +51,11 @@ pub trait ActivityProvider: Send {
         _view: u64,
         _key: pmux_plugin_api::host::pmux::view::frame::Key,
     ) -> Option<String> {
+        None
+    }
+    /// The chords bound to each of view `view`'s key actions under the
+    /// user's keymap, or none when the view has no key actions.
+    fn key_bindings(&mut self, _view: u64) -> Option<Vec<bindings::Binding>> {
         None
     }
 }
@@ -135,6 +141,10 @@ impl Runtime {
             .capabilities
             .iter()
             .any(|capability| capability.name == "pmux:keys/actions" && capability.available);
+        let key_bindings = context
+            .capabilities
+            .iter()
+            .any(|capability| capability.name == "pmux:keys/bindings" && capability.available);
         let session_manage = context
             .capabilities
             .iter()
@@ -147,6 +157,7 @@ impl Runtime {
                 activity,
                 session_manage,
                 keys,
+                key_bindings,
                 provider,
                 assets,
                 started: Instant::now(),
@@ -312,6 +323,8 @@ struct HostState {
     session_manage: bool,
     /// Whether `pmux:keys/actions` was negotiated as available.
     keys: bool,
+    /// Whether `pmux:keys/bindings` was negotiated as available.
+    key_bindings: bool,
     provider: Box<dyn ActivityProvider>,
     assets: BTreeMap<String, Vec<u8>>,
     started: Instant,
@@ -364,6 +377,18 @@ impl pmux_plugin_api::host::pmux::keys::actions::Host for HostState {
         }
         self.calls += 1;
         self.provider.key_action(view, key)
+    }
+}
+impl bindings::Host for HostState {
+    fn chords(&mut self, view: u64) -> Option<Vec<bindings::Binding>> {
+        if !self.key_bindings
+            || !matches!(self.phase, Phase::Active)
+            || self.calls >= pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL
+        {
+            return None;
+        }
+        self.calls += 1;
+        self.provider.key_bindings(view)
     }
 }
 impl pmux_plugin_api::host::pmux::tool::call::Host for HostState {}
@@ -1017,6 +1042,7 @@ mod tests {
             activity: true,
             session_manage: false,
             keys: false,
+            key_bindings: false,
             provider: Box::new(Backlog {
                 calls: calls.clone(),
             }),
@@ -1521,6 +1547,13 @@ mod key_action_tests {
                 _ => None,
             }
         }
+        fn key_bindings(&mut self, view: u64) -> Option<Vec<bindings::Binding>> {
+            Some(vec![bindings::Binding {
+                action: format!("view {view}"),
+                chords: vec!["q".into()],
+                rebound: true,
+            }])
+        }
     }
 
     fn state(phase: Phase) -> HostState {
@@ -1530,6 +1563,7 @@ mod key_action_tests {
             activity: false,
             session_manage: false,
             keys: true,
+            key_bindings: true,
             provider: Box::new(Keys),
             assets: BTreeMap::new(),
             started: Instant::now(),
@@ -1565,5 +1599,40 @@ mod key_action_tests {
         assert_eq!(active.action_for(7, key).as_deref(), Some("7:p"));
         active.calls = pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL;
         assert_eq!(active.action_for(7, key), None, "the call budget applies");
+    }
+
+    #[test]
+    fn chords_ask_the_provider_only_while_active_negotiated_and_within_budget() {
+        use pmux_plugin_api::host::pmux::keys::bindings::Host as _;
+        assert_eq!(
+            state(Phase::Prepared).chords(7),
+            None,
+            "not before activation"
+        );
+        assert_eq!(
+            state(Phase::Revoked).chords(7),
+            None,
+            "not after revocation"
+        );
+        let mut unavailable = state(Phase::Active);
+        unavailable.key_bindings = false;
+        assert_eq!(unavailable.chords(7), None, "not unless negotiated");
+        let mut actions_only = state(Phase::Active);
+        actions_only.key_bindings = false;
+        assert!(actions_only.keys, "key actions alone do not offer chords");
+        assert_eq!(actions_only.chords(7), None);
+        let mut active = state(Phase::Active);
+        let bound = active.chords(7).unwrap();
+        assert_eq!(
+            (
+                bound[0].action.as_str(),
+                bound[0].chords.as_slice(),
+                bound[0].rebound
+            ),
+            ("view 7", ["q".to_string()].as_slice(), true)
+        );
+        assert_eq!(active.calls, 1, "a chords call counts toward the budget");
+        active.calls = pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL;
+        assert_eq!(active.chords(7), None, "the call budget applies");
     }
 }

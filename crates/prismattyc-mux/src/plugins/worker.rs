@@ -134,6 +134,7 @@ impl Process {
                         | Response::RemoveStopped { .. }
                         | Response::Theme
                         | Response::KeyAction { .. }
+                        | Response::KeyBindings { .. }
                 ) {
                     imports += 1;
                     ensure!(
@@ -155,6 +156,9 @@ impl Process {
                     Response::Theme => Request::Theme(provider.theme()),
                     Response::KeyAction { view, key } => {
                         Request::KeyAction(provider.key_action(view, key))
+                    }
+                    Response::KeyBindings { view } => {
+                        Request::KeyBindings(provider.key_bindings(view))
                     }
                     Response::Failed(message) => bail!("plug-in worker failed: {message}"),
                     response => return Ok(response),
@@ -411,6 +415,21 @@ impl ActivityProvider for Broker {
         .ok()?;
         match self.receive().ok()? {
             Request::KeyAction(action) => action,
+            _ => None,
+        }
+    }
+
+    fn key_bindings(
+        &mut self,
+        view: u64,
+    ) -> Option<Vec<pmux_plugin_api::host::pmux::keys::bindings::Binding>> {
+        wire::write(
+            &mut std::io::stdout().lock(),
+            &Response::KeyBindings { view },
+        )
+        .ok()?;
+        match self.receive().ok()? {
+            Request::KeyBindings(bindings) => bindings,
             _ => None,
         }
     }

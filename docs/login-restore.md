@@ -21,6 +21,34 @@ The preference is shared by instances. Each registered instance has its own
 service and checkpoint. After an explicit `pmux stop`, supervision stops
 until the next login or service start. `pmux up` can start the daemon again.
 
+## Crash supervision
+
+The daemon always runs under a supervisor, whether or not start at login is
+on. `pmux up`, the app, and every command that starts a missing daemon start
+the registered login service when there is one (`launchctl kickstart` on
+macOS, `systemctl --user start` on Linux), so the service's restart rules
+apply. Without a registered service, and always on Windows, `pmux up` runs
+the same supervisor as `pmux login supervise`, detached from the caller. A
+daemon that was started some other way is adopted: the next `pmux up` or app
+launch puts a supervisor in front of it. `pmux up -- PROGRAM` and
+`PRISMATTYC_UNSUPERVISED=1` start an unsupervised daemon as before.
+
+When the daemon dies without an orderly stop, the supervisor writes
+`<socket>.crash.json` with the time, a short cause (for example "too many
+open files", a panic message, or "killed by SIGKILL"), and the daemon's last
+log lines. It starts the daemon again with the saved workspace, which then
+records how many sessions it restored. The app shows a notice that does not
+take focus: "Server restarted after a crash at 6:06 (too many open files);
+126 sessions restored". A click dismisses it, and it stays in Recent
+messages.
+
+Restarts back off from 1 second, doubling to at most 30 seconds. A daemon
+that ran for a minute resets the count. After 5 quick crashes in a row the
+supervisor stops and keeps the cause: the app's server card shows it, and
+`pmux up` and `pmux restart` print it with the last log lines before trying
+again. A start that fails at once reports the cause and the log tail instead
+of only a generic failure.
+
 ## Login services
 
 | Platform | Registration | Restart behavior |
@@ -30,9 +58,9 @@ until the next login or service start. `pmux up` can start the daemon again.
 | Windows | Per-user Startup shortcut with the same name and a `.lnk` extension | Starts the supervisor at login. The supervisor restarts a crashed daemon. |
 
 Each registration runs the installed `pmux login run` supervisor without a
-host window. The supervisor adopts an existing daemon or starts one. Child
-failures use exponential backoff from 1 to 30 seconds. The delay resets after
-a minute of uptime. A second supervisor exits without starting children.
+host window. The supervisor adopts an existing daemon or starts one, and
+handles crashes as described under [Crash supervision](#crash-supervision).
+A second supervisor exits without starting children.
 
 The daemon takes an OS file lock before it creates PTYs, then checks the
 socket. The lock file stays in place after exit so concurrent starters
@@ -45,8 +73,22 @@ removing the executable. `--keep-data` preserves the workspace checkpoint.
 
 ## Saved state
 
-While enabled, the daemon checkpoints once per second and at orderly
-shutdown. The private, versioned JSON file is under the Prismattyc data
+A daemon its supervisor started (the default, see
+[Crash supervision](#crash-supervision)) checkpoints its workspace whether or
+not start at login is on, and starts from the saved workspace, so a crash, a
+stop and a later `pmux up` all bring the sessions back. Start at login then
+only decides whether the daemon starts when you log in. A daemon started some
+other way checkpoints and restores only while start at login is on.
+
+The daemon checkpoints right after it starts, then once per second when
+something changed, and at orderly shutdown. If the supervisor adopted a
+daemon that did not keep the checkpoint current and that daemon crashes, the
+supervisor does not restore the older saved workspace: it starts the next
+daemon fresh and moves the old file to `workspace-set-aside-<time>.json` in the
+same directory. If the file cannot be moved, the next daemon still starts
+fresh without it. The
+checkpoint never changes the start at login setting or its default. The
+private, versioned JSON file is under the Prismattyc data
 directory's `workspaces/<instance-hash>` directory. Atomic replacement keeps
 a partial write from replacing the last complete checkpoint. The key stays
 stable when reboot removes the runtime directory or its socket.
@@ -104,6 +146,11 @@ daemon and CLI in private directories. The cases cover duplicate daemon
 starts, concurrent CLI starts, reboot with runtime-directory deletion,
 foreground replay and policy changes, crash supervision, intentional stop,
 Space migration, explicit opt-out, and malformed checkpoint preservation.
+The `up-crash-restart` case SIGKILLs a daemon started by plain `pmux up` and
+checks that it comes back with its sessions and a recorded cause. The
+`crash-loop` case makes every restart fail with "Too many open files" and
+checks the backoff, the stop after 5 crashes, and the cause that `pmux up`
+and `pmux restart` print.
 
 `python3 tests/native/login-restore-e2e.py --bins target/debug --host` also
 opens the real host and checks automatic restore through its render status.

@@ -37,6 +37,7 @@ world plugin {
     import pmux:activity/manage@1.3.0;
     import pmux:theme/colors@1.0.0;
     import pmux:keys/actions@1.0.0;
+    import pmux:keys/bindings@1.0.0;
     import host;
     use lifecycle.{message, reply};
     export handle: func(event: message) -> result<reply, string>;

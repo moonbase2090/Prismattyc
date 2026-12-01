@@ -237,12 +237,14 @@ fn worker_parent_eof_exits_without_acquiring_a_daemon_lock_or_spawning_a_shell()
     assert!(child.wait().unwrap().success());
 }
 
-/// The daemon's provider for a view worker's `pmux:keys/actions` questions,
-/// reading the shared config at `config` the way the daemon reads its own.
+/// The daemon's provider for a view worker's `pmux:keys/actions` and
+/// `pmux:keys/bindings` questions, reading the shared config at `config` the
+/// way the daemon reads its own.
 struct Keymap {
     keys: Option<keys::ViewKeys>,
     config: std::path::PathBuf,
     asked: usize,
+    listed: usize,
 }
 impl ActivityProvider for Keymap {
     fn remove_stopped(&mut self, _: u64, _: u64) -> Result<manage::Removal, String> {
@@ -266,6 +268,13 @@ impl ActivityProvider for Keymap {
     ) -> Option<String> {
         self.asked += 1;
         keys::worker_answer(self.keys.as_ref(), view, &self.config, &key)
+    }
+    fn key_bindings(
+        &mut self,
+        view: u64,
+    ) -> Option<Vec<pmux_plugin_api::host::pmux::keys::bindings::Binding>> {
+        self.listed += 1;
+        keys::worker_bindings(self.keys.as_ref(), view, &self.config)
     }
 }
 
@@ -324,6 +333,7 @@ fn a_view_worker_asks_the_daemon_keymap_over_the_wire_and_follows_the_config() {
         keys: keys::ViewKeys::new(&manifest, VIEW, "main"),
         config: directory.join("config.toml"),
         asked: 0,
+        listed: 0,
     };
     // The fixture view spells the action the keymap gave after an F.
     let press = |keymap: &mut Keymap, c: char| {
@@ -372,6 +382,130 @@ fn a_view_worker_asks_the_daemon_keymap_over_the_wire_and_follows_the_config() {
     std::fs::create_dir(&keymap.config).unwrap();
     assert_eq!(press(&mut keymap, 'p'), "F");
     assert_eq!(press(&mut keymap, 'x'), "F");
+
+    worker.cancel();
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn a_view_worker_reads_the_chords_bound_to_its_actions_over_the_wire() {
+    use pmux_plugin_api::host::pmux::view::frame;
+    const VIEW: u64 = 9;
+    let manifest = Manifest::parse(include_bytes!(
+        "../../pmux-plugin-fixture/package/plugin.toml"
+    ))
+    .unwrap();
+    let offered = |name: &str| lifecycle::Capability {
+        name: name.into(),
+        version: pmux_plugin_api::CONTRACTS
+            .iter()
+            .find(|(contract, _)| *contract == name)
+            .unwrap()
+            .1
+            .into(),
+        available: true,
+    };
+    let worker = worker::PendingWorker::spawn(executable())
+        .unwrap()
+        .prepare(
+            pmux_plugin_fixture::component().to_vec(),
+            lifecycle::Context {
+                capabilities: vec![
+                    offered("pmux:view/frame"),
+                    offered("pmux:keys/actions"),
+                    offered("pmux:keys/bindings"),
+                ],
+                role: lifecycle::Role::View(lifecycle::ViewReference {
+                    id: VIEW,
+                    contribution: "main".into(),
+                    viewport: frame::Viewport {
+                        columns: 16,
+                        rows: 1,
+                        pixels: None,
+                    },
+                    preferences: frame::Preferences {
+                        snapshot: false,
+                        motion: true,
+                        palette: frame::Palette::Auto,
+                        dark_background: None,
+                    },
+                }),
+                ..context()
+            },
+            BTreeMap::new(),
+            schemas(),
+        )
+        .unwrap()
+        .activate()
+        .unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("plugin-worker-bindings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut keymap = Keymap {
+        keys: keys::ViewKeys::new(&manifest, VIEW, "main"),
+        config: directory.join("config.toml"),
+        asked: 0,
+        listed: 0,
+    };
+    // `?` has no action, so the fixture view spells its bindings after an
+    // F: action:chords, with * when the user rebound the action.
+    let bindings = |keymap: &mut Keymap| {
+        let listed = keymap.listed;
+        let reply = worker
+            .invoke(
+                lifecycle::Message::View(lifecycle::ViewEvent {
+                    id: VIEW,
+                    event: frame::Event::Key(frame::Key {
+                        code: frame::KeyCode::Character('?'),
+                        modifiers: 0,
+                    }),
+                }),
+                keymap,
+            )
+            .unwrap();
+        assert_eq!(
+            keymap.listed,
+            listed + 1,
+            "the question crossed the worker wire"
+        );
+        let lifecycle::Reply::Frame(frame) = reply else {
+            panic!("expected a frame");
+        };
+        frame
+            .content
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    let config = keymap.config.clone();
+    let write = |entry: &str| {
+        std::fs::write(
+            &config,
+            format!("[key_contexts.\"plugin.org.moonbase.runtime-fixture.main\"]\n{entry}\n"),
+        )
+        .unwrap()
+    };
+
+    assert_eq!(bindings(&mut keymap), "Fping:p", "the manifest default");
+    write(r#"ping = ["x", "shift+x"]"#);
+    assert_eq!(
+        bindings(&mut keymap),
+        "Fping:x,shift+x*",
+        "rebound, as written"
+    );
+    write("ping = []");
+    assert_eq!(bindings(&mut keymap), "Fping:*", "unbound");
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    assert_eq!(
+        bindings(&mut keymap),
+        "Fping:*",
+        "an unreadable config binds nothing"
+    );
 
     worker.cancel();
     std::fs::remove_dir_all(&directory).unwrap();

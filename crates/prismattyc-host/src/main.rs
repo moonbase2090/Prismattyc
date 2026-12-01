@@ -8409,22 +8409,17 @@ fn rasterize_frame(
             host.server_busy,
         );
     if host.server_card_shown {
-        // Its age line moves once a minute.
-        let minutes = match &host.server {
-            server_state::ServerState::Stopped { since } => SystemTime::now()
-                .duration_since(*since)
-                .map_or(0, |gap| gap.as_secs() / 60),
-            _ => 0,
-        };
+        // One clock sample for what is painted and what the backdrop
+        // signature records, which is the card's text, not the raw age.
+        let now = SystemTime::now();
         extras.note((
             "server card",
-            format!("{:?}", host.server),
+            server_state::shown(&host.server, now),
             host.server_busy,
-            minutes,
         ));
         let server = host.server.clone();
         host.server_card_buttons =
-            server_state::paint(host, &server, buffer, width as usize, height as usize);
+            server_state::paint(host, &server, buffer, width as usize, height as usize, now);
     }
 
     // Everything above sits behind a modal; everything below is one.

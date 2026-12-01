@@ -47,21 +47,23 @@ run() {
 }
 
 # Warm: the saved packages cover the install, so nothing is downloaded.
-mkdir -p "$work/warm/partial"
+mkdir -p "$work/warm/partial" "$work/warm/lists/partial"
 : >"$work/warm/lock"
+: >"$work/warm/lists/lock"
 : >"$work/warm/pkg_1.0_amd64.deb"
 FAKE_OFFLINE=ok run warm "$work/warm" alpha beta || fail "warm: exit $?"
 [ "$(wc -l <"$work/warm.log" | tr -d ' ')" -eq 1 ] || fail "warm: want one apt-get call, got: $(cat "$work/warm.log")"
 grep -q -- "--no-download .*alpha beta" "$work/warm.log" || fail "warm: packages not passed in order: $(cat "$work/warm.log")"
 [ -f "$work/warm/pkg_1.0_amd64.deb" ] || fail "warm: saved package removed"
 [ ! -e "$work/warm/lock" ] && [ ! -e "$work/warm/partial" ] || fail "warm: lock or partial left behind"
+[ ! -e "$work/warm/lists/lock" ] && [ ! -e "$work/warm/lists/partial" ] || fail "warm: lists lock or partial left behind"
 
 # Cold: the saved packages do not cover it, so update, download, then install.
 FAKE_OFFLINE=fail run cold "$work/cold" alpha beta || fail "cold: exit $?"
-want=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' --no-download alpha beta\n'
-want+=$'update -qq\n'
-want+=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' --download-only alpha beta\n'
-want+=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' alpha beta\n'
+want=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' -o Dir::State::lists='"$work/cold/lists"$' --no-download alpha beta\n'
+want+=$'update -qq -o Dir::State::lists='"$work/cold/lists"$'\n'
+want+=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' -o Dir::State::lists='"$work/cold/lists"$' --download-only alpha beta\n'
+want+=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' -o Dir::State::lists='"$work/cold/lists"$' alpha beta\n'
 [ "$(cat "$work/cold.log")" = "${want%$'\n'}" ] || fail "cold: calls differ: $(cat "$work/cold.log")"
 [ -f "$work/cold/pkg_1.0_amd64.deb" ] || fail "cold: downloaded package not kept for the cache"
 

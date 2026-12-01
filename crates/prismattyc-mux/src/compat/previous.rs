@@ -58,6 +58,16 @@ enum Request {
         request_id: u64,
         client_id: u64,
     },
+    ShutdownIdle {
+        version: u16,
+        request_id: u64,
+        client_id: u64,
+    },
+    DestroySession {
+        version: u16,
+        request_id: u64,
+        session_id: u64,
+    },
 }
 
 /// A session of a previous-generation server: what consent and the update's
@@ -245,6 +255,35 @@ impl Connection {
         .map(drop)
     }
 
+    /// Stop the server only if no session runs: the server checks and stops
+    /// in one step, so a session started meanwhile keeps it running.
+    pub fn shutdown_idle(&mut self, client_id: u64) -> Result<()> {
+        self.ask(
+            "shutdown_idle",
+            |request_id| Request::ShutdownIdle {
+                version: GENERATION,
+                request_id,
+                client_id,
+            },
+            "shutdown_accepted",
+        )
+        .map(drop)
+    }
+
+    /// End one session and its programs.
+    pub fn destroy_session(&mut self, session_id: u64) -> Result<()> {
+        self.ask(
+            "destroy_session",
+            |request_id| Request::DestroySession {
+                version: GENERATION,
+                request_id,
+                session_id,
+            },
+            "mutation",
+        )
+        .map(drop)
+    }
+
     pub fn shutdown_server(&mut self, client_id: u64) -> Result<()> {
         self.ask(
             "shutdown_server",
@@ -294,6 +333,16 @@ mod tests {
                 version: GENERATION,
                 request_id: 6,
                 client_id: 7,
+            },
+            Request::ShutdownIdle {
+                version: GENERATION,
+                request_id: 8,
+                client_id: 9,
+            },
+            Request::DestroySession {
+                version: GENERATION,
+                request_id: 10,
+                session_id: 11,
             },
         ];
         for request in requests {

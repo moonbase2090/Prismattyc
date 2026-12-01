@@ -306,7 +306,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
             } else {
                 steps.start("Stopping the old daemon");
                 if previous {
-                    stop_previous_generation(paths)?;
+                    stop_previous_idle(paths)?;
                 } else {
                     stop_idle(paths)?;
                 }
@@ -580,9 +580,23 @@ fn restart_previous_generation(
                 .filter_map(|session| session.space_id.as_deref()),
         )?;
         std::fs::remove_file(file)?;
-        // The consent covers every running session, so an orderly stop of
-        // the server ends exactly those.
-        stop_previous_generation(paths)?;
+        // End exactly the consented sessions, then stop the server only if
+        // nothing else runs: a session started since the check keeps it, and
+        // its programs, running.
+        let mut old = prismattyc_mux::compat::previous::Connection::open(
+            &paths.socket,
+            Duration::from_secs(5),
+        )?;
+        let client_id = old.register_client()?;
+        for session_id in consented {
+            old.destroy_session(session_id)
+                .with_context(|| format!("consented session {session_id} could not be stopped"))?;
+        }
+        old.shutdown_idle(client_id).context(
+            "a session started after the consent was checked, so the pmux server keeps running it",
+        )?;
+        drop(old);
+        wait_for_socket_gone(paths)?;
         return Ok((false, None));
     }
     steps.start("Saving the sessions");
@@ -644,13 +658,31 @@ fn previous_live_update(paths: &Paths, binary: &Path) -> LiveUpdate {
 }
 
 /// Stop a previous-generation server in order, in its shapes, and wait for
-/// its socket to go. An orderly stop writes every pane's scrollback.
+/// its socket to go. An orderly stop writes every pane's scrollback. Only for
+/// `--stop-sessions` without a consent list, which ends every session.
 fn stop_previous_generation(paths: &Paths) -> Result<()> {
     let mut old =
         prismattyc_mux::compat::previous::Connection::open(&paths.socket, Duration::from_secs(5))?;
     let client_id = old.register_client()?;
     old.shutdown_server(client_id)?;
     drop(old);
+    wait_for_socket_gone(paths)
+}
+
+/// Stop a previous-generation server that runs no session. The server
+/// checks and stops in one step, so a session started meanwhile is kept.
+fn stop_previous_idle(paths: &Paths) -> Result<()> {
+    let mut old =
+        prismattyc_mux::compat::previous::Connection::open(&paths.socket, Duration::from_secs(5))?;
+    let client_id = old.register_client()?;
+    old.shutdown_idle(client_id).context(
+        "idle restart refused; sessions are running, so the pmux server keeps running them",
+    )?;
+    drop(old);
+    wait_for_socket_gone(paths)
+}
+
+fn wait_for_socket_gone(paths: &Paths) -> Result<()> {
     let deadline = Instant::now() + STOP_GRACE * 5;
     while paths.socket.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));

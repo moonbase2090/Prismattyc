@@ -18802,10 +18802,23 @@ function Read-Exact([int]$Count) {
             .unwrap_err();
         assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
 
-        // A registered client may stop the server.
+        // The idle stop checks and stops in one step: refused while a
+        // session runs, accepted once the sessions are gone.
         let client = old.register_client().unwrap();
         assert!(client > 0);
-        old.shutdown_server(client).unwrap();
+        let error = old.shutdown_idle(client).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<Refused>()
+                .map(|refused| refused.request),
+            Some("shutdown_idle"),
+            "{error:#}"
+        );
+        for (session_id, _) in &expected {
+            old.destroy_session(*session_id).unwrap();
+        }
+        assert!(old.sessions().unwrap().is_empty());
+        old.shutdown_idle(client).unwrap();
         drop(server);
     }
 

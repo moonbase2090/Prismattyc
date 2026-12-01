@@ -177,6 +177,8 @@ fn a_newer_pmux_updates_a_server_of_the_previous_generation_live() {
     assert_eq!(proof["restart"], "updated_live");
     assert_eq!(proof["program"], "kept");
     assert_eq!(proof["screen"], "kept");
+    assert_eq!(proof["consent_restore"], "refused");
+    assert_eq!(proof["delete"], "consented sessions ended");
 }
 
 #[test]

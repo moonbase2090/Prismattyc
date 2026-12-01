@@ -811,6 +811,14 @@ def live_update_previous(f):
         assert sorted(name for name, _ in saved["owners"]) == sorted(s["name"] for s in f.snapshot()), saved
         assert saved["space"]["sessions"] == [], "the older server's layouts cannot be read"
         f.cli("session-config", "check", consent)
+        # It is consent, not a backup: restore refuses it before changing anything.
+        assert saved.get("consent_only") is True, saved
+        before = sorted(s["name"] for s in f.snapshot())
+        restore = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "session-config",
+                                  "restore", str(consent)], env=f.env, cwd=f.root, text=True,
+                                 capture_output=True, timeout=30)
+        assert restore.returncode != 0 and "holds no session layouts" in restore.stderr, restore
+        assert sorted(s["name"] for s in f.snapshot()) == before
 
         # The version check reads the older server in its shapes.
         daemon_report = json.loads(f.cli("versions"))["daemon"]
@@ -845,8 +853,27 @@ def live_update_previous(f):
     f.cli("send", pane_id, "echo after-$$", "--enter")
     wait_for(lambda: f"after-{pid}" in screen(), "input after the update")
     assert daemon.poll() is None, "the server process exited instead of exec'ing"
+
+    # Restart without saving, in the older server's shapes: the consented
+    # sessions end one by one, then the server stops only because nothing runs.
+    f.env["PMUX_TEST_PREVIOUS_GENERATION"] = "1"
+    try:
+        consent = f.root / "consent-delete.json"
+        f.cli("session-config", "save", consent)
+        receipt = json.loads(f.cli("restart", "--daemon", "--stop-sessions", "--consented-config", consent,
+                                   "--delete-consented-config", "--worker", "--json").strip().splitlines()[-1])
+    finally:
+        f.env.pop("PMUX_TEST_PREVIOUS_GENERATION", None)
+    assert [c["status"] for c in receipt["components"] if c["component"] == "daemon"] == ["restarted"], receipt
+    try:
+        os.kill(pid, 0)
+        raise AssertionError("the consented session's program outlived the restart without saving")
+    except ProcessLookupError:
+        pass
+    assert not consent.exists(), "the consent file is removed with the sessions"
     return {"case": "live-update-previous", "versions": "previous", "changed": "refused, nothing stopped",
             "restart": "updated_live", "program": "kept", "screen": "kept", "restored": restored,
+            "consent_restore": "refused", "delete": "consented sessions ended",
             "result": "PASS"}
 
 

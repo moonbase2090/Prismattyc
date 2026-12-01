@@ -12,6 +12,10 @@ struct Configuration {
     owners: Vec<(String, Option<String>)>,
     #[serde(default)]
     view: Option<attach_tabs::AttachTabsFile>,
+    /// Written for a server of the previous protocol generation: the session
+    /// list a live update may keep, with no layouts. Never restored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    consent_only: bool,
 }
 
 pub(super) fn run(paths: &Paths, args: Vec<String>) -> Result<()> {
@@ -51,6 +55,7 @@ fn save(client: &mut Client, paths: &Paths, file: &Path) -> Result<()> {
     let sessions = snapshot.sessions.iter().collect::<Vec<_>>();
     let config = Configuration {
         version: 1,
+        consent_only: false,
         session_ids: sessions.iter().map(|session| session.id).collect(),
         view: attach_tabs::load(&paths.space_view_path()),
         space: from_sessions(&sessions),
@@ -92,6 +97,7 @@ fn previous_generation(verb: &str, paths: &Paths, file: &Path) -> Result<()> {
         session_ids: running.iter().map(|session| session.id).collect(),
         view: attach_tabs::load(&paths.space_view_path()),
         space: from_sessions(&[]),
+        consent_only: true,
         owners: running
             .iter()
             .map(|session| (session.name.clone(), session.space_id.clone()))
@@ -172,6 +178,11 @@ fn restore(client: &mut Client, client_id: u64, paths: &Paths, file: &Path) -> R
     ensure!(
         config.version == 1,
         "unsupported session configuration version"
+    );
+    ensure!(
+        !config.consent_only,
+        "{} is consent for a live update and holds no session layouts; nothing was restored",
+        file.display()
     );
     // Validate every tree before creating anything. Never index an empty layout.
     for saved in &config.space.sessions {

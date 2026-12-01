@@ -2221,6 +2221,15 @@ impl LiveRuntime {
         pane.revision = pane.revision.saturating_add(1);
     }
 
+    /// A live pane's size in cells.
+    pub(crate) fn pane_cells(&self, pane_id: u64) -> Option<(u16, u16)> {
+        let pane = self.panes.get(&pane_id)?;
+        Some((
+            u16::try_from(pane.cols).unwrap_or(u16::MAX),
+            u16::try_from(pane.rows).unwrap_or(u16::MAX),
+        ))
+    }
+
     pub(crate) fn pane_gone(&self, pane_id: u64) -> bool {
         !self.panes.contains_key(&pane_id)
     }

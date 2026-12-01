@@ -273,6 +273,27 @@ pub fn write_frames(out: &mut impl Write, frames: &[ServerFrame]) -> io::Result<
     out.flush()
 }
 
+/// Take the next whole client frame from the front of `buffer`, leaving any
+/// partial frame for the next read. A socket read that times out mid-frame
+/// loses nothing.
+pub fn take_client_frame(buffer: &mut Vec<u8>) -> io::Result<Option<ClientFrame>> {
+    if buffer.len() < HEADER {
+        return Ok(None);
+    }
+    let length = u32::from_le_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]) as usize;
+    if length > MAX_PAYLOAD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("pane stream frame of {length} bytes exceeds {MAX_PAYLOAD}"),
+        ));
+    }
+    if buffer.len() < HEADER + length {
+        return Ok(None);
+    }
+    let frame: Vec<u8> = buffer.drain(..HEADER + length).collect();
+    ClientFrame::read(&mut frame.as_slice())
+}
+
 fn read_frame(input: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut header = [0u8; HEADER];
     let mut got = 0;
@@ -490,5 +511,35 @@ mod tests {
         }
         .encode(&mut out)
         .is_err());
+    }
+
+    #[test]
+    fn frames_split_across_reads_are_taken_whole() {
+        let mut wire = Vec::new();
+        ClientFrame::Input {
+            bytes: b"echo".to_vec(),
+        }
+        .encode(&mut wire)
+        .unwrap();
+        ClientFrame::Ack { seq: 5 }.encode(&mut wire).unwrap();
+        let mut buffer = Vec::new();
+        let mut taken = Vec::new();
+        // One byte at a time, as a slow socket might deliver them.
+        for byte in wire {
+            buffer.push(byte);
+            while let Some(frame) = take_client_frame(&mut buffer).unwrap() {
+                taken.push(frame);
+            }
+        }
+        assert_eq!(
+            taken,
+            [
+                ClientFrame::Input {
+                    bytes: b"echo".to_vec()
+                },
+                ClientFrame::Ack { seq: 5 }
+            ]
+        );
+        assert!(buffer.is_empty());
     }
 }

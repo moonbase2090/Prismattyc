@@ -178,9 +178,16 @@ pmux resume set --clear [--pid PID] [-- COMMAND]
   `PATH` of the shell the pane restarts in. Otherwise the record is kept but
   not resumed, with the reason in the pane snapshot.
 - **Directory.** The current directory, unless `--cwd` names one.
-- **Clearing.** `--clear` with no command and no `--pid` reports for every
-  ancestor, because the server removes only the record of the process that
-  owns it.
+- **Clearing.** `--clear` with `COMMAND` or `--pid` removes the record of
+  that process. Plain `--clear` reports for the 8 nearest ancestors of the
+  command (the terminal keeps at most 8 reports that arrive together), because
+  the server removes only the record of the process that owns it. When the
+  program is further up, give `--pid` or its `COMMAND`.
+- **What it refuses.** Before anything is written, the command fails when the
+  program is not a bare name or an absolute path, or when an argument or the
+  directory has a control character such as a newline. The server would refuse
+  such a report, and a refused report also removes that process's earlier
+  record. A relative `--cwd` is made absolute against the current directory.
 - **Where it writes.** To the controlling terminal (`/dev/tty`). A process
   with no controlling terminal gets an error; pass the report through a
   program that has one.

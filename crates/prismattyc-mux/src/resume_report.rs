@@ -25,6 +25,11 @@ const MAX_REPORT_BYTES: usize = 2048;
 /// How many ancestors are searched for the owner.
 const MAX_ANCESTORS: usize = 32;
 
+/// How many ancestors a clear with no program and no `--pid` reports for. The
+/// terminal keeps only the newest 8 reports that arrive together, so this must
+/// not exceed 8 for every report to count.
+const MAX_CLEAR_OWNERS: usize = 8;
+
 /// What `pmux resume set` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -70,12 +75,40 @@ pub fn parse(args: &[String]) -> Result<Request> {
     if !request.clear && request.argv.is_empty() {
         bail!("no command to resume; {USAGE}");
     }
+    validate(&request)?;
     Ok(request)
 }
 
 /// The usage line.
 pub const USAGE: &str =
     "usage: pmux resume set [--cwd DIR] [--pid PID] -- COMMAND [ARGS...] | pmux resume set --clear [--pid PID] [-- COMMAND]";
+
+fn has_control(text: &str) -> bool {
+    text.chars()
+        .any(|ch| matches!(ch, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}'))
+}
+
+/// Refuse here what the server would refuse after signing, because a refused
+/// report also removes the owner's earlier record.
+fn validate(request: &Request) -> Result<()> {
+    if let Some(program) = request.argv.first() {
+        let bare = !program.is_empty() && !program.starts_with('-') && !program.contains('/');
+        if !(bare || Path::new(program).is_absolute()) {
+            bail!("the program must be a bare name or an absolute path, not {program:?}");
+        }
+    }
+    for arg in &request.argv {
+        if has_control(arg) {
+            bail!("an argument has a control character (such as a newline), which a resume report cannot carry");
+        }
+    }
+    if let Some(dir) = &request.cwd {
+        if has_control(&dir.to_string_lossy()) {
+            bail!("the directory has a control character, which a resume report cannot carry");
+        }
+    }
+    Ok(())
+}
 
 fn encode(text: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(text)
@@ -141,15 +174,18 @@ pub fn find_owner(
     None
 }
 
-/// The ancestors of `start`, nearest first, up to the limit.
-pub fn ancestors(start: u32, parent: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+/// The parents of `start`, nearest first, up to `limit`. `start` itself is a
+/// short-lived `pmux` and owns no record.
+pub fn ancestors(start: u32, parent: impl Fn(u32) -> Option<u32>, limit: usize) -> Vec<u32> {
     let mut found = Vec::new();
     let mut pid = start;
-    while pid > 1 && found.len() < MAX_ANCESTORS {
-        found.push(pid);
+    while found.len() < limit {
         match parent(pid) {
-            Some(next) => pid = next,
-            None => break,
+            Some(next) if next > 1 => {
+                found.push(next);
+                pid = next;
+            }
+            _ => break,
         }
     }
     found
@@ -177,7 +213,7 @@ pub fn sequences(
             })?;
             vec![owner]
         }
-        (None, None) => ancestors(start, parent),
+        (None, None) => ancestors(start, parent, MAX_CLEAR_OWNERS),
     };
     if owners.is_empty() {
         bail!("no process to report for");
@@ -235,6 +271,10 @@ mod tests {
     use super::*;
     use crate::program_resume::{check, Verdict};
 
+    fn work() -> PathBuf {
+        std::env::temp_dir().join("work")
+    }
+
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_string()).collect()
     }
@@ -244,7 +284,7 @@ mod tests {
     }
 
     fn verdict_for(request: &Request, token: &str, signed_with: &str) -> Verdict {
-        let body = body(request, 4242, 1_000, Path::new("/work"));
+        let body = body(request, 4242, 1_000, work().as_path());
         let sequence = sequence(&body, signed_with);
         let text = String::from_utf8(sequence).unwrap();
         let inner = text
@@ -271,7 +311,7 @@ mod tests {
     fn a_relative_directory_is_reported_as_an_absolute_one() {
         match verdict_for(&request(&["--cwd", "sub/dir", "--", "nvim"]), "tok", "tok") {
             Verdict::Set { cwd, .. } => {
-                assert_eq!(cwd.as_deref(), Some(Path::new("/work/sub/dir")));
+                assert_eq!(cwd, Some(work().join("sub/dir")));
             }
             other => panic!("expected a set, got {other:?}"),
         }
@@ -280,7 +320,7 @@ mod tests {
     #[test]
     fn the_current_directory_is_reported_when_none_is_given() {
         match verdict_for(&request(&["--", "nvim"]), "tok", "tok") {
-            Verdict::Set { cwd, .. } => assert_eq!(cwd.as_deref(), Some(Path::new("/work"))),
+            Verdict::Set { cwd, .. } => assert_eq!(cwd, Some(work())),
             other => panic!("expected a set, got {other:?}"),
         }
     }
@@ -330,7 +370,7 @@ mod tests {
             &request(&["--", "nvim"]),
             "tok",
             1_000,
-            Path::new("/work"),
+            work().as_path(),
             10,
             |_| None,
             |_| Some(PathBuf::from("/bin/sh")),
@@ -345,13 +385,46 @@ mod tests {
             &request(&["--clear"]),
             "tok",
             1_000,
-            Path::new("/work"),
+            work().as_path(),
             10,
             |pid| (pid < 30).then_some(pid + 10),
             |_| None,
         )
         .unwrap();
-        assert_eq!(sequences.len(), 3);
+        assert_eq!(sequences.len(), 2);
+        assert!(String::from_utf8_lossy(&sequences[0]).contains("pid=20:"));
+        assert!(String::from_utf8_lossy(&sequences[1]).contains("pid=30:"));
+    }
+
+    #[test]
+    fn a_clear_never_reports_more_than_the_terminal_keeps() {
+        let sequences = sequences(
+            &request(&["--clear"]),
+            "tok",
+            1_000,
+            work().as_path(),
+            100,
+            |pid| Some(pid + 1),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(sequences.len(), 8);
+        assert!(String::from_utf8_lossy(&sequences[0]).contains("pid=101:"));
+    }
+
+    #[test]
+    fn a_command_the_protocol_cannot_carry_is_refused_before_anything_is_signed() {
+        for list in [
+            &["--", "nvim", "a\nb"][..],
+            &["--", "nvim", "a\u{7f}"][..],
+            &["--", "./run.sh"][..],
+            &["--", "-nvim"][..],
+            &["--", ""][..],
+            &["--cwd", "a\nb", "--", "nvim"][..],
+        ] {
+            assert!(parse(&args(list)).is_err(), "{list:?}");
+        }
+        assert!(parse(&args(&["--", "/usr/bin/nvim", "-S", "a b"])).is_ok());
     }
 
     #[test]
@@ -360,7 +433,7 @@ mod tests {
             &request(&["--pid", "77", "--", "nvim"]),
             "tok",
             1_000,
-            Path::new("/work"),
+            work().as_path(),
             10,
             |_| None,
             |_| None,
@@ -377,7 +450,7 @@ mod tests {
             &request(&["--pid", "77", "--", "nvim", &long]),
             "tok",
             1_000,
-            Path::new("/work"),
+            work().as_path(),
             10,
             |_| None,
             |_| None,

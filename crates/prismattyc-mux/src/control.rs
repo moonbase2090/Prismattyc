@@ -18944,6 +18944,7 @@ function Read-Exact([int]$Count) {
         stream.send(ClientFrame::Input {
             bytes: b"pane-stream-42\r".to_vec(),
         });
+        let typed = Instant::now();
         let mut output = String::new();
         let seen = stream.until("the echo", |frame| {
             if let ServerFrame::Output { bytes, .. } = frame {
@@ -18967,10 +18968,38 @@ function Read-Exact([int]$Count) {
         stream.send(ClientFrame::Ping { token: 7 });
         stream.until("the pong", |frame| *frame == ServerFrame::Pong { token: 7 });
 
-        // With no more keys the lease is given back.
+        // With no more keys the lease is given back at its idle deadline,
+        // not on the reader's next 500 ms tick (which lands at 1000 ms).
         stream.until("the lease released", |frame| {
             *frame == ServerFrame::Lease { holder: 0 }
         });
+        let idle = typed.elapsed();
+        assert!(
+            idle >= Duration::from_millis(700) && idle < Duration::from_millis(950),
+            "the lease came back after {idle:?}"
+        );
+
+        // The page's size reaches the pane, and comes back as SIZE.
+        stream.send(ClientFrame::Resize {
+            cols: 100,
+            rows: 30,
+            cell_px_w: 9,
+            cell_px_h: 18,
+        });
+        let seen = stream.until("the size", |frame| {
+            matches!(
+                frame,
+                ServerFrame::Size {
+                    cols: 100,
+                    rows: 30,
+                    ..
+                }
+            )
+        });
+        let ServerFrame::Size { seq, .. } = seen.last().unwrap() else {
+            unreachable!()
+        };
+        assert!(*seq > through_seq, "SIZE carries its event seq");
         drop(stream);
         drop(server);
     }

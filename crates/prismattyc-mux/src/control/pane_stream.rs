@@ -165,6 +165,48 @@ impl ControlPlane {
         Ok(None)
     }
 
+    /// The client's size for a stream's pane, applied to the pane's window as
+    /// any viewer's size is. It does not force the size: a smaller page does
+    /// not shrink a pane another viewer is using. A change comes back to
+    /// every stream as SIZE.
+    pub(super) fn stream_resize(
+        &mut self,
+        client_raw: u64,
+        pane_raw: u64,
+        cols: u16,
+        rows: u16,
+        cell_px: Option<(u16, u16)>,
+    ) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let Ok(pane) = pane_id(pane_raw) else {
+            return;
+        };
+        let window = self.domain.sessions().find_map(|session| {
+            session.windows.iter().copied().find(|window| {
+                self.domain
+                    .window(*window)
+                    .is_some_and(|window| window.layout.panes().contains(&pane))
+            })
+        });
+        let Some(window) = window else {
+            return;
+        };
+        let _ = self.handle(ControlRequest::Resize {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            window_id: window.get(),
+            cols: u32::from(cols),
+            rows: u32::from(rows),
+            cell_width_px: cell_px.map(|(width, _)| u32::from(width)),
+            cell_height_px: cell_px.map(|(_, height)| u32::from(height)),
+            client_id: Some(client_raw),
+            fit: false,
+            host: false,
+        });
+    }
+
     /// Give up the lease a stream took, if it still holds it.
     pub(super) fn stream_release(&mut self, client_raw: u64, pane_raw: u64) {
         if self.stream_lease(pane_raw) == Some(client_raw) {
@@ -187,6 +229,8 @@ pub(super) fn open(
     let ControlRequest::OpenPaneStream {
         pane_id: pane_raw,
         from_seq,
+        cols: client_cols,
+        rows: client_rows,
         ..
     } = *request
     else {
@@ -202,12 +246,22 @@ pub(super) fn open(
     if plane.domain.pane(pane).is_none() {
         return Err(stale_id("pane", pane_raw));
     }
+    if plane
+        .live
+        .as_ref()
+        .and_then(|live| live.pane_cells(pane_raw))
+        .is_none()
+    {
+        return Err(stale_id("pane", pane_raw));
+    }
+    let client_id = plane.stream_client(existing)?;
+    // The client's size at open counts like its first RESIZE.
+    plane.stream_resize(client_id, pane_raw, client_cols, client_rows, None);
     let (cols, rows) = plane
         .live
         .as_ref()
         .and_then(|live| live.pane_cells(pane_raw))
         .ok_or_else(|| stale_id("pane", pane_raw))?;
-    let client_id = plane.stream_client(existing)?;
     let lease = plane.stream_lease(pane_raw);
     Ok(Opened {
         client_id,
@@ -431,7 +485,19 @@ fn receive(
                         Err(_) => {}
                     }
                 }
-                ClientFrame::Resize { .. } => {}
+                ClientFrame::Resize {
+                    cols,
+                    rows,
+                    cell_px_w,
+                    cell_px_h,
+                } => {
+                    let cell_px =
+                        (cell_px_w > 0 && cell_px_h > 0).then_some((cell_px_w, cell_px_h));
+                    plane
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .stream_resize(client, pane, cols, rows, cell_px);
+                }
                 ClientFrame::Ack { seq } => {
                     acked.fetch_max(seq, Ordering::AcqRel);
                 }
@@ -450,6 +516,13 @@ fn receive(
                 .stream_release(client, pane);
             last_input = None;
         }
+        // Wake for the lease's idle deadline itself, not the next read tick.
+        let wait = last_input.map_or(IO_TIMEOUT, |at| {
+            LEASE_IDLE
+                .saturating_sub(at.elapsed())
+                .clamp(Duration::from_millis(1), IO_TIMEOUT)
+        });
+        let _ = reader.get_ref().set_read_timeout(Some(wait));
         match reader.get_mut().read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),

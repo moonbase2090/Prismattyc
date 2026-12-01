@@ -16,7 +16,6 @@ use crate::config::ToastLevel;
 pub enum ToastKind {
     Info,
     Error,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Notice,
 }
 

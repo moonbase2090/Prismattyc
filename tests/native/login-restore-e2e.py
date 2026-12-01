@@ -299,7 +299,8 @@ def reboot(f, with_host, capture=None):
     host = f.spawn("prismattyc-host") if with_host else None
     def checkpoint_ready():
         files = list((f.root / "data/prismattyc/workspaces").glob("*/workspace.json"))
-        return len(files) == 1 and json.loads(files[0].read_text()).get("view", {}).get("space") == "restored"
+        # The first checkpoint lands before the host view exists ("view": null).
+        return len(files) == 1 and (json.loads(files[0].read_text()).get("view") or {}).get("space") == "restored"
     wait_for(checkpoint_ready, "durable workspace and host view")
     if host:
         wait_for(lambda: restored_host(f), "initial host auto-restore")
@@ -436,6 +437,215 @@ def crash_loop(f):
     return {"case": "crash-loop", "crashes": record["crashes"], "cause": record["cause"],
             "seconds_to_give_up": round(elapsed, 1), "result": "PASS"}
 
+
+def sigterm_save(f):
+    """SIGTERM while a pane writes output: the layout and the scrollback tail are there after the restart."""
+    # No checkpoints (start at login off, a daemon started directly): only the
+    # save on SIGTERM can bring anything back.
+    config = f.root / "config/prismattyc/config.toml"
+    config.write_text(config.read_text().replace("start_at_login = true", "start_at_login = false"))
+    f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
+    daemon = f.daemon()
+    f.cli("new", "--no-attach", "busy", "--", "/bin/sh", "-c",
+          "i=0; while :; do i=$((i+1)); echo busy-line-$i; sleep 0.02; done")
+    f.cli("new", "--no-attach", "split", "--", "/bin/sh", "-c", "exec sleep 120")
+    window = next(s for s in f.snapshot() if s["name"] == "split")["windows"][0]
+    f.request("split", window_id=window["id"], target_pane_id=window["panes"][0]["id"], axis="vertical",
+              ratio=0.6, spawn=dict(program="/bin/sh", argv=["-c", "exec sleep 120"], cwd=str(f.root), env={}))
+    busy = next(s for s in f.snapshot() if s["name"] == "busy")["windows"][0]["panes"][0]["id"]
+    def latest():
+        lines = [line for line in f.cli("save-buffer", busy, "-").splitlines() if line.startswith("busy-line-")]
+        return int(lines[-1].rsplit("-", 1)[1]) if lines else 0
+    marker = wait_for(lambda: latest() if latest() >= 50 else None, "output flowing")
+    workspaces = f.root / "data/prismattyc/workspaces"
+    assert not list(workspaces.glob("*/workspace.json")), "nothing was saved before the signal"
+    os.kill(daemon.pid, signal.SIGTERM)
+    status = daemon.wait(timeout=20)
+    assert status == 0, f"SIGTERM must end the daemon in order, exit {status}"
+    f.cli("up", "--restore-workspace")
+    after = {s["name"]: s for s in f.snapshot()}
+    assert set(after) >= {"busy", "split"}, sorted(after)
+    assert len(after["split"]["windows"][0]["panes"]) == 2, "the split layout came back"
+    restored = after["busy"]["windows"][0]["panes"][0]["id"]
+    history = f.cli("save-buffer", restored, "-", "--history")
+    assert f"busy-line-{marker}" in history, history[-1500:]
+    f.cli("stop")
+    return {"case": "sigterm-save", "exit": status, "layout": "restored",
+            "scrollback_marker": f"busy-line-{marker}", "result": "PASS"}
+
+
+def snapshots_cli(f):
+    """`pmux workspace snapshots` lists the rolling copies and restores an earlier layout."""
+    daemon = f.daemon()
+    snapshots = lambda: json.loads(f.cli("workspace", "snapshots", "--json"))
+    # The first checkpoint is copied at once; later ones at most every 15 minutes.
+    first = wait_for(lambda: (lambda found: found[0] if found else None)(snapshots()), "first snapshot")
+    f.cli("new", "--no-attach", "later", "--", "/bin/sh", "-c", "exec sleep 120")
+    f.cli("stop", "--save")
+    daemon.wait(timeout=20)
+    listed = f.cli("workspace", "snapshots")
+    assert str(first["id"]) in listed, listed
+    restored = f.cli("workspace", "snapshots", "restore", str(first["id"]))
+    kept = int(restored.split("is snapshot ")[1].split()[0])
+    f.cli("up", "--restore-workspace")
+    names = {s["name"] for s in f.snapshot()}
+    assert "later" not in names, f"the earlier layout came back: {names}"
+    stopped = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "workspace", "snapshots",
+                              "restore", str(kept)], env=f.env, cwd=f.root, text=True, capture_output=True)
+    assert stopped.returncode != 0 and "stop it first" in stopped.stderr, stopped.stderr
+    f.cli("stop", "--save")
+    saved_file = next((f.root / "data/prismattyc/workspaces").glob("*/workspace.json"))
+    before = saved_file.read_bytes()
+
+    def refused(snapshot_id, says):
+        result = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "workspace", "snapshots",
+                                 "restore", str(snapshot_id)], env=f.env, cwd=f.root, text=True, capture_output=True)
+        assert result.returncode != 0 and says in result.stderr, result.stderr
+        assert saved_file.read_bytes() == before, "a refused restore changed the saved workspace"
+
+    # A snapshot the server could not load (no version, ids or layout).
+    broken = saved_file.with_name("snapshots") / "workspace-42.json"
+    broken.write_text('{"sessions":[]}')
+    refused(42, "not a workspace the server can load")
+    # Something may be starting the server: a supervisor, or a daemon that
+    # holds the instance lock before its socket answers.
+    for lock, says in ((f.socket.with_suffix(".login.lock"), "a supervisor is running"),
+                       (f.socket.with_suffix(".lock"), "starting or running")):
+        with open(lock, "a+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            refused(kept, says)
+    f.cli("workspace", "snapshots", "restore", str(kept))
+    f.cli("up", "--restore-workspace")
+    assert "later" in {s["name"] for s in f.snapshot()}, "the replaced workspace was kept and restores"
+    f.cli("stop")
+    return {"case": "snapshots-cli", "listed": len(snapshots()), "restored_earlier": True,
+            "kept_replaced": True, "refused_while_running": True, "refused_unloadable": True,
+            "refused_while_starting": True, "result": "PASS"}
+def login_off(f):
+    """Turn off start at login and restore workspace for this fixture."""
+    config = f.root / "config/prismattyc/config.toml"
+    config.write_text(config.read_text().replace("start_at_login = true", "start_at_login = false"))
+
+
+def saved_names(f):
+    names = set()
+    for path in (f.root / "data/prismattyc/workspaces").glob("*/workspace.json"):
+        names.update(session["name"] for session in json.loads(path.read_text())["sessions"])
+    return names
+
+
+def crash_restore_login_off(f):
+    """With login restore off, a supervised daemon still checkpoints, so a crash brings its sessions back."""
+    login_off(f)
+    assert "started pmuxd" in f.cli("up")
+    pidfile = f.socket.with_suffix(".pid")
+    original = wait_for(lambda: int(pidfile.read_text()), "daemon PID")
+    f.cli("new", "--no-attach", "kept", "--", "/bin/sh", "-c", "exec sleep 120")
+    wait_for(lambda: "kept" in saved_names(f), "a checkpoint with login restore off")
+    os.kill(original, signal.SIGKILL)
+    wait_for(lambda: int(pidfile.read_text()) != original, "crash restart")
+    wait_for(lambda: any(s["name"] == "kept" for s in f.snapshot()), "the session came back")
+    record = wait_for(lambda: (lambda r: r if r.get("restored") is not None else None)(
+        json.loads(f.socket.with_suffix(".crash.json").read_text())), "crash record answered")
+    assert record["restored"] >= 1, record
+    # The checkpoint does not turn login restore on.
+    status = f.cli("login", "status")
+    assert "login restore: disabled" in status, status
+    f.cli("stop")
+    return {"case": "crash-restore-login-off", "restored": record["restored"],
+            "login_restore": "disabled", "result": "PASS"}
+
+
+def stale_save_set_aside(f, read_only=False, archived=False, fail_first_fresh=False):
+    """A crash of a daemon that never kept the workspace current does not restore an old Save and stop.
+
+    With read_only the workspace directory cannot be changed, so the old file
+    cannot be moved aside: the next daemon must still start without it. With
+    archived the old session is also in a saved Space, which a daemon with no
+    workspace would otherwise import: a fresh start must skip that too. With
+    fail_first_fresh the first fresh server exits before its first checkpoint,
+    and the retry must still start fresh.
+    """
+    login_off(f)
+    first = f.daemon()
+    f.cli("new", "--no-attach", "old", "--", "/bin/sh", "-c", "exec sleep 120")
+    if archived:
+        f.cli("space", "save", "archived", "old")
+    f.cli("stop", "--save")
+    first.wait(timeout=20)
+    assert "old" in saved_names(f), "Save and stop wrote the old session"
+    # Started directly, with login restore off: this daemon neither restores
+    # nor checkpoints, so the saved workspace is now out of date.
+    second = f.daemon()
+    f.cli("new", "--no-attach", "current", "--", "/bin/sh", "-c", "exec sleep 120")
+    failed_once = f.root / "fresh-failed"
+    if fail_first_fresh:
+        f.env["FRESH_FAILED"] = str(failed_once)
+        f.env["PMUX_SERVER"] = str(stand_in(f, "pmuxd-fail-first-fresh", (
+            'if [ "$PRISMATTYC_SUPERVISED" = fresh ] && [ ! -f "$FRESH_FAILED" ]; then\n'
+            '  : > "$FRESH_FAILED"\n'
+            '  exit 19\n'
+            'fi\n'
+            'exec "$REAL" "$@"\n')))
+    assert "already running" in f.cli("up"), "pmux up adopts the running daemon"
+    wait_for(lambda: any("login supervise" in line for line in subprocess.run(
+        ["ps", "-axo", "command="], text=True, capture_output=True).stdout.splitlines()
+        if str(f.socket) in line), "the adopting supervisor")
+    workspace_dir = next((f.root / "data/prismattyc/workspaces").glob("*/workspace.json")).parent
+    if read_only:
+        workspace_dir.chmod(0o500)
+    try:
+        os.kill(second.pid, signal.SIGKILL)
+        pidfile = f.socket.with_suffix(".pid")
+        wait_for(lambda: int(pidfile.read_text()) != second.pid and f.snapshot()
+                 and (failed_once.exists() or not fail_first_fresh), "crash restart", timeout=40)
+        names = {s["name"] for s in f.snapshot()}
+    finally:
+        workspace_dir.chmod(0o700)
+    assert "old" not in names, f"an out-of-date saved workspace came back: {names}"
+    kept = list(workspace_dir.glob("workspace-set-aside-*.json"))
+    if read_only:
+        # Moving the file failed; the new daemon still started fresh.
+        assert kept == [], kept
+    else:
+        assert len(kept) == 1 and "old" in kept[0].read_text(), kept
+    f.cli("stop")
+    case = ("stale-save-read-only" if read_only else "stale-save-fresh-retry" if fail_first_fresh
+            else "stale-save-archived-space" if archived else "stale-save-set-aside")
+    return {"case": case,
+            "sessions_after": sorted(names), "set_aside": len(kept) == 1, "result": "PASS"}
+
+
+def adopted_daemon_gone_at_first_look(f):
+    """A daemon `pmux up` adopts can go away before the supervisor's first look.
+
+    `pmux up` sees the daemon running and starts a supervisor to adopt it; the
+    daemon dies before that supervisor looks. That daemon never kept the
+    saved workspace current, so the supervisor must still start fresh and set
+    the old Save aside, not restore it. The case makes the order certain: the
+    daemon is gone before the adopting supervisor starts.
+    """
+    login_off(f)
+    first = f.daemon()
+    f.cli("new", "--no-attach", "old", "--", "/bin/sh", "-c", "exec sleep 120")
+    f.cli("stop", "--save")
+    first.wait(timeout=20)
+    assert "old" in saved_names(f), "Save and stop wrote the old session"
+    second = f.daemon()
+    f.cli("new", "--no-attach", "current", "--", "/bin/sh", "-c", "exec sleep 120")
+    workspace_dir = next((f.root / "data/prismattyc/workspaces").glob("*/workspace.json")).parent
+    os.kill(second.pid, signal.SIGKILL)
+    second.wait(timeout=5)
+    f.spawn("pmux", "--socket", f.socket, "login", "supervise", "--adopt")
+    pidfile = f.socket.with_suffix(".pid")
+    wait_for(lambda: int(pidfile.read_text()) != second.pid and f.snapshot(), "the next daemon", timeout=40)
+    names = {s["name"] for s in f.snapshot()}
+    assert "old" not in names, f"an out-of-date saved workspace came back: {names}"
+    kept = list(workspace_dir.glob("workspace-set-aside-*.json"))
+    assert len(kept) == 1 and "old" in kept[0].read_text(), kept
+    f.cli("stop")
+    return {"case": "adopt-gone-first-look", "sessions_after": sorted(names), "set_aside": True,
+            "result": "PASS"}
 
 def new_install(f):
     config = f.root / "config/prismattyc/config.toml"
@@ -793,13 +1003,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -810,6 +1020,14 @@ def main():
                           "supervisor": lambda: supervisor(fixture), "new-install": lambda: new_install(fixture),
                           "up-crash-restart": lambda: up_crash_restart(fixture),
                           "crash-loop": lambda: crash_loop(fixture),
+                          "sigterm-save": lambda: sigterm_save(fixture),
+                          "snapshots-cli": lambda: snapshots_cli(fixture),
+                          "crash-restore-login-off": lambda: crash_restore_login_off(fixture),
+                          "stale-save-set-aside": lambda: stale_save_set_aside(fixture),
+                          "stale-save-read-only": lambda: stale_save_set_aside(fixture, read_only=True),
+                          "stale-save-archived-space": lambda: stale_save_set_aside(fixture, archived=True),
+                          "stale-save-fresh-retry": lambda: stale_save_set_aside(fixture, archived=True, fail_first_fresh=True),
+                          "adopt-gone-first-look": lambda: adopted_daemon_gone_at_first_look(fixture),
                           "migration": lambda: migration(fixture, args.host),
                           "corrupt": lambda: corrupt_checkpoint(fixture), "service": lambda: service(fixture),
                           "live-update": lambda: live_update(fixture),

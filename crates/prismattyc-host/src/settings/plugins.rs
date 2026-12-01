@@ -31,6 +31,8 @@ struct Snapshot {
     restart: Vec<PendingPlugin>,
     /// Why that could not be read, when it could not.
     restart_unknown: Option<String>,
+    /// The last catalog or release fetch failed. Rows are the previous list.
+    stale: bool,
 }
 
 struct Draft {
@@ -419,15 +421,29 @@ impl Page {
             });
             if let Some(snapshot) = &self.snapshot {
                 if !snapshot.restart.is_empty() {
-                    row(
-                        "Restart to finish plug-in updates".into(),
-                        restart_text(&snapshot.restart),
-                        Action::None,
-                    );
+                    let detail = restart_text(&snapshot.restart);
+                    if snapshot.stale {
+                        row(
+                            "Saved plug-in updates are stale".into(),
+                            format!("Last list, not a new install: {detail}"),
+                            Action::None,
+                        );
+                    } else {
+                        row(
+                            "Restart to finish plug-in updates".into(),
+                            detail,
+                            Action::None,
+                        );
+                    }
                     row(
                         "Restart now".into(),
-                        "Lists the running sessions. Save and restart applies the pmux server in that step."
-                            .into(),
+                        if snapshot.stale {
+                            "The catalog fetch failed. Restart still applies the last saved list."
+                                .into()
+                        } else {
+                            "Lists the running sessions. Save and restart applies the pmux server in that step."
+                                .into()
+                        },
                         Action::RestartNow,
                     );
                 } else if let Some(reason) = &snapshot.restart_unknown {
@@ -493,11 +509,18 @@ impl Page {
                     .as_ref()
                     .and_then(|snapshot| snapshot.states.iter().find(|state| state.id == id));
                 let update = self.update_for(&id);
-                let detail = format!(
+                let mut detail = format!(
                     "{} · {}",
                     installed_text(state),
                     status_text(state, update.as_deref())
                 );
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.stale)
+                {
+                    detail = format!("Stale · {detail}");
+                }
                 row(id.clone(), detail, Action::Open(id));
             }
         }
@@ -714,7 +737,16 @@ impl Page {
                     self.run(command);
                 }
             }
-            Err(error) => self.notice = format!("{error}. Refresh to check the saved state."),
+            Err(error) => {
+                if fetch_failure(&error) {
+                    if let Some(snapshot) = self.snapshot.as_mut() {
+                        snapshot.stale = true;
+                    }
+                    self.notice = "No network, or the catalog fetch failed. The list below is the last one saved. Refresh to check it.".into();
+                } else {
+                    self.notice = format!("{error}. Refresh to check the saved state.");
+                }
+            }
         }
         true
     }
@@ -801,6 +833,7 @@ fn load(
         summary,
         restart,
         restart_unknown,
+        stale: false,
     })
 }
 
@@ -867,6 +900,20 @@ fn update_summary(waiting: &[(String, String)]) -> String {
     } else {
         format!("{summary} · plug-ins you turned off stay off")
     }
+}
+
+/// A release or catalog download failed. The updater used to report that as
+/// "no usable release … Nothing was installed", which is a fetch failure.
+fn fetch_failure(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("no usable release")
+        || lower.contains("could not fetch")
+        || lower.contains("no network")
+        || lower.contains("download failed")
+        || lower.contains("https download")
+        || lower.contains("curl is required")
+        || lower.contains("plug-in catalog")
+        || lower.contains("read page")
 }
 
 fn check_summary(waiting: &[(String, String)]) -> String {
@@ -1093,5 +1140,71 @@ mod tests {
             "Could not check the installed release: the installed daemon reported an unreadable version"
         );
         assert!(!labels(&unknown).contains(&"Restart now".to_owned()));
+    }
+
+    fn fail_load(page: &mut Page, error: &str) {
+        let (send, receive) = mpsc::channel();
+        page.pending = Some(Pending {
+            receive,
+            stopped: Arc::new(AtomicBool::new(false)),
+            closer: Arc::new(Mutex::new(None)),
+        });
+        send.send(Err(error.to_owned())).unwrap();
+        assert!(page.poll());
+    }
+
+    #[test]
+    fn a_failed_catalog_fetch_marks_the_old_list_stale() {
+        let mut page = loaded(
+            vec![PendingPlugin {
+                id: "org.example.reader".into(),
+                from: Some("1.2.0".into()),
+                to: "1.3.0".into(),
+            }],
+            None,
+        );
+        page.snapshot
+            .as_mut()
+            .unwrap()
+            .states
+            .push(state(true, Observed::Running, None));
+        assert!(labels(&page)
+            .iter()
+            .any(|label| label == "Restart to finish plug-in updates"));
+        fail_load(
+            &mut page,
+            "no usable release from moonbase2090/Prismattyc; releases start at 0.2.0. Nothing was installed",
+        );
+        let notice = page.notice();
+        assert!(
+            notice.contains("No network") || notice.contains("fetch failed"),
+            "{notice}"
+        );
+        assert!(!notice.contains("no usable release"), "{notice}");
+        assert!(!notice.contains("Nothing was installed"), "{notice}");
+        let items = page.items();
+        assert!(
+            items
+                .iter()
+                .all(|row| row.label != "Restart to finish plug-in updates"),
+            "the pending restart must not read as a fresh install"
+        );
+        let stale = items
+            .iter()
+            .find(|row| row.label == "Saved plug-in updates are stale")
+            .expect("stale restart row");
+        assert!(stale.detail.contains("org.example.reader"));
+        assert!(stale.detail.contains("1.2.0"));
+        assert!(stale.detail.to_ascii_lowercase().contains("last list"));
+        let package = items
+            .iter()
+            .find(|row| row.label == "org.example.reader")
+            .expect("saved package row");
+        assert!(package.detail.starts_with("Stale"), "{}", package.detail);
+
+        let mut other = loaded(vec![], None);
+        fail_load(&mut other, "Plug-in panel closed");
+        assert!(!other.notice().contains("No network"), "{}", other.notice());
+        assert!(!other.snapshot.as_ref().unwrap().stale);
     }
 }

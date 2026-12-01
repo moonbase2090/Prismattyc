@@ -977,8 +977,10 @@ first space file that lists the session. When no file lists it, those
 chords cycle every non-default session.
 `C-\ 1`–`C-\ 9` jump by index and are reserved (not forwarded to the
 child). Space-attach chrome (`--space` or `$PMUX_SPACE`) shows
-`space NAME · session X (i/n)` after the MailAttention letter cell,
-with one blank cell between the letter and the text.
+`space NAME · session X (i/n)` on its own row above the terminal grid,
+after the MailAttention letter cell, with one blank cell between the
+letter and the text. The pane is one row shorter than the terminal so
+the line does not cover the first row or the cursor.
 When that hinted attach no longer has a space file for the session, the
 chrome shows `session X` with no space prefix. A plain attach has no
 identity row. Nested attach inside `prismattyc-host` (`PRISMATTYC_HOST=1`)

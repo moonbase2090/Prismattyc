@@ -73,8 +73,22 @@ removing the executable. `--keep-data` preserves the workspace checkpoint.
 
 ## Saved state
 
-While enabled, the daemon checkpoints once per second and at orderly
-shutdown. The private, versioned JSON file is under the Prismattyc data
+A daemon its supervisor started (the default, see
+[Crash supervision](#crash-supervision)) checkpoints its workspace whether or
+not start at login is on, and starts from the saved workspace, so a crash, a
+stop and a later `pmux up` all bring the sessions back. Start at login then
+only decides whether the daemon starts when you log in. A daemon started some
+other way checkpoints and restores only while start at login is on.
+
+The daemon checkpoints right after it starts, then once per second when
+something changed, and at orderly shutdown. If the supervisor adopted a
+daemon that did not keep the checkpoint current and that daemon crashes, the
+supervisor does not restore the older saved workspace: it starts the next
+daemon fresh and moves the old file to `workspace-set-aside-<time>.json` in the
+same directory. If the file cannot be moved, the next daemon still starts
+fresh without it. The
+checkpoint never changes the start at login setting or its default. The
+private, versioned JSON file is under the Prismattyc data
 directory's `workspaces/<instance-hash>` directory. Atomic replacement keeps
 a partial write from replacing the last complete checkpoint. The key stays
 stable when reboot removes the runtime directory or its socket.
@@ -110,6 +124,41 @@ An already running older daemon continues undisturbed. It begins writing
 checkpoints after it next starts with the new executable. Its saved Spaces
 provide the initial migration state.
 
+## Saving when the system ends the server
+
+The server saves its workspace and every pane's scrollback before it stops
+when the system ends it, whether or not start at login is on:
+
+- SIGTERM and SIGHUP (launchd sends SIGTERM at logout and power-off on
+  macOS; systemd sends it when it stops a service or shuts down; a plain
+  `kill` does too) end the server in order, as `pmux stop` does, after a
+  save.
+- On Linux the server holds a systemd-logind delay inhibitor for shutdown
+  ("Saving terminal sessions" in `systemd-inhibit --list`). When logind
+  announces the shutdown, the server saves and releases the inhibitor at once;
+  logind waits at most its `InhibitDelayMaxSec` (5 seconds by default).
+  Without logind or a system bus the server runs as before and SIGTERM still
+  saves.
+- On Windows a hidden window receives the session-end message (logoff,
+  restart, shut down). The server saves and lets Windows go on within 5
+  seconds. It never blocks the logoff.
+
+The log says what ended the server and how many sessions it saved, for
+example `pmuxd: SIGTERM: saved 4 sessions before stopping`. The next start
+with the saved workspace (`pmux up --restore-workspace`, or any start while
+start at login is on) brings back the layout and the scrollback.
+
+## Layout history
+
+Whenever the checkpoint changes, the server also keeps a copy of it in
+`snapshots/` beside the checkpoint, at most one every 15 minutes, and keeps
+the newest 48 (about twelve hours of changes).
+
+| Command | Effect |
+| --- | --- |
+| `pmux workspace snapshots` | List the snapshots, newest first: ID, time, session count and names. `--json` prints them as JSON. |
+| `pmux workspace snapshots restore ID` | Make snapshot ID the saved workspace. The server must be stopped (`pmux stop --save`); the workspace it replaces is kept as a new snapshot. Then `pmux up --restore-workspace`. |
+
 ## Host startup
 
 The host offers **Restore workspace** as its first action. With login restore
@@ -128,7 +177,12 @@ Host-owned blank terminals retain the separate
 ## Verification
 
 `cargo test -p prismattyc-mux --test workspace_restart` exercises the real
-daemon and CLI in private directories. The cases cover duplicate daemon
+daemon and CLI in private directories. The `sigterm-save` case sends SIGTERM
+while a pane writes output and checks the layout and the scrollback tail
+after the restore; `snapshots-cli` lists and restores layout snapshots.
+`python3 scripts/test-save-on-shutdown.py --bins DIR` ends a private server
+the way each OS does (SIGTERM, or WM_ENDSESSION on Windows) and runs in CI
+on Linux, macOS and Windows. The cases cover duplicate daemon
 starts, concurrent CLI starts, reboot with runtime-directory deletion,
 foreground replay and policy changes, crash supervision, intentional stop,
 Space migration, explicit opt-out, and malformed checkpoint preservation.

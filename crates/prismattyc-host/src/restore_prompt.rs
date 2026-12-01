@@ -596,6 +596,11 @@ pub(super) fn status(host: &HostState) -> serde_json::Value {
 }
 
 pub(super) fn paint(host: &mut HostState, buffer: &mut [u32], width: usize, height: usize) {
+    // The splash is painted underneath this call and owns the pointer until
+    // it is dismissed, so a card here would look clickable and not be.
+    if host.splash.is_some() {
+        return;
+    }
     let Some(prompt) = host.restore_prompt.as_ref() else {
         return;
     };
@@ -606,7 +611,7 @@ pub(super) fn paint(host: &mut HostState, buffer: &mut [u32], width: usize, heig
         rows: &rows,
     }];
     let frame = PaletteFrame {
-        layout_mode: PaletteLayoutMode::FixedHeight,
+        layout_mode: PaletteLayoutMode::ContentFit,
         query: None,
         query_focused: false,
         chips: None,

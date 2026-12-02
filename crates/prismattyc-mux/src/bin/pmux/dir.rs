@@ -40,9 +40,11 @@ pub(super) fn run(paths: &Paths, args: Vec<String>) -> Result<()> {
         Err(error) => DirListReply::from_result(Err(error)),
     };
     let mut out = std::io::stdout().lock();
-    serde_json::to_writer(&mut out, &reply)?;
-    writeln!(out)?;
-    out.flush()?;
+    let written = serde_json::to_writer(&mut out, &reply)
+        .map_err(std::io::Error::from)
+        .and_then(|()| writeln!(out))
+        .and_then(|()| out.flush());
+    prismattyc_mux::cli_output::checked(written)?;
     Ok(())
 }
 

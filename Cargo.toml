@@ -10,6 +10,7 @@ members = [
     "crates/prismattyc-labs",
     "crates/prismattyc-mux",
     "crates/prismattyc-protocol",
+    "crates/prismattyc-web",
     "crates/prismattyc-render",
     "crates/pmux-mcp",
     "crates/pmux-plugin-api",
@@ -23,7 +24,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.86"
+version = "0.3.87"
 edition = "2021"
 rust-version = "1.90"
 publish = false

@@ -2766,7 +2766,7 @@ mod layout_tests {
                 rows: &rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: PaletteLayoutMode::FixedSize,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -2913,7 +2913,7 @@ mod layout_tests {
                 rows: &rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: PaletteLayoutMode::FixedSize,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -3044,8 +3044,8 @@ mod layout_tests {
     }
 
     /// The panel goes through the same Graphite palette painter as the app.
-    /// Its vertical size is fixed across pages, while wider labels can widen
-    /// it; every option row is a pointer target (the hand cursor).
+    /// Settings, layout, and messages share one card; every option row is a
+    /// pointer target (the hand cursor).
     #[test]
     fn layout_panel_paints_at_the_settings_size_with_pointer_rows() {
         let Ok(font) = FontMetrics::load(14.0) else {
@@ -3072,7 +3072,7 @@ mod layout_tests {
                 rows: &rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: PaletteLayoutMode::FixedSize,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -3101,17 +3101,40 @@ mod layout_tests {
         };
         let layout_page = panel(Page::Layout, Some(LayoutMode::Bars));
         let settings_page = panel(Page::Settings, Some(LayoutMode::Bars));
-        let (small, _) = paint(&layout_page, theme::ThemeVariant::Dark);
-        let (large, _) = paint(&settings_page, theme::ThemeVariant::Dark);
+        let messages_page = panel(
+            Page::Messages(vec![("Queued".into(), "agent · just now".into())]),
+            None,
+        );
+        let (layout_card, _) = paint(&layout_page, theme::ThemeVariant::Dark);
+        let (settings_card, _) = paint(&settings_page, theme::ThemeVariant::Dark);
+        let (messages_card, _) = paint(&messages_page, theme::ThemeVariant::Dark);
+        let card = (
+            layout_card.panel_x,
+            layout_card.panel_y,
+            layout_card.panel_w,
+            layout_card.panel_h,
+        );
         assert_eq!(
-            (small.panel_y, small.panel_h),
-            (large.panel_y, large.panel_h),
-            "fixed-height panels keep their vertical position and height across pages"
+            (
+                settings_card.panel_x,
+                settings_card.panel_y,
+                settings_card.panel_w,
+                settings_card.panel_h
+            ),
+            card,
+            "settings must keep the layout card"
         );
-        assert!(
-            large.panel_w >= small.panel_w,
-            "the wider settings labels may expand the panel"
+        assert_eq!(
+            (
+                messages_card.panel_x,
+                messages_card.panel_y,
+                messages_card.panel_w,
+                messages_card.panel_h
+            ),
+            card,
+            "messages must keep the layout card"
         );
+        let small = layout_card;
         // Pointing at each option hits that row, and a context-menu row
         // shows the pointing hand.
         for row in 0..2 {
@@ -3370,7 +3393,6 @@ mod pt68_palette_width_tests {
                 .unwrap();
             let longest_name = longest.name.clone();
             palette.selected = selected;
-            let query = palette.query.clone();
             host.palette = Some(palette);
             host.dirty = true;
             App::paint(host).unwrap();
@@ -3392,35 +3414,22 @@ mod pt68_palette_width_tests {
                 "longest row is visible"
             );
 
-            let sections = [
-                PaletteSection {
-                    header: "RECENT",
-                    subtitle: "",
-                    rows: &view.recent,
-                },
-                PaletteSection {
-                    header: "MATCHES",
-                    subtitle: &query,
-                    rows: &view.matches,
-                },
-            ];
-            let header_width = sections
-                .iter()
-                .map(|section| cells(section.header) + cells(section.subtitle) + 2)
-                .max()
-                .unwrap();
-            let footer_width = cells("Enter run · Esc close · ↑↓/wheel move · C-←/→ filter");
-            let content_width = longest_width
-                .max(header_width)
-                .max(cells(&query) + 10)
-                .max(footer_width)
-                .max(20);
-            let screen_width = (size.width as usize / host.font.cell_w)
-                .saturating_sub(4)
-                .max(20);
-            assert!(content_width + inset_cells * 2 < screen_width);
-            let expected_width_cells = content_width + inset_cells * 2;
-            assert_eq!(panel_width_cells, expected_width_cells);
+            let cols = size.width as usize / host.font.cell_w;
+            let rows = size.height as usize / host.font.cell_h;
+            let fixed = crate::raster::palette_geom(cols, rows, host.font.cell_h);
+            let screen_width = cols.saturating_sub(4).max(20);
+            assert!(
+                panel_width_cells <= screen_width,
+                "the card stays inside the window"
+            );
+            assert_eq!(
+                panel_width_cells, fixed.width_cells,
+                "the palette keeps the window card; the longest row is {longest_width} cells"
+            );
+            assert!(
+                layout.panel_x >= host.font.cell_w,
+                "the card is inset, not flush with the window"
+            );
 
             if let Some(out) = &self.proof_out {
                 std::fs::create_dir_all(out).unwrap();
@@ -3439,7 +3448,7 @@ mod pt68_palette_width_tests {
                     "horizontal_inset_cells": inset_cells,
                     "longest_visible_row": longest_name,
                     "longest_row_content_cells": longest_width,
-                    "expected_panel_width_cells": expected_width_cells,
+                    "expected_panel_width_cells": fixed.width_cells,
                     "visible_rows": visible_rows,
                     "selected_row": selected,
                     "frame": "palette.png",

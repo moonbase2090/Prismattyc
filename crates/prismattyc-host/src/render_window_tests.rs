@@ -557,6 +557,7 @@ fn paint_in_real_window(restore_only: bool) {
             verify_background(host);
             verify_alt_screen_partial_and_scrollback(host);
             verify_pane_damage_and_chrome(host);
+            verify_server_protocol_cards(host);
             verify_render_guards(host);
             verify_caption_click(host);
             verify_decision_handlers(host);
@@ -2125,6 +2126,75 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
         thread::sleep(Duration::from_millis(70));
     }
     host.tab_strip_mode = prior_tab_strip_mode;
+}
+
+/// A server of another generation shows the server card naming the side to
+/// update, and an older server of this generation shows one notice. With
+/// `OVERLAY_FIT_SHOTS` set, each frame is also written as a PNG.
+fn verify_server_protocol_cards(host: &mut HostState) {
+    use crate::server_state::ServerState;
+    let size = host.window.inner_size();
+    let (width, height) = (size.width as usize, size.height as usize);
+    let shot = |host: &mut HostState, name: &str| {
+        let pixels = frame(host);
+        crate::overlay_fit_tests::write_png(name, &pixels, width, height);
+        pixels
+    };
+    let saved = host.server.clone();
+    host.server_card_dismissed = false;
+    host.server = ServerState::Failed("pmuxd startup failed: bind: address in use".into());
+    let failed = shot(host, "server-card-failed-today");
+    assert!(host.server_card_shown, "today's card");
+    host.server = ServerState::Incompatible {
+        server_generation: prismattyc_mux::PROTOCOL_VERSION - 1,
+        update_server: true,
+    };
+    let older = shot(host, "server-card-server-needs-update");
+    assert!(
+        host.server_card_shown,
+        "an older server's generation shows the card"
+    );
+    // The live update is offered only for the generation just before this
+    // build's, whose update requests the app still speaks.
+    let offered = crate::server_state::live_update_offered(prismattyc_mux::PROTOCOL_VERSION - 1);
+    assert_eq!(
+        crate::server_state::rows(&host.server).1,
+        if offered {
+            vec!["Update the pmux server now", "Open a local shell"]
+        } else {
+            vec!["Open a local shell"]
+        },
+        "the older generation's card"
+    );
+    host.server = ServerState::Incompatible {
+        server_generation: prismattyc_mux::PROTOCOL_VERSION + 1,
+        update_server: false,
+    };
+    let newer = shot(host, "server-card-app-needs-update");
+    assert!(
+        host.server_card_shown,
+        "a newer server's generation shows the card"
+    );
+    assert_ne!(older, failed, "the card says why");
+    assert_ne!(newer, older, "each side reads differently");
+    host.server = ServerState::Running;
+    let notice = crate::server_state::missing_notice(
+        None,
+        &prismattyc_mux::compat::ServerCompat::Compatible {
+            package_version: Some("0.3.83".into()),
+            features: Default::default(),
+        },
+    )
+    .expect("an older server's notice");
+    rail_toast(host, &notice);
+    let _ = shot(host, "server-older-feature-notice");
+    assert!(
+        !host.server_card_shown,
+        "an older server of this generation stays in use"
+    );
+    host.bell_toasts.clear();
+    host.server = saved;
+    let _ = frame(host);
 }
 
 /// The modal scrim learns of a change under it from the frame's damage, not

@@ -596,7 +596,11 @@ pub(super) fn event(app: &mut App, event: Event) {
             }
             if let Err(error) = relaunch(&resume) {
                 app.full_update = Flow::Restore(resume.clone());
-                show(app, &format!("{}\nCould not restart the app: {error:#}. Quit and reopen Prismattyc. Your session configuration is saved at {}.", resume.notice, resume.backup.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "no backup was requested".into())), &[]);
+                show(
+                    app,
+                    &relaunch_failure_text(&resume.notice, &error, resume.backup.as_deref()),
+                    &[],
+                );
             }
         }
         Event::Restored(Ok(text)) => {
@@ -893,7 +897,13 @@ fn install(
             (Some(file), !save, false)
         }
     };
-    let backup = file.clone().filter(|_| save && !restore_saved);
+    // A server one protocol generation behind gets a consent-only file: the
+    // sessions a live update may keep, with no layouts. It is not a backup,
+    // so nothing offers to restore it or says it is saved. Neither is a file
+    // that cannot be read back.
+    let saved = file.as_deref().map(SavedFile::read);
+    let consent_only = matches!(saved, Some(SavedFile::ConsentOnly));
+    let backup = restorable_backup(file.clone(), save, restore_saved, saved.as_ref());
     let result = complete_install(
         &plan,
         &pmux,
@@ -903,41 +913,106 @@ fn install(
         report,
     );
     match result {
-        Ok((notice, restored, steps)) => Ok(Resume {
-            notice,
-            backup,
-            views: if restored.is_some() {
-                views
-            } else {
-                Vec::new()
-            },
-            restored,
-            progress: Some(Carried {
-                installed: plan.installed.clone(),
-                available: plan.update_available.then(|| plan.available.clone()),
-                meter: None,
-                open_windows: restart_progress("Opening the windows", steps + 3, steps),
-            }),
-        }),
-        Err(error) => {
-            if !save {
+        Ok((notice, restored, steps)) => {
+            // The consent served its update; nothing restores it later.
+            if consent_only {
                 if let Some(path) = &file {
                     let _ = std::fs::remove_file(path);
                 }
             }
-            let context = match &backup {
-                Some(path) => {
-                    format!("Session configuration remains saved at {}", path.display())
+            Ok(Resume {
+                notice,
+                backup,
+                views: if restored.is_some() {
+                    views
+                } else {
+                    Vec::new()
+                },
+                restored,
+                progress: Some(Carried {
+                    installed: plan.installed.clone(),
+                    available: plan.update_available.then(|| plan.available.clone()),
+                    meter: None,
+                    open_windows: restart_progress("Opening the windows", steps + 3, steps),
+                }),
+            })
+        }
+        Err(error) => {
+            if !save || consent_only {
+                if let Some(path) = &file {
+                    let _ = std::fs::remove_file(path);
                 }
-                None if file.is_some() => {
-                    "No restore backup was requested; the temporary session snapshot was discarded"
-                        .into()
-                }
-                None => "Nothing was saved.".into(),
-            };
-            Err(error).context(context)
+            }
+            Err(error).context(failure_context(backup.as_deref(), saved.as_ref()))
         }
     }
+}
+
+/// What a saved session configuration turned out to be when read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SavedFile {
+    /// A configuration `pmux session-config restore` brings back.
+    Restorable,
+    /// Written for a server of the previous protocol generation: the
+    /// sessions a live update may keep, with no layouts. Restore refuses it.
+    ConsentOnly,
+    /// It could not be read back, so it is not offered as anything.
+    Unreadable(String),
+}
+
+impl SavedFile {
+    fn read(path: &Path) -> Self {
+        let value = std::fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
+            });
+        match value {
+            Ok(value) if value.get("consent_only").and_then(Value::as_bool) == Some(true) => {
+                Self::ConsentOnly
+            }
+            Ok(_) => Self::Restorable,
+            Err(error) => Self::Unreadable(error),
+        }
+    }
+}
+
+/// What a failed update says about the sessions' configuration.
+fn failure_context(backup: Option<&Path>, saved: Option<&SavedFile>) -> String {
+    match (backup, saved) {
+        (Some(path), _) => format!("Session configuration remains saved at {}", path.display()),
+        (None, Some(SavedFile::ConsentOnly)) => "The pmux server speaks an older protocol, so its \
+            sessions were not saved as a backup; a refused live update stops nothing"
+            .into(),
+        (None, Some(SavedFile::Unreadable(error))) => format!(
+            "The session configuration could not be read back ({error}), so no backup is \
+             offered"
+        ),
+        (None, Some(SavedFile::Restorable)) => {
+            "No restore backup was requested; the temporary session snapshot was discarded".into()
+        }
+        (None, None) => "Nothing was saved.".into(),
+    }
+}
+
+/// What the update says when the app could not restart itself.
+fn relaunch_failure_text(notice: &str, error: &anyhow::Error, backup: Option<&Path>) -> String {
+    let saved = match backup {
+        Some(path) => format!("Your session configuration is saved at {}.", path.display()),
+        None => "No session configuration backup was saved.".into(),
+    };
+    format!("{notice}\nCould not restart the app: {error:#}. Quit and reopen Prismattyc. {saved}")
+}
+
+/// The saved file the user may restore later: one asked for (`save`), from
+/// this update's snapshot, and read back as restorable.
+fn restorable_backup(
+    file: Option<PathBuf>,
+    save: bool,
+    restore_saved: bool,
+    saved: Option<&SavedFile>,
+) -> Option<PathBuf> {
+    file.filter(|_| save && !restore_saved && saved == Some(&SavedFile::Restorable))
 }
 
 /// Arguments for `pmux restart` of the session server.
@@ -1653,6 +1728,89 @@ pub(super) fn begin_idle_restart(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_configuration_read_back_as_restorable_is_offered_as_a_backup() {
+        let dir = std::env::temp_dir().join(format!("consent-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let consent = dir.join("consent.json");
+        std::fs::write(
+            &consent,
+            r#"{"version":1,"consent_only":true,"session_ids":[1],"owners":[["work",null]],"space":{"version":1,"saved_at_unix":0,"sessions":[]}}"#,
+        )
+        .unwrap();
+        let saved = dir.join("saved.json");
+        std::fs::write(
+            &saved,
+            r#"{"version":1,"session_ids":[1],"owners":[["work",null]],"space":{"version":1,"saved_at_unix":0,"sessions":[]}}"#,
+        )
+        .unwrap();
+        let missing = dir.join("missing.json");
+        let garbled = dir.join("garbled.json");
+        std::fs::write(&garbled, b"{not json").unwrap();
+
+        assert_eq!(SavedFile::read(&consent), SavedFile::ConsentOnly);
+        assert_eq!(SavedFile::read(&saved), SavedFile::Restorable);
+        assert!(matches!(
+            SavedFile::read(&missing),
+            SavedFile::Unreadable(_)
+        ));
+        assert!(matches!(
+            SavedFile::read(&garbled),
+            SavedFile::Unreadable(_)
+        ));
+
+        // Save and restart: only the restorable file becomes the backup.
+        let backup = |path: &Path| {
+            restorable_backup(
+                Some(path.to_owned()),
+                true,
+                false,
+                Some(&SavedFile::read(path)),
+            )
+        };
+        assert_eq!(backup(&saved), Some(saved.clone()));
+        assert_eq!(backup(&consent), None);
+        assert_eq!(backup(&missing), None, "a missing file is not a backup");
+        assert_eq!(backup(&garbled), None);
+        // Restart without saving, or restoring what was saved: no backup.
+        let restorable = Some(&SavedFile::Restorable);
+        assert_eq!(
+            restorable_backup(Some(saved.clone()), false, false, restorable),
+            None
+        );
+        assert_eq!(
+            restorable_backup(Some(saved.clone()), true, true, restorable),
+            None
+        );
+
+        // What a failed update says.
+        assert_eq!(
+            failure_context(Some(&saved), Some(&SavedFile::Restorable)),
+            format!("Session configuration remains saved at {}", saved.display())
+        );
+        let unreadable = SavedFile::read(&missing);
+        let text = failure_context(None, Some(&unreadable));
+        assert!(text.contains("could not be read back"), "{text}");
+        assert!(!text.contains("remains saved"), "{text}");
+        let text = failure_context(None, Some(&SavedFile::ConsentOnly));
+        assert!(text.contains("not saved as a backup"), "{text}");
+
+        // What a failed relaunch says, with and without a backup.
+        let error = anyhow::anyhow!("no app bundle");
+        let text = relaunch_failure_text("Updated.", &error, None);
+        assert!(
+            text.contains("No session configuration backup was saved."),
+            "{text}"
+        );
+        assert!(!text.contains("saved at"), "{text}");
+        let text = relaunch_failure_text("Updated.", &error, Some(&saved));
+        assert!(
+            text.contains(&format!("saved at {}", saved.display())),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[cfg(unix)]
     /// Tests that run commands through [`run`] hold this, so the check that

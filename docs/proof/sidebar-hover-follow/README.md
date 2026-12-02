@@ -1,6 +1,6 @@
 # Spaces sidebar hover follow
 
-Headless presented frames from the production sidebar painter at 535a9d264bd80552ade6a04add94bc4f335e4fee.
+Headless presented frames from the production sidebar painter in the reviewed pull request source.
 
 This exact revision was built and exercised in a clean Linux environment: Debian bookworm, rustc 1.90.0 (the CI toolchain), aarch64-unknown-linux-gnu, with pkg-config, libfontconfig1-dev, and libfreetype6-dev. The command and its output are in `commands.txt`. The test `sidebar_hover_highlight_follows_and_clears_in_presented_frames` is in the reviewed source. A plain `cargo test` run asserts the highlight and damage without writing files. See `status.txt` for host status and damage rects.
 

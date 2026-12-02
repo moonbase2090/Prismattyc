@@ -3726,8 +3726,10 @@ dependencies = [
 name = "prismattyc-web"
 version = "0.3.86"
 dependencies = [
+ "js-sys",
  "prismattyc-core",
  "prismattyc-emulator",
+ "serde_json",
  "wasm-bindgen",
 ]
 

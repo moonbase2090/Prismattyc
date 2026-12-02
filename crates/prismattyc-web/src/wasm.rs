@@ -3,6 +3,13 @@ use wasm_bindgen::prelude::*;
 
 use crate::{PageTerminal, Palette};
 
+/// The largest snapshot `Terminal.restore` accepts, in bytes, so the page can
+/// refuse a pane stream's snapshot before joining its pieces.
+#[wasm_bindgen]
+pub fn snapshot_limit() -> usize {
+    crate::MAX_SNAPSHOT_BYTES
+}
+
 /// The page's handle. Methods mirror [`PageTerminal`].
 #[wasm_bindgen]
 pub struct Terminal(PageTerminal);
@@ -16,6 +23,18 @@ impl Terminal {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.0.feed(bytes);
+    }
+
+    /// Replace the screen with a pane-stream snapshot (JSON). Throws and
+    /// leaves the terminal unchanged when the snapshot does not import or is
+    /// over [`snapshot_limit`]. The size is checked before the bytes are
+    /// copied into Wasm memory.
+    pub fn restore(&mut self, json: &js_sys::Uint8Array) -> Result<(), JsError> {
+        crate::check_snapshot_size(json.length() as usize)
+            .map_err(|message| JsError::new(&message))?;
+        self.0
+            .restore(&json.to_vec())
+            .map_err(|message| JsError::new(&message))
     }
 
     pub fn resize(&mut self, columns: usize, rows: usize) {

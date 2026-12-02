@@ -229,6 +229,16 @@ printf 'Types: deb\nURIs: mirror+file:%s\nSuites: noble\nSigned-By: %s\n' "$work
 mklists "$work/mirror" "$work/good"
 expect "a mirror+file source matches the lists of a mirror it names" 0 "$work/mirror" "$work/apt5"
 
+# The runner image names the lists after the mirror list file itself.
+mkdir -p "$work/apt7/sources.list.d" "$work/mlist"
+printf 'http://mirror.example/ubuntu/\tpriority:1\n' >"$work/mlist/ubuntu"
+printf 'Types: deb\nURIs: mirror+file:%s\nSuites: noble\nSigned-By: %s\n' "$work/mlist/ubuntu" "$work/good/ring.gpg" >"$work/apt7/sources.list.d/m.sources"
+filehost=$(python3 -c 'import importlib.util,sys
+s=importlib.util.spec_from_file_location("v",sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
+print(m.quote_for_list_name(sys.argv[2][:-len("/ubuntu")]))' "$verify" "$work/mlist/ubuntu")
+mklists "$work/byfile" "$work/good" "$filehost"
+expect "lists named after the mirror list file are matched and accepted" 0 "$work/byfile" "$work/apt7"
+
 # A Signed-By that is not a binary keyring file gives no key: the lists are dropped.
 mkdir -p "$work/apt6/sources.list.d"
 printf 'Types: deb\nURIs: http://mirror.example/ubuntu/\nSuites: noble\nSigned-By: 0123456789ABCDEF0123456789ABCDEF01234567\n' >"$work/apt6/sources.list.d/f.sources"

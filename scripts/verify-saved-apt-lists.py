@@ -129,7 +129,9 @@ def apt_sources(apt_dir):
             if suite.endswith("/"):
                 continue
             keyrings = source_keyrings(signed_by, apt_dir)
-            for real in mirror_uris(uri, apt_dir):
+            # apt names the lists after the mirror list file itself (seen on the
+            # runner image) or after a mirror it names; accept both.
+            for real in [uri] + mirror_uris(uri, apt_dir):
                 found = sources.setdefault(list_prefix(real, suite), [])
                 found += [k for k in keyrings if k not in found]
     return sources

@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- `pmux` stops quietly when whatever reads its output stops early, as `pmux ls | head` or `pmux ls | grep -q` does. It used to panic with `failed printing to stdout: Broken pipe`, or report `Error: Broken pipe` from `pmux save-buffer PANE -`. A command that only reads, such as `pmux ls`, `pmux save-buffer PANE -`, `pmux plugin list` or any `--help`, now exits with success, so the pipeline passes under `set -o pipefail`. A command that changes something, such as `pmux new`, `pmux update` or `pmux uninstall`, ends on SIGPIPE as other command-line tools do (a shell reports status 141), so a run cut short does not report success. A broken connection to the pmux server is still an error.
 - Typing works again after the pmux server restarts under an open window. After Save and stop then Start, or a crash and restart, a Space pane showed the restored session but dropped every key typed into it: the pane's output reconnected to the new server but its input stayed on the old connection. The input now reconnects too, scoped to the pane's Space as before.
 - The activity monitor's removal prompt says which key answers it when its usual keys are unbound: `q cancel` when Esc and `n` are unbound, or that no key answers when quit is unbound too. Its line used to be empty. The activity monitor package is now 1.6.1, and the bundled plug-in catalog is pmux-plugins-v1.7.0.
 - A floating pane, including its title, border, and Dock button, stays above every tiled pane. Clicks on the area it covers reach the floating pane.

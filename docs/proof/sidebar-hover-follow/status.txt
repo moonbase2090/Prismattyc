@@ -1,0 +1,35 @@
+headless presented-frame capture (production graphite paint_sidebar)
+revision: 535a9d264bd80552ade6a04add94bc4f335e4fee
+size: 800x480
+
+environment:
+  os: Linux aarch64 (Debian bookworm)
+  rustc: 1.90.0 (1159e78c4 2025-09-14)
+  host: aarch64-unknown-linux-gnu
+  packages: pkg-config libfontconfig1-dev libfreetype6-dev
+
+command:
+  cargo test --locked -p prismattyc-host --bin prismattyc-host \
+    sidebar_hover_highlight_follows_and_clears_in_presented_frames -- --nocapture
+
+result: ok. 1 passed; 0 failed; finished in 0.56s
+compile: Finished test profile in 31.86s
+
+host_status:
+  hover_01: Sidebar row A (work)
+  hover_02: Sidebar row B (lab) after pointer move
+  hover_03: none (pointer left the column)
+
+rows:
+  row_A:    label=work    x=0 y=44 w=256 h=24
+  selected: label=default x=0 y=68 w=256 h=24
+  row_B:    label=lab     x=0 y=92 w=256 h=24
+
+damage (compose_frame_damage hover_boxes, not Full):
+  move A->B: [x=0 y=44 w=256 h=24, x=0 y=92 w=256 h=24]
+  leave B:   [x=0 y=92 w=256 h=24]
+
+pixel_diff bounds (presented frames):
+  idle->A:     x=0 y=44 w=255 h=24 changed_pixels=6067
+  A->B:        x=0 y=44 w=255 h=72 changed_pixels=12143 (AABB spans A..B; selected middle row was unchanged)
+  B->cleared:  x=0 y=92 w=255 h=24 changed_pixels=6076

@@ -1346,9 +1346,11 @@ fn start_supervisor(
         prismattyc_mux::private_fs::create_dir(dir)
             .with_context(|| format!("create {}", dir.display()))?;
     }
-    rotate_daemon_log(&paths.logfile);
-    let log = prismattyc_mux::private_fs::append(&paths.logfile)
-        .with_context(|| format!("open {}", paths.logfile.display()))?;
+    let log = open_supervisor_log(
+        &paths.logfile,
+        start,
+        prismattyc_mux::daemon_log::DAEMON_LOG_LIMIT,
+    )?;
     let pmux = std::env::current_exe().context("locate pmux")?;
     let mut command = Command::new(&pmux);
     command
@@ -4465,7 +4467,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
         if abandoned() {
             return Ok(());
         }
-        rotate_daemon_log(&paths.logfile);
+        rotate_supervisor_log(&paths.logfile, prismattyc_mux::daemon_log::DAEMON_LOG_LIMIT);
         let mark = crash_record::log_len(&paths.logfile);
         let log = prismattyc_mux::private_fs::append(&paths.logfile)?;
         let mut command = Command::new(find_bin(&["PMUX_SERVER"], &["pmuxd"]));
@@ -8743,6 +8745,37 @@ fn rotate_daemon_log(log: &Path) {
     }
 }
 
+/// Open the log a new supervisor writes to. A fresh start moves an oversized
+/// log aside first. Adopting must not: the running daemon still writes to
+/// that file and rotates it itself, and a rename under it would leave that
+/// rotation watching a path that is no longer its log.
+fn open_supervisor_log(log: &Path, start: Start, limit: u64) -> Result<std::fs::File> {
+    if start != Start::Adopt {
+        if let Err(error) = prismattyc_mux::daemon_log::rotate_if_over(log, limit) {
+            eprintln!("pmux: could not rotate {}: {error}", log.display());
+        }
+    }
+    prismattyc_mux::private_fs::append(log).with_context(|| format!("open {}", log.display()))
+}
+
+/// Before the supervisor starts a replacement daemon. Its own output may be
+/// the log (an adopted daemon's), so when it is, the supervisor follows the
+/// rotation onto the fresh file instead of writing on in the moved one.
+fn rotate_supervisor_log(log: &Path, limit: u64) {
+    #[cfg(unix)]
+    let rotated = prismattyc_mux::daemon_log::rotate_open_log(log, limit, &[1, 2]);
+    #[cfg(not(unix))]
+    let rotated: io::Result<bool> = Ok(false);
+    let result = match rotated {
+        Ok(true) => Ok(true),
+        Ok(false) => prismattyc_mux::daemon_log::rotate_if_over(log, limit),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        eprintln!("pmux: could not rotate {}: {error}", log.display());
+    }
+}
+
 /// The live pmuxd serving `socket`, from its pidfile or a process scan.
 fn live_daemon_pid(socket: &Path) -> Option<u32> {
     let pidfile = socket.with_extension("pid");
@@ -9336,6 +9369,58 @@ mod tests {
         );
         assert!(!message.contains("pmuxd exited"), "{message}");
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[test]
+    fn adopting_a_daemon_leaves_its_log_in_place_and_a_fresh_start_rotates_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "pmux-sup-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("pmux.log");
+        let rotated = prismattyc_mux::daemon_log::rotated_path(&log);
+        std::fs::write(&log, b"the adopted daemon writes here\n").unwrap();
+        drop(open_supervisor_log(&log, Start::Adopt, 4).unwrap());
+        assert!(
+            !rotated.exists(),
+            "adopting must not move a live daemon's log"
+        );
+        assert_eq!(
+            std::fs::read(&log).unwrap(),
+            b"the adopted daemon writes here\n"
+        );
+        drop(open_supervisor_log(&log, Start::Fresh { restore: true }, 4).unwrap());
+        assert_eq!(
+            std::fs::read(&rotated).unwrap(),
+            b"the adopted daemon writes here\n"
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_supervisor_whose_output_is_elsewhere_still_rotates_a_dead_daemons_log() {
+        let dir = std::env::temp_dir().join(format!(
+            "pmux-sup-rot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("pmux.log");
+        std::fs::write(&log, b"left by a daemon that is gone\n").unwrap();
+        // This test process's stdout is not that file.
+        rotate_supervisor_log(&log, 4);
+        assert!(!log.exists());
+        assert!(prismattyc_mux::daemon_log::rotated_path(&log).exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

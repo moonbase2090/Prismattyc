@@ -3729,6 +3729,7 @@ dependencies = [
  "js-sys",
  "prismattyc-core",
  "prismattyc-emulator",
+ "prismattyc-keys",
  "serde_json",
  "wasm-bindgen",
 ]

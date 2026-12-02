@@ -243,10 +243,12 @@ impl Drop for LivePane {
         // input, then end the child so a writer blocked in `write` returns.
         // Join both threads so their PTY duplicates are closed with the pane.
         let (_, closed_rx) = mpsc::sync_channel(0);
-        let _ = std::mem::replace(&mut self.from_pty_rx, closed_rx);
+        let output = std::mem::replace(&mut self.from_pty_rx, closed_rx);
         let (closed_tx, _) = mpsc::sync_channel::<Vec<u8>>(0);
         self.to_child_tx = closed_tx;
         if self.session.handed_off() {
+            // Unread output stays in the PTY for the next server.
+            drop(output);
             // The next server owns the program. A writer blocked in a full
             // PTY cannot be joined, and this process must not signal it.
             self.io.request_stop();
@@ -258,6 +260,14 @@ impl Drop for LivePane {
             }
             return;
         }
+        // Keep reading the program's output until it has gone. On macOS a
+        // program that exits while its terminal holds unread output waits for
+        // it to be read, and a kill no longer reaches a process that is
+        // already exiting, so the wait below could last for good. The thread
+        // ends once the reader has.
+        let _ = thread::Builder::new()
+            .name("prism-server-pane-close".into())
+            .spawn(move || while output.recv().is_ok() {});
         // A child that has already exited is still ours. Kill only when it
         // is running, so a writer blocked on a full PTY unblocks, then always
         // join both threads. Their master duplicates close with the pane.
@@ -3581,6 +3591,31 @@ mod handoff_tests {
         assert!(error.to_string().contains("did not stop"), "{error}");
         old.resume_after_handoff().expect("resume");
         wait_for(&mut old, "after-abort");
+    }
+
+    /// Closing a pane whose program is still printing must not wait on the
+    /// output nobody reads any more. On macOS a shell that exits on a hangup
+    /// while its terminal holds unread output waits for that output to be
+    /// read, and a kill no longer reaches a process that is already exiting.
+    /// The close used to wait for good, with every other control request
+    /// queued behind it.
+    #[test]
+    fn closing_a_pane_that_is_still_printing_returns() {
+        let mut runtime = one_pane("trap 'exit 0' HUP; yes");
+        assert!(
+            await_output(&mut runtime, 1, Instant::now() + Duration::from_secs(5)),
+            "the program must start printing"
+        );
+        let (closed_tx, closed_rx) = mpsc::channel();
+        thread::spawn(move || {
+            runtime.remove_pane(1);
+            let _ = closed_tx.send(runtime.panes.len());
+        });
+        assert_eq!(
+            closed_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(0),
+            "closing the pane must return while its program is printing"
+        );
     }
 
     /// Closing a pane whose child already exited must join a writer that was

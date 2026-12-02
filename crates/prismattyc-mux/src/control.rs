@@ -67,7 +67,10 @@ mod pane_write;
 pub use pane_write::PaneWriteSubmit;
 
 const MAX_SPAWN_BYTES: usize = 64 * 1024;
-const MAX_CLIENTS: usize = 64;
+/// One thread and two descriptors each. Every agent's mail watcher and every
+/// attached window holds one, so a busy desktop passed 64. pmuxd raises its
+/// open-file limit to 8192 at start, which leaves room for panes.
+const MAX_CLIENTS: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Wire-safe split orientation.

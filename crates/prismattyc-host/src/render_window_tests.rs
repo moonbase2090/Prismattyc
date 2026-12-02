@@ -62,11 +62,23 @@ impl Drop for ChildGuard {
 #[test]
 fn real_window_paint_reaches_the_backend() {
     if std::env::var_os(CHILD_ENV).is_some() {
-        paint_in_real_window(false);
+        paint_in_real_window(false, false);
         std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
         return;
     }
     run_in_private_display(TEST_NAME);
+}
+
+/// The chrome damage cases repaint each change several times over, so they get
+/// a window of their own and the display timeout of their own.
+#[test]
+fn real_window_chrome_changes_reach_the_backend() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        paint_in_real_window(false, true);
+        std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
+        return;
+    }
+    run_in_private_display("render_window_tests::real_window_chrome_changes_reach_the_backend");
 }
 
 #[test]
@@ -496,18 +508,19 @@ fn private_child_removes_env(name: &str) -> bool {
 
 pub(super) fn restore_in_private_window() {
     if std::env::var_os(CHILD_ENV).is_some() {
-        paint_in_real_window(true);
+        paint_in_real_window(true, false);
         std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
     } else {
         run_in_private_display("restore_prompt::tests::real_window_choices");
     }
 }
 
-fn paint_in_real_window(restore_only: bool) {
+fn paint_in_real_window(restore_only: bool, damage_only: bool) {
     struct PaintProof {
         app: App,
         painted: bool,
         restore_only: bool,
+        damage_only: bool,
     }
     impl ApplicationHandler<UserAction> for PaintProof {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -545,6 +558,13 @@ fn paint_in_real_window(restore_only: bool) {
                 host.render_frame.cells_painted > 0,
                 "the real backend must rasterize the pane, not return a no-op success"
             );
+            if self.damage_only {
+                chrome_damage_tests::verify(host);
+                self.painted = true;
+                self.app.windows.clear();
+                event_loop.exit();
+                return;
+            }
             if std::env::var_os("PRISMATTYC_TEST_BORDER_BENCH").is_some() {
                 measure_border_frame_cost(host);
                 self.painted = true;
@@ -575,7 +595,6 @@ fn paint_in_real_window(restore_only: bool) {
             assert!(!guards.iter().any(|value| value == "backend-no-partial"));
             verify_sidebar_chrome_click_with_zero_rows(self.app.windows.get_mut(&id).unwrap());
             verify_config_reload(&mut self.app, id);
-            chrome_damage_tests::verify(self.app.windows.get_mut(&id).unwrap());
             chrome_contract_tests::verify(self.app.windows.get_mut(&id).unwrap());
             self.painted = true;
             self.app.windows.clear();
@@ -610,6 +629,7 @@ fn paint_in_real_window(restore_only: bool) {
         app,
         painted: false,
         restore_only,
+        damage_only,
     };
     event_loop.run_app(&mut proof).unwrap();
     assert!(proof.painted, "the event loop must run the paint assertion");

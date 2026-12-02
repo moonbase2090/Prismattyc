@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Check restored apt package lists against their signed repository metadata.
+"""Check a restored apt package directory against signed repository metadata.
 
-CI restores a saved apt state directory from a cache before a privileged
-install. Before apt trusts the lists in it, this checks offline that each
+CI restores DEB_DIR (saved .deb files, with the package lists in DEB_DIR/lists)
+from a cache before a privileged install. This checks offline that each
 InRelease file carries a valid signature from a key the system already trusts,
-and that each saved Packages file has the size and SHA-256 that signed
-InRelease lists for it. apt then checks every cached .deb against the hashes in
-those lists. Anything it cannot prove makes the check fail, and the caller
-downloads fresh, authenticated lists instead.
+that each saved Packages file has the size and SHA-256 that signed InRelease
+lists for it, and that every saved .deb has the size and SHA-256 that one of
+those Packages files lists for that package. apt does not check packages that
+are already in its archive directory, so this is the only check they get.
+Anything it cannot prove makes the check fail, and the caller then discards the
+saved packages and downloads fresh ones that apt authenticates.
 
-Usage: verify-saved-apt-lists.py LISTS_DIR [--keyring FILE ...]
+Usage: verify-saved-apt-lists.py DEB_DIR [--keyring FILE ...]
 Exit status: 0 verified, 1 not verified, 2 usage.
 """
 import glob
@@ -81,6 +83,21 @@ def sha256_table(text):
     return table
 
 
+def package_files(text):
+    """Yield (cached file name, (size, sha256)) for each package in a Packages file."""
+    for stanza in text.split("\n\n"):
+        fields = {}
+        for line in stanza.splitlines():
+            if line[:1] not in (" ", "\t") and ": " in line:
+                key, _, value = line.partition(": ")
+                fields[key] = value.strip()
+        needed = ("Package", "Version", "Architecture", "Size", "SHA256")
+        if all(k in fields for k in needed) and fields["Size"].isdigit():
+            version = fields["Version"].replace(":", "%3a")
+            name = f"{fields['Package']}_{version}_{fields['Architecture']}.deb"
+            yield name, (int(fields["Size"]), fields["SHA256"])
+
+
 def decode_list_name(name):
     """apt writes '/' as '_' and '_' as '%5f' in list file names."""
     return name.replace("_", "/").replace("%5f", "_")
@@ -98,7 +115,8 @@ def main(argv):
     if len(args) != 1:
         print(__doc__, file=sys.stderr)
         return 2
-    lists = args[0]
+    deb_dir = args[0]
+    lists = os.path.join(deb_dir, "lists")
     if not keyrings:
         keyrings = [k for k in DEFAULT_KEYRINGS if os.path.isfile(k)]
     if not keyrings:
@@ -118,6 +136,7 @@ def main(argv):
         return fail("no signed InRelease file")
 
     checked = 0
+    expected = {}
     for name in names:
         if "_Packages" not in name or name.endswith("_InRelease"):
             continue
@@ -135,9 +154,21 @@ def main(argv):
         if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
             return fail(f"{name} does not match its signed InRelease")
         checked += 1
+        for filename, entry in package_files(data.decode("utf-8", errors="replace")):
+            expected.setdefault(filename, set()).add(entry)
     if checked == 0:
         return fail("no Packages file to check")
-    print(f"verify-saved-apt-lists: {len(tables)} signed InRelease and {checked} Packages files verified")
+
+    debs = sorted(n for n in os.listdir(deb_dir) if n.endswith(".deb") and os.path.isfile(os.path.join(deb_dir, n)))
+    for name in debs:
+        with open(os.path.join(deb_dir, name), "rb") as handle:
+            data = handle.read()
+        if (len(data), hashlib.sha256(data).hexdigest()) not in expected.get(name, ()):
+            return fail(f"{name} does not match any signed Packages entry")
+    print(
+        f"verify-saved-apt-lists: {len(tables)} signed InRelease, {checked} Packages files "
+        f"and {len(debs)} packages verified"
+    )
     return 0
 
 

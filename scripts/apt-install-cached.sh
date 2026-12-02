@@ -8,11 +8,11 @@
 #
 # DEB_DIR holds the .deb files and the package lists they were resolved from
 # (DEB_DIR/lists), so a runner image with older lists still resolves to the saved
-# versions. Restored lists are not trusted as they stand: before the privileged
-# install, verify-saved-apt-lists.py checks their signatures and digests offline,
-# and apt checks every saved .deb against the hashes in those lists. When that
-# fails, fresh lists and packages are downloaded and authenticated by apt as
-# usual. DEB_DIR is left owned by the calling user, with no lock or partial
+# versions. Restored files are not trusted as they stand: before the privileged
+# install, verify-saved-apt-lists.py checks the lists' signatures and digests and
+# every saved .deb's digest offline (apt does not check packages already in its
+# archive directory). When that fails, the saved packages are deleted and fresh
+# lists and packages are downloaded and authenticated by apt as usual. DEB_DIR is left owned by the calling user, with no lock or partial
 # files, so actions/cache can save it.
 set -euo pipefail
 
@@ -45,11 +45,15 @@ tidy() {
 # .deb is missing or does not match the hash in those lists.
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
-if "$verify" "$dir/lists" >"$log" 2>&1 \
-  && "${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" --no-download "$@" >>"$log" 2>&1; then
-  echo "apt-install-cached: installed from the saved packages"
-  tidy
-  exit 0
+if "$verify" "$dir" >"$log" 2>&1; then
+  if "${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" --no-download "$@" >>"$log" 2>&1; then
+    echo "apt-install-cached: installed from the saved packages"
+    tidy
+    exit 0
+  fi
+else
+  # Do not let apt reuse a package that failed verification.
+  find "$dir" -mindepth 1 -maxdepth 1 -name '*.deb' -exec rm -f {} +
 fi
 
 echo "apt-install-cached: saved packages are missing, unverified or do not cover this install; downloading. The offline attempt said:"

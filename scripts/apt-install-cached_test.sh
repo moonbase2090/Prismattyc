@@ -67,17 +67,21 @@ mkdir -p "$work/warm/partial" "$work/warm/lists/partial"
 : >"$work/warm/lists/lock"
 : >"$work/warm/pkg_1.0_amd64.deb"
 FAKE_OFFLINE=ok run warm "$work/warm" alpha beta || fail "warm: exit $?"
-want="verify $work/warm/lists"$'\n'"install $(opts "$work/warm") --no-download alpha beta"
+want="verify $work/warm"$'\n'"install $(opts "$work/warm") --no-download alpha beta"
 [ "$(cat "$work/warm.log")" = "$want" ] || fail "warm: calls differ: $(cat "$work/warm.log")"
 [ -f "$work/warm/pkg_1.0_amd64.deb" ] || fail "warm: saved package removed"
 [ ! -e "$work/warm/lock" ] && [ ! -e "$work/warm/partial" ] || fail "warm: lock or partial left behind"
 [ ! -e "$work/warm/lists/lock" ] && [ ! -e "$work/warm/lists/partial" ] || fail "warm: lists lock or partial left behind"
 
-# Lists that do not verify are never used: no offline install is tried, and
-# fresh lists and packages are fetched before the final offline install.
+# Files that do not verify are never used: no offline install is tried, the
+# saved packages are deleted, and fresh lists and packages are fetched before
+# the final offline install.
+mkdir -p "$work/unverified"
+: >"$work/unverified/poisoned_1.0_amd64.deb"
 FAKE_VERIFY=fail FAKE_OFFLINE=ok run unverified "$work/unverified" alpha beta || fail "unverified: exit $?"
+[ ! -e "$work/unverified/poisoned_1.0_amd64.deb" ] || fail "unverified: a package that failed verification was kept for apt to reuse"
 o="$(opts "$work/unverified")"
-want="verify $work/unverified/lists"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/unverified/lists"$'\n'"install $o --download-only alpha beta"$'\n'"install $o --no-download alpha beta"
+want="verify $work/unverified"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/unverified/lists"$'\n'"install $o --download-only alpha beta"$'\n'"install $o --no-download alpha beta"
 [ "$(cat "$work/unverified.log")" = "$want" ] || fail "unverified: calls differ: $(cat "$work/unverified.log")"
 grep -q "lists not verified" "$work/unverified.out" || fail "unverified: reason not shown: $(cat "$work/unverified.out")"
 
@@ -85,7 +89,7 @@ grep -q "lists not verified" "$work/unverified.out" || fail "unverified: reason 
 # offline. The index update is strict and the final install does not download.
 FAKE_OFFLINE=fail run cold "$work/cold" alpha beta || fail "cold: exit $?"
 o="$(opts "$work/cold")"
-want="verify $work/cold/lists"$'\n'"install $o --no-download alpha beta"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/cold/lists"$'\n'"install $o --download-only alpha beta"$'\n'"install $o --no-download alpha beta"
+want="verify $work/cold"$'\n'"install $o --no-download alpha beta"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/cold/lists"$'\n'"install $o --download-only alpha beta"$'\n'"install $o --no-download alpha beta"
 [ "$(cat "$work/cold.log")" = "$want" ] || fail "cold: calls differ: $(cat "$work/cold.log")"
 [ -f "$work/cold/pkg_1.0_amd64.deb" ] || fail "cold: downloaded package not kept for the cache"
 

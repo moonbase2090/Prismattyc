@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# The list check accepts signed, matching package lists and refuses anything
-# else: a changed Packages file, a changed or foreign-signed InRelease, an index
-# with no signed InRelease, or a compressed index. It uses real gpg signatures.
+# The check accepts signed, matching package lists and saved packages, and
+# refuses anything else: a changed Packages file or package, a changed or
+# foreign-signed InRelease, an index with no signed InRelease, or a compressed
+# index. It uses real gpg signatures.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,18 +28,27 @@ mkkey() {
 mkkey "$work/good" "archive@example.invalid"
 mkkey "$work/other" "other@example.invalid"
 
-# Build a lists directory whose InRelease (signed by $2) lists a Packages file.
+# Build a cache directory: a signed InRelease ($2 signs it) listing a Packages
+# file, which lists one package whose .deb is saved next to the lists.
 mklists() {
-  local dir="$1" signer="$2"
-  mkdir -p "$dir"
-  printf 'Package: alpha\nVersion: 1.0\n' >"$dir/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages"
+  local dir="$1" signer="$2" l="$1/lists"
+  mkdir -p "$l"
+  printf 'deb bytes\n' >"$dir/alpha_1%3a1.0_amd64.deb"
+  local dsize ddigest
+  dsize=$(wc -c <"$dir/alpha_1%3a1.0_amd64.deb" | tr -d ' ')
+  ddigest=$(shasum -a 256 "$dir/alpha_1%3a1.0_amd64.deb" | cut -d' ' -f1)
+  printf 'Package: alpha\nVersion: 1:1.0\nArchitecture: amd64\nSize: %s\nSHA256: %s\nFilename: pool/main/a/alpha/alpha_1.0_amd64.deb\n' \
+    "$dsize" "$ddigest" >"$l/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages"
   local size digest
-  size=$(wc -c <"$dir/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages" | tr -d ' ')
-  digest=$(shasum -a 256 "$dir/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages" | cut -d' ' -f1)
+  size=$(wc -c <"$l/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages" | tr -d ' ')
+  digest=$(shasum -a 256 "$l/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages" | cut -d' ' -f1)
   printf 'Origin: Test\nSuite: noble\nSHA256:\n %s %s main/binary-amd64/Packages\n' \
     "$digest" "$size" >"$work/release"
-  GNUPGHOME="$signer" gpg --batch --quiet --clearsign --output "$dir/mirror.example_ubuntu_dists_noble_InRelease" "$work/release"
+  GNUPGHOME="$signer" gpg --batch --quiet --clearsign --output "$l/mirror.example_ubuntu_dists_noble_InRelease" "$work/release"
 }
+
+PK=mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages
+IR=mirror.example_ubuntu_dists_noble_InRelease
 
 expect() {
   local label="$1" want="$2" dir="$3"
@@ -50,42 +60,63 @@ expect() {
 }
 
 mklists "$work/ok" "$work/good"
-expect "signed and matching lists are accepted" 0 "$work/ok"
+expect "signed and matching lists and packages are accepted" 0 "$work/ok"
 
 mklists "$work/changed" "$work/good"
-printf 'Package: alpha\nVersion: 2.0\n' >"$work/changed/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages"
+printf 'Package: alpha\nVersion: 1:2.0\nArchitecture: amd64\nSize: 10\nSHA256: 00\nFilename: x\n' >"$work/changed/lists/$PK"
 expect "a changed Packages file is refused" 1 "$work/changed"
 
+mklists "$work/samelen" "$work/good"
+python3 - "$work/samelen/lists/$PK" <<'PY'
+import sys
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+data[data.index(b"1.0")] = ord("2")
+open(p, "wb").write(data)
+PY
+expect "a Packages file changed to the same length is refused" 1 "$work/samelen"
+
+mklists "$work/badpkg" "$work/good"
+printf 'tampered\n' >"$work/badpkg/alpha_1%3a1.0_amd64.deb"
+expect "a saved package that differs from its Packages entry is refused" 1 "$work/badpkg"
+
+mklists "$work/samepkg" "$work/good"
+printf 'DEB BYTES\n' >"$work/samepkg/alpha_1%3a1.0_amd64.deb"
+expect "a saved package changed to the same length is refused" 1 "$work/samepkg"
+
+mklists "$work/unlisted" "$work/good"
+printf 'deb bytes\n' >"$work/unlisted/beta_1.0_amd64.deb"
+expect "a saved package no Packages entry lists is refused" 1 "$work/unlisted"
+
 mklists "$work/resigned" "$work/good"
-sed -i.bak 's/^Suite: noble/Suite: other/' "$work/resigned/mirror.example_ubuntu_dists_noble_InRelease"
+sed -i.bak 's/^Suite: noble/Suite: other/' "$work/resigned/lists/$IR"
 expect "an edited InRelease is refused" 1 "$work/resigned"
 
 mklists "$work/trailing" "$work/good"
-printf 'SHA256:\n 00 1 main/binary-amd64/Packages\n' >>"$work/trailing/mirror.example_ubuntu_dists_noble_InRelease"
+printf 'SHA256:\n 00 1 main/binary-amd64/Packages\n' >>"$work/trailing/lists/$IR"
 expect "text after the signature is refused" 1 "$work/trailing"
 
 mklists "$work/leading" "$work/good"
-{ printf 'SHA256:\n 00 1 main/binary-amd64/Packages\n'; cat "$work/leading/mirror.example_ubuntu_dists_noble_InRelease"; } >"$work/lead.tmp"
-mv "$work/lead.tmp" "$work/leading/mirror.example_ubuntu_dists_noble_InRelease"
+{ printf 'SHA256:\n 00 1 main/binary-amd64/Packages\n'; cat "$work/leading/lists/$IR"; } >"$work/lead.tmp"
+mv "$work/lead.tmp" "$work/leading/lists/$IR"
 expect "text before the signed block is refused" 1 "$work/leading"
 
 mklists "$work/foreign" "$work/other"
 expect "an InRelease signed by an untrusted key is refused" 1 "$work/foreign"
 
 mklists "$work/orphan" "$work/good"
-cp "$work/orphan/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages" \
-  "$work/orphan/elsewhere.example_dists_jammy_main_binary-amd64_Packages"
+cp "$work/orphan/lists/$PK" "$work/orphan/lists/elsewhere.example_dists_jammy_main_binary-amd64_Packages"
 expect "a Packages file with no signed InRelease is refused" 1 "$work/orphan"
 
 mklists "$work/compressed" "$work/good"
-: >"$work/compressed/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages.xz"
+: >"$work/compressed/lists/$PK.xz"
 expect "a compressed index is refused" 1 "$work/compressed"
 
-mkdir "$work/bare"
-printf 'x\n' >"$work/bare/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages"
+mkdir -p "$work/bare/lists"
+printf 'x\n' >"$work/bare/lists/$PK"
 expect "lists with no InRelease are refused" 1 "$work/bare"
 
-mkdir "$work/empty"
+mkdir -p "$work/empty/lists"
 expect "an empty lists directory is refused" 1 "$work/empty"
 
 code=0

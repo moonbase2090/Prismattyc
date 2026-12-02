@@ -85,7 +85,7 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         strip_drag,
         space_reorder_drag,
         divider_drag,
-        background_png,
+        background_png_digest,
         background_opacity,
         background_blur_px,
         pane_opacity_active,
@@ -144,6 +144,10 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         background: _,
         last_mail_depths: _,
         last_handle_titles: _,
+        // The PNG bytes are digested when they are loaded or replaced; only
+        // that digest is hashed each frame, so a large wallpaper does not
+        // add image-sized work to typing or other paints.
+        background_png: _,
         // bounded: bounded damage: hover boxes, pulse and sweep steps, pane damage, bells
         window_focused: _,
         window_occluded: _,
@@ -342,8 +346,10 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         pane_opacity_inactive.to_bits(),
         overlay_opacity.to_bits(),
     ));
-    // The bytes, not just the length: two images can encode to the same size.
-    fp.word(background_png);
+    // Digest of the image bytes, computed at load/replace, so same-length
+    // replacements still change the fingerprint without hashing the file
+    // on every frame.
+    fp.word(*background_png_digest);
     #[cfg(target_os = "macos")]
     fp.word(*window_blur_active);
 

@@ -1406,7 +1406,7 @@ fn verify_pixels_and_overlays(host: &mut HostState) {
 
 fn verify_background(host: &mut HostState) {
     let plain = frame(host);
-    host.background_png = Some(RED_PNG.to_vec());
+    set_background_png(host, Some(RED_PNG.to_vec()));
     host.background_opacity = 1.0;
     host.background_blur_px = 0;
     let image = frame(host);
@@ -1444,7 +1444,7 @@ fn verify_background(host: &mut HostState) {
         "cached background must adopt the new alpha"
     );
     host.window_alpha = OPAQUE_ALPHA;
-    host.background_png = None;
+    set_background_png(host, None);
     host.background = None;
     assert_eq!(frame(host), plain);
 }
@@ -1601,14 +1601,14 @@ fn verify_light_cycle_settles_without_head_trails(host: &mut HostState) {
     verify_activity_expiration_during_sweep(host);
     verify_mail_scroll_during_sweep(host);
     verify_light_cycle_frames(host, None);
-    host.background_png = Some(RED_PNG.to_vec());
+    set_background_png(host, Some(RED_PNG.to_vec()));
     host.background_opacity = 1.0;
     host.background_blur_px = 0;
     host.window_alpha = 127;
     // Configured images force a full raster and restore the cached RGB before
     // pane alpha is applied. Check this path with a translucent surface too.
     verify_light_cycle_frames(host, Some(FullRepaintReason::Fallback));
-    host.background_png = None;
+    set_background_png(host, None);
     host.background = None;
     host.window_alpha = OPAQUE_ALPHA;
     frame(host);

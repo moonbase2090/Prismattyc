@@ -285,10 +285,12 @@ fn verify_idle(host: &mut HostState, pixels: &mut [u32]) {
 }
 
 /// A background image of the same encoded length as the one already on
-/// screen must still repaint. Hashing only the length would miss this.
+/// screen must still repaint. The digest is computed at replace time, so a
+/// same-length swap still changes the fingerprint without hashing the file
+/// on every frame.
 fn verify_same_length_background(host: &mut HostState, pixels: &mut Vec<u32>) {
     assert_eq!(RED_PNG.len(), GREEN_PNG.len());
-    host.background_png = Some(RED_PNG.to_vec());
+    set_background_png(host, Some(RED_PNG.to_vec()));
     host.background = None;
     host.dirty = true;
     let size = host.window.inner_size();
@@ -296,7 +298,7 @@ fn verify_same_length_background(host: &mut HostState, pixels: &mut Vec<u32>) {
     settle(host, pixels);
     let before = chrome_inputs::fingerprint(host);
     repaint_matches_full(host, pixels, "same-length background image", |host| {
-        host.background_png = Some(GREEN_PNG.to_vec());
+        set_background_png(host, Some(GREEN_PNG.to_vec()));
         host.background = None;
     });
     assert_ne!(
@@ -304,7 +306,7 @@ fn verify_same_length_background(host: &mut HostState, pixels: &mut Vec<u32>) {
         before,
         "same-length replacement must change the paint fingerprint"
     );
-    host.background_png = None;
+    set_background_png(host, None);
     host.background = None;
     host.dirty = true;
     rasterize_frame(host, pixels, size.width, size.height, false);

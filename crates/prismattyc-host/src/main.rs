@@ -1566,6 +1566,8 @@ struct HostState {
     cache_writer: bool,
     /// Decoded PNG bytes for the optional window background.
     background_png: Option<Vec<u8>>,
+    /// Hash of `background_png`, refreshed only when those bytes change.
+    background_png_digest: u64,
     background_opacity: f32,
     background_blur_px: u32,
     pane_opacity_active: f32,
@@ -3770,8 +3772,10 @@ impl App {
                 self.file_config.background_opacity() != prior.background_opacity();
             let blur_changed = self.file_config.background_blur_px() != prior.background_blur_px();
             if image_changed {
-                host.background_png =
-                    load_background_png(self.file_config.background_image.as_deref());
+                set_background_png(
+                    host,
+                    load_background_png(self.file_config.background_image.as_deref()),
+                );
                 host.background = None;
                 host.dirty = true;
             }
@@ -4951,6 +4955,8 @@ impl App {
         let clipboard_responder =
             macos_menu::install_clipboard_responder(&window, self.event_proxy.clone());
         let font_loader = self.font_loader.as_ref().map(font_load::Worker::handle);
+        let background_png = load_background_png(self.file_config.background_image.as_deref());
+        let background_png_digest = background_png_digest(background_png.as_deref());
         self.windows.insert(
             id,
             HostState {
@@ -5180,7 +5186,8 @@ impl App {
                 attach_write_retry_used: false,
                 force_attach_write: false,
                 cache_writer: false,
-                background_png: load_background_png(self.file_config.background_image.as_deref()),
+                background_png,
+                background_png_digest,
                 background_opacity: self.file_config.background_opacity(),
                 background_blur_px: self.file_config.background_blur_px(),
                 pane_opacity_active: self.file_config.pane_opacity_active(),
@@ -6163,6 +6170,20 @@ fn load_background_png(path: Option<&Path>) -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+fn background_png_digest(png: Option<&[u8]>) -> u64 {
+    png.map(|bytes| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(bytes, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    })
+    .unwrap_or(0)
+}
+
+fn set_background_png(host: &mut HostState, png: Option<Vec<u8>>) {
+    host.background_png_digest = background_png_digest(png.as_deref());
+    host.background_png = png;
 }
 
 fn copy_background_layer(
@@ -18416,7 +18437,7 @@ fn apply_transparency_live(
     });
     if image_changed {
         let image = values.background_image.as_deref().map(std::path::Path::new);
-        host.background_png = load_background_png(image);
+        set_background_png(host, load_background_png(image));
         host.background = None;
     }
     if image_changed || image_look_changed {

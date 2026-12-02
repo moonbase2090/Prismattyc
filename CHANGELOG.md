@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.87] - 2026-12-02
+
 ### Changed
 
 - The sessions come back after a crash even when start at login is off. A daemon its supervisor started (the default since the server is supervised) now saves its workspace and starts from it, as a daemon with start at login on always has; start at login only decides whether the server starts when you log in. After a plain stop, the next `pmux up` brings the sessions back too. If the supervisor adopted a daemon that never kept the workspace current and it crashes, an older Save and stop is moved to `workspace-set-aside-<time>.json` instead of being restored.
@@ -17,16 +19,13 @@
 
 ### Fixed
 
+- Typing shows on screen sooner. The pane output path no longer waits on a 4 ms polling timer: it wakes as soon as output arrives, repaints only the cells that changed, and commits an idle frame right away while a burst of output shares one frame. In a measurement of the server and a CPU buffer, the time from a keystroke to the paint dropped from about 4.1 ms to 0.07 ms. Through a real Wayland compositor the gain is smaller, about 0.2 to 0.3 ms per key, with fewer and smaller commits.
 - `pmux` stops quietly when whatever reads its output stops early, as `pmux ls | head` or `pmux ls | grep -q` does. It used to panic with `failed printing to stdout: Broken pipe`, or report `Error: Broken pipe` from `pmux save-buffer PANE -`. A command that only reads, such as `pmux ls`, `pmux save-buffer PANE -`, `pmux plugin list` or any `--help`, now exits with success, so the pipeline passes under `set -o pipefail`. A command that changes something, such as `pmux new`, `pmux update` or `pmux uninstall`, ends on SIGPIPE as other command-line tools do (a shell reports status 141), so a run cut short does not report success. A broken connection to the pmux server is still an error.
 - Typing works again after the pmux server restarts under an open window. After Save and stop then Start, or a crash and restart, a Space pane showed the restored session but dropped every key typed into it: the pane's output reconnected to the new server but its input stayed on the old connection. The input now reconnects too, scoped to the pane's Space as before.
 - The activity monitor's removal prompt says which key answers it when its usual keys are unbound: `q cancel` when Esc and `n` are unbound, or that no key answers when quit is unbound too. Its line used to be empty. The activity monitor package is now 1.6.1, and the bundled plug-in catalog is pmux-plugins-v1.7.0.
 - A floating pane, including its title, border, and Dock button, stays above every tiled pane. Clicks on the area it covers reach the floating pane.
 - The space and session line in a terminal attach sits on its own row above the grid. The pane is one row shorter, so that line no longer covers the first row or the cursor.
 - A floating pane can be resized from any edge or corner, or with the resize keys while it is focused. The size stays inside the window, is saved with the workspace, and comes back on the next launch.
-
-### Tests and documentation
-
-- The release text check passes on the repository with a private denylist loaded. Product text that a denylist term also matches, such as a documented command, passes once a maintainer has reviewed that exact line, and `--review-hashes` lists the lines still to review. Stored proof logs and two notes no longer carry local build paths or pane and reviewer names.
 
 ## [0.3.86] - 2026-11-30
 

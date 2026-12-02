@@ -9,6 +9,21 @@ use super::render_window_tests::full_frame_oracle;
 use super::*;
 use winit::keyboard::Key;
 
+/// 1×1 red and green PNGs, same encoded length, used to prove a replacement
+/// of equal size still changes the paint inputs and the pixels.
+const RED_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0,
+    1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xde, 0, 0, 0, 0x0c, 0x49, 0x44, 0x41, 0x54,
+    0x78, 0xda, 0x63, 0xf8, 0xcf, 0xc0, 0, 0, 3, 1, 1, 0, 0xf7, 3, 0x41, 0x43, 0, 0, 0, 0, 0x49,
+    0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+const GREEN_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0,
+    1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xde, 0, 0, 0, 0x0c, 0x49, 0x44, 0x41, 0x54,
+    0x78, 0xda, 0x63, 0x60, 0xf8, 0xcf, 0, 0, 2, 2, 1, 0, 0x45, 0xf4, 0x52, 0xd4, 0, 0, 0, 0, 0x49,
+    0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 struct Case {
     name: &'static str,
     /// The change must alter pixels. A case that changes nothing would pass
@@ -269,6 +284,32 @@ fn verify_idle(host: &mut HostState, pixels: &mut [u32]) {
     );
 }
 
+/// A background image of the same encoded length as the one already on
+/// screen must still repaint. Hashing only the length would miss this.
+fn verify_same_length_background(host: &mut HostState, pixels: &mut Vec<u32>) {
+    assert_eq!(RED_PNG.len(), GREEN_PNG.len());
+    host.background_png = Some(RED_PNG.to_vec());
+    host.background = None;
+    host.dirty = true;
+    let size = host.window.inner_size();
+    rasterize_frame(host, pixels, size.width, size.height, false);
+    settle(host, pixels);
+    let before = chrome_inputs::fingerprint(host);
+    repaint_matches_full(host, pixels, "same-length background image", |host| {
+        host.background_png = Some(GREEN_PNG.to_vec());
+        host.background = None;
+    });
+    assert_ne!(
+        chrome_inputs::fingerprint(host),
+        before,
+        "same-length replacement must change the paint fingerprint"
+    );
+    host.background_png = None;
+    host.background = None;
+    host.dirty = true;
+    rasterize_frame(host, pixels, size.width, size.height, false);
+}
+
 pub(super) fn verify(host: &mut HostState) {
     host.preedit = Preedit::default();
     host.find = FindMode::default();
@@ -287,6 +328,7 @@ pub(super) fn verify(host: &mut HostState) {
     rasterize_frame(host, &mut pixels, size.width, size.height, false);
     run_cases(host, &mut pixels, cases());
     verify_ctrl_shift_b(host, &mut pixels);
+    verify_same_length_background(host, &mut pixels);
     verify_idle(host, &mut pixels);
 
     let layout = host.spacing.layout;

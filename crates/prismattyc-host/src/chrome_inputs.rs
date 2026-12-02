@@ -342,7 +342,8 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         pane_opacity_inactive.to_bits(),
         overlay_opacity.to_bits(),
     ));
-    fp.word(background_png.as_ref().map(Vec::len));
+    // The bytes, not just the length: two images can encode to the same size.
+    fp.word(background_png);
     #[cfg(target_os = "macos")]
     fp.word(*window_blur_active);
 

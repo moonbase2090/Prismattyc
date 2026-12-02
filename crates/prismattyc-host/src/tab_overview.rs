@@ -1090,6 +1090,7 @@ fn true_render(
                     &[],
                     screen.scrolled_lines(),
                     None,
+                    None,
                 )
             }
         }

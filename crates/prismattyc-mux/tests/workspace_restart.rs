@@ -170,6 +170,18 @@ fn a_failed_live_update_leaves_the_server_or_restores_the_sessions() {
 }
 
 #[test]
+fn a_newer_pmux_updates_a_server_of_the_previous_generation_live() {
+    let proof = run("live-update-previous");
+    assert_eq!(proof["versions"], "previous");
+    assert_eq!(proof["changed"], "refused, nothing stopped");
+    assert_eq!(proof["restart"], "updated_live");
+    assert_eq!(proof["program"], "kept");
+    assert_eq!(proof["screen"], "kept");
+    assert_eq!(proof["consent_restore"], "refused");
+    assert_eq!(proof["delete"], "consented sessions ended");
+}
+
+#[test]
 fn a_live_update_keeps_the_first_pane_with_either_launch_form() {
     let proof = run("live-update-launch-forms");
     assert_eq!(

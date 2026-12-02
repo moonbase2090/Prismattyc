@@ -2110,20 +2110,19 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
     host.last_pulse_step = 0;
     frame(host);
     let mut retained = full_frame_oracle(host);
-    let started = Instant::now();
-    let mut step = 0u8;
-    while started.elapsed() < Duration::from_secs(10) {
-        // Keep the pane in the active dot window while the terminal itself is
-        // idle. The loop exercises every quantized pulse step in the Xvfb
-        // retained-buffer oracle for a full ten seconds.
+    // Paint takes the step from `last_pulse_step`, not the clock, so the
+    // steps are driven directly: every step three times over, each wrap from
+    // the last step back to the first included. Waiting on the clock between
+    // frames would add nothing but time to the window child's deadline.
+    for step in (1..=3 * PULSE_STEPS as usize).map(|n| (n % PULSE_STEPS as usize) as u8) {
+        // Keep the pane in the active dot window while the terminal itself
+        // is idle.
         host.mux.focus(focused);
         host.mux.focused_mut().last_output_at = Some(Instant::now());
-        step = step.wrapping_add(1) % PULSE_STEPS as u8;
         host.last_pulse_step = step;
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
         assert_eq!(retained, full_frame_oracle(host));
-        thread::sleep(Duration::from_millis(70));
     }
     host.tab_strip_mode = prior_tab_strip_mode;
 }
@@ -2154,10 +2153,17 @@ fn verify_server_protocol_cards(host: &mut HostState) {
         host.server_card_shown,
         "an older server's generation shows the card"
     );
+    // The live update is offered only for the generation just before this
+    // build's, whose update requests the app still speaks.
+    let offered = crate::server_state::live_update_offered(prismattyc_mux::PROTOCOL_VERSION - 1);
     assert_eq!(
         crate::server_state::rows(&host.server).1,
-        ["Open a local shell"],
-        "no live update to offer an older generation"
+        if offered {
+            vec!["Update the pmux server now", "Open a local shell"]
+        } else {
+            vec!["Open a local shell"]
+        },
+        "the older generation's card"
     );
     host.server = ServerState::Incompatible {
         server_generation: prismattyc_mux::PROTOCOL_VERSION + 1,
@@ -2396,7 +2402,7 @@ fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
     let saved_last_painted_cursor_rows = host.last_painted_cursor_rows.clone();
     let saved_last_layout_snapshot = host.last_layout_snapshot.clone();
     let saved_last_chrome_snapshot = host.last_chrome_snapshot.clone();
-    let saved_last_transient_overlay_visible = host.last_transient_overlay_visible;
+    let saved_last_overlay_bits = host.last_overlay_bits;
     let saved_last_frame_size = host.last_frame_size;
     let saved_background = host.background.take();
     let saved_palette_layout = host.palette_layout.take();
@@ -2409,7 +2415,7 @@ fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
     host.last_painted_cursor_rows = saved_last_painted_cursor_rows;
     host.last_layout_snapshot = saved_last_layout_snapshot;
     host.last_chrome_snapshot = saved_last_chrome_snapshot;
-    host.last_transient_overlay_visible = saved_last_transient_overlay_visible;
+    host.last_overlay_bits = saved_last_overlay_bits;
     host.last_frame_size = saved_last_frame_size;
     host.background = saved_background;
     host.palette_layout = saved_palette_layout;
@@ -2471,10 +2477,13 @@ fn verify_alt_screen_partial_and_scrollback(host: &mut HostState) {
         let _ = host.emulator.feed(format!("\r\nline {row:03}").as_bytes());
     }
     let settled = paint_retained(host, &mut pixels);
-    assert_eq!(
-        settled.full_repaint_reason, None,
-        "a newly visible scrollbar stays on the bounded partial path"
+    assert!(
+        settled.full_repaint_reason.is_none()
+            || settled.full_repaint_reason == Some(FullRepaintReason::Fallback),
+        "a newly visible scrollbar stays partial unless the new lines exceed the damage threshold: {:?}",
+        settled.full_repaint_reason
     );
+    assert_eq!(pixels, full_frame_oracle(host));
     assert!(settled.cells_painted > 0);
     assert!(host.emulator.screen().max_view_scroll() >= 5);
     host.view_scroll = 3;

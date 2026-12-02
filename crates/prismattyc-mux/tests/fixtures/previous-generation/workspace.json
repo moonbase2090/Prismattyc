@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "next_ids": {
+    "session": 2,
+    "window": 2,
+    "pane": 2
+  },
+  "sessions": [
+    {
+      "id": 1,
+      "name": "live",
+      "agent_id": null,
+      "space_id": null,
+      "windows": [
+        {
+          "id": 1,
+          "title": "main",
+          "bounds": {
+            "window_id": 1,
+            "cols": 80,
+            "rows": 24
+          },
+          "layout": {
+            "kind": "leaf",
+            "pane_id": 1
+          },
+          "panes": [
+            {
+              "id": 1,
+              "title": "",
+              "title_pinned": false,
+              "spawn": {
+                "program": "/bin/sh",
+                "argv": [
+                  "-c",
+                  "printf 'previous-generation\\n'; while IFS= read -r line; do printf 'ECHO:%s\\n' \"$line\"; done"
+                ],
+                "cwd": "/tmp",
+                "env": {}
+              }
+            }
+          ],
+          "sync_input": false
+        }
+      ]
+    }
+  ],
+  "view": null
+}

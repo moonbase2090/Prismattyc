@@ -6,6 +6,25 @@
 //! Focus and active-tab selection remain **per-client** ([`ClientView`]); the
 //! server runtime owns PTYs/emulators without becoming a second compositor.
 
+// `print!` and `println!` in this crate go through `cli_output`, so `pmux`
+// can stop quietly when the reader of its output goes away. Unit tests keep
+// std's macros, whose output the test harness captures.
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::cli_output::print(format_args!($($arg)*))
+    };
+}
+#[cfg(not(test))]
+macro_rules! println {
+    () => {
+        $crate::cli_output::print(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::cli_output::print(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
 pub mod activity;
 pub mod activity_config;
 pub mod activity_webhook;
@@ -13,6 +32,7 @@ pub mod attach_focus;
 mod attach_scan;
 pub mod attach_tabs;
 mod attention;
+pub mod cli_output;
 pub mod compat;
 pub mod component_restart;
 pub mod config;
@@ -44,6 +64,7 @@ pub mod mail_liveness;
 pub mod mailbox;
 mod pane_log;
 mod pane_log_persist;
+pub mod pane_stream;
 mod process_lock;
 pub mod procinfo;
 pub mod program_resume;

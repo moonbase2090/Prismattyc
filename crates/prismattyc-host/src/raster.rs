@@ -1733,6 +1733,7 @@ pub fn rasterize_screen_at_with_theme_options(
         images,
         scrolled_lines,
         None,
+        None,
     );
 }
 
@@ -1758,6 +1759,7 @@ pub(crate) fn rasterize_screen_at_with_theme_options_filtered(
     images: &[PlacedImage],
     scrolled_lines: u64,
     paint_rows: Option<&[usize]>,
+    paint_cells: Option<&prismattyc_core::GridDamage>,
 ) {
     let scroll = scroll_offset.min(screen.max_view_scroll());
     let clip_x1 = origin_x.saturating_add(clip_w);
@@ -1801,6 +1803,7 @@ pub(crate) fn rasterize_screen_at_with_theme_options_filtered(
             images,
             scrolled_lines,
             paint_rows,
+            paint_cells,
         );
     }
 
@@ -1840,14 +1843,28 @@ fn rasterize_unshaped_rows(
     images: &[PlacedImage],
     scrolled_lines: u64,
     paint_rows: Option<&[usize]>,
+    paint_cells: Option<&prismattyc_core::GridDamage>,
 ) {
     for row in 0..screen.rows() {
         if paint_rows.is_some_and(|selected| selected.binary_search(&row).is_err()) {
             continue;
         }
+        let row_has_cells = paint_cells.is_some_and(|damage| {
+            (0..screen.columns()).any(|column| damage.is_cell_dirty(row, column))
+        });
         for col in 0..screen.columns() {
             if screen.view_cell(scroll, row, col).wide_cont {
                 continue;
+            }
+            if row_has_cells {
+                if let Some(damage) = paint_cells {
+                    let continuation = col + 1 < screen.columns()
+                        && screen.view_cell(scroll, row, col + 1).wide_cont
+                        && damage.is_cell_dirty(row, col + 1);
+                    if !damage.is_cell_dirty(row, col) && !continuation {
+                        continue;
+                    }
+                }
             }
             rasterize_unshaped_cell(
                 theme,
@@ -8391,6 +8408,7 @@ mod tests {
             &[],
             0,
             Some(&rows),
+            None,
         );
         assert!(filtered[..font.cell_h * width]
             .iter()
@@ -8431,6 +8449,7 @@ mod tests {
             &[],
             0,
             Some(&[]),
+            None,
         );
         assert!(buffer.iter().all(|pixel| *pixel == sentinel));
     }
@@ -8471,6 +8490,7 @@ mod tests {
             &[],
             0,
             Some(&rows),
+            None,
         );
         assert!(buffer[..font.cell_h * width]
             .iter()
@@ -8518,6 +8538,7 @@ mod tests {
             &[],
             0,
             Some(&[0]),
+            None,
         );
         assert_ne!(buffer[0], buffer[font.cell_w]);
     }
@@ -8560,6 +8581,7 @@ mod tests {
             &[],
             0,
             Some(&[0]),
+            None,
         );
         assert!(outside.iter().all(|pixel| *pixel == sentinel));
 
@@ -8584,6 +8606,7 @@ mod tests {
             &[],
             0,
             Some(&[1]),
+            None,
         );
         assert!(inside[font.cell_h * width..]
             .iter()
@@ -8642,6 +8665,7 @@ mod tests {
             &[],
             0,
             Some(&[0]),
+            None,
         );
         assert_eq!(filtered, full);
     }
@@ -8694,6 +8718,7 @@ mod tests {
             &[image],
             0,
             Some(&[0]),
+            None,
         );
         assert!(covered.iter().all(|pixel| *pixel == sentinel));
 
@@ -8718,6 +8743,7 @@ mod tests {
             &[],
             0,
             Some(&[0]),
+            None,
         );
         assert!(uncovered.iter().any(|pixel| *pixel != sentinel));
     }

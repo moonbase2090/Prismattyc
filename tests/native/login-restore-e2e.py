@@ -788,6 +788,95 @@ def live_update(f):
             "result": "PASS"}
 
 
+def live_update_previous(f):
+    """The update flow's restart, as a newer pmux runs it against a server one
+    protocol generation behind: every request in that generation's shapes.
+    Before the first bump the previous generation is this one, so a debug
+    switch makes the CLI treat today's server as the older one."""
+    daemon = f.daemon()
+    f.cli("new", "--no-attach", "kept", "--", "/bin/sh", "-i")
+    pane = next(s for s in f.snapshot() if s["name"] == "kept")["windows"][0]["panes"][0]
+    pane_id, pid = pane["id"], pane["child_pid"]
+    def screen():
+        return f.cli("save-buffer", pane_id, "-")
+    f.cli("send", pane_id, "echo before-$$", "--enter")
+    wait_for(lambda: f"before-{pid}" in screen(), "output before the update")
+    f.env["PMUX_TEST_PREVIOUS_GENERATION"] = "1"
+    try:
+        # Consent written and checked in the older server's shapes: ids,
+        # names and spaces only.
+        consent = f.root / "consent.json"
+        f.cli("session-config", "save", consent)
+        saved = json.loads(consent.read_text())
+        assert sorted(name for name, _ in saved["owners"]) == sorted(s["name"] for s in f.snapshot()), saved
+        assert saved["space"]["sessions"] == [], "the older server's layouts cannot be read"
+        f.cli("session-config", "check", consent)
+        # It is consent, not a backup: restore refuses it before changing anything.
+        assert saved.get("consent_only") is True, saved
+        before = sorted(s["name"] for s in f.snapshot())
+        restore = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "session-config",
+                                  "restore", str(consent)], env=f.env, cwd=f.root, text=True,
+                                 capture_output=True, timeout=30)
+        assert restore.returncode != 0 and "holds no session layouts" in restore.stderr, restore
+        assert sorted(s["name"] for s in f.snapshot()) == before
+
+        # The version check reads the older server in its shapes.
+        daemon_report = json.loads(f.cli("versions"))["daemon"]
+        assert daemon_report.get("generation") == 1 and daemon_report.get("pid"), daemon_report
+
+        # A session started after the consent: nothing is stopped.
+        f.cli("new", "--no-attach", "later", "--", "/bin/sh", "-i")
+        refused = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "restart", "--daemon",
+                                  "--stop-sessions", "--consented-config", str(consent), "--worker", "--json"],
+                                 env=f.env, cwd=f.root, text=True, capture_output=True, timeout=30)
+        assert refused.returncode != 0 and "changed since the configuration was saved" in refused.stderr, refused
+        names = sorted(s["name"] for s in f.snapshot())
+        assert "kept" in names and "later" in names, names
+        os.kill(pid, 0)
+
+        # Consent that covers every running session: the sessions go live to
+        # the new server.
+        consent = f.root / "consent-all.json"
+        f.cli("session-config", "save", consent)
+        receipt = json.loads(f.cli("restart", "--daemon", "--stop-sessions", "--consented-config", consent,
+                                   "--worker", "--json").strip().splitlines()[-1])
+    finally:
+        f.env.pop("PMUX_TEST_PREVIOUS_GENERATION", None)
+    daemon_steps = [c for c in receipt["components"] if c["component"] == "daemon"]
+    assert [c["status"] for c in daemon_steps] == ["updated_live"], receipt
+    assert daemon_steps[0].get("from_generation") == 1, "the update did not speak the previous generation"
+    restored = [c for c in receipt["components"] if c["component"] == "restored_sessions"]
+    current = next(s for s in f.snapshot() if s["name"] == "kept")["windows"][0]["panes"][0]
+    assert current["id"] == pane_id and current["child_pid"] == pid, current
+    os.kill(pid, 0)
+    assert f"before-{pid}" in screen(), "the screen did not carry over"
+    f.cli("send", pane_id, "echo after-$$", "--enter")
+    wait_for(lambda: f"after-{pid}" in screen(), "input after the update")
+    assert daemon.poll() is None, "the server process exited instead of exec'ing"
+
+    # Restart without saving, in the older server's shapes: the consented
+    # sessions end one by one, then the server stops only because nothing runs.
+    f.env["PMUX_TEST_PREVIOUS_GENERATION"] = "1"
+    try:
+        consent = f.root / "consent-delete.json"
+        f.cli("session-config", "save", consent)
+        receipt = json.loads(f.cli("restart", "--daemon", "--stop-sessions", "--consented-config", consent,
+                                   "--delete-consented-config", "--worker", "--json").strip().splitlines()[-1])
+    finally:
+        f.env.pop("PMUX_TEST_PREVIOUS_GENERATION", None)
+    assert [c["status"] for c in receipt["components"] if c["component"] == "daemon"] == ["restarted"], receipt
+    try:
+        os.kill(pid, 0)
+        raise AssertionError("the consented session's program outlived the restart without saving")
+    except ProcessLookupError:
+        pass
+    assert not consent.exists(), "the consent file is removed with the sessions"
+    return {"case": "live-update-previous", "versions": "previous", "changed": "refused, nothing stopped",
+            "restart": "updated_live", "program": "kept", "screen": "kept", "restored": restored,
+            "consent_restore": "refused", "delete": "consented sessions ended",
+            "result": "PASS"}
+
+
 def request_handoff(f, binary):
     """Send a live-update request for `binary` and return the server's answer."""
     with socket.socket(socket.AF_UNIX) as client:
@@ -941,13 +1030,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -971,7 +1060,8 @@ def main():
                           "live-update": lambda: live_update(fixture),
                           "live-update-attach": lambda: live_update_attach(fixture),
                           "live-update-fallbacks": lambda: live_update_fallbacks(fixture),
-                          "live-update-launch-forms": lambda: live_update_launch_forms(fixture)}[name]()
+                          "live-update-launch-forms": lambda: live_update_launch_forms(fixture),
+                          "live-update-previous": lambda: live_update_previous(fixture)}[name]()
                 print(json.dumps(result), flush=True)
             finally:
                 if args.out:

@@ -111,6 +111,14 @@ pub(crate) struct ChromeSnapshot {
     pub(crate) unbounded_state: String,
 }
 
+/// A horizontal run of dirty cells on one row. `end_col` is exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CellSpan {
+    pub(crate) row: usize,
+    pub(crate) start_col: usize,
+    pub(crate) end_col: usize,
+}
+
 /// Damage for one pane in cell-row coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PaneDamageSnapshot {
@@ -120,6 +128,10 @@ pub(crate) struct PaneDamageSnapshot {
     pub(crate) dirty_rows: Vec<usize>,
     /// A scroll blit copies this box before the dirty rows are rasterized.
     pub(crate) blit: Option<PixelRect>,
+    /// Pixel width of one cell. Zero keeps [`Self::dirty_rows`] as full-width bands.
+    pub(crate) cell_width: usize,
+    /// Partial rows. A row listed here is not also emitted as a full-width band.
+    pub(crate) cell_spans: Vec<CellSpan>,
 }
 
 /// Fixed chrome damage budget for the PT-289 four-pane box.
@@ -264,7 +276,11 @@ pub(crate) fn compose_frame_damage(
         if let Some(blit) = pane.blit {
             damage.push_rect(blit);
         }
+        let spanned: Vec<usize> = pane.cell_spans.iter().map(|span| span.row).collect();
         for row in &pane.dirty_rows {
+            if spanned.contains(row) {
+                continue;
+            }
             let y = content
                 .y
                 .saturating_add(row.saturating_mul(pane.row_height));
@@ -272,6 +288,25 @@ pub(crate) fn compose_frame_damage(
                 .row_height
                 .min(content.y.saturating_add(content.height).saturating_sub(y));
             damage.push_rect(PixelRect::new(content.x, y, content.width, row_height));
+        }
+        if pane.cell_width > 0 {
+            for span in &pane.cell_spans {
+                let y = content
+                    .y
+                    .saturating_add(span.row.saturating_mul(pane.row_height));
+                let row_height = pane
+                    .row_height
+                    .min(content.y.saturating_add(content.height).saturating_sub(y));
+                let x = content
+                    .x
+                    .saturating_add(span.start_col.saturating_mul(pane.cell_width));
+                let width = span
+                    .end_col
+                    .saturating_sub(span.start_col)
+                    .saturating_mul(pane.cell_width)
+                    .min(content.x.saturating_add(content.width).saturating_sub(x));
+                damage.push_rect(PixelRect::new(x, y, width, row_height));
+            }
         }
     }
 
@@ -965,6 +1000,41 @@ mod tests {
     }
 
     #[test]
+    fn a_dirty_cell_span_does_not_repaint_the_rest_of_the_row() {
+        let current = LayoutSnapshot {
+            panes: vec![PaneLayoutSnapshot {
+                id: 7,
+                slot: PixelRect::new(0, 0, 80, 40),
+                content: PixelRect::new(0, 0, 80, 40),
+            }],
+        };
+        let damage = compose_frame_damage(
+            Some(&current),
+            &current,
+            Some(&ChromeSnapshot::default()),
+            &ChromeSnapshot::default(),
+            &[PaneDamageSnapshot {
+                pane_id: 7,
+                content: PixelRect::new(0, 0, 80, 40),
+                row_height: 10,
+                dirty_rows: vec![1],
+                blit: None,
+                cell_width: 8,
+                cell_spans: vec![CellSpan {
+                    row: 1,
+                    start_col: 2,
+                    end_col: 4,
+                }],
+            }],
+            false,
+        );
+        assert_eq!(
+            damage,
+            FrameDamage::Rects(vec![PixelRect::new(16, 10, 16, 10)])
+        );
+    }
+
+    #[test]
     fn steady_four_pane_rows_are_partial_and_layout_changes_are_full() {
         let current = LayoutSnapshot {
             panes: (0..4)
@@ -986,6 +1056,8 @@ mod tests {
                 row_height: 8,
                 dirty_rows: vec![3],
                 blit: None,
+                cell_width: 0,
+                cell_spans: Vec::new(),
             }],
             false,
         );
@@ -1382,6 +1454,8 @@ mod tests {
                     row_height: 8,
                     dirty_rows: vec![1],
                     blit: None,
+                    cell_width: 0,
+                    cell_spans: Vec::new(),
                 }][..],
                 FrameDamage::Full,
             ),
@@ -1394,6 +1468,8 @@ mod tests {
                     row_height: 8,
                     dirty_rows: vec![1],
                     blit: None,
+                    cell_width: 0,
+                    cell_spans: Vec::new(),
                 }][..],
                 FrameDamage::Full,
             ),
@@ -1406,6 +1482,8 @@ mod tests {
                     row_height: 8,
                     dirty_rows: Vec::new(),
                     blit: Some(PixelRect::new(4, 12, 92, 24)),
+                    cell_width: 0,
+                    cell_spans: Vec::new(),
                 }][..],
                 FrameDamage::Rects(vec![PixelRect::new(4, 12, 92, 24)]),
             ),
@@ -1530,6 +1608,8 @@ mod tests {
                 row_height: 8,
                 dirty_rows: vec![1],
                 blit: None,
+                cell_width: 0,
+                cell_spans: Vec::new(),
             }],
             false,
         );

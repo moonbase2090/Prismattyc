@@ -398,10 +398,13 @@ fn pick_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
     // On-demand present only — never pick a mode that implies a vsync poll loop.
     // We only submit when host.dirty. AutoNoVsync / Immediate avoid blocking the
     // event thread on the compositor clock.
+    // Mailbox keeps the newest frame and does not block the commit on the
+    // next vertical blank. Fifo is the fallback when the surface has no
+    // low-latency mode.
     const PREFERRED: [wgpu::PresentMode; 4] = [
+        wgpu::PresentMode::Mailbox,
         wgpu::PresentMode::AutoNoVsync,
         wgpu::PresentMode::Immediate,
-        wgpu::PresentMode::Mailbox,
         wgpu::PresentMode::Fifo,
     ];
     for want in PREFERRED {
@@ -493,6 +496,10 @@ mod tests {
 
     #[test]
     fn present_mode_prefers_no_vsync() {
+        assert_eq!(
+            pick_present_mode(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox]),
+            wgpu::PresentMode::Mailbox
+        );
         assert_eq!(
             pick_present_mode(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::AutoNoVsync]),
             wgpu::PresentMode::AutoNoVsync

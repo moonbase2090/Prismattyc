@@ -114,8 +114,8 @@ jobs:
       - name: Install Linux native adapter dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
 
       - name: Check process launch behavior and bypass controls
         run: |
@@ -266,8 +266,8 @@ jobs:
 
       - name: Prepare the verified CI candidate
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
           directory="$(python3 scripts/release/prepare-plugin-bundle.py --candidate target/native-plugin-bundle --target-dir target)"
           printf 'PRISMATTYC_PLUGIN_BUNDLE_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
 
@@ -355,6 +355,12 @@ jobs:
       - name: Check the install download time limit
         run: bash scripts/fetch-with-time-limit_test.sh
 
+      - name: Check the cached package install
+        run: bash scripts/apt-install-cached_test.sh
+
+      - name: Check the saved package list verification
+        run: bash scripts/verify-saved-apt-lists_test.sh
+
       - name: Check workspace
         run: |
           cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
@@ -376,6 +382,35 @@ jobs:
           [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           rustup target add wasm32-unknown-unknown
           cargo check -p prismattyc-labs --target wasm32-unknown-unknown --locked
+
+      - name: Check the emulator's parser and screen state on wasm32
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-emulator --target wasm32-unknown-unknown --no-default-features --locked
+
+      - name: Test the emulator's parser and screen state without the PTY
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          cargo test -p prismattyc-emulator --no-default-features --locked --no-fail-fast
+
+      - name: Check the page terminal core on wasm32
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-web --target wasm32-unknown-unknown --locked
 
   test:
     name: Test
@@ -409,16 +444,28 @@ jobs:
             tmux -V
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tmux
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq tmux
+
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v3-render-deps-test-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
 
       - name: Install real-window test display
+        env:
+          APT_DEBS_DIR: ${{ runner.temp }}/apt-debs
         run: ./scripts/install-render-test-deps.sh
 
       - name: Install CJK test font
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk
           fc-cache -f
 
       - name: Test workspace
@@ -427,6 +474,13 @@ jobs:
           [ -f "$cargo_env" ] && . "$cargo_env"
           [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           cargo test --workspace --locked
+
+      - name: Measure keystroke latency without a GPU
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          cargo run --release --locked -p prismattyc-mux --example key-latency
 
       - name: Show the real-window Escape check
         run: |
@@ -480,16 +534,28 @@ jobs:
             tmux -V
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tmux
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq tmux
+
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v3-render-deps-preview-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
 
       - name: Install real-window test display
+        env:
+          APT_DEBS_DIR: ${{ runner.temp }}/apt-debs
         run: ./scripts/install-render-test-deps.sh
 
       - name: Install CJK test font
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk
           fc-cache -f
 
       - name: Test workspace
@@ -537,8 +603,8 @@ jobs:
             tmux -V
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tmux
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq tmux
 
       - name: Run test-phase3-transport.sh
         run: |
@@ -634,6 +700,18 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
+      # The runner's package mirror stalls now and then. Keep the downloaded
+      # .deb files for a week at a time so a warm run installs without it.
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v3-windows-check-gcc-mingw-w64-x86-64-${{ steps.apt_week.outputs.week }}
+
       - name: Install Rust toolchain and MinGW
         run: |
           set -euo pipefail
@@ -652,8 +730,7 @@ jobs:
           rustup toolchain install 1.90.0 --profile minimal
           rustup default 1.90.0
           rustup target add x86_64-pc-windows-gnu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          ./scripts/apt-install-cached.sh "$RUNNER_TEMP/apt-debs" gcc-mingw-w64-x86-64
           if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
             echo "error: x86_64-w64-mingw32-gcc is missing after install" >&2
             exit 1
@@ -688,6 +765,18 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
+      # The runner's package mirror stalls now and then. Keep the downloaded
+      # .deb files for a week at a time so a warm run installs without it.
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v3-windows-test-gcc-mingw-w64-x86-64-wine64-${{ steps.apt_week.outputs.week }}
+
       - name: Install Rust toolchain, MinGW, and Wine
         run: |
           set -euo pipefail
@@ -708,9 +797,7 @@ jobs:
           # A stalled download here used to hang until the job limit.
           fetch=./scripts/fetch-with-time-limit.sh
           "$fetch" 180 3 rustup target add x86_64-pc-windows-gnu
-          "$fetch" 60 3 sudo apt-get update -qq
-          "$fetch" 240 3 sudo apt-get install -y -qq --download-only gcc-mingw-w64-x86-64 wine64
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 wine64
+          ./scripts/apt-install-cached.sh "$RUNNER_TEMP/apt-debs" gcc-mingw-w64-x86-64 wine64
           if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
             echo "error: x86_64-w64-mingw32-gcc is missing after install" >&2
             exit 1

@@ -25,7 +25,9 @@ reply's envelope carries the server's own generation.
   the server's release and takes its features from the release each one first
   shipped in (`prismattyc_mux::compat::FEATURES`).
 - Features a client checks: `pane_directory` (`PaneDirectory`, for Go to
-  directory, since 0.3.84).
+  directory, since 0.3.84), and `pane_stream` (the [binary pane
+  stream](#binary-pane-stream)). `pane_stream` is reported by `Hello` alone,
+  so a server from before `Hello` never has it.
 - The app asks on its background server probe, when the server comes up, after
   an update and once a minute. A compatible server's missing feature is turned
   off with a notice; another generation shows the server card instead, naming
@@ -232,6 +234,60 @@ period of `timeout_ms` (capped like `MailWait`) or the pane is gone.
 Each frame is one NDJSON `ControlResponse` with the same `request_id`.
 The last frame has `done: true`. A dedicated subscribe socket is
 rejected: one connection already owns a thread.
+
+### Binary pane stream
+
+`open_pane_stream` gives a client, such as a terminal in a web page, one
+pane's output and input over a compact binary framing instead of NDJSON.
+
+```json
+{"type":"open_pane_stream","version":1,"request_id":1,"pane_id":3,"from_seq":0,"cols":100,"rows":30}
+```
+
+The connection registers a client for itself when it has none. The reply is
+one ordinary JSON line, with the success fields under `response`:
+`{"kind":"pane_stream_opened","seq","cols","rows","lease","client_id"}`.
+`seq` is the pane log's newest event, `lease` is the client holding the
+pane's input lease or `null`, and `cols` and `rows` are the pane's size after
+the client's own size is applied. An unknown pane is an ordinary error reply
+(`stale_id`) and no frames follow.
+
+After the reply the connection carries only frames: a one-byte kind, a
+little-endian `u32` length and at most 65536 bytes of payload. Integers are
+little-endian.
+
+| Server frame | Kind | Payload |
+| --- | --- | --- |
+| `OUTPUT` | `0x01` | `u64` event seq, then output bytes. A long event spans frames with the same seq. |
+| `SNAPSHOT` | `0x02` | `u64` through seq, `u64` total length, `u64` offset, then that piece of the emulator state as JSON. |
+| `LEASE` | `0x03` | `u64` client holding the input lease, `0` when free. |
+| `SIZE` | `0x04` | `u64` event seq, `u16` cols, `u16` rows. |
+| `EXIT` | `0x05` | `i32` exit status, `-1` when the pane is gone. The stream then ends. |
+| `PONG` | `0x06` | `u64` token from the `PING`. |
+
+| Client frame | Kind | Payload |
+| --- | --- | --- |
+| `INPUT` | `0x81` | Bytes for the pane. |
+| `RESIZE` | `0x82` | `u16` cols, `u16` rows, `u16` cell width and `u16` cell height in pixels (`0` when unknown). |
+| `ACK` | `0x83` | `u64` newest event seq the client has drawn. |
+| `PING` | `0x84` | `u64` token, echoed in `PONG`. |
+
+- The stream starts with `LEASE`. With `from_seq` `0`, or a `from_seq` no
+  longer in the pane log, a `SNAPSHOT` follows; after it, no `OUTPUT` carries
+  a seq at or below its through seq. Otherwise output resumes after
+  `from_seq`.
+- A `SNAPSHOT` carries the pane's newest 1,000 scrollback rows at most. The
+  pane keeps its whole history; only the copy sent to the stream is shorter.
+- A client more than 1 MiB of output past its last `ACK` gets no more
+  `OUTPUT` until it acknowledges. If the log moves past it meanwhile, it gets a
+  fresh `SNAPSHOT`. The pane's program is never paused for a slow client.
+- The first `INPUT` byte takes the pane's input lease, and the lease is given
+  back 750 ms after the last key. While another client holds the lease, input
+  is not written and the stream answers with `LEASE` naming the holder.
+- `RESIZE`, and the size in the open request, size the pane's window as any
+  viewer's size does under the remote size policy. Every stream on the pane
+  sees the result as `SIZE`. When a viewer leaves and no desktop host shows
+  the window, a page stream still open keeps the window at its size.
 
 Recovery checkpoints do not run in request handlers. Maintenance captures
 at most one changed pane per tick and releases the control lock between

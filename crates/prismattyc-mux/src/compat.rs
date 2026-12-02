@@ -15,6 +15,8 @@
 //! the client then asks `server_info` for its release and takes its features
 //! from [`FEATURES`]' `since` versions.
 
+pub mod previous;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -45,6 +47,14 @@ pub struct Feature {
 
 /// A pane's working directory, for the go-to-directory picker.
 pub const PANE_DIRECTORY: &str = "pane_directory";
+
+/// The binary pane stream for page clients (`crate::pane_stream`).
+pub const PANE_STREAM: &str = "pane_stream";
+
+/// Features this build's server offers that only other clients (a page
+/// terminal) look for. They are reported by `hello` alone: no server from
+/// before `hello` has them, and the app never asks about them.
+pub const OFFERED: &[&str] = &[PANE_STREAM];
 
 /// Every feature this build's server has and its clients check. Add one when
 /// a client starts to depend on a request or reply that older servers of
@@ -91,7 +101,9 @@ pub(crate) fn hello() -> ControlResponseData {
         package_version: env!("CARGO_PKG_VERSION").into(),
         features: FEATURES
             .iter()
-            .map(|feature| feature.name.to_owned())
+            .map(|feature| feature.name)
+            .chain(OFFERED.iter().copied())
+            .map(str::to_owned)
             .collect(),
     }
 }
@@ -324,6 +336,22 @@ mod tests {
             HelloReply::Known(ServerCompat::Mismatch {
                 server_generation: PROTOCOL_VERSION + 1
             })
+        );
+    }
+
+    #[test]
+    fn a_feature_only_pages_use_never_reads_as_missing_to_the_app() {
+        let older = ServerCompat::Compatible {
+            package_version: Some("0.3.83".into()),
+            features: BTreeSet::new(),
+        };
+        assert!(older
+            .missing()
+            .iter()
+            .all(|feature| feature.name != PANE_STREAM));
+        assert!(
+            !features_since("9.9.9").contains(PANE_STREAM),
+            "hello reports it alone"
         );
     }
 

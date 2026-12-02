@@ -188,6 +188,85 @@ fn hyperlink_hover_respects_session_modal_and_view_lifetime() {
     std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
 }
 
+/// An open modal blurs pane cells. GPU capture must not punch those cells
+/// out of the buffer the scrim reads.
+#[cfg(feature = "gpu")]
+#[test]
+fn modal_scrim_blurs_gpu_pane_cells() {
+    const NAME: &str = "render_window_tests::modal_scrim_blurs_gpu_pane_cells";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        run_in_private_display(NAME);
+        return;
+    }
+    struct Proof {
+        app: App,
+        completed: bool,
+    }
+    impl ApplicationHandler<UserAction> for Proof {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            let id = self.app.open_window(event_loop, false).unwrap();
+            let host = self.app.windows.get_mut(&id).unwrap();
+            host.reduced_motion = true;
+            host.capture_gpu_panes = true;
+            host.palette = Some(Palette::default());
+            let painted = frame(host);
+            let stride = host.window.inner_size().width as usize;
+            let rect = host.mux.rects().next().expect("pane").1;
+            let (origin_x, origin_y, width, height) = host.mux.geom().pane_content_px(rect);
+            let layout = host.palette_layout.as_ref().expect("palette");
+            let mut sample = None;
+            let mut py = origin_y + host.font.cell_h / 2;
+            while py < origin_y + height && sample.is_none() {
+                let mut px = origin_x + host.font.cell_w / 2;
+                while px < origin_x + width {
+                    let inside = px >= layout.panel_x
+                        && px < layout.panel_x + layout.panel_w
+                        && py >= layout.panel_y
+                        && py < layout.panel_y + layout.panel_h;
+                    if !inside {
+                        sample = Some(painted[py * stride + px]);
+                        break;
+                    }
+                    px += host.font.cell_w;
+                }
+                py += host.font.cell_h;
+            }
+            let pixel = sample.expect("a pane cell outside the palette");
+            assert_eq!(
+                pixel >> 24,
+                0xff,
+                "the scrim dims the pane cell; a GPU hole would be a translucent black layer"
+            );
+            self.completed = true;
+            self.app.windows.clear();
+            event_loop.exit();
+        }
+
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+    let event_loop = EventLoop::<UserAction>::with_user_event()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let cli = Cli::parse(["--no-splash", "/bin/cat"].into_iter().map(String::from)).unwrap();
+    let config = config::ConfigFile {
+        a11y: Some(config::A11ySection {
+            os_tree: Some(false),
+            announce: Some(false),
+        }),
+        ..Default::default()
+    };
+    let app = App::new(cli, config, None, event_loop.create_proxy()).unwrap();
+    let mut proof = Proof {
+        app,
+        completed: false,
+    };
+    event_loop.run_app(&mut proof).unwrap();
+    assert!(proof.completed);
+    std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
+}
+
 /// The modal scrim's backdrop revision, in its own window so its frames have
 /// their own time budget.
 #[test]

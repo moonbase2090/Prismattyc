@@ -2658,7 +2658,10 @@ impl PresentBackend {
                 gpu.resize(width, height)?;
                 let raster_started = Instant::now();
                 host.gpu_panes.clear();
-                host.capture_gpu_panes = host.background.is_none();
+                // A modal scrim blurs this buffer. Punched-out pane cells would
+                // dim to a flat black layer instead of blurring the glyphs.
+                host.capture_gpu_panes =
+                    capture_gpu_cells(host.background.is_none(), open_modal(host).is_some());
                 let damage =
                     rasterize_frame(host, gpu.pixels_mut(), width, height, partial_allowed);
                 host.capture_gpu_panes = false;
@@ -7562,6 +7565,31 @@ fn damage_floating_pane(host: &HostState, frame_damage: &mut FrameDamage) {
     ));
 }
 
+/// Record pane cells for the GPU atlas only when nothing has to blur them.
+///
+/// The atlas is drawn under the window texture, through pixels whose alpha
+/// is 0. The modal scrim blurs that texture. A transparent cell becomes a
+/// flat dim, so an open modal keeps the cells in the buffer it blurs.
+fn capture_gpu_cells(requested: bool, modal_open: bool) -> bool {
+    requested && !modal_open
+}
+
+#[cfg(test)]
+mod capture_gpu_cell_tests {
+    use super::capture_gpu_cells;
+
+    #[test]
+    fn an_open_modal_keeps_pane_cells_for_the_scrim() {
+        assert!(
+            !capture_gpu_cells(true, true),
+            "an open modal paints the cells the scrim blurs"
+        );
+        assert!(capture_gpu_cells(true, false));
+        assert!(!capture_gpu_cells(false, false));
+        assert!(!capture_gpu_cells(false, true));
+    }
+}
+
 fn rasterize_frame(
     host: &mut HostState,
     buffer: &mut [u32],
@@ -8345,16 +8373,19 @@ fn rasterize_frame(
                     frame_damage.push_rect(PixelRect::new(content_x, guest_y, content_w, guest_h));
                 }
                 content::Content::Classic { screen, .. } => {
-                    let capture_gpu = {
-                        #[cfg(feature = "gpu")]
+                    let capture_gpu = capture_gpu_cells(
                         {
-                            host.capture_gpu_panes
-                        }
-                        #[cfg(not(feature = "gpu"))]
-                        {
-                            false
-                        }
-                    };
+                            #[cfg(feature = "gpu")]
+                            {
+                                host.capture_gpu_panes
+                            }
+                            #[cfg(not(feature = "gpu"))]
+                            {
+                                false
+                            }
+                        },
+                        open_modal(host).is_some(),
+                    );
                     if capture_gpu {
                         #[cfg(feature = "gpu")]
                         {

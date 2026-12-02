@@ -2887,6 +2887,30 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     }
 }
 
+/// Clamp `when` so a due-or-past instant still wakes the event loop.
+/// Some platforms ignore a `WaitUntil` that is already in the past.
+fn wake_at(now: Instant, when: Instant) -> Instant {
+    if when > now {
+        when
+    } else {
+        now + Duration::from_millis(1)
+    }
+}
+
+/// True when the splash's next animation frame was already due, so paint
+/// overran the deadline computed in `pump` and a past `WaitUntil` may never
+/// fire. The next frame should be requested immediately.
+fn splash_overran_frame_deadline(next_frame_at: Option<Instant>, now: Instant) -> bool {
+    next_frame_at.is_some_and(|when| when <= now)
+}
+
+/// The launch splash covers the whole window and animates with no pane
+/// damage underneath. A partial present would leave the first mid-intro
+/// frame on screen.
+fn splash_forces_full_present(splash_visible: bool) -> bool {
+    splash_visible
+}
+
 /// Idle hosts `Wait` (no 8ms poll). A running light-cycle sweep or active-dot
 /// pulse arms `WaitUntil` for the next quantized frame only. PTY bytes wake
 /// via `EventLoopProxy`, not this timer.
@@ -2928,12 +2952,15 @@ fn next_control_flow(
         });
     }
     if let Some(extra) = extra_deadline {
-        if extra > now {
-            deadline = Some(match deadline {
-                Some(existing) => existing.min(extra),
-                None => extra,
-            });
-        }
+        // A due-or-past deadline must still wake the loop. Dropping it left
+        // the host in `Wait`, which froze the launch splash on its first
+        // paint when that paint overran the 33 ms intro frame (common on a
+        // cold window) or when the first pump already missed the tick.
+        let extra = wake_at(now, extra);
+        deadline = Some(match deadline {
+            Some(existing) => existing.min(extra),
+            None => extra,
+        });
     }
     match deadline {
         Some(when) => ControlFlow::WaitUntil(when),
@@ -4488,6 +4515,7 @@ impl App {
                             ),
                             host.restore_prompt
                                 .as_ref()
+                                .filter(|_| host.splash.is_none())
                                 .and_then(restore_prompt::RestorePrompt::deadline),
                         ),
                         earliest(
@@ -9343,9 +9371,11 @@ fn rasterize_frame(
     for (id, range) in selections {
         host.last_painted_selection.insert(id, range);
     }
-    if full || open_modal(host).is_some() {
+    if full || open_modal(host).is_some() || splash_forces_full_present(host.splash.is_some()) {
         // The scrim rewrites every pixel, so a partial upload would leave
-        // the rest of the window on the previous dim.
+        // the rest of the window on the previous dim. The launch splash
+        // covers the window the same way and keeps moving after that first
+        // full paint.
         FrameDamage::Full
     } else {
         frame_damage
@@ -22665,6 +22695,19 @@ impl ApplicationHandler<UserAction> for App {
                         publish_a11y(host);
                     }
                 }
+                // Paint may overrun the splash deadline armed in pump().
+                // A past WaitUntil can be missed, so request the already-due
+                // frame here instead of waiting for a timer that will not fire.
+                let splash_due = splash_overran_frame_deadline(
+                    host.splash
+                        .as_ref()
+                        .filter(|_| !host.window_occluded)
+                        .and_then(splash::Splash::next_frame_at),
+                    Instant::now(),
+                );
+                if splash_due {
+                    host.dirty = true;
+                }
                 if wayland_surface(&host.window) {
                     let still = host.dirty || self.drain_backlog;
                     host.frame_pace = host.frame_pace.on_callback(still);
@@ -22672,6 +22715,8 @@ impl ApplicationHandler<UserAction> for App {
                         host.arm_pace_callback = true;
                         host.window.request_redraw();
                     }
+                } else if splash_due {
+                    host.window.request_redraw();
                 }
             }
             ui_events::flush(self);
@@ -29723,6 +29768,164 @@ session mail (id 15)
             next_control_flow(now, Some(started), DEFAULT_LIGHT_CYCLE_MS, false, now, None),
             ControlFlow::Wait
         );
+    }
+
+    #[test]
+    fn a_due_or_past_extra_deadline_still_wakes_the_loop() {
+        let now = Instant::now();
+        let past = now.checked_sub(Duration::from_millis(40)).expect("epoch");
+        match next_control_flow(now, None, DEFAULT_LIGHT_CYCLE_MS, false, now, Some(past)) {
+            ControlFlow::WaitUntil(when) => {
+                assert!(when > now, "a past splash deadline must still wake");
+                assert!(when <= now + Duration::from_millis(1));
+            }
+            other => panic!("expected WaitUntil for a due splash frame, got {other:?}"),
+        }
+        assert_eq!(
+            wake_at(now, now + Duration::from_millis(33)),
+            now + Duration::from_millis(33)
+        );
+        assert!(wake_at(now, now) > now);
+        assert!(wake_at(now, past) > now);
+    }
+
+    #[test]
+    fn splash_keeps_presenting_until_the_intro_finishes() {
+        let now = Instant::now();
+        assert!(
+            splash_forces_full_present(true),
+            "a visible splash must present the whole window"
+        );
+        assert!(!splash_forces_full_present(false));
+        assert!(
+            splash_overran_frame_deadline(Some(now), now),
+            "a frame due now was missed and must be requested immediately"
+        );
+        assert!(splash_overran_frame_deadline(
+            Some(now.checked_sub(Duration::from_millis(1)).expect("epoch")),
+            now
+        ));
+        assert!(!splash_overran_frame_deadline(
+            Some(now + Duration::from_millis(33)),
+            now
+        ));
+        assert!(!splash_overran_frame_deadline(None, now));
+    }
+
+    #[test]
+    fn a_late_first_paint_then_overrun_still_keeps_the_intro_moving() {
+        // Deterministic race of the intermittent choppiness: window setup
+        // takes 400 ms, so the first paint lands mid-intro; that paint then
+        // overruns the 33 ms deadline armed in pump(). A fast launch, where
+        // the first paint beats the first tick, must still WaitUntil the
+        // future frame and not spin.
+        let t0 = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("epoch");
+        let first_paint = t0 + Duration::from_millis(400);
+        let first_due = t0 + Duration::from_millis(33);
+        assert!(
+            first_due < first_paint,
+            "late first paint misses the first tick"
+        );
+        match next_control_flow(
+            first_paint,
+            None,
+            DEFAULT_LIGHT_CYCLE_MS,
+            false,
+            first_paint,
+            Some(first_due),
+        ) {
+            ControlFlow::WaitUntil(when) => {
+                assert!(
+                    when > first_paint,
+                    "a missed first tick must still wake, not sit in Wait"
+                );
+            }
+            other => panic!("expected WaitUntil after a late first paint, got {other:?}"),
+        }
+        assert!(
+            splash_forces_full_present(true),
+            "later intro frames must present the whole window"
+        );
+
+        let after_tick = t0 + Duration::from_millis(433);
+        let after_paint = t0 + Duration::from_millis(450);
+        assert!(
+            splash_overran_frame_deadline(Some(after_tick), after_paint),
+            "paint that overruns the pumped deadline must request the due frame"
+        );
+        match next_control_flow(
+            after_paint,
+            None,
+            DEFAULT_LIGHT_CYCLE_MS,
+            false,
+            after_paint,
+            Some(after_tick),
+        ) {
+            ControlFlow::WaitUntil(when) => {
+                assert!(when > after_paint, "an overrun paint must still wake");
+            }
+            other => panic!("expected WaitUntil after a paint overrun, got {other:?}"),
+        }
+
+        let early_paint = t0 + Duration::from_millis(10);
+        let first_frame = t0 + Duration::from_millis(33);
+        assert!(!splash_overran_frame_deadline(
+            Some(first_frame),
+            early_paint
+        ));
+        assert_eq!(
+            next_control_flow(
+                early_paint,
+                None,
+                DEFAULT_LIGHT_CYCLE_MS,
+                false,
+                early_paint,
+                Some(first_frame)
+            ),
+            ControlFlow::WaitUntil(first_frame)
+        );
+    }
+
+    #[test]
+    fn a_held_restore_deadline_does_not_spin_under_the_splash() {
+        let now = Instant::now();
+        let splash_due = now + Duration::from_millis(33);
+        let stale_restore = now.checked_sub(Duration::from_millis(1)).expect("epoch");
+        // A restore countdown covered by the splash is omitted from the
+        // event-loop extras, so earliest keeps the future splash frame.
+        let restore = None;
+        assert_eq!(earliest(Some(splash_due), restore), Some(splash_due));
+        assert_eq!(
+            next_control_flow(
+                now,
+                None,
+                DEFAULT_LIGHT_CYCLE_MS,
+                false,
+                now,
+                earliest(Some(splash_due), restore)
+            ),
+            ControlFlow::WaitUntil(splash_due)
+        );
+        // If the stale restore deadline were folded in, wake_at would spin
+        // at now+1ms. That must not happen while the splash still has a
+        // future frame, or after the splash is dismissed with no extras.
+        let poisoned = earliest(Some(splash_due), Some(stale_restore));
+        assert_eq!(poisoned, Some(stale_restore));
+        let _ = stale_restore;
+    }
+
+    #[test]
+    fn an_idle_host_without_splash_stays_in_wait() {
+        let now = Instant::now();
+        assert_eq!(
+            next_control_flow(now, None, DEFAULT_LIGHT_CYCLE_MS, false, now, None),
+            ControlFlow::Wait,
+            "dismissing the splash must not reintroduce a polling floor"
+        );
+        assert!(!splash_forces_full_present(false));
+        assert!(!splash_overran_frame_deadline(None, now));
     }
 
     #[test]

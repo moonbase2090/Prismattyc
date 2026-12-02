@@ -118,6 +118,12 @@ impl RestorePrompt {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
+        // A countdown covered by the splash must not arm a past WaitUntil.
+        // That used to drop the splash frame deadline, and after the splash
+        // fix it would wake the host about every millisecond.
+        if self.held_for_splash {
+            return None;
+        }
         self.startup
             .is_none()
             .then_some(self.automatic_at)
@@ -711,6 +717,21 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_countdown_held_for_splash_has_no_event_deadline() {
+        let mut prompt = prompt();
+        prompt.startup = None;
+        prompt.automatic_at = Some(Instant::now() - Duration::from_secs(1));
+        prompt.held_for_splash = true;
+        assert_eq!(
+            prompt.deadline(),
+            None,
+            "a held restore countdown must not wake the event loop"
+        );
+        prompt.held_for_splash = false;
+        assert_eq!(prompt.deadline(), prompt.automatic_at);
     }
 
     #[test]

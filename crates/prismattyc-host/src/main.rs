@@ -165,12 +165,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
+#[cfg(test)]
+use frame_damage::frame_damage_intersects;
 use frame_damage::{
     append_tab_strip_markers, assignment_changed_content, changed_graphite_header_panes,
     chrome_geometry_changed, compose_frame_damage, composer_promotes_to_full,
-    empty_partial_skips_paint, focus_affects_pane, frame_damage_covers, frame_damage_intersects,
-    graphite_header_marker, layout_transition, light_cycle_step_for_snapshot, pane_chrome_bits,
-    pane_marker_word, pane_paint_required, pulse_live, pulse_phase_if, pulse_step_for_snapshot,
+    empty_partial_skips_paint, focus_affects_pane, frame_damage_covers, graphite_header_marker,
+    layout_transition, light_cycle_step_for_snapshot, pane_chrome_bits, pane_marker_word,
+    pane_paint_required, pulse_live, pulse_phase_if, pulse_step_for_snapshot,
     push_pane_chrome_boxes, push_tab_strip_handle_boxes, rail_status_marker,
     rail_status_marker_changed, scrollbar_marker, should_paint_tab_strip,
     should_record_scrollbar_box, snapshot_dirty_rows, strip_chrome_changed, tab_strip_badge_box,
@@ -6849,8 +6851,8 @@ fn hover_target_rects(target: Option<&HoverTarget>, geom: SidebarHoverGeom<'_>) 
             rects.push(box_);
         }
     };
-    match target {
-        HoverTarget::Sidebar(hit) => match *hit {
+    if let HoverTarget::Sidebar(hit) = target {
+        match *hit {
             graphite::SidebarHit::Row(index) => {
                 if let Some(rect) = geom.rows.get(index) {
                     push(*rect);
@@ -6881,8 +6883,7 @@ fn hover_target_rects(target: Option<&HoverTarget>, geom: SidebarHoverGeom<'_>) 
                     push(rect);
                 }
             }
-        },
-        _ => {}
+        }
     }
     rects
 }

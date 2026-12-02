@@ -18,15 +18,11 @@ crates/prismattyc/src/main.rs	encode_key_kitty_functional_or_u	permanent	byte en
 crates/prismattyc/src/splash.rs	key_action	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
 crates/prismattyc-host/src/dir_picker.rs	handle_key	permanent	passes typed text and the event to the dir_picker context
 crates/prismattyc-host/src/keybind.rs	*	permanent	converts winit key events into keymap types; binds nothing
-crates/prismattyc-host/src/keys.rs	encode_key_event_with_modes	permanent	byte encoder: translates a key event into the bytes the program receives
-crates/prismattyc-host/src/keys.rs	encode_named_with_flags	permanent	byte encoder: translates a named key and its modifiers into the bytes the program receives
-crates/prismattyc-host/src/keys.rs	encode_function_key	permanent	byte encoder: function key bytes
+crates/prismattyc-host/src/keys.rs	encode_key_event_with_modes	permanent	byte encoder: converts a winit key event for the shared encoder
+crates/prismattyc-host/src/keys.rs	logical_key	permanent	byte encoder: converts a winit logical key into the shared encoder's key
+crates/prismattyc-host/src/keys.rs	named_key	permanent	byte encoder: converts a winit named key into the shared encoder's key
+crates/prismattyc-host/src/keys.rs	physical_code	permanent	byte encoder: converts a winit physical key into the shared encoder's code
 crates/prismattyc-host/src/keys.rs	is_modifier_only	permanent	classifies modifier-only events so they never reach the program
-crates/prismattyc-host/src/keys.rs	encode_keycode_with_modes	permanent	byte encoder: physical-code fallback bytes
-crates/prismattyc-host/src/keys.rs	physical_named_key	permanent	byte encoder: physical-code fallback
-crates/prismattyc-host/src/keys.rs	physical_letter	permanent	byte encoder: physical-code fallback
-crates/prismattyc-host/src/keys.rs	physical_number_or_operator	permanent	byte encoder: physical-code fallback
-crates/prismattyc-host/src/keys.rs	physical_punctuation	permanent	byte encoder: physical-code fallback
 crates/prismattyc-host/src/main.rs	rasterize_frame	permanent	shows the chord strip while modifiers are held; display only
 crates/prismattyc-host/src/main.rs	rename_stroke_from_logical	permanent	typed text: the stroke a key types into a name field; bound keys resolve through the rename, prompt and text contexts
 crates/prismattyc-host/src/main.rs	handle_rename_key	permanent	passes the event to the rename and text contexts; other keys type into the name

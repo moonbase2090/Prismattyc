@@ -1,7 +1,7 @@
 # Clean Linux build and drive in the reviewed pull request source
 
 ## Environment
-Clean VM (Debian bookworm, Linux aarch64)
+Fresh Debian bookworm container (Linux aarch64) inside a Linux virtual machine
 Linux aarch64 GNU/Linux (Debian bookworm)
 rustc 1.90.0 (1159e78c4 2025-09-14)
 host: aarch64-unknown-linux-gnu
@@ -13,6 +13,7 @@ apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libf
 
 ## Command
 export PRISMATTYC_DUMP_SIDEBAR_HOVER=/out
+export PRISMATTYC_PROOF_REVISION="$(git rev-parse HEAD)"
 cargo test --locked -p prismattyc-host --bin prismattyc-host \
   sidebar_hover_highlight_follows_and_clears_in_presented_frames -- --nocapture
 

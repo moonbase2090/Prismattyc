@@ -37,18 +37,15 @@ pub fn rotate_if_over(log: &Path, limit: u64) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Rotate a log this process is writing through `fds`. Nothing happens
-/// unless the first descriptor is open on `log` itself, so a daemon whose
-/// output goes to a terminal or another file leaves `log` alone. Each
-/// descriptor is pointed at the fresh file.
+/// Rotate a log this process is writing through `fds`. Only the descriptors
+/// open on `log` itself count: one that goes to a terminal or another file
+/// keeps its destination, and with none on `log` nothing happens. Each
+/// descriptor that was on `log` is pointed at the fresh file.
 #[cfg(unix)]
 pub fn rotate_open_log(log: &Path, limit: u64, fds: &[std::os::fd::RawFd]) -> io::Result<bool> {
     use std::os::fd::{AsRawFd, BorrowedFd};
     use std::os::unix::fs::MetadataExt;
 
-    let Some(&first) = fds.first() else {
-        return Ok(false);
-    };
     let meta = match std::fs::metadata(log) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -57,15 +54,21 @@ pub fn rotate_open_log(log: &Path, limit: u64, fds: &[std::os::fd::RawFd]) -> io
     if meta.len() <= limit {
         return Ok(false);
     }
-    // SAFETY: the caller passes descriptors that stay open for this call.
-    let open = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(first) }.try_clone_to_owned()?)
-        .metadata()?;
-    if (open.dev(), open.ino()) != (meta.dev(), meta.ino()) {
+    let mut on_log = Vec::new();
+    for &fd in fds {
+        // SAFETY: the caller passes descriptors that stay open for this call.
+        let open = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?)
+            .metadata()?;
+        if (open.dev(), open.ino()) == (meta.dev(), meta.ino()) {
+            on_log.push(fd);
+        }
+    }
+    if on_log.is_empty() {
         return Ok(false);
     }
     std::fs::rename(log, rotated_path(log))?;
     let fresh = crate::private_fs::append(log)?;
-    for &fd in fds {
+    for fd in on_log {
         // SAFETY: both descriptors are open; dup2 replaces `fd` atomically.
         if unsafe { libc::dup2(fresh.as_raw_fd(), fd) } < 0 {
             return Err(io::Error::last_os_error());
@@ -143,6 +146,32 @@ mod tests {
             "before rotation\n"
         );
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "after rotation\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_descriptors_on_the_log_follow_it_and_others_keep_their_file() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let dir = scratch("mixed");
+        let log = dir.join("pmux.log");
+        let mut stdout_like = crate::private_fs::append(&log).unwrap();
+        stdout_like.write_all(b"log line\n").unwrap();
+        // The second descriptor is listed first, to show order does not decide.
+        let errors = dir.join("stderr-elsewhere");
+        let mut stderr_like = crate::private_fs::append(&errors).unwrap();
+        assert!(
+            rotate_open_log(&log, 4, &[stderr_like.as_raw_fd(), stdout_like.as_raw_fd()]).unwrap()
+        );
+        stdout_like.write_all(b"after\n").unwrap();
+        stderr_like.write_all(b"error\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "after\n");
+        assert_eq!(
+            std::fs::read_to_string(rotated_path(&log)).unwrap(),
+            "log line\n"
+        );
+        assert_eq!(std::fs::read_to_string(&errors).unwrap(), "error\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 

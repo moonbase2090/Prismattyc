@@ -93,7 +93,11 @@ fn start_server(root: &Path) -> Server {
             .arg(&socket)
             .args(["--", "/bin/sh", "-c", "exec sleep 999"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
+            .stderr(
+                std::fs::File::create(root.join("state").join("pmuxd.err"))
+                    .map(Stdio::from)
+                    .unwrap_or_else(|_| Stdio::null()),
+            ),
     )
     .expect("spawn pmuxd");
     let mut ready = String::new();
@@ -136,7 +140,39 @@ fn wait_signal(fifo: &Path) -> String {
     });
     receiver
         .recv_timeout(Duration::from_secs(60))
-        .unwrap_or_else(|_| panic!("{} never signalled", fifo.display()))
+        .unwrap_or_else(|_| {
+            panic!(
+                "{} never signalled\n{}",
+                fifo.display(),
+                diagnostics(fifo.parent().and_then(Path::parent).unwrap_or(fifo))
+            )
+        })
+}
+
+/// What the server logged and the workspace it saved, for a failure message.
+fn diagnostics(root: &Path) -> String {
+    fn saved(dir: &Path, out: &mut String) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                saved(&path, out);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "workspace.json")
+            {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                out.push_str(&format!("saved workspace:\n{text}\n"));
+            }
+        }
+    }
+    let mut out = String::new();
+    let log = std::fs::read_to_string(root.join("state").join("pmuxd.err")).unwrap_or_default();
+    out.push_str(&format!("server log:\n{log}\n"));
+    saved(root, &mut out);
+    out
 }
 
 fn restart(socket: &Path, root: &Path) {

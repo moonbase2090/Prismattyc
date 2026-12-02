@@ -466,24 +466,33 @@ fn a_full_daemon_says_so_instead_of_claiming_it_exited() {
     let socket = socket_path();
     let data = data_dir();
     let mut server = start_server_with(&socket, &data, &[("PMUX_MAX_CONTROL_CLIENTS", "2")]);
-    // Two answered pings prove both connections hold a server slot.
-    let held: Vec<UnixStream> = (1..=2)
-        .map(|_| {
-            let mut stream = UnixStream::connect(&socket).expect("connect");
-            let response = roundtrip(
-                &mut stream,
-                &ControlRequest::Ping {
-                    version: PROTOCOL_VERSION,
-                    request_id: 1,
-                },
-            );
-            assert!(
-                matches!(response.body, ControlResponseBody::Ok { .. }),
-                "{response:?}"
-            );
-            stream
-        })
-        .collect();
+    // Two answered pings prove both connections hold a server slot. The
+    // readiness probe's own connection can still hold one for a moment, so a
+    // refusal here is retried until that slot is released.
+    let budget = test_time_budget(Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    let mut held: Vec<UnixStream> = Vec::new();
+    while held.len() < 2 {
+        let mut stream = UnixStream::connect(&socket).expect("connect");
+        let response = roundtrip(
+            &mut stream,
+            &ControlRequest::Ping {
+                version: PROTOCOL_VERSION,
+                request_id: 1,
+            },
+        );
+        match response.body {
+            ControlResponseBody::Ok { .. } => held.push(stream),
+            ControlResponseBody::Error { ref error }
+                if response.request_id == 0
+                    && error.message.contains("limit of 2 control connections")
+                    && started.elapsed() < budget =>
+            {
+                std::thread::yield_now();
+            }
+            _ => panic!("{response:?}"),
+        }
+    }
     let output = pmux(&socket, &["ls"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{output:?}");

@@ -8,8 +8,12 @@
 #
 # DEB_DIR holds the .deb files and the package lists they were resolved from
 # (DEB_DIR/lists), so a runner image with older lists still resolves to the saved
-# versions. It is left owned by the calling user, with no lock or partial files,
-# so actions/cache can save it.
+# versions. Restored lists are not trusted as they stand: before the privileged
+# install, verify-saved-apt-lists.py checks their signatures and digests offline,
+# and apt checks every saved .deb against the hashes in those lists. When that
+# fails, fresh lists and packages are downloaded and authenticated by apt as
+# usual. DEB_DIR is left owned by the calling user, with no lock or partial
+# files, so actions/cache can save it.
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -23,7 +27,10 @@ privilege=()
 if [ "$(id -u)" -ne 0 ]; then
   privilege=(sudo)
 fi
-fetch="$(dirname "$0")/fetch-with-time-limit.sh"
+here="$(dirname "$0")"
+fetch="$here/fetch-with-time-limit.sh"
+# The tests replace the verifier with a stub.
+verify="${APT_LISTS_VERIFIER:-$here/verify-saved-apt-lists.py}"
 opts=(-y -qq --no-install-recommends -o "Dir::Cache::archives=$dir" -o "Dir::State::lists=$dir/lists")
 
 mkdir -p "$dir/lists/partial"
@@ -33,20 +40,24 @@ tidy() {
   find "$dir" "$dir/lists" -mindepth 1 -maxdepth 1 \( -name lock -o -name partial \) -exec rm -rf {} +
 }
 
-# Offline first: apt resolves against the saved package lists and fails at once,
-# without a download, when a needed .deb is not in the directory.
+# Offline first: check the saved lists against their signed metadata, then let
+# apt resolve against them. apt fails at once, without a download, when a needed
+# .deb is missing or does not match the hash in those lists.
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
-if "${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" --no-download "$@" >"$log" 2>&1; then
+if "$verify" "$dir/lists" >"$log" 2>&1 \
+  && "${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" --no-download "$@" >>"$log" 2>&1; then
   echo "apt-install-cached: installed from the saved packages"
   tidy
   exit 0
 fi
 
-echo "apt-install-cached: saved packages do not cover this install; downloading. Offline attempt said:"
+echo "apt-install-cached: saved packages are missing, unverified or do not cover this install; downloading. The offline attempt said:"
 tail -n 5 "$log" | sed 's/^/  /'
 rm -f "$log"
-"$fetch" 60 3 "${privilege[@]+"${privilege[@]}"}" apt-get update -qq -o "Dir::State::lists=$dir/lists"
+# A failed index fetch is an error here, so the time limit and retries apply.
+"$fetch" 60 3 "${privilege[@]+"${privilege[@]}"}" apt-get update -qq -o APT::Update::Error-Mode=any -o "Dir::State::lists=$dir/lists"
 "$fetch" 240 3 "${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" --download-only "$@"
-"${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" "$@"
+# Everything is on disk now; no further network work happens outside the limits.
+"${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" --no-download "$@"
 tidy

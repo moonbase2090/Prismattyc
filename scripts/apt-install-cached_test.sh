@@ -20,7 +20,8 @@ cat >"$work/bin/sudo" <<'S'
 #!/usr/bin/env bash
 exec "$@"
 S
-# Logs each call. FAKE_OFFLINE=fail makes --no-download installs fail, and
+# Logs each call. FAKE_OFFLINE=fail makes --no-download installs fail until a
+# .deb is saved in the directory, and
 # FAKE_UPDATE=fail makes every update fail. A download-only call saves a .deb
 # in the directory named by -o Dir::Cache::archives=.
 cat >"$work/bin/apt-get" <<'S'
@@ -32,42 +33,63 @@ for arg in "$@"; do
 done
 case " $* " in
   *" update "*) [ "${FAKE_UPDATE:-ok}" = fail ] && exit 100; exit 0 ;;
-  *" --no-download "*) [ "${FAKE_OFFLINE:-ok}" = fail ] && exit 100; exit 0 ;;
+  *" --no-download "*)
+    # Like apt: an offline install fails while the directory holds no package.
+    if [ "${FAKE_OFFLINE:-ok}" = fail ] && ! compgen -G "$dir/*.deb" >/dev/null; then exit 100; fi
+    exit 0 ;;
   *" --download-only "*) : >"$dir/pkg_1.0_amd64.deb"; exit 0 ;;
   *) exit 0 ;;
 esac
 S
 chmod +x "$work/bin/sudo" "$work/bin/apt-get"
 
+# Logs its call; FAKE_VERIFY=fail makes it refuse the saved lists.
+cat >"$work/bin/verifier" <<'S'
+#!/usr/bin/env bash
+echo "verify $1" >>"$FAKE_LOG"
+[ "${FAKE_VERIFY:-ok}" = fail ] && { echo "lists not verified" >&2; exit 1; }
+exit 0
+S
+chmod +x "$work/bin/verifier"
+
 run() {
   local name="$1"
   shift
   : >"$work/$name.log"
-  FAKE_LOG="$work/$name.log" PATH="$work/bin:$PATH" "$helper" "$@" >"$work/$name.out" 2>"$work/$name.err"
+  FAKE_LOG="$work/$name.log" APT_LISTS_VERIFIER="$work/bin/verifier" PATH="$work/bin:$PATH" "$helper" "$@" >"$work/$name.out" 2>"$work/$name.err"
 }
 
-# Warm: the saved packages cover the install, so nothing is downloaded.
+opts() { printf -- '-y -qq --no-install-recommends -o Dir::Cache::archives=%s -o Dir::State::lists=%s/lists' "$1" "$1"; }
+
+# Warm: the saved lists verify and cover the install, so nothing is downloaded.
 mkdir -p "$work/warm/partial" "$work/warm/lists/partial"
 : >"$work/warm/lock"
 : >"$work/warm/lists/lock"
 : >"$work/warm/pkg_1.0_amd64.deb"
 FAKE_OFFLINE=ok run warm "$work/warm" alpha beta || fail "warm: exit $?"
-[ "$(wc -l <"$work/warm.log" | tr -d ' ')" -eq 1 ] || fail "warm: want one apt-get call, got: $(cat "$work/warm.log")"
-grep -q -- "--no-download .*alpha beta" "$work/warm.log" || fail "warm: packages not passed in order: $(cat "$work/warm.log")"
+want="verify $work/warm/lists"$'\n'"install $(opts "$work/warm") --no-download alpha beta"
+[ "$(cat "$work/warm.log")" = "$want" ] || fail "warm: calls differ: $(cat "$work/warm.log")"
 [ -f "$work/warm/pkg_1.0_amd64.deb" ] || fail "warm: saved package removed"
 [ ! -e "$work/warm/lock" ] && [ ! -e "$work/warm/partial" ] || fail "warm: lock or partial left behind"
 [ ! -e "$work/warm/lists/lock" ] && [ ! -e "$work/warm/lists/partial" ] || fail "warm: lists lock or partial left behind"
 
-# Cold: the saved packages do not cover it, so update, download, then install.
+# Lists that do not verify are never used: no offline install is tried, and
+# fresh lists and packages are fetched before the final offline install.
+FAKE_VERIFY=fail FAKE_OFFLINE=ok run unverified "$work/unverified" alpha beta || fail "unverified: exit $?"
+o="$(opts "$work/unverified")"
+want="verify $work/unverified/lists"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/unverified/lists"$'\n'"install $o --download-only alpha beta"$'\n'"install $o --no-download alpha beta"
+[ "$(cat "$work/unverified.log")" = "$want" ] || fail "unverified: calls differ: $(cat "$work/unverified.log")"
+grep -q "lists not verified" "$work/unverified.out" || fail "unverified: reason not shown: $(cat "$work/unverified.out")"
+
+# Cold: verified lists that do not cover it, so update, download, then install
+# offline. The index update is strict and the final install does not download.
 FAKE_OFFLINE=fail run cold "$work/cold" alpha beta || fail "cold: exit $?"
-want=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' -o Dir::State::lists='"$work/cold/lists"$' --no-download alpha beta\n'
-want+=$'update -qq -o Dir::State::lists='"$work/cold/lists"$'\n'
-want+=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' -o Dir::State::lists='"$work/cold/lists"$' --download-only alpha beta\n'
-want+=$'install -y -qq --no-install-recommends -o Dir::Cache::archives='"$work/cold"$' -o Dir::State::lists='"$work/cold/lists"$' alpha beta\n'
-[ "$(cat "$work/cold.log")" = "${want%$'\n'}" ] || fail "cold: calls differ: $(cat "$work/cold.log")"
+o="$(opts "$work/cold")"
+want="verify $work/cold/lists"$'\n'"install $o --no-download alpha beta"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/cold/lists"$'\n'"install $o --download-only alpha beta"$'\n'"install $o --no-download alpha beta"
+[ "$(cat "$work/cold.log")" = "$want" ] || fail "cold: calls differ: $(cat "$work/cold.log")"
 [ -f "$work/cold/pkg_1.0_amd64.deb" ] || fail "cold: downloaded package not kept for the cache"
 
-# An index that never updates stops the install before any package is installed.
+# An index that never updates stops the install before any package is fetched.
 code=0
 FAKE_OFFLINE=fail FAKE_UPDATE=fail run broken "$work/broken" alpha || code=$?
 [ "$code" -eq 100 ] || fail "broken: exit $code, want 100"

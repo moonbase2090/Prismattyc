@@ -353,6 +353,9 @@ jobs:
       - name: Check the cached package install
         run: bash scripts/apt-install-cached_test.sh
 
+      - name: Check the saved package list verification
+        run: bash scripts/verify-saved-apt-lists_test.sh
+
       - name: Check workspace
         run: |
           cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"

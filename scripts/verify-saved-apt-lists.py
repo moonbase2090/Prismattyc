@@ -155,39 +155,63 @@ def main(argv):
         return fail(f"{lists} is not a directory")
 
     names = sorted(n for n in os.listdir(lists) if os.path.isfile(os.path.join(lists, n)))
-    tables = {}
+    signed_tables = {}
+    prefixes = set()
+    bad = {}
     for name in names:
         if name.endswith("_InRelease"):
+            prefix = name[: -len("InRelease")]
+            prefixes.add(prefix)
             text = signed_text(os.path.join(lists, name), keyrings)
             if text is None:
-                return fail(f"{name} has no valid signature from a trusted key")
-            tables[name[: -len("InRelease")]] = sha256_table(text)
-    if not tables:
-        return fail("no signed InRelease file")
+                bad[prefix] = f"{name} has no valid signature from a trusted key"
+            else:
+                signed_tables[prefix] = sha256_table(text)
 
-    checked = 0
+    checked = {}
+    orphans = []
     expected = {}
     for name in names:
         if "_Packages" not in name or name.endswith("_InRelease"):
             continue
-        if not name.endswith("_Packages"):
-            return fail(f"{name} is a compressed or unexpected index")
-        prefix = max((p for p in tables if name.startswith(p)), key=len, default=None)
+        prefix = max((p for p in prefixes if name.startswith(p)), key=len, default=None)
         if prefix is None:
-            return fail(f"{name} has no signed InRelease")
+            orphans.append(name)
+            continue
+        if prefix in bad:
+            continue
+        if not name.endswith("_Packages"):
+            bad[prefix] = f"{name} is a compressed or unexpected index"
+            continue
         relpath = decode_list_name(name[len(prefix) :])
-        if relpath not in tables[prefix]:
-            return fail(f"{name} is not listed in its signed InRelease")
-        size, digest = tables[prefix][relpath]
+        entry = signed_tables[prefix].get(relpath)
         with open(os.path.join(lists, name), "rb") as handle:
             data = handle.read()
-        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
-            return fail(f"{name} does not match its signed InRelease")
-        checked += 1
-        for filename, entry in package_files(data.decode("utf-8", errors="replace")):
-            expected.setdefault(filename, set()).add(entry)
-    if checked == 0:
-        return fail("no Packages file to check")
+        if entry is None:
+            bad[prefix] = f"{name} is not listed in its signed InRelease"
+        elif len(data) != entry[0] or hashlib.sha256(data).hexdigest() != entry[1]:
+            bad[prefix] = f"{name} does not match its signed InRelease"
+        else:
+            checked.setdefault(prefix, []).append((name, data))
+
+    # A repository whose lists cannot be proved is dropped, not trusted: its
+    # files are removed so apt cannot read them, and none of its packages can
+    # pass the package check below. Repositories that verify are kept.
+    for name in orphans:
+        os.remove(os.path.join(lists, name))
+        print(f"verify-saved-apt-lists: dropped {name}: no InRelease for it")
+    for prefix, reason in sorted(bad.items()):
+        for name in names:
+            if name.startswith(prefix) and os.path.exists(os.path.join(lists, name)):
+                os.remove(os.path.join(lists, name))
+        print(f"verify-saved-apt-lists: dropped the lists for {prefix.rstrip('_')}: {reason}")
+    good = {p: files for p, files in checked.items() if p not in bad}
+    if not good:
+        return fail("no repository's lists could be verified")
+    for files in good.values():
+        for name, data in files:
+            for filename, entry in package_files(data.decode("utf-8", errors="replace")):
+                expected.setdefault(filename, set()).add(entry)
 
     debs = sorted(n for n in os.listdir(deb_dir) if n.endswith(".deb") and os.path.isfile(os.path.join(deb_dir, n)))
     for name in debs:
@@ -195,8 +219,9 @@ def main(argv):
             data = handle.read()
         if (len(data), hashlib.sha256(data).hexdigest()) not in expected.get(name, ()):
             return fail(f"{name} does not match any signed Packages entry")
+    count = sum(len(f) for f in good.values())
     print(
-        f"verify-saved-apt-lists: {len(tables)} signed InRelease, {checked} Packages files "
+        f"verify-saved-apt-lists: {len(good)} repositories, {count} Packages files "
         f"and {len(debs)} packages verified"
     )
     return 0

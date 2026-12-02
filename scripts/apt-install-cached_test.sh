@@ -53,10 +53,13 @@ S
 chmod +x "$work/bin/verifier"
 
 run() {
-  local name="$1"
+  local name="$1" code=0
   shift
   : >"$work/$name.log"
-  FAKE_LOG="$work/$name.log" APT_LISTS_VERIFIER="$work/bin/verifier" PATH="$work/bin:$PATH" "$helper" "$@" >"$work/$name.out" 2>"$work/$name.err"
+  FAKE_LOG="$work/$name.log" APT_LISTS_VERIFIER="$work/bin/verifier" PATH="$work/bin:$PATH" "$helper" "$@" >"$work/$name.out" 2>"$work/$name.err" || code=$?
+  # The empty dpkg status file has a temporary name.
+  sed -i.bak 's|Dir::State::status=[^ ]*|Dir::State::status=EMPTY|' "$work/$name.log"
+  return "$code"
 }
 
 opts() { printf -- '-y -qq --no-install-recommends -o Dir::Cache::archives=%s -o Dir::State::lists=%s/lists' "$1" "$1"; }
@@ -81,7 +84,7 @@ mkdir -p "$work/unverified"
 FAKE_VERIFY=fail FAKE_OFFLINE=ok run unverified "$work/unverified" alpha beta || fail "unverified: exit $?"
 [ ! -e "$work/unverified/poisoned_1.0_amd64.deb" ] || fail "unverified: a package that failed verification was kept for apt to reuse"
 o="$(opts "$work/unverified")"
-want="verify $work/unverified"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/unverified/lists"$'\n'"install $o --download-only alpha beta"$'\n'"install $o --no-download alpha beta"
+want="verify $work/unverified"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/unverified/lists"$'\n'"install $o --download-only -o Dir::State::status=EMPTY alpha beta"$'\n'"install $o --no-download alpha beta"
 [ "$(cat "$work/unverified.log")" = "$want" ] || fail "unverified: calls differ: $(cat "$work/unverified.log")"
 grep -q "lists not verified" "$work/unverified.out" || fail "unverified: reason not shown: $(cat "$work/unverified.out")"
 
@@ -89,7 +92,7 @@ grep -q "lists not verified" "$work/unverified.out" || fail "unverified: reason 
 # offline. The index update is strict and the final install does not download.
 FAKE_OFFLINE=fail run cold "$work/cold" alpha beta || fail "cold: exit $?"
 o="$(opts "$work/cold")"
-want="verify $work/cold"$'\n'"install $o --no-download alpha beta"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/cold/lists"$'\n'"install $o --download-only alpha beta"$'\n'"install $o --no-download alpha beta"
+want="verify $work/cold"$'\n'"install $o --no-download alpha beta"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/cold/lists"$'\n'"install $o --download-only -o Dir::State::status=EMPTY alpha beta"$'\n'"install $o --no-download alpha beta"
 [ "$(cat "$work/cold.log")" = "$want" ] || fail "cold: calls differ: $(cat "$work/cold.log")"
 [ -f "$work/cold/pkg_1.0_amd64.deb" ] || fail "cold: downloaded package not kept for the cache"
 

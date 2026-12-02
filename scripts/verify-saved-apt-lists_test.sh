@@ -106,7 +106,31 @@ expect "an InRelease signed by an untrusted key is refused" 1 "$work/foreign"
 
 mklists "$work/orphan" "$work/good"
 cp "$work/orphan/lists/$PK" "$work/orphan/lists/elsewhere.example_dists_jammy_main_binary-amd64_Packages"
-expect "a Packages file with no signed InRelease is refused" 1 "$work/orphan"
+expect "a Packages file with no InRelease is dropped, the verified repository kept" 0 "$work/orphan"
+[ ! -e "$work/orphan/lists/elsewhere.example_dists_jammy_main_binary-amd64_Packages" ] || fail "orphan Packages file was kept"
+[ -e "$work/orphan/lists/$PK" ] || fail "the verified Packages file was removed"
+
+# Two repositories: one signed by an untrusted key is dropped, the other kept,
+# and a package only the dropped one lists is still refused.
+mklists "$work/two" "$work/good"
+cp "$work/two/lists/$PK" "$work/two/lists/second.example_dists_noble_main_binary-amd64_Packages"
+GNUPGHOME="$work/other" gpg --batch --quiet --clearsign --output "$work/two/lists/second.example_dists_noble_InRelease" "$work/release"
+expect "a repository signed by an untrusted key is dropped and the rest kept" 0 "$work/two"
+[ ! -e "$work/two/lists/second.example_dists_noble_InRelease" ] && [ ! -e "$work/two/lists/second.example_dists_noble_main_binary-amd64_Packages" ] \
+  || fail "the unverified repository's lists were kept"
+[ -e "$work/two/lists/$IR" ] || fail "the verified repository's InRelease was removed"
+
+mklists "$work/onlybad" "$work/good"
+printf 'beta bytes\n' >"$work/onlybad/beta_1.0_amd64.deb"
+bsize=$(wc -c <"$work/onlybad/beta_1.0_amd64.deb" | tr -d ' ')
+bdigest=$(shasum -a 256 "$work/onlybad/beta_1.0_amd64.deb" | cut -d' ' -f1)
+printf 'Package: beta\nVersion: 1.0\nArchitecture: amd64\nSize: %s\nSHA256: %s\nFilename: x\n' "$bsize" "$bdigest" \
+  >"$work/onlybad/lists/second.example_dists_noble_main_binary-amd64_Packages"
+psize=$(wc -c <"$work/onlybad/lists/second.example_dists_noble_main_binary-amd64_Packages" | tr -d ' ')
+pdigest=$(shasum -a 256 "$work/onlybad/lists/second.example_dists_noble_main_binary-amd64_Packages" | cut -d' ' -f1)
+printf 'Suite: noble\nSHA256:\n %s %s main/binary-amd64/Packages\n' "$pdigest" "$psize" >"$work/release2"
+GNUPGHOME="$work/other" gpg --batch --quiet --clearsign --output "$work/onlybad/lists/second.example_dists_noble_InRelease" "$work/release2"
+expect "a package only a dropped repository lists is refused" 1 "$work/onlybad"
 
 mklists "$work/compressed" "$work/good"
 : >"$work/compressed/lists/$PK.xz"

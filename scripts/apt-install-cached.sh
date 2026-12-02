@@ -61,7 +61,12 @@ tail -n 5 "$log" | sed 's/^/  /'
 rm -f "$log"
 # A failed index fetch is an error here, so the time limit and retries apply.
 "$fetch" 60 3 "${privilege[@]+"${privilege[@]}"}" apt-get update -qq -o APT::Update::Error-Mode=any -o "Dir::State::lists=$dir/lists"
-"$fetch" 240 3 "${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" --download-only "$@"
+# Download with an empty dpkg status, so the saved files are everything these
+# packages need, not just what this runner image happened to lack; another
+# image, with other packages installed, can then install from them offline.
+status="$(mktemp)"
+trap 'rm -f "$log" "$status"' EXIT
+"$fetch" 240 3 "${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" --download-only -o "Dir::State::status=$status" "$@"
 # Everything is on disk now; no further network work happens outside the limits.
 "${privilege[@]+"${privilege[@]}"}" apt-get install "${opts[@]}" --no-download "$@"
 tidy

@@ -1055,6 +1055,34 @@ impl SpaceRail {
         self.side_scroll
     }
 
+    /// Everything the rail and the sidebar tree paint from, written as text
+    /// for the chrome fingerprint. Maps are sorted so equal state reads equal.
+    pub fn paint_signature(&self, out: &mut impl std::fmt::Write) {
+        let _ = write!(
+            out,
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|",
+            self.save_status,
+            self.names,
+            self.current,
+            self.focus,
+            self.edit,
+            self.confirm,
+            self.notice,
+            self.keyboard,
+            self.side_scroll,
+            self.destinations,
+        );
+        let mut collapsed: Vec<_> = self.collapsed_spaces.iter().collect();
+        collapsed.sort_unstable();
+        let mut live: Vec<_> = self.live_pane_names.iter().collect();
+        live.sort_unstable();
+        let mut attention: Vec<_> = self.attention_counts.iter().collect();
+        attention.sort_unstable();
+        let mut layouts: Vec<_> = self.layouts.iter().collect();
+        layouts.sort_unstable();
+        let _ = write!(out, "{collapsed:?}|{live:?}|{attention:?}|{layouts:?}|");
+    }
+
     pub fn set_side_scroll(&mut self, scroll: usize, max_scroll: usize) {
         self.side_scroll = scroll.min(max_scroll);
     }

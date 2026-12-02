@@ -109,6 +109,11 @@ pub(crate) struct ChromeSnapshot {
     /// Signature for chrome that the bounded composer does not map to boxes.
     /// A changed signature requires a conservative full repaint.
     pub(crate) unbounded_state: String,
+    /// Fingerprint of every other host input that chrome paints from (bar
+    /// color, theme grounds, sidebar scroll, rail rows, and the rest). It is
+    /// computed from an exhaustive walk of the host state, so a new field has
+    /// to be classified before the build succeeds. A change repaints in full.
+    pub(crate) paint_inputs: u64,
 }
 
 /// A horizontal run of dirty cells on one row. `end_col` is exclusive.
@@ -197,6 +202,7 @@ pub(crate) fn chrome_geometry_changed(
             || prior.pulse_step != current.pulse_step
             || prior.light_cycle_step != current.light_cycle_step
             || prior.unbounded_state != current.unbounded_state
+            || prior.paint_inputs != current.paint_inputs
     })
 }
 
@@ -260,7 +266,10 @@ pub(crate) fn compose_frame_damage(
         return FrameDamage::Full;
     }
 
-    if prior_chrome.is_some_and(|prior| prior.unbounded_state != current_chrome.unbounded_state) {
+    if prior_chrome.is_some_and(|prior| {
+        prior.unbounded_state != current_chrome.unbounded_state
+            || prior.paint_inputs != current_chrome.paint_inputs
+    }) {
         return FrameDamage::Full;
     }
 
@@ -1422,6 +1431,39 @@ mod tests {
             ),
             FrameDamage::Full
         );
+    }
+
+    #[test]
+    fn changed_paint_inputs_promote_to_full_and_equal_ones_do_not() {
+        let current = layout();
+        let prior_chrome = ChromeSnapshot {
+            paint_inputs: 1,
+            ..ChromeSnapshot::default()
+        };
+        let changed = ChromeSnapshot {
+            paint_inputs: 2,
+            ..ChromeSnapshot::default()
+        };
+        assert_eq!(
+            compose_frame_damage(
+                Some(&current),
+                &current,
+                Some(&prior_chrome),
+                &changed,
+                &[],
+                false,
+            ),
+            FrameDamage::Full
+        );
+        let unchanged = compose_frame_damage(
+            Some(&current),
+            &current,
+            Some(&prior_chrome),
+            &prior_chrome,
+            &[],
+            false,
+        );
+        assert_ne!(unchanged, FrameDamage::Full);
     }
 
     #[test]

@@ -575,6 +575,7 @@ fn paint_in_real_window(restore_only: bool) {
             assert!(!guards.iter().any(|value| value == "backend-no-partial"));
             verify_sidebar_chrome_click_with_zero_rows(self.app.windows.get_mut(&id).unwrap());
             verify_config_reload(&mut self.app, id);
+            chrome_damage_tests::verify(self.app.windows.get_mut(&id).unwrap());
             chrome_contract_tests::verify(self.app.windows.get_mut(&id).unwrap());
             self.painted = true;
             self.app.windows.clear();
@@ -2393,7 +2394,7 @@ fn paint_full(host: &mut HostState, pixels: &mut [u32]) -> RenderFrame {
 }
 
 /// Render a full-frame oracle without changing the host state used by the test.
-fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
+pub(super) fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
     let size = host.window.inner_size();
     let mut pixels = vec![0x12345678; size.width as usize * size.height as usize];
     let saved_frame = host.render_frame;

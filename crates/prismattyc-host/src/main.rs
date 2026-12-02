@@ -16,6 +16,7 @@ mod attach_tabs;
 mod border_underlay;
 mod bundled_fonts;
 mod capability;
+mod chrome_inputs;
 mod config;
 mod config_document;
 mod config_schema;
@@ -6893,6 +6894,7 @@ fn frame_chrome_snapshot(
         pulse_step,
         light_cycle_step,
         unbounded_state: unbounded_chrome_state(host, geom),
+        paint_inputs: chrome_inputs::fingerprint(host),
     }
 }
 
@@ -14501,18 +14503,23 @@ enum SidebarClick {
 }
 
 /// Names of Space groups currently shown in the sidebar tree.
-fn sidebar_space_names(host: &HostState) -> Vec<&str> {
-    host.sidebar_tree
-        .spaces
+fn sidebar_space_names(tree: &sidebar::SidebarTree) -> Vec<&str> {
+    tree.spaces
         .iter()
         .map(|space| space.name.as_str())
         .collect()
 }
 
-/// True when the header fold control should expand every Space next.
-fn sidebar_tree_fold_expands(host: &HostState) -> bool {
-    let names = sidebar_space_names(host);
+/// True when the header fold control should expand every Space next, read
+/// from the tree the caller is about to paint or act on.
+fn tree_fold_expands(host: &HostState, tree: &sidebar::SidebarTree) -> bool {
+    let names = sidebar_space_names(tree);
     names.is_empty() || host.space_rail.any_collapsed(names)
+}
+
+/// The same answer from the tree the last frame painted, for input handlers.
+fn sidebar_tree_fold_expands(host: &HostState) -> bool {
+    tree_fold_expands(host, &host.sidebar_tree)
 }
 
 /// Action behind each sidebar Arrange button, in `SIDEBAR_ARRANGE` order.
@@ -16250,7 +16257,7 @@ fn paint_graphite_sidebar(
         let toggle = graphite::sidebar_toggle_rect(geom.chrome, column, layout.head, dock_right);
         let tree_fold =
             graphite::sidebar_tree_fold_rect(geom.chrome, column, toggle, dock_right, "Spaces");
-        let tree_fold_expand = sidebar_tree_fold_expands(host);
+        let tree_fold_expand = tree_fold_expands(host, &tree);
         let tree_fold_hovered = matches!(
             host.hover_target,
             Some(HoverTarget::Sidebar(graphite::SidebarHit::TreeFold))
@@ -24381,6 +24388,8 @@ fn title_agent_slug(slug: &str) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod chrome_contract_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod chrome_damage_tests;
 #[cfg(test)]
 mod modifier_tests;
 

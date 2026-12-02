@@ -421,6 +421,53 @@ impl CellRange {
     }
 }
 
+/// Cells whose selection coverage changed between two paints.
+///
+/// Selection is paint-only, so a cursor move inside a selection must not
+/// leave the cells that entered or left the selection stale.
+pub fn selection_diff_cells(
+    columns: usize,
+    rows: usize,
+    previous: Option<CellRange>,
+    current: Option<CellRange>,
+) -> Vec<(usize, usize)> {
+    let mut changed = Vec::new();
+    for row in 0..rows {
+        for col in 0..columns {
+            let was = previous.is_some_and(|range| range.contains(row, col));
+            let now = current.is_some_and(|range| range.contains(row, col));
+            if was != now {
+                changed.push((row, col));
+            }
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod selection_diff_tests {
+    use super::{selection_diff_cells, CellRange};
+
+    #[test]
+    fn selection_move_dirties_only_cells_that_entered_or_left() {
+        let previous = CellRange {
+            start_row: 0,
+            start_col: 0,
+            end_row: 0,
+            end_col: 2,
+        };
+        let current = CellRange {
+            start_row: 0,
+            start_col: 1,
+            end_row: 0,
+            end_col: 3,
+        };
+        let changed = selection_diff_cells(6, 2, Some(previous), Some(current));
+        assert_eq!(changed, vec![(0, 0), (0, 3)]);
+        assert!(selection_diff_cells(6, 2, Some(current), Some(current)).is_empty());
+    }
+}
+
 /// Active grid-native selection (Phase 1 / US-2). Does not mutate cell storage.
 ///
 /// A plain click (down+up without moving) must **not** leave a sticky one-cell
@@ -2214,6 +2261,9 @@ impl Screen {
             buf.cursor
         };
         self.mark_written_cells(old_cursor, new_cursor);
+        if width == 2 && col + 1 < columns {
+            self.damage.mark_cell(row, col + 1);
+        }
         // Cell mutation: epoch consumers see put_char, not only scroll/alt.
         self.bump_epoch();
     }
@@ -2377,19 +2427,32 @@ impl Screen {
         if row >= self.rows || col >= columns {
             return;
         }
-        let buf = self.active_mut();
-        let cells = buf.cells.row_mut(row);
-        if cells[col].wide_cont {
-            if col > 0 && !cells[col - 1].wide_cont {
-                cells[col - 1] = Cell::default();
+        let mut cleared_lead = None;
+        let mut cleared_tail = None;
+        {
+            let cells = self.active_mut().cells.row_mut(row);
+            if cells[col].wide_cont {
+                if col > 0 && !cells[col - 1].wide_cont {
+                    cells[col - 1] = Cell::default();
+                    cleared_lead = Some(col - 1);
+                }
+                cells[col] = Cell::default();
+                cleared_tail = Some(col);
+            } else {
+                if col + 1 < columns && cells[col + 1].wide_cont {
+                    cells[col + 1] = Cell::default();
+                    cleared_tail = Some(col + 1);
+                }
+                cells[col] = Cell::default();
+                cleared_lead = Some(col);
             }
-            cells[col] = Cell::default();
-            return;
         }
-        if col + 1 < columns && cells[col + 1].wide_cont {
-            cells[col + 1] = Cell::default();
+        if let Some(column) = cleared_lead {
+            self.damage.mark_cell(row, column);
         }
-        cells[col] = Cell::default();
+        if let Some(column) = cleared_tail {
+            self.damage.mark_cell(row, column);
+        }
     }
 
     pub fn carriage_return(&mut self) {

@@ -3770,6 +3770,74 @@ mod tests {
     }
 
     #[test]
+    fn damage_tracks_scroll_clear_wide_chars_and_cursor_moves_without_stale_cells() {
+        let mut emulator = Emulator::new(6, 4, 8);
+        let _ = emulator.take_damage();
+        let _ = emulator.feed("A宽B".as_bytes());
+        let continuation = (0..emulator.screen().columns())
+            .find(|col| emulator.screen().view_cell(0, 0, *col).wide_cont)
+            .expect("wide character occupies a continuation cell");
+        let typed = emulator.take_damage();
+        assert!(typed.is_cell_dirty(0, 0), "A");
+        assert!(
+            typed.is_cell_dirty(0, continuation),
+            "wide continuation must be dirty or the next paint keeps the old cell"
+        );
+        assert!(
+            !typed.is_cell_dirty(0, continuation + 3),
+            "cells past the cursor stay clean"
+        );
+        assert!(!typed.is_cell_dirty(1, 0), "the next row is untouched");
+
+        let before = emulator.screen().cursor();
+        let _ = emulator.feed(b"\x1b[4;1H");
+        let after = emulator.screen().cursor();
+        let moved = emulator.take_damage();
+        assert!(
+            moved.is_cell_dirty(before.row, before.column),
+            "old cursor cell {before:?}"
+        );
+        assert!(
+            moved.is_cell_dirty(after.row, after.column),
+            "new cursor cell {after:?}"
+        );
+        assert!(
+            !moved.is_cell_dirty(1, 5),
+            "a cursor move does not dirty an untouched cell"
+        );
+        assert!(moved.scroll_events().is_empty());
+
+        let _ = emulator.feed(b"\n");
+        let scrolled = emulator.take_damage();
+        assert_eq!(scrolled.scroll_events().len(), 1);
+        assert!(
+            scrolled.is_cell_dirty(3, 0),
+            "the blank row opened by the scroll is dirty"
+        );
+        assert!(
+            !scrolled.is_cell_dirty(0, 1),
+            "a cell that only moved by scrolling is not left dirty in its new row"
+        );
+        let _ = emulator.feed(b"\x1b[2J");
+        let cleared = emulator.take_damage();
+        assert_eq!(cleared.dirty_row_count(), 4);
+        for row in 0..4 {
+            for col in 0..6 {
+                assert!(
+                    cleared.is_cell_dirty(row, col),
+                    "clear must dirty {row},{col}"
+                );
+            }
+        }
+        let _ = emulator.take_damage();
+        assert_eq!(
+            emulator.take_damage().dirty_cell_count(),
+            0,
+            "damage does not stick after it is taken"
+        );
+    }
+
+    #[test]
     fn take_damage_after_key_newline_and_clear() {
         let mut emulator = Emulator::new(4, 3, 10);
         let _ = emulator.take_damage();

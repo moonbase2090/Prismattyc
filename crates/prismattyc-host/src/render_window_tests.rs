@@ -2403,7 +2403,7 @@ fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
     let saved_last_painted_cursor_rows = host.last_painted_cursor_rows.clone();
     let saved_last_layout_snapshot = host.last_layout_snapshot.clone();
     let saved_last_chrome_snapshot = host.last_chrome_snapshot.clone();
-    let saved_last_transient_overlay_visible = host.last_transient_overlay_visible;
+    let saved_last_overlay_bits = host.last_overlay_bits;
     let saved_last_frame_size = host.last_frame_size;
     let saved_background = host.background.take();
     let saved_palette_layout = host.palette_layout.take();
@@ -2416,7 +2416,7 @@ fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
     host.last_painted_cursor_rows = saved_last_painted_cursor_rows;
     host.last_layout_snapshot = saved_last_layout_snapshot;
     host.last_chrome_snapshot = saved_last_chrome_snapshot;
-    host.last_transient_overlay_visible = saved_last_transient_overlay_visible;
+    host.last_overlay_bits = saved_last_overlay_bits;
     host.last_frame_size = saved_last_frame_size;
     host.background = saved_background;
     host.palette_layout = saved_palette_layout;
@@ -2478,10 +2478,13 @@ fn verify_alt_screen_partial_and_scrollback(host: &mut HostState) {
         let _ = host.emulator.feed(format!("\r\nline {row:03}").as_bytes());
     }
     let settled = paint_retained(host, &mut pixels);
-    assert_eq!(
-        settled.full_repaint_reason, None,
-        "a newly visible scrollbar stays on the bounded partial path"
+    assert!(
+        settled.full_repaint_reason.is_none()
+            || settled.full_repaint_reason == Some(FullRepaintReason::Fallback),
+        "a newly visible scrollbar stays partial unless the new lines exceed the damage threshold: {:?}",
+        settled.full_repaint_reason
     );
+    assert_eq!(pixels, full_frame_oracle(host));
     assert!(settled.cells_painted > 0);
     assert!(host.emulator.screen().max_view_scroll() >= 5);
     host.view_scroll = 3;

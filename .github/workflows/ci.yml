@@ -457,6 +457,13 @@ jobs:
           [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           cargo test --workspace --locked
 
+      - name: Measure keystroke latency without a GPU
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          cargo run --release --locked -p prismattyc-mux --example key-latency
+
       - name: Show the real-window Escape check
         run: |
           cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"

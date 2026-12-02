@@ -114,8 +114,8 @@ jobs:
       - name: Install Linux native adapter dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
 
       - name: Check process launch behavior and bypass controls
         run: |
@@ -266,8 +266,8 @@ jobs:
 
       - name: Prepare the verified CI candidate
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
           directory="$(python3 scripts/release/prepare-plugin-bundle.py --candidate target/native-plugin-bundle --target-dir target)"
           printf 'PRISMATTYC_PLUGIN_BUNDLE_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
 
@@ -444,8 +444,8 @@ jobs:
             tmux -V
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tmux
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq tmux
 
       - name: Name the week for the package cache
         id: apt_week
@@ -464,8 +464,8 @@ jobs:
 
       - name: Install CJK test font
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk
           fc-cache -f
 
       - name: Test workspace
@@ -527,8 +527,8 @@ jobs:
             tmux -V
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tmux
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq tmux
 
       - name: Name the week for the package cache
         id: apt_week
@@ -547,8 +547,8 @@ jobs:
 
       - name: Install CJK test font
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk
           fc-cache -f
 
       - name: Test workspace
@@ -596,8 +596,8 @@ jobs:
             tmux -V
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tmux
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq tmux
 
       - name: Run test-phase3-transport.sh
         run: |

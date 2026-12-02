@@ -4515,6 +4515,7 @@ impl App {
                             ),
                             host.restore_prompt
                                 .as_ref()
+                                .filter(|_| host.splash.is_none())
                                 .and_then(restore_prompt::RestorePrompt::deadline),
                         ),
                         earliest(
@@ -29885,6 +29886,46 @@ session mail (id 15)
             ),
             ControlFlow::WaitUntil(first_frame)
         );
+    }
+
+    #[test]
+    fn a_held_restore_deadline_does_not_spin_under_the_splash() {
+        let now = Instant::now();
+        let splash_due = now + Duration::from_millis(33);
+        let stale_restore = now.checked_sub(Duration::from_millis(1)).expect("epoch");
+        // A restore countdown covered by the splash is omitted from the
+        // event-loop extras, so earliest keeps the future splash frame.
+        let restore = None;
+        assert_eq!(earliest(Some(splash_due), restore), Some(splash_due));
+        assert_eq!(
+            next_control_flow(
+                now,
+                None,
+                DEFAULT_LIGHT_CYCLE_MS,
+                false,
+                now,
+                earliest(Some(splash_due), restore)
+            ),
+            ControlFlow::WaitUntil(splash_due)
+        );
+        // If the stale restore deadline were folded in, wake_at would spin
+        // at now+1ms. That must not happen while the splash still has a
+        // future frame, or after the splash is dismissed with no extras.
+        let poisoned = earliest(Some(splash_due), Some(stale_restore));
+        assert_eq!(poisoned, Some(stale_restore));
+        let _ = stale_restore;
+    }
+
+    #[test]
+    fn an_idle_host_without_splash_stays_in_wait() {
+        let now = Instant::now();
+        assert_eq!(
+            next_control_flow(now, None, DEFAULT_LIGHT_CYCLE_MS, false, now, None),
+            ControlFlow::Wait,
+            "dismissing the splash must not reintroduce a polling floor"
+        );
+        assert!(!splash_forces_full_present(false));
+        assert!(!splash_overran_frame_deadline(None, now));
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod attach_tabs;
 mod border_underlay;
 mod bundled_fonts;
 mod capability;
+mod chrome_inputs;
 mod config;
 mod config_document;
 mod config_schema;
@@ -1567,6 +1568,8 @@ struct HostState {
     cache_writer: bool,
     /// Decoded PNG bytes for the optional window background.
     background_png: Option<Vec<u8>>,
+    /// Hash of `background_png`, refreshed only when those bytes change.
+    background_png_digest: u64,
     background_opacity: f32,
     background_blur_px: u32,
     pane_opacity_active: f32,
@@ -3771,8 +3774,10 @@ impl App {
                 self.file_config.background_opacity() != prior.background_opacity();
             let blur_changed = self.file_config.background_blur_px() != prior.background_blur_px();
             if image_changed {
-                host.background_png =
-                    load_background_png(self.file_config.background_image.as_deref());
+                set_background_png(
+                    host,
+                    load_background_png(self.file_config.background_image.as_deref()),
+                );
                 host.background = None;
                 host.dirty = true;
             }
@@ -4952,6 +4957,8 @@ impl App {
         let clipboard_responder =
             macos_menu::install_clipboard_responder(&window, self.event_proxy.clone());
         let font_loader = self.font_loader.as_ref().map(font_load::Worker::handle);
+        let background_png = load_background_png(self.file_config.background_image.as_deref());
+        let background_png_digest = background_png_digest(background_png.as_deref());
         self.windows.insert(
             id,
             HostState {
@@ -5181,7 +5188,8 @@ impl App {
                 attach_write_retry_used: false,
                 force_attach_write: false,
                 cache_writer: false,
-                background_png: load_background_png(self.file_config.background_image.as_deref()),
+                background_png,
+                background_png_digest,
                 background_opacity: self.file_config.background_opacity(),
                 background_blur_px: self.file_config.background_blur_px(),
                 pane_opacity_active: self.file_config.pane_opacity_active(),
@@ -6166,6 +6174,20 @@ fn load_background_png(path: Option<&Path>) -> Option<Vec<u8>> {
     }
 }
 
+fn background_png_digest(png: Option<&[u8]>) -> u64 {
+    png.map(|bytes| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(bytes, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    })
+    .unwrap_or(0)
+}
+
+fn set_background_png(host: &mut HostState, png: Option<Vec<u8>>) {
+    host.background_png_digest = background_png_digest(png.as_deref());
+    host.background_png = png;
+}
+
 fn copy_background_layer(
     buffer: &mut [u32],
     cache: &BgCache,
@@ -7003,6 +7025,7 @@ fn frame_chrome_snapshot(
         pulse_step,
         light_cycle_step,
         unbounded_state: unbounded_chrome_state(host, geom),
+        paint_inputs: chrome_inputs::fingerprint(host),
         hover_boxes: hover_chrome_rects(host),
     }
 }
@@ -14614,18 +14637,23 @@ enum SidebarClick {
 }
 
 /// Names of Space groups currently shown in the sidebar tree.
-fn sidebar_space_names(host: &HostState) -> Vec<&str> {
-    host.sidebar_tree
-        .spaces
+fn sidebar_space_names(tree: &sidebar::SidebarTree) -> Vec<&str> {
+    tree.spaces
         .iter()
         .map(|space| space.name.as_str())
         .collect()
 }
 
-/// True when the header fold control should expand every Space next.
-fn sidebar_tree_fold_expands(host: &HostState) -> bool {
-    let names = sidebar_space_names(host);
+/// True when the header fold control should expand every Space next, read
+/// from the tree the caller is about to paint or act on.
+fn tree_fold_expands(host: &HostState, tree: &sidebar::SidebarTree) -> bool {
+    let names = sidebar_space_names(tree);
     names.is_empty() || host.space_rail.any_collapsed(names)
+}
+
+/// The same answer from the tree the last frame painted, for input handlers.
+fn sidebar_tree_fold_expands(host: &HostState) -> bool {
+    tree_fold_expands(host, &host.sidebar_tree)
 }
 
 /// Action behind each sidebar Arrange button, in `SIDEBAR_ARRANGE` order.
@@ -16363,7 +16391,7 @@ fn paint_graphite_sidebar(
         let toggle = graphite::sidebar_toggle_rect(geom.chrome, column, layout.head, dock_right);
         let tree_fold =
             graphite::sidebar_tree_fold_rect(geom.chrome, column, toggle, dock_right, "Spaces");
-        let tree_fold_expand = sidebar_tree_fold_expands(host);
+        let tree_fold_expand = tree_fold_expands(host, &tree);
         let tree_fold_hovered = matches!(
             host.hover_target,
             Some(HoverTarget::Sidebar(graphite::SidebarHit::TreeFold))
@@ -18492,7 +18520,7 @@ fn apply_transparency_live(
     });
     if image_changed {
         let image = values.background_image.as_deref().map(std::path::Path::new);
-        host.background_png = load_background_png(image);
+        set_background_png(host, load_background_png(image));
         host.background = None;
     }
     if image_changed || image_look_changed {
@@ -24509,6 +24537,8 @@ fn title_agent_slug(slug: &str) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod chrome_contract_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod chrome_damage_tests;
 #[cfg(test)]
 mod modifier_tests;
 

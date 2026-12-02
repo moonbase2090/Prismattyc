@@ -430,8 +430,11 @@ enum Cli {
 /// SIGPIPE when it may change something and so may not have finished. A
 /// command not named here counts as one that changes something.
 fn when_reader_goes(cli: &Cli) -> ReaderGone {
-    let Cli::Verb { verb, rest, .. } = cli else {
-        return ReaderGone::Succeed;
+    let (verb, rest) = match cli {
+        Cli::Help | Cli::Version => return ReaderGone::Succeed,
+        // Help printed before a usage error: the status stays a failure.
+        Cli::MissingCommand | Cli::Unknown { .. } => return ReaderGone::Signal,
+        Cli::Verb { verb, rest, .. } => (verb, rest),
     };
     let first = rest.first().map(String::as_str);
     let only_reads = matches!(first, Some("--help" | "-h"))
@@ -9594,6 +9597,8 @@ mod tests {
             &["space", "open", "desk"],
             &["restart"],
             &["send", "work", "--help"],
+            &[],
+            &["no-such-command"],
         ] {
             assert_eq!(ends(changes), ReaderGone::Signal, "{changes:?}");
         }

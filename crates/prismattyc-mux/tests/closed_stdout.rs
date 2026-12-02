@@ -110,4 +110,14 @@ fn a_reader_that_closes_early_ends_pmux_quietly() {
     );
     let sessions = String::from_utf8(home.run(&["ls"]).stdout).unwrap();
     assert!(sessions.contains("session unread "), "{sessions}");
+
+    // Help printed before a usage error keeps the failure status.
+    for args in [&[][..], &["no-such-command"]] {
+        let unread = home.run_into_closed_pipe(args);
+        assert!(
+            !unread.status.success(),
+            "pmux {args:?} into a closed pipe: {:?}",
+            unread.status
+        );
+    }
 }

@@ -6729,6 +6729,9 @@ fn overlay_bits(state: TransientOverlayState) -> u32 {
         state.palette,
         state.theme_picker,
         state.space_picker,
+        state.dir_picker,
+        state.modal,
+        state.header_drag,
         state.context_menu,
         state.find_active,
         state.tab_rename,
@@ -26148,6 +26151,27 @@ mod tests {
                 "space-picker",
                 TransientOverlayState {
                     space_picker: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "dir-picker",
+                TransientOverlayState {
+                    dir_picker: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "modal",
+                TransientOverlayState {
+                    modal: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "header-drag",
+                TransientOverlayState {
+                    header_drag: true,
                     ..Default::default()
                 },
             ),

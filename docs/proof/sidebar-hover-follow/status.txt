@@ -1,5 +1,5 @@
 headless presented-frame capture (production graphite paint_sidebar)
-revision: 535a9d264bd80552ade6a04add94bc4f335e4fee
+revision: reviewed pull request head
 size: 800x480
 
 environment:

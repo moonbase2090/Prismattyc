@@ -1,4 +1,4 @@
-# Clean Linux build and drive at 535a9d264bd80552ade6a04add94bc4f335e4fee
+# Clean Linux build and drive in the reviewed pull request source
 
 ## Environment
 Linux aarch64 GNU/Linux (Debian bookworm)

@@ -465,3 +465,29 @@ fn a_snapshot_that_does_not_import_leaves_the_terminal_as_it_was() {
     assert_eq!((terminal.columns(), terminal.rows()), (20, 4));
     assert_eq!(all_runs(&terminal), before);
 }
+
+/// A real snapshot padded with trailing JSON whitespace to `len` bytes.
+fn snapshot_padded_to(len: usize) -> Vec<u8> {
+    let mut json = snapshot_of(b"\x1b[1mfrom the pane\x1b[0m", 30, 5, 100);
+    assert!(json.len() < len);
+    json.resize(len, b' ');
+    json
+}
+
+#[test]
+fn a_snapshot_of_exactly_the_limit_restores_and_one_byte_more_is_refused() {
+    let mut terminal = PageTerminal::new(20, 4, 100);
+    terminal.feed(b"keep me");
+    let before = all_runs(&terminal);
+
+    let mut json = snapshot_padded_to(MAX_SNAPSHOT_BYTES + 1);
+    let error = terminal.restore(&json).unwrap_err();
+    assert!(error.contains("limit"), "{error}");
+    assert_eq!((terminal.columns(), terminal.rows()), (20, 4));
+    assert_eq!(all_runs(&terminal), before);
+
+    json.truncate(MAX_SNAPSHOT_BYTES);
+    terminal.restore(&json).unwrap();
+    assert_eq!((terminal.columns(), terminal.rows()), (30, 5));
+    assert!(runs(&terminal, 0).0.starts_with("from the pane"));
+}

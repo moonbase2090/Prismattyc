@@ -15,6 +15,16 @@ mod wasm;
 /// u32 fields per run in [`PageTerminal::row_runs`].
 pub const RUN_STRIDE: usize = 8;
 
+/// The largest snapshot [`PageTerminal::restore`] accepts, in bytes.
+///
+/// A pane stream sends the pane's exported state in pieces; the page joins
+/// them and hands the whole snapshot over at once. The emulator caps a pane's
+/// scrollback at 96 MiB of cells, and a full budget of densely styled rows
+/// exports as about 80 MiB of JSON, so 128 MiB leaves room without letting a
+/// peer make the page allocate without bound. Larger snapshots are refused
+/// before they are copied or parsed.
+pub const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+
 /// Run flag bits.
 pub const FLAG_BOLD: u32 = 1;
 pub const FLAG_ITALIC: u32 = 1 << 1;
@@ -24,6 +34,16 @@ pub const FLAG_WIDE: u32 = 1 << 2;
 pub const FLAG_SELECTED: u32 = 1 << 6;
 /// Underline style in bits 3..=5: 0 none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed.
 pub const UNDERLINE_SHIFT: u32 = 3;
+
+/// Refuse a snapshot over [`MAX_SNAPSHOT_BYTES`].
+pub fn check_snapshot_size(len: usize) -> Result<(), String> {
+    if len > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "snapshot: {len} bytes is over the {MAX_SNAPSHOT_BYTES}-byte limit"
+        ));
+    }
+    Ok(())
+}
 
 /// Colors as 0xRRGGBBAA: default foreground, default background, then the 16 ANSI colors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +208,7 @@ impl PageTerminal {
     /// bottom with no selection, and every row is redrawn. On error the
     /// terminal is unchanged.
     pub fn restore(&mut self, json: &[u8]) -> Result<(), String> {
+        check_snapshot_size(json.len())?;
         let state: EmulatorStateV1 =
             serde_json::from_slice(json).map_err(|error| format!("snapshot: {error}"))?;
         let emulator =

@@ -241,7 +241,7 @@ fn verify_ctrl_shift_b(host: &mut HostState, pixels: &mut Vec<u32>) {
 /// A settled window with nothing changing must stay idle: the fingerprint is
 /// stable and a forced pass over it never promotes to a full frame. The fingerprint
 /// runs once per rendered frame, so its cost is printed for the record.
-fn verify_idle(host: &mut HostState, pixels: &mut Vec<u32>) {
+fn verify_idle(host: &mut HostState, pixels: &mut [u32]) {
     let size = host.window.inner_size();
     settle(host, pixels);
     let first = chrome_inputs::fingerprint(host);

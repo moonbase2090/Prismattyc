@@ -4512,17 +4512,6 @@ mod sidebar_render_tests {
         let rev = std::env::var("PRISMATTYC_PROOF_REVISION")
             .ok()
             .filter(|value| !value.is_empty())
-            .or_else(|| {
-                let output = std::process::Command::new("git")
-                    .args(["rev-parse", "HEAD"])
-                    .output()
-                    .ok()?;
-                output
-                    .status
-                    .success()
-                    .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
-                    .filter(|value| !value.is_empty())
-            })
             .unwrap_or_else(|| "unknown".to_string());
         let status = format!(
             "headless presented-frame capture (graphite paint_sidebar)\n\

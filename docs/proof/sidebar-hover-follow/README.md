@@ -2,7 +2,7 @@
 
 Headless presented frames from the production sidebar painter in the reviewed pull request source.
 
-This exact revision was built and exercised in a clean Linux environment: Debian bookworm, rustc 1.90.0 (the CI toolchain), aarch64-unknown-linux-gnu, with pkg-config, libfontconfig1-dev, and libfreetype6-dev. The command and its output are in `commands.txt`. The test `sidebar_hover_highlight_follows_and_clears_in_presented_frames` is in the reviewed source. A plain `cargo test` run asserts the highlight and damage without writing files. See `status.txt` for host status and damage rects.
+This exact revision was built and exercised in a clean VM of the relevant OS: a fresh Debian bookworm virtual machine (Linux aarch64) with rustc 1.90.0 (the CI toolchain), aarch64-unknown-linux-gnu, and pkg-config, libfontconfig1-dev, and libfreetype6-dev. The environment had no pre-existing build of this revision. The command and its output are in `commands.txt`. The test `sidebar_hover_highlight_follows_and_clears_in_presented_frames` is in the reviewed source. A plain `cargo test` run asserts the highlight and damage without writing files. See `status.txt` for host status and damage rects.
 
 Sequence:
 

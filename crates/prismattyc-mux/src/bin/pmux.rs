@@ -8729,24 +8729,31 @@ fn log_tail(path: &Path, lines: usize) -> String {
     prismattyc_mux::crash_record::log_tail(path, 0, lines).join("\n")
 }
 
-fn client_link_io(error: io::Error) -> anyhow::Error {
-    if transport_link_lost(&error) {
-        anyhow::anyhow!("{}", daemon_exit_report(ConnectedRole::Client))
-    } else {
-        anyhow::Error::from(error)
-    }
+/// The live pmuxd serving `socket`, from its pidfile or a process scan.
+fn live_daemon_pid(socket: &Path) -> Option<u32> {
+    let pidfile = socket.with_extension("pid");
+    std::fs::read_to_string(pidfile)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|&pid| cmdline_matches(pid, socket))
+        .or_else(|| find_server_pid(socket))
+        .filter(|&pid| pid_alive(pid))
 }
 
-fn client_encode_error(error: serde_json::Error) -> anyhow::Error {
-    match error.io_error_kind() {
-        Some(kind) if transport_link_lost(&io::Error::new(kind, "control link lost")) => {
-            anyhow::anyhow!("{}", daemon_exit_report(ConnectedRole::Client))
-        }
-        _ => anyhow::Error::from(error),
+/// What to say when the control link closed without a reply. Only a daemon
+/// that is gone "exited": a live one closed this one connection.
+fn lost_link_report(socket: &Path, live_pid: Option<u32>) -> String {
+    match live_pid {
+        Some(pid) => format!(
+            "pmuxd (pid {pid}) closed this control connection without a reply and is still running; see {}",
+            socket.with_extension("log").display()
+        ),
+        None => daemon_exit_report(ConnectedRole::Client),
     }
 }
 
 struct Client {
+    socket: PathBuf,
     socket_identity: String,
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -8757,15 +8764,68 @@ impl Client {
     fn connect(path: &Path) -> Result<Self> {
         let stream =
             UnixStream::connect(path).with_context(|| format!("connect {}", path.display()))?;
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let socket_identity = prismattyc_mux::platform::socket_identity(path)?;
-        Ok(Self {
+        let mut client = Self {
+            socket: path.to_path_buf(),
             socket_identity,
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
             next_request_id: 1,
-        })
+        };
+        // macOS refuses socket options on a connection the peer already
+        // closed. That is the same lost link as a failed read.
+        let timeouts = client
+            .writer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .and_then(|()| {
+                client
+                    .writer
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+            });
+        match timeouts {
+            Ok(()) => Ok(client),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Err(client.link_lost()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The error for a link that closed under a request. The daemon may have
+    /// written why before closing (a refusal over its connection limit), so a
+    /// pending error line wins over a guess.
+    fn link_lost(&mut self) -> anyhow::Error {
+        let mut line = String::new();
+        if let Ok(read) = self.reader.read_line(&mut line) {
+            if read > 0 {
+                if let Ok(ControlResponse {
+                    body: ControlResponseBody::Error { error },
+                    ..
+                }) = serde_json::from_str::<ControlResponse>(&line)
+                {
+                    return anyhow::Error::new(error);
+                }
+            }
+        }
+        anyhow::anyhow!(
+            "{}",
+            lost_link_report(&self.socket, live_daemon_pid(&self.socket))
+        )
+    }
+
+    fn link_io(&mut self, error: io::Error) -> anyhow::Error {
+        if transport_link_lost(&error) {
+            self.link_lost()
+        } else {
+            anyhow::Error::from(error)
+        }
+    }
+
+    fn encode_error(&mut self, error: serde_json::Error) -> anyhow::Error {
+        match error.io_error_kind() {
+            Some(kind) if transport_link_lost(&io::Error::new(kind, "control link lost")) => {
+                self.link_lost()
+            }
+            _ => anyhow::Error::from(error),
+        }
     }
 
     fn send_request(&mut self, make: impl FnOnce(u64) -> ControlRequest) -> Result<u64> {
@@ -8775,20 +8835,25 @@ impl Client {
             .checked_add(1)
             .context("request ID space exhausted")?;
         let request = make(request_id);
-        serde_json::to_writer(&mut self.writer, &request).map_err(client_encode_error)?;
-        self.writer.write_all(b"\n").map_err(client_link_io)?;
-        self.writer.flush().map_err(client_link_io)?;
+        if let Err(error) = serde_json::to_writer(&mut self.writer, &request) {
+            return Err(self.encode_error(error));
+        }
+        if let Err(error) = self
+            .writer
+            .write_all(b"\n")
+            .and_then(|()| self.writer.flush())
+        {
+            return Err(self.link_io(error));
+        }
         Ok(request_id)
     }
 
     fn read_response(&mut self) -> Result<ControlResponse> {
         let mut line = String::new();
         match self.reader.read_line(&mut line) {
-            Ok(0) => bail!("{}", daemon_exit_report(ConnectedRole::Client)),
+            Ok(0) => Err(self.link_lost()),
             Ok(_) => Ok(serde_json::from_str(&line)?),
-            Err(error) if transport_link_lost(&error) => {
-                bail!("{}", daemon_exit_report(ConnectedRole::Client))
-            }
+            Err(error) if transport_link_lost(&error) => Err(self.link_lost()),
             Err(error) => Err(error.into()),
         }
     }
@@ -8833,6 +8898,13 @@ impl Client {
         let mut skipped = 0u32;
         loop {
             let response = self.read_response()?;
+            // Request ID 0 answers the connection, not a request: an
+            // oversized frame or a refusal over the client limit.
+            if response.request_id == 0
+                && matches!(response.body, ControlResponseBody::Error { .. })
+            {
+                return Ok(response);
+            }
             match classify_control_request_id(response.request_id, request_id) {
                 ControlIdMatch::Awaited => return Ok(response),
                 ControlIdMatch::Stale => {
@@ -8962,6 +9034,7 @@ mod tests {
         write_registered(&mut peer, 1);
         write_registered(&mut peer, 2);
         let mut client = Client {
+            socket: PathBuf::from("/nonexistent/pmux.sock"),
             socket_identity: "test".into(),
             reader: BufReader::new(stream.try_clone().unwrap()),
             writer: stream,
@@ -9165,6 +9238,103 @@ mod tests {
         assert!(presented.stdout.is_empty());
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A fake daemon on a private socket. `serve` runs once on the accepted
+    /// connection.
+    #[cfg(unix)]
+    fn fake_daemon(
+        tag: &str,
+        serve: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let directory = std::env::temp_dir().join(format!(
+            "pmux-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket = directory.join("d.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve(stream);
+        });
+        (socket, server)
+    }
+
+    const REFUSAL: &str = concat!(
+        r#"{"version":1,"request_id":0,"status":"error","error":{"code":"backpressure","message":"pmuxd is serving its limit of 2 control connections; close idle clients such as mail watchers or extra windows, then retry"}}"#,
+        "\n"
+    );
+
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_error_answers_the_request_instead_of_being_skipped() {
+        use std::io::Write;
+        let (socket, server) = fake_daemon("ra", |mut stream| {
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            stream.write_all(REFUSAL.as_bytes()).unwrap();
+        });
+        let mut client = Client::connect(&socket).unwrap();
+        let error = client
+            .request(|request_id| ControlRequest::Ping {
+                version: PROTOCOL_VERSION,
+                request_id,
+            })
+            .unwrap_err();
+        server.join().unwrap();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("limit of 2 control connections"),
+            "{message}"
+        );
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_written_before_the_close_is_read_after_the_link_drops() {
+        use std::io::Write;
+        let (socket, server) = fake_daemon("rb", |mut stream| {
+            stream.write_all(REFUSAL.as_bytes()).unwrap();
+        });
+        // The daemon writes and closes before the client sends anything, so
+        // the client's socket setup or write fails on a dropped link.
+        let connected = Client::connect(&socket);
+        server.join().unwrap();
+        let outcome = connected.and_then(|mut client| {
+            client.request(|request_id| ControlRequest::Ping {
+                version: PROTOCOL_VERSION,
+                request_id,
+            })
+        });
+        let message = format!("{:#}", outcome.unwrap_err());
+        assert!(
+            message.contains("limit of 2 control connections"),
+            "{message}"
+        );
+        assert!(!message.contains("pmuxd exited"), "{message}");
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[test]
+    fn a_closed_link_on_a_live_daemon_is_not_reported_as_an_exit() {
+        let socket = Path::new("/run/user/test/pmux.sock");
+        let live = lost_link_report(socket, Some(4242));
+        assert!(live.contains("pid 4242"), "{live}");
+        assert!(live.contains("still running"), "{live}");
+        assert!(live.contains("/run/user/test/pmux.log"), "{live}");
+        assert!(!prismattyc_mux::is_daemon_exit_report(&live), "{live}");
+        assert_eq!(
+            lost_link_report(socket, None),
+            daemon_exit_report(ConnectedRole::Client)
+        );
     }
 
     #[cfg(unix)]
@@ -11812,6 +11982,7 @@ mod tests {
             .unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let client = Client {
+            socket: PathBuf::from("/nonexistent/pmux.sock"),
             socket_identity: "test".into(),
             reader: BufReader::new(stream.try_clone().unwrap()),
             writer: stream,

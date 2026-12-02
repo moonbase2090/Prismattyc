@@ -68,6 +68,7 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use prismattyc_mux::cli_output::ReaderGone;
 use prismattyc_mux::walkthrough::{
     boss_matches, bundled_boss, bundled_catalog, detect_step, load_progress, mux_detected,
     progress_path, reset_progress, save_progress, scoped_boss_space, BossVerdict, Catalog, Cursor,
@@ -424,6 +425,36 @@ enum Cli {
     },
 }
 
+/// How a reader that closes this command's output early ends it: with
+/// success when the command only reads (help, lists, a pane's screen), by
+/// SIGPIPE when it may change something and so may not have finished. A
+/// command not named here counts as one that changes something.
+fn when_reader_goes(cli: &Cli) -> ReaderGone {
+    let Cli::Verb { verb, rest, .. } = cli else {
+        return ReaderGone::Succeed;
+    };
+    let first = rest.first().map(String::as_str);
+    let only_reads = matches!(first, Some("--help" | "-h"))
+        || match verb {
+            Verb::Ls
+            | Verb::Whoami
+            | Verb::SaveBuffer
+            | Verb::RenderStatus
+            | Verb::Clients
+            | Verb::Versions
+            | Verb::Dir
+            | Verb::Completions => true,
+            Verb::Plugin => matches!(first, None | Some("list" | "inspect" | "pending")),
+            Verb::Space | Verb::Layout => first == Some("ls"),
+            _ => false,
+        };
+    if only_reads {
+        ReaderGone::Succeed
+    } else {
+        ReaderGone::Signal
+    }
+}
+
 const VERBS: &[(&str, Verb)] = &[
     ("tutorial", Verb::Tutorial),
     ("skills", Verb::Skills),
@@ -546,8 +577,9 @@ fn parse_argv(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 }
 
 fn main() -> Result<()> {
-    // A reader that closes pmux's output early ends pmux quietly.
-    prismattyc_mux::cli_output::stop_when_reader_goes();
+    // A reader that closes pmux's output early ends pmux quietly; how is
+    // decided once the command line is read.
+    prismattyc_mux::cli_output::stop_when_reader_goes(ReaderGone::Signal);
     // Before anything starts a child: see keep_std_handles_private.
     prismattyc_mux::platform::keep_std_handles_private();
     if prismattyc_mux::plugins::print_bundled_identity()? {
@@ -560,6 +592,7 @@ fn main() -> Result<()> {
     // same code here is allowed because `main` is already above 30
     // (PT-280).
     let cli = parse_argv(std::env::args().skip(1))?;
+    prismattyc_mux::cli_output::stop_when_reader_goes(when_reader_goes(&cli));
     let Cli::Verb {
         globals,
         verb,
@@ -9533,6 +9566,36 @@ mod tests {
             globals: Globals::default(),
             verb,
             rest: argv(rest),
+        }
+    }
+
+    #[test]
+    fn only_commands_that_read_succeed_when_their_reader_goes() {
+        let ends = |words: &[&str]| when_reader_goes(&parse_argv(argv(words)).unwrap());
+        for reads in [
+            &["--help"][..],
+            &["--version"],
+            &["ls"],
+            &["list"],
+            &["save-buffer", "work", "-"],
+            &["plugin", "list"],
+            &["plugin"],
+            &["space", "ls"],
+            &["update", "--help"],
+            &["uninstall", "-h"],
+        ] {
+            assert_eq!(ends(reads), ReaderGone::Succeed, "{reads:?}");
+        }
+        for changes in [
+            &["new", "--no-attach", "work"][..],
+            &["update"],
+            &["uninstall", "--yes"],
+            &["plugin", "install", "monitor"],
+            &["space", "open", "desk"],
+            &["restart"],
+            &["send", "work", "--help"],
+        ] {
+            assert_eq!(ends(changes), ReaderGone::Signal, "{changes:?}");
         }
     }
 

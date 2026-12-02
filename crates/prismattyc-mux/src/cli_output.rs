@@ -3,10 +3,11 @@
 //!
 //! A reader that stops early, as `pmux ls | head` or `pmux ls | grep -q`
 //! does, closes the pipe under pmux. `println!` panics on that. Once `pmux`
-//! calls [`stop_when_reader_goes`], its output instead ends the process the
-//! way a broken pipe ends a command-line tool by default: quietly, by
-//! `SIGPIPE` on Unix. The exit status still says pmux did not finish, which
-//! matters when the command was in the middle of an update or an uninstall.
+//! calls [`stop_when_reader_goes`], its output instead ends the process
+//! quietly, in one of two ways ([`ReaderGone`]): with success for a command
+//! that only reads, since whoever stopped reading has what they wanted, or
+//! by `SIGPIPE`, as other command-line tools end, for a command that may
+//! change something and so may not have finished.
 //!
 //! `print!` and `println!` in this crate and in `pmux` come here. The server
 //! and the app never call [`stop_when_reader_goes`], so for them a failed
@@ -14,14 +15,31 @@
 //! affected: a broken connection to pmuxd is still an ordinary error.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
-static STOP_WHEN_READER_GOES: AtomicBool = AtomicBool::new(false);
+/// How a closed standard output ends pmux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderGone {
+    /// Exit with success: the command only reads.
+    Succeed,
+    /// End by `SIGPIPE`: the command may change something and may not have
+    /// finished, so the status must not say it did.
+    Signal,
+}
 
-/// Make a closed standard output end this process quietly. `pmux` calls
-/// this first thing; long-lived processes do not.
-pub fn stop_when_reader_goes() {
-    STOP_WHEN_READER_GOES.store(true, Ordering::Relaxed);
+const OFF: u8 = 0;
+const SUCCEED: u8 = 1;
+const SIGNAL: u8 = 2;
+static WHEN_READER_GOES: AtomicU8 = AtomicU8::new(OFF);
+
+/// Make a closed standard output end this process quietly, as `how` says.
+/// `pmux` calls this; long-lived processes do not.
+pub fn stop_when_reader_goes(how: ReaderGone) {
+    let mode = match how {
+        ReaderGone::Succeed => SUCCEED,
+        ReaderGone::Signal => SIGNAL,
+    };
+    WHEN_READER_GOES.store(mode, Ordering::Relaxed);
 }
 
 /// What `print!` and `println!` call.
@@ -46,11 +64,14 @@ pub fn checked<T>(result: io::Result<T>) -> io::Result<T> {
 }
 
 fn reader_gone(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::BrokenPipe && STOP_WHEN_READER_GOES.load(Ordering::Relaxed)
+    error.kind() == io::ErrorKind::BrokenPipe && WHEN_READER_GOES.load(Ordering::Relaxed) != OFF
 }
 
-/// End as a command-line tool ends on a broken pipe by default.
 fn stop() -> ! {
+    if WHEN_READER_GOES.load(Ordering::Relaxed) == SUCCEED {
+        std::process::exit(0);
+    }
+    // End as a command-line tool ends on a broken pipe by default.
     #[cfg(unix)]
     // SAFETY: restoring the default disposition and raising the signal in
     // this process. The Rust runtime ignores SIGPIPE; the default ends the

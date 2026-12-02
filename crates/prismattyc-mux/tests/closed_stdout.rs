@@ -1,6 +1,7 @@
 //! A reader that closes pmux's output early, as `pmux ls | head` or
-//! `pmux ls | grep -q` does, ends pmux quietly by SIGPIPE, as it ends other
-//! command-line tools, instead of a panic or an error message.
+//! `pmux ls | grep -q` does, ends pmux quietly instead of a panic or an
+//! error message: with success for a command that only reads, by SIGPIPE
+//! for one that changes something.
 #![cfg(unix)]
 
 mod support;
@@ -75,26 +76,38 @@ impl Drop for Home {
 fn a_reader_that_closes_early_ends_pmux_quietly() {
     let home = Home::new();
     home.run(&["up"]);
-    // Each command has output to write. Help text and the session list come
-    // from pmux itself; the pane's screen through a direct write; the
-    // plug-in list and the update help from library code the CLI calls.
-    let cases: [&[&str]; 5] = [
+    // Commands that only read end with success. Help text and the session
+    // list come from pmux itself; the pane's screen through a direct write;
+    // the plug-in list and the update help from library code the CLI calls.
+    let reads: [&[&str]; 5] = [
         &["--help"],
         &["ls"],
         &["save-buffer", "default", "-"],
         &["plugin", "list"],
         &["update", "--help"],
     ];
-    for args in cases {
+    for args in reads {
         let read = home.run(args);
         assert!(!read.stdout.is_empty(), "pmux {args:?} printed nothing");
 
         let unread = home.run_into_closed_pipe(args);
         assert!(
-            unread.status.signal() == Some(libc::SIGPIPE) && unread.stderr.is_empty(),
+            unread.status.success() && unread.stderr.is_empty(),
             "pmux {args:?} into a closed pipe: {:?}, stderr {:?}",
             unread.status,
             String::from_utf8_lossy(&unread.stderr)
         );
     }
+
+    // A command that changes something ends by SIGPIPE, so its status does
+    // not claim it finished. What it did before printing stays done.
+    let unread = home.run_into_closed_pipe(&["new", "--no-attach", "unread"]);
+    assert!(
+        unread.status.signal() == Some(libc::SIGPIPE) && unread.stderr.is_empty(),
+        "pmux new into a closed pipe: {:?}, stderr {:?}",
+        unread.status,
+        String::from_utf8_lossy(&unread.stderr)
+    );
+    let sessions = String::from_utf8(home.run(&["ls"]).stdout).unwrap();
+    assert!(sessions.contains("session unread "), "{sessions}");
 }

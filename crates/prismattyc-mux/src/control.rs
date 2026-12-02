@@ -8256,9 +8256,10 @@ fn spawn_client(
     clients: &Arc<AtomicUsize>,
     plugins: &Arc<crate::plugins::Service>,
 ) {
-    if clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+    let limit = control_client_limit();
+    if clients.fetch_add(1, Ordering::AcqRel) >= limit {
         clients.fetch_sub(1, Ordering::AcqRel);
-        drop(stream);
+        refuse_over_limit(stream, limit);
         return;
     }
     let client_plane = Arc::clone(plane);
@@ -8282,6 +8283,47 @@ fn spawn_client(
     {
         clients.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Bounds the refusal write so a stuck peer cannot hold the accept loop.
+const REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Control connections served at once. `PMUX_MAX_CONTROL_CLIENTS` overrides
+/// [`MAX_CLIENTS`] (1 to 4096), read once per process.
+fn control_client_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_client_limit(std::env::var("PMUX_MAX_CONTROL_CLIENTS").ok().as_deref())
+    })
+}
+
+fn parse_client_limit(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|limit| (1..=4096).contains(limit))
+        .unwrap_or(MAX_CLIENTS)
+}
+
+/// Close a connection over the client limit with a reason. A silent close
+/// looks like end of file to the client, which then reports that the daemon
+/// exited although it is still running. Request ID 0 marks a
+/// connection-level error, as for an oversized frame.
+fn refuse_over_limit(mut stream: UnixStream, limit: usize) {
+    let response = ControlResponse::error(
+        0,
+        ControlError::new(
+            ControlErrorCode::Backpressure,
+            format!(
+                "pmuxd is serving its limit of {limit} control connections; close idle clients such as mail watchers or extra windows, then retry"
+            ),
+        ),
+    );
+    let Ok(mut bytes) = serde_json::to_vec(&response) else {
+        return;
+    };
+    bytes.push(b'\n');
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(REFUSAL_WRITE_TIMEOUT));
+    let _ = stream.write_all(&bytes);
 }
 
 struct ClientCountGuard(Arc<AtomicUsize>);
@@ -10066,6 +10108,36 @@ function Read-Exact([int]$Count) {
         assert_eq!(error_code(&zero), ControlErrorCode::InvalidRequest);
         drop(server);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_connection_over_the_client_limit_is_told_why_it_is_closed() {
+        let (server_end, client_end) = UnixStream::pair().unwrap();
+        refuse_over_limit(server_end, 3);
+        let mut line = String::new();
+        BufReader::new(client_end).read_line(&mut line).unwrap();
+        let response: ControlResponse = serde_json::from_str(&line).unwrap();
+        assert_eq!(response.request_id, 0);
+        let ControlResponseBody::Error { error } = response.body else {
+            panic!("an over-limit connection must get an error, got {line}");
+        };
+        assert_eq!(error.code, ControlErrorCode::Backpressure);
+        assert!(
+            error.message.contains("limit of 3 control connections"),
+            "{}",
+            error.message
+        );
+        assert!(!crate::mail_liveness::is_daemon_exit_report(&error.message));
+    }
+
+    #[test]
+    fn the_client_limit_override_accepts_only_a_sane_count() {
+        assert_eq!(parse_client_limit(None), MAX_CLIENTS);
+        assert_eq!(parse_client_limit(Some("2")), 2);
+        assert_eq!(parse_client_limit(Some(" 300 ")), 300);
+        for bad in ["0", "4097", "many", ""] {
+            assert_eq!(parse_client_limit(Some(bad)), MAX_CLIENTS, "{bad:?}");
+        }
     }
 
     #[test]

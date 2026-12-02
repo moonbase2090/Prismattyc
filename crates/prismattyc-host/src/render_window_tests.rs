@@ -2086,21 +2086,72 @@ fn verify_same_layout_tab_switch(host: &mut HostState) {
     frame(host);
 }
 
+/// The default graphite chrome paints no pulse, so there a step checks only
+/// the damage bookkeeping. Classic chrome paints it: every step must show,
+/// and the retained frame must still match a full repaint.
 fn verify_strip_pulse_damage(host: &mut HostState) {
+    assert!(host.mux.geom().chrome.graphite);
+    drive_strip_pulse(host);
+    with_chrome_style(host, config::ChromeStyle::Classic, |host| {
+        assert_eq!(
+            drive_strip_pulse(host),
+            PULSE_STEPS as usize,
+            "every strip pulse step must change the classic frame"
+        );
+    });
+}
+
+/// Paint the strip pulse through each step. Returns how many steps changed
+/// the frame.
+fn drive_strip_pulse(host: &mut HostState) -> usize {
     let focused = host.mux.focused_id();
     host.mux.focus(focused);
     host.mux.focused_mut().last_output_at = Some(Instant::now());
     host.last_pulse_step = 0;
     let mut retained = frame(host);
+    let mut changed = 0;
     for step in 1..=PULSE_STEPS as u8 {
         host.last_pulse_step = step % PULSE_STEPS as u8;
+        let before = retained.clone();
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
         assert_eq!(retained, full_frame_oracle(host));
+        changed += usize::from(retained != before);
     }
+    changed
 }
 
+/// Run `check` with the window in another chrome style, then restore it.
+fn with_chrome_style(
+    host: &mut HostState,
+    style: config::ChromeStyle,
+    check: impl FnOnce(&mut HostState),
+) {
+    let prior = host.spacing.chrome_style;
+    host.spacing.chrome_style = style;
+    App::refit_geom(host, host.window.inner_size(), Some("pulse chrome"));
+    check(host);
+    host.spacing.chrome_style = prior;
+    App::refit_geom(host, host.window.inner_size(), Some("pulse chrome"));
+}
+
+/// As [`verify_strip_pulse_damage`], for the pane-dot pulse of a pane whose
+/// terminal is idle.
 fn verify_idle_pulse_damage(host: &mut HostState) {
+    assert!(host.mux.geom().chrome.graphite);
+    drive_idle_pulse(host);
+    with_chrome_style(host, config::ChromeStyle::Classic, |host| {
+        assert_eq!(
+            drive_idle_pulse(host),
+            3 * PULSE_STEPS as usize,
+            "every pane-dot pulse step must change the classic frame"
+        );
+    });
+}
+
+/// Paint the pane-dot pulse through every step three times. Returns how many
+/// steps changed the frame.
+fn drive_idle_pulse(host: &mut HostState) -> usize {
     let prior_tab_strip_mode = host.tab_strip_mode;
     host.tab_strip_mode = config::TabStripMode::Multi;
     assert!(!show_tab_strip(host));
@@ -2110,6 +2161,7 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
     host.last_pulse_step = 0;
     frame(host);
     let mut retained = full_frame_oracle(host);
+    let mut changed = 0;
     // Paint takes the step from `last_pulse_step`, not the clock, so the
     // steps are driven directly: every step three times over, each wrap from
     // the last step back to the first included. Waiting on the clock between
@@ -2120,11 +2172,14 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
         host.mux.focus(focused);
         host.mux.focused_mut().last_output_at = Some(Instant::now());
         host.last_pulse_step = step;
+        let before = retained.clone();
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
         assert_eq!(retained, full_frame_oracle(host));
+        changed += usize::from(retained != before);
     }
     host.tab_strip_mode = prior_tab_strip_mode;
+    changed
 }
 
 /// A server of another generation shows the server card naming the side to

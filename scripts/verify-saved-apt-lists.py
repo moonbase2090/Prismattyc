@@ -117,8 +117,15 @@ def package_files(text):
         needed = ("Package", "Version", "Architecture", "Size", "SHA256")
         if all(k in fields for k in needed) and fields["Size"].isdigit():
             version = fields["Version"].replace(":", "%3a")
-            name = f"{fields['Package']}_{version}_{fields['Architecture']}.deb"
-            yield name, (int(fields["Size"]), fields["SHA256"])
+            entry = (int(fields["Size"]), fields["SHA256"])
+            arches = {fields["Architecture"]}
+            # The file name may carry a variant label the Architecture field
+            # lacks (amd64v3 on newer Ubuntu), so take it from Filename too.
+            filename = fields.get("Filename", "").rsplit("/", 1)[-1]
+            if filename.endswith(".deb") and "_" in filename:
+                arches.add(filename[: -len(".deb")].rsplit("_", 1)[1])
+            for arch in sorted(arches):
+                yield f"{fields['Package']}_{version}_{arch}.deb", entry
 
 
 def decode_list_name(name):

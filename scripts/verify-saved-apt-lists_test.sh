@@ -76,6 +76,24 @@ open(p, "wb").write(data)
 PY
 expect "a Packages file changed to the same length is refused" 1 "$work/samelen"
 
+# A file name may carry a variant label (amd64v3) that only Filename names.
+mklists "$work/variant" "$work/good"
+mv "$work/variant/alpha_1%3a1.0_amd64.deb" "$work/variant/alpha_1%3a1.0_amd64v3.deb"
+python3 - "$work/variant/lists/$PK" "$work/good" "$work/variant/lists/$IR" "$work" <<'PY'
+import hashlib, subprocess, sys
+pk, home, ir, work = sys.argv[1:5]
+text = open(pk).read().replace("alpha_1.0_amd64.deb", "alpha_1.0_amd64v3.deb")
+open(pk, "w").write(text)
+data = text.encode()
+release = f"Origin: Test\nSuite: noble\nSHA256:\n {hashlib.sha256(data).hexdigest()} {len(data)} main/binary-amd64/Packages\n"
+open(work + "/release3", "w").write(release)
+subprocess.run(["gpg", "--batch", "--quiet", "--yes", "--clearsign", "--output", ir, work + "/release3"],
+               env={"GNUPGHOME": home, "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"}, check=True)
+PY
+expect "a package file named with a variant label from Filename is accepted" 0 "$work/variant"
+mv "$work/variant/alpha_1%3a1.0_amd64v3.deb" "$work/variant/alpha_1%3a1.0_amd64v9.deb"
+expect "a package file with a label no entry names is refused" 1 "$work/variant"
+
 mklists "$work/badpkg" "$work/good"
 printf 'tampered\n' >"$work/badpkg/alpha_1%3a1.0_amd64.deb"
 expect "a saved package that differs from its Packages entry is refused" 1 "$work/badpkg"

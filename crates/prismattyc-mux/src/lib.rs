@@ -39,6 +39,7 @@ pub mod config;
 mod control;
 pub mod crash_record;
 pub mod daemon_lock;
+pub mod daemon_log;
 pub mod default_space;
 pub mod dir_list;
 mod domain;

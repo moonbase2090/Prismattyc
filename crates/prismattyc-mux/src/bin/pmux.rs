@@ -1253,6 +1253,7 @@ fn cmd_up(
         prismattyc_mux::private_fs::create_dir(dir)
             .with_context(|| format!("create {}", dir.display()))?;
     }
+    rotate_daemon_log(&paths.logfile);
     let log = prismattyc_mux::private_fs::append(&paths.logfile)
         .with_context(|| format!("open {}", paths.logfile.display()))?;
     let server = find_bin(&["PMUX_SERVER"], &["pmuxd"]);
@@ -1345,6 +1346,7 @@ fn start_supervisor(
         prismattyc_mux::private_fs::create_dir(dir)
             .with_context(|| format!("create {}", dir.display()))?;
     }
+    rotate_daemon_log(&paths.logfile);
     let log = prismattyc_mux::private_fs::append(&paths.logfile)
         .with_context(|| format!("open {}", paths.logfile.display()))?;
     let pmux = std::env::current_exe().context("locate pmux")?;
@@ -4463,6 +4465,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
         if abandoned() {
             return Ok(());
         }
+        rotate_daemon_log(&paths.logfile);
         let mark = crash_record::log_len(&paths.logfile);
         let log = prismattyc_mux::private_fs::append(&paths.logfile)?;
         let mut command = Command::new(find_bin(&["PMUX_SERVER"], &["pmuxd"]));
@@ -8727,6 +8730,17 @@ fn log_tail(path: &Path, lines: usize) -> String {
         return "<log unreadable>".to_string();
     }
     prismattyc_mux::crash_record::log_tail(path, 0, lines).join("\n")
+}
+
+/// Move an oversized daemon log aside before a new daemon opens it. A failure
+/// only means the log keeps growing.
+fn rotate_daemon_log(log: &Path) {
+    if let Err(error) = prismattyc_mux::daemon_log::rotate_if_over(
+        log,
+        prismattyc_mux::daemon_log::DAEMON_LOG_LIMIT,
+    ) {
+        eprintln!("pmux: could not rotate {}: {error}", log.display());
+    }
 }
 
 /// The live pmuxd serving `socket`, from its pidfile or a process scan.

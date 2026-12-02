@@ -1273,8 +1273,10 @@ fn verify_repaint_reasons(host: &mut HostState) {
 
 /// Go to directory changes its rows, selection and query with no pane
 /// damage. With partial raster, such a frame presents only damaged regions
-/// (or none), so every frame while it is open must be a full one: otherwise
-/// the picker looks frozen while it still takes keys.
+/// (or none), so while it is open every frame must still be drawn and
+/// presented whole: otherwise the picker looks frozen while it still takes
+/// keys. Opening and closing it repaint fully; a selection move may reuse the
+/// retained frame but must present all of it.
 /// (Pixels are not compared with a full repaint here: the modal scrim fades
 /// in over time, so two paints a moment apart differ.)
 fn verify_dir_picker_frames(host: &mut HostState) {
@@ -1294,11 +1296,11 @@ fn verify_dir_picker_frames(host: &mut HostState) {
     );
     // What a Down key does: only the selection moves.
     host.dir_picker.as_mut().unwrap().selected = 3;
-    let moved = paint_retained(host, &mut pixels);
-    assert!(
-        moved.full_repaint_reason.is_some(),
-        "a moved selection must reach the screen: {:?}",
-        moved.full_repaint_reason
+    let moved = rasterize_frame(host, &mut pixels, size.width, size.height, true);
+    assert_eq!(
+        moved,
+        FrameDamage::Full,
+        "a moved selection must reach the screen"
     );
     host.dir_picker = None;
     host.palette_layout = None;

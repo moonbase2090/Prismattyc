@@ -208,30 +208,34 @@ fn modal_scrim_blurs_gpu_pane_cells() {
             let host = self.app.windows.get_mut(&id).unwrap();
             host.reduced_motion = true;
             host.capture_gpu_panes = true;
-            host.palette = Some(Palette::default());
+            // The command palette is a fixed card almost as large as the
+            // default window, so every pane cell sits under the opaque
+            // panel. A content-sized prompt leaves cells for the scrim.
+            host.space_rail.begin_new();
             let painted = frame(host);
             let stride = host.window.inner_size().width as usize;
             let rect = host.mux.rects().next().expect("pane").1;
             let (origin_x, origin_y, width, height) = host.mux.geom().pane_content_px(rect);
-            let layout = host.palette_layout.as_ref().expect("palette");
+            let layout = host.palette_layout.as_ref().expect("modal card");
             let mut sample = None;
-            let mut py = origin_y + host.font.cell_h / 2;
-            while py < origin_y + height && sample.is_none() {
-                let mut px = origin_x + host.font.cell_w / 2;
-                while px < origin_x + width {
+            'scan: for py in origin_y..origin_y + height {
+                for px in origin_x..origin_x + width {
                     let inside = px >= layout.panel_x
                         && px < layout.panel_x + layout.panel_w
                         && py >= layout.panel_y
                         && py < layout.panel_y + layout.panel_h;
                     if !inside {
                         sample = Some(painted[py * stride + px]);
-                        break;
+                        break 'scan;
                     }
-                    px += host.font.cell_w;
                 }
-                py += host.font.cell_h;
             }
-            let pixel = sample.expect("a pane cell outside the palette");
+            let pixel = sample.unwrap_or_else(|| {
+                panic!(
+                    "pane at {origin_x},{origin_y} {width}x{height} is inside the modal card at {},{} {}x{}",
+                    layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h
+                )
+            });
             assert_eq!(
                 pixel >> 24,
                 0xff,

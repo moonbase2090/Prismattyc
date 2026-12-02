@@ -11,20 +11,43 @@ are already in its archive directory, so this is the only check they get.
 Anything it cannot prove makes the check fail, and the caller then discards the
 saved packages and downloads fresh ones that apt authenticates.
 
-Usage: verify-saved-apt-lists.py DEB_DIR [--keyring FILE ...]
+Trusted keys are the ones apt uses: /etc/apt/trusted.gpg, trusted.gpg.d and the
+Signed-By keyring of each configured source (--apt-dir changes /etc/apt;
+--keyring replaces the whole set).
+
+Usage: verify-saved-apt-lists.py DEB_DIR [--apt-dir DIR] [--keyring FILE ...]
 Exit status: 0 verified, 1 not verified, 2 usage.
 """
 import glob
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
 
-DEFAULT_KEYRINGS = [
-    "/usr/share/keyrings/ubuntu-archive-keyring.gpg",
-    "/etc/apt/trusted.gpg",
-] + sorted(glob.glob("/etc/apt/trusted.gpg.d/*.gpg"))
+SIGNED_BY = re.compile(r"[Ss]igned-[Bb]y\s*[:=]\s*([^\s\]]+)")
+
+
+def apt_keyrings(apt_dir):
+    """The binary keyrings apt itself would use: the trusted keyrings and every
+    Signed-By file named by a configured source."""
+    found = [os.path.join(apt_dir, "trusted.gpg")]
+    for pattern in ("trusted.gpg.d/*.gpg", "trusted.gpg.d/*.pgp"):
+        found += sorted(glob.glob(os.path.join(apt_dir, pattern)))
+    sources = [os.path.join(apt_dir, "sources.list")]
+    for pattern in ("sources.list.d/*.list", "sources.list.d/*.sources"):
+        sources += sorted(glob.glob(os.path.join(apt_dir, pattern)))
+    for source in sources:
+        try:
+            with open(source, encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        for path in SIGNED_BY.findall(text):
+            if os.path.isabs(path) and path.endswith((".gpg", ".pgp")):
+                found.append(path)
+    return [k for k in dict.fromkeys(found) if os.path.isfile(k)]
 
 
 def fail(message):
@@ -106,6 +129,13 @@ def decode_list_name(name):
 def main(argv):
     args = argv[1:]
     keyrings = []
+    apt_dir = "/etc/apt"
+    if "--apt-dir" in args:
+        i = args.index("--apt-dir")
+        if i + 1 >= len(args):
+            return 2
+        apt_dir = args[i + 1]
+        del args[i : i + 2]
     while "--keyring" in args:
         i = args.index("--keyring")
         if i + 1 >= len(args):
@@ -118,7 +148,7 @@ def main(argv):
     deb_dir = args[0]
     lists = os.path.join(deb_dir, "lists")
     if not keyrings:
-        keyrings = [k for k in DEFAULT_KEYRINGS if os.path.isfile(k)]
+        keyrings = apt_keyrings(apt_dir)
     if not keyrings:
         return fail("no trusted keyring found")
     if not os.path.isdir(lists):

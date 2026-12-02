@@ -119,6 +119,31 @@ expect "lists with no InRelease are refused" 1 "$work/bare"
 mkdir -p "$work/empty/lists"
 expect "an empty lists directory is refused" 1 "$work/empty"
 
+# Without --keyring the trusted keys come from apt's own configuration.
+mklists "$work/viasource" "$work/good"
+mkdir -p "$work/apt/sources.list.d" "$work/apt/trusted.gpg.d"
+printf 'Types: deb\nURIs: http://mirror.example/ubuntu\nSuites: noble\nSigned-By: %s\n' "$work/good/ring.gpg" >"$work/apt/sources.list.d/one.sources"
+code=0
+python3 "$verify" "$work/viasource" --apt-dir "$work/apt" >"$work/out" 2>"$work/err" || code=$?
+[ "$code" -eq 0 ] || fail "a key named by a source's Signed-By is trusted: exit $code: $(cat "$work/err")"
+
+printf 'deb [arch=amd64 signed-by=%s] http://other.example noble main\n' "$work/other/ring.gpg" >"$work/apt/sources.list"
+code=0
+python3 "$verify" "$work/viasource" --apt-dir "$work/apt" >"$work/out" 2>"$work/err" || code=$?
+[ "$code" -eq 0 ] || fail "a bracketed signed-by key is trusted too: exit $code: $(cat "$work/err")"
+
+mklists "$work/nokey" "$work/good"
+mkdir -p "$work/apt2/sources.list.d"
+printf 'Types: deb\nURIs: http://mirror.example/ubuntu\nSuites: noble\n' >"$work/apt2/sources.list.d/one.sources"
+code=0
+python3 "$verify" "$work/nokey" --apt-dir "$work/apt2" >"$work/out" 2>"$work/err" || code=$?
+[ "$code" -eq 1 ] || fail "with no trusted key configured the lists are refused: exit $code"
+
+mklists "$work/wrongkey" "$work/other"
+code=0
+python3 "$verify" "$work/wrongkey" --apt-dir "$work/apt" >"$work/out" 2>"$work/err" || code=$?
+[ "$code" -eq 0 ] || fail "a list signed by a key some source names is accepted: exit $code"
+
 code=0
 python3 "$verify" 2>/dev/null || code=$?
 [ "$code" -eq 2 ] || fail "usage: exit $code, want 2"

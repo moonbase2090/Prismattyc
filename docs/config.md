@@ -483,6 +483,14 @@ layout_9 = ["ctrl+shift+f9", "ctrl+shift+alt+f9", "super+shift+f9", "ctrl+alt+9"
 zoom_pane = "ctrl+shift+z"
 # float the focused pane over its tile; again docks it back.
 float_pane = "ctrl+alt+shift+f"
+# widen the focused floating pane by one cell.
+resize_float_wider = "ctrl+alt+shift+right"
+# narrow the focused floating pane by one cell.
+resize_float_narrower = "ctrl+alt+shift+left"
+# make the focused floating pane one cell taller.
+resize_float_taller = "ctrl+alt+shift+down"
+# make the focused floating pane one cell shorter.
+resize_float_shorter = "ctrl+alt+shift+up"
 # open a new OS window.
 new_window = "super+n"
 # quit Prismattyc.

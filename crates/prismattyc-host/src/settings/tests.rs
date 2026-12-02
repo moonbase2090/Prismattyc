@@ -722,6 +722,35 @@ fn multiplexer_keyboard_keeps_stop_confirmation_on_the_server_row() {
     assert_eq!(fixture.panel.server_request, Some(CardAction::Stop));
 }
 
+#[test]
+fn a_server_of_another_generation_offers_no_stop() {
+    // Stop saves every session first, with requests the server refuses.
+    for update_server in [true, false] {
+        let mut fixture = Fixture::new("");
+        open_multiplexer(&mut fixture);
+        fixture.panel.update_server(
+            &ServerState::Incompatible {
+                server_generation: 7,
+                update_server,
+            },
+            false,
+        );
+        let (_, rows) = fixture.panel.rows();
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert!(names.contains(&"Needs update"), "{names:?}");
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with("Stop the pmux server")),
+            "{names:?}"
+        );
+        // The row after the status is a setting, not a server action.
+        fixture.press(NamedKey::ArrowDown);
+        fixture.press(NamedKey::Enter);
+        assert_eq!(fixture.panel.server_request, None);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_first_stop_counts_live_sessions_and_only_the_second_stops() {

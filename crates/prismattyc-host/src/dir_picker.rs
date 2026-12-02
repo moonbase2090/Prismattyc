@@ -413,10 +413,26 @@ pub(crate) fn display(path: &Path) -> String {
 use super::*;
 
 /// Open the picker at the focused pane's working directory.
+/// What the picker says for a pane whose server is too old to name its folder.
+const SERVER_LACKS_PANE_DIRECTORY: &str =
+    "The pmux server is older than this app, so it cannot say where this pane is. Update the pmux server to list its folders.";
+
+/// Whether the server is known to lack pane directories. Before the probe has
+/// asked, the picker asks the server as before.
+fn lacks_pane_directory(compat: Option<&prismattyc_mux::compat::ServerCompat>) -> bool {
+    compat.is_some_and(|compat| !compat.has(prismattyc_mux::compat::PANE_DIRECTORY))
+}
+
 pub(super) fn open(host: &mut HostState) {
     let mut picker = DirPicker::new();
     let focused = host.mux.focused_id();
-    if let Some(pane) = host.mux.remote_pane_id(focused) {
+    if host.mux.remote_pane_id(focused).is_some()
+        && lacks_pane_directory(host.server_compat.as_ref())
+    {
+        // An older server cannot say where its panes are; say so at once
+        // instead of waiting for an answer that never comes.
+        picker.fail(SERVER_LACKS_PANE_DIRECTORY.into());
+    } else if let Some(pane) = host.mux.remote_pane_id(focused) {
         // A pane the pmux server runs: ask the server where it is.
         let (generation, sender) = picker.begin("this pane's folder".into());
         let hidden = picker.hidden;
@@ -848,5 +864,26 @@ mod tests {
         assert_eq!(rank("my_app", "ap"), Some(1));
         assert_eq!(rank("a-p-x", "ap"), Some(2));
         assert_eq!(rank("docs", "ap"), None);
+    }
+
+    #[test]
+    fn an_older_server_turns_off_pane_folders_without_waiting_for_it() {
+        let older = prismattyc_mux::compat::ServerCompat::Compatible {
+            package_version: Some("0.3.83".into()),
+            features: Default::default(),
+        };
+        assert!(lacks_pane_directory(Some(&older)));
+        assert!(
+            !lacks_pane_directory(None),
+            "before the probe asks, the picker asks the server"
+        );
+        let current = prismattyc_mux::compat::ServerCompat::Compatible {
+            package_version: Some("9.9.9".into()),
+            features: [prismattyc_mux::compat::PANE_DIRECTORY.to_string()].into(),
+        };
+        assert!(!lacks_pane_directory(Some(&current)));
+        let mut picker = DirPicker::new();
+        picker.fail(SERVER_LACKS_PANE_DIRECTORY.into());
+        assert!(SERVER_LACKS_PANE_DIRECTORY.contains("Update the pmux server"));
     }
 }

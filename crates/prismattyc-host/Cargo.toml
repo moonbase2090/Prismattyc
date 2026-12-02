@@ -17,6 +17,8 @@ default = ["gpu"]
 gpu = ["dep:prismattyc-gpu", "dep:wgpu", "dep:pollster"]
 # Enables the software wgpu backend used by the adapter enumeration test.
 noop = ["gpu", "wgpu/noop"]
+# Test only, never in a release: see prismattyc-mux's feature of this name.
+test-next-generation = ["prismattyc-mux/test-next-generation"]
 
 [dependencies]
 prismattyc-process = { path = "../prismattyc-process" }

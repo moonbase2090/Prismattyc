@@ -1733,6 +1733,7 @@ pub fn rasterize_screen_at_with_theme_options(
         images,
         scrolled_lines,
         None,
+        None,
     );
 }
 
@@ -1758,6 +1759,7 @@ pub(crate) fn rasterize_screen_at_with_theme_options_filtered(
     images: &[PlacedImage],
     scrolled_lines: u64,
     paint_rows: Option<&[usize]>,
+    paint_cells: Option<&prismattyc_core::GridDamage>,
 ) {
     let scroll = scroll_offset.min(screen.max_view_scroll());
     let clip_x1 = origin_x.saturating_add(clip_w);
@@ -1801,6 +1803,7 @@ pub(crate) fn rasterize_screen_at_with_theme_options_filtered(
             images,
             scrolled_lines,
             paint_rows,
+            paint_cells,
         );
     }
 
@@ -1840,14 +1843,28 @@ fn rasterize_unshaped_rows(
     images: &[PlacedImage],
     scrolled_lines: u64,
     paint_rows: Option<&[usize]>,
+    paint_cells: Option<&prismattyc_core::GridDamage>,
 ) {
     for row in 0..screen.rows() {
         if paint_rows.is_some_and(|selected| selected.binary_search(&row).is_err()) {
             continue;
         }
+        let row_has_cells = paint_cells.is_some_and(|damage| {
+            (0..screen.columns()).any(|column| damage.is_cell_dirty(row, column))
+        });
         for col in 0..screen.columns() {
             if screen.view_cell(scroll, row, col).wide_cont {
                 continue;
+            }
+            if row_has_cells {
+                if let Some(damage) = paint_cells {
+                    let continuation = col + 1 < screen.columns()
+                        && screen.view_cell(scroll, row, col + 1).wide_cont
+                        && damage.is_cell_dirty(row, col + 1);
+                    if !damage.is_cell_dirty(row, col) && !continuation {
+                        continue;
+                    }
+                }
             }
             rasterize_unshaped_cell(
                 theme,
@@ -3052,20 +3069,36 @@ impl OverlaySurface {
 /// Layout behavior for a palette-style overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteLayoutMode {
-    /// Let the panel fit the content, for short-lived prompts and menus.
+    /// Size the card to its rows. Short confirmations and prompts use this.
     ContentFit,
-    /// Keep a fixed-height panel and scroll rows inside its viewport.
+    /// Fixed height, with the width still taken from the rows. Tests compare
+    /// this with [`Self::FixedSize`] to show that fitting the rows moves the card.
+    #[cfg_attr(not(test), allow(dead_code))]
     FixedHeight,
-    /// A fixed-height panel whose width follows the window, not the rows, and whose
-    /// label column is as wide as `widest_label` (less where the window is too
-    /// narrow). Longer labels end in an ellipsis. Pages that switch content in place
-    /// use this so the panel and its label column never move.
+    /// One card for every page of a multi-view surface. Width comes from
+    /// [`palette_geom`] (85% of the window, at most [`PALETTE_MAX_CELLS`], and
+    /// never wider than the window minus four cells). Height is
+    /// [`PALETTE_FIXED_HEIGHT_CELLS`], clamped the same way as a short window,
+    /// which still drops the detail panel below [`PALETTE_SHORT_WINDOW_ROWS`].
+    /// A label longer than the name column ends in an ellipsis, so a longer
+    /// row never grows the card.
+    FixedSize,
+    /// [`FixedSize`] geometry whose label column is as wide as `widest_label`
+    /// (less where the window is too narrow). Longer labels end in an ellipsis.
     FixedPanel { widest_label: &'static str },
 }
 
 impl PaletteLayoutMode {
     fn fixed_height(self) -> bool {
-        matches!(self, Self::FixedHeight | Self::FixedPanel { .. })
+        matches!(
+            self,
+            Self::FixedHeight | Self::FixedSize | Self::FixedPanel { .. }
+        )
+    }
+
+    /// Width stays on [`palette_geom`] instead of growing to the longest row.
+    fn locks_width(self) -> bool {
+        matches!(self, Self::FixedSize | Self::FixedPanel { .. })
     }
 }
 
@@ -3631,7 +3664,7 @@ pub fn palette_layout(
     }
     let (window_cols, window_rows) = palette_window(font, stride_px, buffer_height_px)?;
     let mut geom = palette_geom(window_cols, window_rows, font.cell_h);
-    if !geom.compact && !matches!(frame.layout_mode, PaletteLayoutMode::FixedPanel { .. }) {
+    if !geom.compact && !frame.layout_mode.locks_width() {
         let screen_width = window_cols.saturating_sub(4).max(20);
         geom.width_cells = palette_content_width(frame, geom.inset_cells).min(screen_width);
     }
@@ -3940,6 +3973,9 @@ pub(crate) fn palette_label_cells(
         .collect::<Vec<_>>();
     let wanted = match frame.layout_mode {
         PaletteLayoutMode::FixedPanel { widest_label } => text_cells(widest_label),
+        // The name column is the window's column, so filter tabs do not
+        // shove the description sideways when a longer command appears.
+        PaletteLayoutMode::FixedSize => geom.name_cells,
         _ => regular_rows
             .iter()
             .map(|row| text_cells(&row.name))
@@ -8471,6 +8507,7 @@ mod tests {
             &[],
             0,
             Some(&rows),
+            None,
         );
         assert!(filtered[..font.cell_h * width]
             .iter()
@@ -8511,6 +8548,7 @@ mod tests {
             &[],
             0,
             Some(&[]),
+            None,
         );
         assert!(buffer.iter().all(|pixel| *pixel == sentinel));
     }
@@ -8551,6 +8589,7 @@ mod tests {
             &[],
             0,
             Some(&rows),
+            None,
         );
         assert!(buffer[..font.cell_h * width]
             .iter()
@@ -8598,6 +8637,7 @@ mod tests {
             &[],
             0,
             Some(&[0]),
+            None,
         );
         assert_ne!(buffer[0], buffer[font.cell_w]);
     }
@@ -8640,6 +8680,7 @@ mod tests {
             &[],
             0,
             Some(&[0]),
+            None,
         );
         assert!(outside.iter().all(|pixel| *pixel == sentinel));
 
@@ -8664,6 +8705,7 @@ mod tests {
             &[],
             0,
             Some(&[1]),
+            None,
         );
         assert!(inside[font.cell_h * width..]
             .iter()
@@ -8722,6 +8764,7 @@ mod tests {
             &[],
             0,
             Some(&[0]),
+            None,
         );
         assert_eq!(filtered, full);
     }
@@ -8774,6 +8817,7 @@ mod tests {
             &[image],
             0,
             Some(&[0]),
+            None,
         );
         assert!(covered.iter().all(|pixel| *pixel == sentinel));
 
@@ -8798,6 +8842,7 @@ mod tests {
             &[],
             0,
             Some(&[0]),
+            None,
         );
         assert!(uncovered.iter().any(|pixel| *pixel != sentinel));
     }
@@ -12822,22 +12867,20 @@ mod tests {
     }
 
     #[test]
-    fn fixed_height_short_prompts_keep_one_panel_height() {
-        // Session/restore prompts (issue #106): two or three rows must share
-        // the same fixed panel while every row keeps a layout rect.
+    fn content_fit_prompts_grow_with_their_rows_and_stay_shorter_than_the_fixed_card() {
         let Ok(font) = FontMetrics::load(14.0) else {
             return;
         };
         let width = 120 * font.cell_w;
         let height = 40 * font.cell_h;
-        let layout_for = |rows: &[crate::palette::PaletteRow]| {
+        let layout_for = |mode: PaletteLayoutMode, rows: &[crate::palette::PaletteRow]| {
             let sections = [PaletteSection {
-                header: "Restore last space?",
+                header: "Restore workspace",
                 subtitle: "Previous window",
                 rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: mode,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -12850,29 +12893,157 @@ mod tests {
             palette_layout(&font, &frame, width, height).expect("roomy panel")
         };
         let two = [
-            crate::palette::PaletteRow::plain("Restore".into(), "Reconnect".into(), "R".into()),
+            crate::palette::PaletteRow::plain(
+                "Restore workspace".into(),
+                "Reconnect".into(),
+                "R".into(),
+            ),
             crate::palette::PaletteRow::plain("Start fresh".into(), "Keep".into(), "Esc".into()),
         ];
         let three = [
             crate::palette::PaletteRow::plain("Create".into(), "Accept".into(), "Enter".into()),
-            crate::palette::PaletteRow::plain("Blank".into(), "Shell".into(), String::new()),
+            crate::palette::PaletteRow::plain(
+                "Blank terminal".into(),
+                "Shell".into(),
+                String::new(),
+            ),
             crate::palette::PaletteRow::plain("Cancel".into(), "Keep".into(), "Esc".into()),
         ];
-        let short = layout_for(&two);
-        let long = layout_for(&three);
-        assert_eq!(
-            (short.panel_x, short.panel_y, short.panel_w, short.panel_h),
-            (long.panel_x, long.panel_y, long.panel_w, long.panel_h),
-            "fixed prompts must not resize with the row count"
+        let short = layout_for(PaletteLayoutMode::ContentFit, &two);
+        let longer = layout_for(PaletteLayoutMode::ContentFit, &three);
+        let fixed = layout_for(PaletteLayoutMode::FixedSize, &two);
+        assert!(
+            longer.panel_h > short.panel_h,
+            "a prompt sizes to its rows: {} vs {}",
+            short.panel_h,
+            longer.panel_h
         );
-        for (layout, count) in [(&short, 2), (&long, 3)] {
+        assert!(
+            short.panel_h < fixed.panel_h,
+            "a two-row prompt must not paint the {}px fixed card",
+            fixed.panel_h
+        );
+        assert_eq!(fixed.panel_h, font.cell_h * PALETTE_FIXED_HEIGHT_CELLS);
+        for (layout, count) in [(&short, 2), (&longer, 3)] {
             let globals: Vec<usize> = layout.rows.iter().map(|row| row.global).collect();
-            assert_eq!(
-                globals,
-                (0..count).collect::<Vec<_>>(),
-                "every prompt row stays visible"
-            );
+            assert_eq!(globals, (0..count).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn command_palette_filters_share_one_panel_at_every_window() {
+        let Ok(font) = FontMetrics::load(14.0) else {
+            return;
+        };
+        let keymap = crate::keybind::KeyMap::default();
+        let chips = crate::palette::Palette::chip_labels();
+        assert!(chips.len() > 1, "the palette has filter tabs");
+        for (cols, rows) in [
+            (100usize, 48usize),
+            (140, 60),
+            (220, 48),
+            (81, 30),
+            (120, 16),
+        ] {
+            let width = cols * font.cell_w;
+            let height = rows * font.cell_h;
+            let mut rects = Vec::new();
+            for index in 0..chips.len() {
+                let mut palette = crate::palette::Palette::default();
+                palette.select_filter(index);
+                let view = palette.view(&keymap);
+                let sections = [
+                    PaletteSection {
+                        header: "RECENT",
+                        subtitle: "",
+                        rows: &view.recent,
+                    },
+                    PaletteSection {
+                        header: "MATCHES",
+                        subtitle: &palette.query,
+                        rows: &view.matches,
+                    },
+                ];
+                let frame = PaletteFrame {
+                    layout_mode: PaletteLayoutMode::FixedSize,
+                    query: Some(&palette.query),
+                    query_focused: true,
+                    chips: Some((&chips, palette.chip_index())),
+                    sections: &sections,
+                    selected: palette.selected,
+                    scroll: 0,
+                    detail: None,
+                    footer: "Enter run · Esc close",
+                };
+                let layout = palette_layout(&font, &frame, width, height)
+                    .unwrap_or_else(|| panic!("{cols}x{rows} {}", chips[index]));
+                rects.push((
+                    layout.panel_x,
+                    layout.panel_w,
+                    layout.panel_h,
+                    layout.detail_hidden,
+                ));
+            }
+            let first = rects[0];
+            for (index, rect) in rects.iter().enumerate() {
+                assert_eq!(rect, &first, "{cols}x{rows} {}", chips[index]);
+            }
+            let geom = palette_geom(cols, rows, font.cell_h);
+            assert_eq!(
+                first.1,
+                font.cell_w * geom.width_cells,
+                "{cols}x{rows} width"
+            );
+            assert_eq!(
+                first.3,
+                rows < PALETTE_SHORT_WINDOW_ROWS,
+                "{cols}x{rows} detail"
+            );
+            assert!(first.0 + first.1 <= width && first.2 <= height);
+            if rows >= 48 {
+                assert_eq!(first.2, font.cell_h * PALETTE_FIXED_HEIGHT_CELLS);
+            } else {
+                assert!(first.2 < font.cell_h * PALETTE_FIXED_HEIGHT_CELLS);
+            }
+        }
+
+        let width = 140 * font.cell_w;
+        let height = 48 * font.cell_h;
+        let lay = |name: &str| {
+            let rows = [crate::palette::PaletteRow::plain(
+                name.into(),
+                "detail".into(),
+                "⌘K".into(),
+            )];
+            let sections = [PaletteSection {
+                header: "MATCHES",
+                subtitle: "",
+                rows: &rows,
+            }];
+            let frame = PaletteFrame {
+                layout_mode: PaletteLayoutMode::FixedSize,
+                query: Some(""),
+                query_focused: true,
+                chips: None,
+                sections: &sections,
+                selected: 0,
+                scroll: 0,
+                detail: None,
+                footer: "Enter run",
+            };
+            palette_layout(&font, &frame, width, height).expect("panel")
+        };
+        let brief = lay("Open");
+        let huge = "organization.example.plug-in.".repeat(8);
+        let wide = lay(&huge);
+        assert_eq!(
+            (brief.panel_x, brief.panel_w, brief.panel_h),
+            (wide.panel_x, wide.panel_w, wide.panel_h)
+        );
+        let column = wide.geom.name_cells;
+        let shown = menu_row_text(&huge, column);
+        assert!(shown.contains('…'), "{shown}");
+        assert!(text_cells(&shown) <= column, "{shown}");
     }
 
     #[test]

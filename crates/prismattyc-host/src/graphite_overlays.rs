@@ -430,7 +430,11 @@ pub(crate) fn palette(
     let text_right = right.saturating_sub(inset);
     let px = chrome.px(13.0).max(10) as f32;
     let small_px = chrome.px(11.0).max(9) as f32;
-    let natural_name_width = palette_label_width(frame, chrome, px);
+    let mut natural_name_width = palette_label_width(frame, chrome, px);
+    if matches!(frame.layout_mode, raster::PaletteLayoutMode::FixedSize) {
+        // Same stable name column the cell painter uses, in pixels.
+        natural_name_width = layout.geom.name_cells.saturating_mul(cell_w);
+    }
 
     draw_panel(
         buffer,
@@ -1183,6 +1187,15 @@ pub(crate) fn toast(
     if rect.w == 0 || rect.h == 0 {
         return;
     }
+    crate::modal_scrim::frost_around(
+        buffer,
+        stride,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        chrome.px(6.0),
+    );
     graphite::fill_round_rect(buffer, stride, rect, 6.0, tok.tab_active, 255);
     graphite::fill_round_rect(
         buffer,
@@ -1870,7 +1883,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_fixed_height_follows_longest_name_and_filter_hits_align() {
+    fn palette_fixed_size_keeps_one_panel_and_filter_hits_align() {
         let Ok(font) = FontMetrics::load(14.0) else {
             return;
         };
@@ -1883,8 +1896,8 @@ mod tests {
         let many: Vec<_> = (0..80)
             .map(|index| {
                 PaletteRow::plain(
-                    format!("Command {index}"),
-                    "A command description".into(),
+                    format!("Command {index} {}", "w".repeat(180)),
+                    "A command description that is much longer than the column".into(),
                     "⌘K".into(),
                 )
             })
@@ -1901,7 +1914,7 @@ mod tests {
             rows: &many,
         }];
         let small_frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some("open"),
             query_focused: true,
             chips: Some((&labels, 0)),
@@ -1944,9 +1957,43 @@ mod tests {
             None,
         )
         .expect("large palette fits");
-        assert_eq!(small_layout.panel_y, many_layout.panel_y);
-        assert_eq!(small_layout.panel_h, many_layout.panel_h);
-        assert!(many_layout.panel_w > small_layout.panel_w);
+        assert_eq!(
+            (
+                small_layout.panel_x,
+                small_layout.panel_y,
+                small_layout.panel_w,
+                small_layout.panel_h
+            ),
+            (
+                many_layout.panel_x,
+                many_layout.panel_y,
+                many_layout.panel_w,
+                many_layout.panel_h
+            ),
+            "a longer command must not resize the card"
+        );
+        let grown = PaletteFrame {
+            layout_mode: PaletteLayoutMode::FixedHeight,
+            ..many_frame
+        };
+        let grown_layout = palette(
+            &font,
+            &graphite::DARK,
+            chrome,
+            [98, 168, 255],
+            &grown,
+            OverlaySurface::default(),
+            &mut buffer,
+            1280,
+            800,
+            None,
+            None,
+        )
+        .expect("content-width palette fits");
+        assert!(
+            grown_layout.panel_w > many_layout.panel_w,
+            "following the longest name still widens the old layout"
+        );
         let chip = many_layout.filter_chips[1];
         assert_eq!(
             raster::palette_pointer_hit(
@@ -1984,7 +2031,7 @@ mod tests {
             rows: &rows,
         }];
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(""),
             query_focused: true,
             chips: None,
@@ -2045,6 +2092,270 @@ mod tests {
         );
     }
 
+    #[test]
+    fn menu_cards_keep_one_inset_chrome_in_both_themes() {
+        use crate::modal_scrim::{self, Look};
+        use crate::raster::{PaletteFrame, PaletteSection};
+        let Ok(font) = FontMetrics::load(14.0) else {
+            return;
+        };
+        let chrome = graphite_chrome();
+        let cols = 140;
+        let window_rows = 48;
+        let width = cols * font.cell_w;
+        let height = window_rows * font.cell_h;
+        let shots = std::env::var_os("MENU_CHROME_SHOTS").map(std::path::PathBuf::from);
+        if let Some(dir) = &shots {
+            std::fs::create_dir_all(dir).expect("screenshot directory");
+        }
+        let light = crate::theme::builtins()
+            .iter()
+            .find(|theme| theme.variant == ThemeVariant::Light)
+            .expect("a light theme")
+            .clone();
+        let plugin = format!("org.example.{}", "plug-in-".repeat(8));
+        let surfaces = [
+            ("palette", "MATCHES", PaletteLayoutMode::FixedSize, false),
+            (
+                "plugins",
+                "SETTINGS — Plug-ins",
+                PaletteLayoutMode::FixedPanel {
+                    widest_label: crate::settings::Panel::widest_label(),
+                },
+                false,
+            ),
+            (
+                "restore",
+                "Restore workspace",
+                PaletteLayoutMode::ContentFit,
+                true,
+            ),
+            (
+                "update",
+                "UPDATE AND RESTART",
+                PaletteLayoutMode::ContentFit,
+                true,
+            ),
+            ("context", "PANE", PaletteLayoutMode::ContentFit, true),
+        ];
+        let mut fixed_rect: Option<(usize, usize, usize, usize)> = None;
+        for variant in [ThemeVariant::Dark, ThemeVariant::Light] {
+            let tok = graphite::tokens(variant);
+            let classic = if variant == ThemeVariant::Dark {
+                crate::theme::default_theme().clone()
+            } else {
+                light.clone()
+            };
+            let mut shared: Option<(usize, usize, usize, usize)> = None;
+            for (name, header, mode, content) in surfaces {
+                let rows = match name {
+                    "palette" => vec![PaletteRow::plain(
+                        "Split right".into(),
+                        "Split the focused pane".into(),
+                        "⌘\\".into(),
+                    )],
+                    "plugins" => vec![
+                        PaletteRow::plain(
+                            "Plug-ins".into(),
+                            "No network, or the catalog fetch failed".into(),
+                            String::new(),
+                        ),
+                        PaletteRow::plain(
+                            plugin.clone(),
+                            "Stale · 1.2.0 installed · Enabled".into(),
+                            String::new(),
+                        ),
+                    ],
+                    "restore" => vec![
+                        PaletteRow::plain(
+                            "Restore workspace".into(),
+                            "Reconnect saved sessions".into(),
+                            "R".into(),
+                        ),
+                        PaletteRow::plain(
+                            "Start fresh".into(),
+                            "Keep this fresh window".into(),
+                            "Esc".into(),
+                        ),
+                    ],
+                    "update" => vec![
+                        PaletteRow::plain(
+                            "Check for updates".into(),
+                            "Compare installed and available versions".into(),
+                            String::new(),
+                        ),
+                        PaletteRow::plain(
+                            "Update and restart all components".into(),
+                            "Review running sessions".into(),
+                            String::new(),
+                        ),
+                    ],
+                    _ => vec![
+                        PaletteRow::plain("Split right".into(), "Add a pane".into(), String::new()),
+                        PaletteRow::plain(
+                            "Close pane".into(),
+                            "Close the focused pane".into(),
+                            String::new(),
+                        ),
+                    ],
+                };
+                let sections = [PaletteSection {
+                    header,
+                    subtitle: "",
+                    rows: &rows,
+                }];
+                let frame = PaletteFrame {
+                    layout_mode: mode,
+                    query: (name == "palette").then_some(""),
+                    query_focused: name == "palette",
+                    chips: None,
+                    sections: &sections,
+                    selected: 0,
+                    scroll: 0,
+                    detail: None,
+                    footer: "Enter select · Esc close",
+                };
+                let mut buffer = vec![pack_argb(255, tok.ground); width * height];
+                modal_scrim::paint(&mut buffer, width, height, Look::new(variant, 1.0), 1.0);
+                let backdrop = buffer[0];
+                let layout = palette(
+                    &font,
+                    tok,
+                    chrome,
+                    [98, 168, 255],
+                    &frame,
+                    OverlaySurface::default(),
+                    &mut buffer,
+                    width,
+                    height,
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|| panic!("{name} paints"));
+                let rect = (
+                    layout.panel_x,
+                    layout.panel_y,
+                    layout.panel_w,
+                    layout.panel_h,
+                );
+                assert!(
+                    rect.0 > font.cell_w
+                        && rect.1 > font.cell_h / 2
+                        && rect.0 + rect.2 + font.cell_w < width
+                        && rect.1 + rect.3 + font.cell_h < height,
+                    "{name} {variant:?} fills the window: {rect:?} in {width}x{height}"
+                );
+                assert_eq!(
+                    buffer[rect.1 * width + rect.0],
+                    backdrop,
+                    "{name} {variant:?} corner is not the frosted backdrop"
+                );
+                let interior = buffer[(rect.1 + rect.3 / 2) * width + rect.0 + rect.2 / 2];
+                assert_ne!(interior, backdrop, "{name} {variant:?} card is invisible");
+                if content {
+                    let fixed = fixed_rect.expect("fixed card measured first");
+                    assert!(
+                        rect.3 < fixed.3,
+                        "{name} should size to its rows, not the {}px card",
+                        fixed.3
+                    );
+                } else if let Some(previous) = shared {
+                    assert_eq!(rect, previous, "{name} {variant:?} moved the card");
+                } else {
+                    shared = Some(rect);
+                    if variant == ThemeVariant::Dark {
+                        fixed_rect = Some(rect);
+                    }
+                }
+                let mut classic_buffer = vec![pack_argb(255, classic.default_bg); width * height];
+                let classic_layout = crate::raster::rasterize_palette(
+                    &font,
+                    &frame,
+                    &classic,
+                    OverlaySurface::default(),
+                    &mut classic_buffer,
+                    width,
+                    height,
+                    [98, 168, 255],
+                )
+                .expect("classic card");
+                assert_eq!(
+                    (
+                        classic_layout.panel_x,
+                        classic_layout.panel_y,
+                        classic_layout.panel_w,
+                        classic_layout.panel_h
+                    ),
+                    rect,
+                    "{name} classic card diverges"
+                );
+                if let Some(dir) = &shots {
+                    let tag = if variant == ThemeVariant::Dark {
+                        "dark"
+                    } else {
+                        "light"
+                    };
+                    write_palette_png(
+                        &dir.join(format!("after-{name}-{tag}.png")),
+                        &buffer,
+                        width,
+                        height,
+                    );
+                }
+            }
+        }
+
+        // The previous layout let the longest row widen the card.
+        if let Some(dir) = &shots {
+            for (name, label) in [("before-short", "Open"), ("before-long", plugin.as_str())] {
+                let rows = [PaletteRow::plain(
+                    label.into(),
+                    "A description beside the label".into(),
+                    "⌘K".into(),
+                )];
+                let sections = [PaletteSection {
+                    header: "MATCHES",
+                    subtitle: "",
+                    rows: &rows,
+                }];
+                let frame = PaletteFrame {
+                    layout_mode: PaletteLayoutMode::FixedHeight,
+                    query: Some(""),
+                    query_focused: true,
+                    chips: None,
+                    sections: &sections,
+                    selected: 0,
+                    scroll: 0,
+                    detail: None,
+                    footer: "Enter run · Esc close",
+                };
+                let mut buffer = vec![pack_argb(255, graphite::DARK.ground); width * height];
+                modal_scrim::paint(
+                    &mut buffer,
+                    width,
+                    height,
+                    Look::new(ThemeVariant::Dark, 1.0),
+                    1.0,
+                );
+                palette(
+                    &font,
+                    &graphite::DARK,
+                    chrome,
+                    [98, 168, 255],
+                    &frame,
+                    OverlaySurface::default(),
+                    &mut buffer,
+                    width,
+                    height,
+                    None,
+                    None,
+                )
+                .expect("before card");
+                write_palette_png(&dir.join(format!("{name}.png")), &buffer, width, height);
+            }
+        }
+    }
+
     fn issue_space_rows(count: usize) -> Vec<PaletteRow> {
         (0..count)
             .map(|index| {
@@ -2075,7 +2386,7 @@ mod tests {
             rows: &rows,
         }];
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(""),
             query_focused: true,
             chips: None,
@@ -2306,7 +2617,7 @@ mod tests {
         let height = 800;
         let chrome = graphite_chrome();
         let mut frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(""),
             query_focused: true,
             chips: None,
@@ -2961,7 +3272,7 @@ mod tests {
             rows: &rows,
         }];
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::ContentFit,
             query: None,
             query_focused: false,
             chips: None,

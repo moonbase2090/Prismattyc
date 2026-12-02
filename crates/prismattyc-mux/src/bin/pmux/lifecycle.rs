@@ -11,6 +11,8 @@ struct Options {
     mcp: bool,
     plan: bool,
     stop_sessions: bool,
+    /// Start a down daemon from its saved workspace. Does not stop a live one.
+    restore_workspace: bool,
     worker: bool,
     consent_config: Option<PathBuf>,
     delete_consent_config: bool,
@@ -30,6 +32,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--all" => all = true,
             "--plan" => opts.plan = true,
             "--stop-sessions" => opts.stop_sessions = true,
+            "--restore-workspace" => opts.restore_workspace = true,
             "--worker" => opts.worker = true,
             "--consented-config" => {
                 opts.consent_config = Some(PathBuf::from(
@@ -116,12 +119,18 @@ fn shutdown_idle(paths: &Paths, client: &mut Client, client_id: u64) -> Result<(
     Ok(())
 }
 
-fn running_sessions(paths: &Paths) -> Result<Vec<(u64, String)>> {
+fn running_sessions(paths: &Paths, previous: bool) -> Result<Vec<(u64, String)>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delay = Duration::from_millis(25);
     loop {
         let held = prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket)?;
         let result = match probe_socket_liveness(&paths.socket) {
+            SocketLiveness::Live if previous => previous_sessions(paths).map(|sessions| {
+                sessions
+                    .into_iter()
+                    .map(|session| (session.id, session.name))
+                    .collect()
+            }),
             SocketLiveness::Live => list_sessions(paths),
             SocketLiveness::Missing | SocketLiveness::Stale if !held => return Ok(Vec::new()),
             SocketLiveness::Missing | SocketLiveness::Stale => Err(anyhow::anyhow!(
@@ -150,14 +159,17 @@ fn running_sessions(paths: &Paths) -> Result<Vec<(u64, String)>> {
 
 pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("pmux restart [--all|--host|--daemon|--mcp] [--except-pid PID]... [--plan] [--json] [--progress]\n\nRestart cooperative components. Default: all safe components.\nHost: restore windows and reconnect mux sessions; defer if blank terminals exist.\n--except-pid PID leaves that host alone; the caller restarts itself last.\nMCP: restart supervised adapters without replaying pending operations.\nDaemon: restart only when no sessions exist. --stop-sessions explicitly permits\nstopping every session; the restart then runs from a detached helper.\n--consented-config FILE limits an update restart to the unchanged saved session list.\nUse --plan to inspect the impact before changing anything.\n--progress reports each daemon restart step as a progress line on stderr.");
+        println!("pmux restart [--all|--host|--daemon|--mcp] [--except-pid PID]... [--plan] [--json] [--progress]\n\nRestart cooperative components. Default: all safe components.\nHost: restore windows and reconnect mux sessions; defer if blank terminals exist.\n--except-pid PID leaves that host alone; the caller restarts itself last.\nMCP: restart supervised adapters without replaying pending operations.\nDaemon: restart only when no sessions exist. --stop-sessions explicitly permits\nstopping every session; the restart then runs from a detached helper.\n--consented-config FILE limits an update restart to the unchanged saved session list.\n--restore-workspace starts a down daemon from its saved workspace and does not stop a running one.\nUse --plan to inspect the impact before changing anything.\n--progress reports each daemon restart step as a progress line on stderr.");
         return Ok(());
     }
     let opts = parse(&args)?;
     if opts.progress {
         progress::enable();
     }
-    let sessions = running_sessions(paths)?;
+    // A server one protocol generation behind is updated with requests in
+    // its own generation's shapes (`compat::previous`).
+    let previous = previous_generation(paths);
+    let sessions = running_sessions(paths, previous)?;
     let mut hosts = components::live_components(&paths.socket, "host");
     hosts.retain(|pid| !opts.except_pids.contains(pid));
     let adapters = components::live_components(&paths.socket, "mcp");
@@ -195,7 +207,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     let _lock = components::coordinator_lock(&paths.socket)?;
     let mut results = Vec::new();
     if opts.daemon {
-        if sessions.is_empty() || opts.stop_sessions {
+        if sessions.is_empty() || opts.stop_sessions || opts.restore_workspace {
             // Run lifecycle verbs as children so their progress cannot corrupt JSON.
             let executable = prismattyc_mux::release_update::installed_binary("pmux")
                 .unwrap_or(std::env::current_exe()?);
@@ -204,7 +216,12 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
             let mut kept = None;
             let mut live_done = false;
             let mut steps = Steps::new(&opts, live_update_binary().is_some());
-            if let Some(file) = &opts.consent_config {
+            if let (Some(file), true) = (&opts.consent_config, previous) {
+                let (done, names) =
+                    restart_previous_generation(paths, &opts, file, &mut steps, &mut results)?;
+                live_done = done;
+                kept = names;
+            } else if let Some(file) = &opts.consent_config {
                 let (mut client, client_id, session_ids) =
                     session_config::check_for_restart(paths, file)
                         .context("session consent check failed; no sessions were stopped")?;
@@ -277,16 +294,29 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                 }
             } else if opts.stop_sessions {
                 steps.start("Stopping the old daemon");
-                stop_daemon(&executable, paths)?;
+                if previous {
+                    stop_previous_generation(paths)?;
+                } else {
+                    stop_daemon(&executable, paths)?;
+                }
+            } else if opts.restore_workspace {
+                // No snapshot was written for this restart, so nothing is
+                // stopped. A server that came back on its own keeps running.
+                steps.start("Starting the saved workspace");
             } else {
                 steps.start("Stopping the old daemon");
-                stop_idle(paths)?;
+                if previous {
+                    stop_previous_idle(paths)?;
+                } else {
+                    stop_idle(paths)?;
+                }
             }
             if !live_done {
                 steps.start("Starting the new daemon");
                 let mut up = Command::new(&executable);
                 up.arg("--socket").arg(&paths.socket).arg("up");
-                if kept.is_some() {
+                let saved_workspace = prismattyc_mux::workspace::path(&paths.socket).is_file();
+                if kept.is_some() || (opts.restore_workspace && saved_workspace) {
                     up.arg("--restore-workspace");
                 }
                 up.stdout(Stdio::null()).stderr(Stdio::piped());
@@ -412,6 +442,12 @@ fn live_update(paths: &Paths, client: &mut Client, client_id: u64, binary: &Path
         Ok(other) => return LiveUpdate::Refused(format!("unexpected answer {other:?}")),
         Err(error) => return LiveUpdate::Refused(format!("{error:#}")),
     }
+    wait_for_new_server(paths, expected)
+}
+
+/// After the old server accepted a live update, wait for the new server of
+/// version `expected` on the same socket.
+fn wait_for_new_server(paths: &Paths, expected: String) -> LiveUpdate {
     let deadline = Instant::now() + LIVE_UPDATE_WAIT;
     // On Windows the new server takes the instance lock only after the old
     // one exits, so the lock is briefly free during a good update.
@@ -446,6 +482,216 @@ fn live_update(paths: &Paths, client: &mut Client, client_id: u64, binary: &Path
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Whether the running server speaks the protocol generation before this
+/// one. Its update requests then go in that generation's shapes; it refuses
+/// this generation's.
+pub(super) fn previous_generation(paths: &Paths) -> bool {
+    use prismattyc_mux::compat::{negotiate, previous, ServerCompat};
+    // Before the first bump the previous generation is this one, so tests
+    // drive the path against today's server.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("PMUX_TEST_PREVIOUS_GENERATION").is_some() {
+        return probe_socket_liveness(&paths.socket) == SocketLiveness::Live;
+    }
+    if previous::GENERATION == PROTOCOL_VERSION
+        || probe_socket_liveness(&paths.socket) != SocketLiveness::Live
+    {
+        return false;
+    }
+    matches!(
+        negotiate(&paths.socket, Duration::from_secs(2)),
+        Ok(ServerCompat::Mismatch { server_generation }) if server_generation == previous::GENERATION
+    )
+}
+
+pub(super) fn previous_sessions(
+    paths: &Paths,
+) -> Result<Vec<prismattyc_mux::compat::previous::Session>> {
+    prismattyc_mux::compat::previous::Connection::open(&paths.socket, Duration::from_secs(5))?
+        .sessions()
+}
+
+/// The consented sessions, checked against a previous-generation server.
+/// The consent file was written by that generation's pmux, so only its ids
+/// and names are read: the rest of it may have another shape.
+pub(super) fn previous_consented(
+    file: &Path,
+    running: &[prismattyc_mux::compat::previous::Session],
+) -> Result<Vec<u64>> {
+    #[derive(serde::Deserialize)]
+    struct Consent {
+        version: u32,
+        #[serde(default)]
+        session_ids: Vec<u64>,
+        owners: Vec<(String, Option<String>)>,
+    }
+    let consent: Consent =
+        serde_json::from_slice(&std::fs::read(file)?).context("read session configuration")?;
+    anyhow::ensure!(
+        consent.version == 1,
+        "unsupported session configuration version"
+    );
+    anyhow::ensure!(
+        consent.session_ids.len() == consent.owners.len(),
+        "session configuration has no complete consented session list"
+    );
+    let expected: Vec<(u64, &str)> = consent
+        .session_ids
+        .iter()
+        .copied()
+        .zip(consent.owners.iter().map(|(name, _)| name.as_str()))
+        .collect();
+    let current: Vec<(u64, &str)> = running
+        .iter()
+        .map(|session| (session.id, session.name.as_str()))
+        .collect();
+    anyhow::ensure!(
+        expected == current,
+        "The running sessions changed since the configuration was saved. No sessions were stopped."
+    );
+    Ok(consent.session_ids)
+}
+
+/// The consented daemon restart for a server one generation behind.
+/// Keeping the sessions is a live update only: that server cannot be asked
+/// for a workspace in a shape this build is sure to read, so when it says no,
+/// it keeps running its sessions and nothing is stopped. Returns whether the
+/// new server already runs (no `pmux up` needed) and the session names it
+/// must bring back, none when the sessions were stopped on purpose.
+fn restart_previous_generation(
+    paths: &Paths,
+    opts: &Options,
+    file: &Path,
+    steps: &mut Steps,
+    results: &mut Vec<serde_json::Value>,
+) -> Result<(bool, Option<Vec<String>>)> {
+    let running = previous_sessions(paths)
+        .context("session consent check failed; no sessions were stopped")?;
+    let consented = previous_consented(file, &running)
+        .context("session consent check failed; no sessions were stopped")?;
+    if opts.delete_consent_config {
+        steps.start("Stopping the sessions");
+        session_config::hold_spaces(
+            running
+                .iter()
+                .filter(|session| consented.contains(&session.id))
+                .filter_map(|session| session.space_id.as_deref()),
+        )?;
+        std::fs::remove_file(file)?;
+        // End exactly the consented sessions, then stop the server only if
+        // nothing else runs: a session started since the check keeps it, and
+        // its programs, running.
+        let mut old = prismattyc_mux::compat::previous::Connection::open(
+            &paths.socket,
+            Duration::from_secs(5),
+        )?;
+        let client_id = old.register_client()?;
+        for session_id in consented {
+            old.destroy_session(session_id)
+                .with_context(|| format!("consented session {session_id} could not be stopped"))?;
+        }
+        old.shutdown_idle(client_id).context(
+            "a session started after the consent was checked, so the pmux server keeps running it",
+        )?;
+        drop(old);
+        wait_for_socket_gone(paths)?;
+        return Ok((false, None));
+    }
+    steps.start("Saving the sessions");
+    let binary = live_update_binary().context(
+        "the pmux server speaks an older protocol and live updates are off, so its sessions \
+         cannot be kept across this update; nothing was stopped",
+    )?;
+    steps.start("Handing the sessions to the new pmux server");
+    let names = running.iter().map(|session| session.name.clone()).collect();
+    match previous_live_update(paths, &binary) {
+        LiveUpdate::Done { version } => {
+            results.push(
+                json!({"component":"daemon","status":"updated_live","version":version,
+                "from_generation":prismattyc_mux::compat::previous::GENERATION}),
+            );
+            Ok((true, Some(names)))
+        }
+        LiveUpdate::Off => unreachable!("a binary was found above"),
+        LiveUpdate::Refused(reason) => bail!(
+            "the pmux server speaks an older protocol and did not hand over its sessions: \
+             {reason}. Its sessions keep running; nothing was stopped."
+        ),
+        LiveUpdate::Lost(reason) => {
+            // The old server wrote its workspace before handing over, so
+            // the new server restores the sessions from it.
+            results
+                .push(json!({"component":"daemon","status":"live_update_skipped","detail":reason}));
+            // As for this generation: the old server has stopped, then the
+            // new one starts.
+            steps.add(2);
+            anyhow::ensure!(
+                !prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(true),
+                "the live update did not finish and the old pmux server still holds its socket: {reason}"
+            );
+            steps.start("The old daemon has stopped");
+            Ok((false, Some(names)))
+        }
+    }
+}
+
+/// A live update of a previous-generation server, asked in its shapes.
+fn previous_live_update(paths: &Paths, binary: &Path) -> LiveUpdate {
+    let expected = match prismattyc_mux::handoff::probe(binary) {
+        Ok(reply) => reply.package_version,
+        Err(error) => return LiveUpdate::Refused(error.to_string()),
+    };
+    let accepted = (|| -> Result<()> {
+        let mut old = prismattyc_mux::compat::previous::Connection::open(
+            &paths.socket,
+            Duration::from_secs(10),
+        )?;
+        let client_id = old.register_client()?;
+        old.handoff_upgrade(client_id, binary)
+    })();
+    if let Err(error) = accepted {
+        return LiveUpdate::Refused(format!("{error:#}"));
+    }
+    wait_for_new_server(paths, expected)
+}
+
+/// Stop a previous-generation server in order, in its shapes, and wait for
+/// its socket to go. An orderly stop writes every pane's scrollback. Only for
+/// `--stop-sessions` without a consent list, which ends every session.
+fn stop_previous_generation(paths: &Paths) -> Result<()> {
+    let mut old =
+        prismattyc_mux::compat::previous::Connection::open(&paths.socket, Duration::from_secs(5))?;
+    let client_id = old.register_client()?;
+    old.shutdown_server(client_id)?;
+    drop(old);
+    wait_for_socket_gone(paths)
+}
+
+/// Stop a previous-generation server that runs no session. The server
+/// checks and stops in one step, so a session started meanwhile is kept.
+fn stop_previous_idle(paths: &Paths) -> Result<()> {
+    let mut old =
+        prismattyc_mux::compat::previous::Connection::open(&paths.socket, Duration::from_secs(5))?;
+    let client_id = old.register_client()?;
+    old.shutdown_idle(client_id).context(
+        "idle restart refused; sessions are running, so the pmux server keeps running them",
+    )?;
+    drop(old);
+    wait_for_socket_gone(paths)
+}
+
+fn wait_for_socket_gone(paths: &Paths) -> Result<()> {
+    let deadline = Instant::now() + STOP_GRACE * 5;
+    while paths.socket.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    anyhow::ensure!(
+        !paths.socket.exists(),
+        "the older pmux server did not finish its shutdown"
+    );
+    Ok(())
 }
 
 /// How long the instance lock may stay free during a live update before the
@@ -638,6 +884,15 @@ pub(super) fn versions(paths: &Paths) -> Result<()> {
             && prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket)?);
     let daemon = if occupied {
         let report = (|| -> Result<serde_json::Value> {
+            if previous_generation(paths) {
+                let info = prismattyc_mux::compat::previous::Connection::open(
+                    &paths.socket,
+                    Duration::from_secs(5),
+                )?
+                .server_info()?;
+                return Ok(json!({"version":info.package_version,"pid":info.pid,
+                    "generation":prismattyc_mux::compat::previous::GENERATION}));
+            }
             let mut client = Client::connect(&paths.socket)?;
             match client.request(|request_id| ControlRequest::ServerInfo {
                 version: PROTOCOL_VERSION,
@@ -705,5 +960,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unknown restart option"));
+        let restore = parse_words(&["--daemon", "--restore-workspace"]).unwrap();
+        assert!(restore.daemon && restore.restore_workspace && !restore.stop_sessions);
     }
 }

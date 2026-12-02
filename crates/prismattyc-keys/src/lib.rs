@@ -16,6 +16,7 @@
 //! to a fixed input. Parsing is total; a bad chord never panics.
 
 pub mod context;
+pub mod encode;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -326,6 +327,9 @@ pub enum Action {
     /// Lift the focused pane into a floating overlay, or dock the floating
     /// pane back into its tile.
     FloatPane,
+    /// Nudge the focused floating pane by one cell: 0 wider, 1 narrower,
+    /// 2 taller, 3 shorter. The rectangle stays inside the window.
+    ResizeFloat(u8),
     NewWindow,
     Quit,
     /// Open the host config in the user's editor. Unbound by default.
@@ -452,6 +456,9 @@ impl Action {
             Action::ArrangeGrid,
             Action::ZoomPane,
             Action::FloatPane,
+        ]);
+        all.extend((0..4).map(Action::ResizeFloat));
+        all.extend([
             Action::NewWindow,
             Action::Quit,
             Action::OpenConfig,
@@ -554,6 +561,10 @@ impl Action {
             Action::ArrangeGrid => "arrange_grid".into(),
             Action::ZoomPane => "zoom_pane".into(),
             Action::FloatPane => "float_pane".into(),
+            Action::ResizeFloat(0) => "resize_float_wider".into(),
+            Action::ResizeFloat(1) => "resize_float_narrower".into(),
+            Action::ResizeFloat(2) => "resize_float_taller".into(),
+            Action::ResizeFloat(_) => "resize_float_shorter".into(),
             Action::NewWindow => "new_window".into(),
             Action::Quit => "quit".into(),
             Action::OpenConfig => "open_config".into(),
@@ -680,6 +691,10 @@ impl Action {
                 "zoom the focused pane to the whole tab; again restores the split".into()
             }
             Action::FloatPane => "float the focused pane over its tile; again docks it back".into(),
+            Action::ResizeFloat(0) => "widen the focused floating pane by one cell".into(),
+            Action::ResizeFloat(1) => "narrow the focused floating pane by one cell".into(),
+            Action::ResizeFloat(2) => "make the focused floating pane one cell taller".into(),
+            Action::ResizeFloat(_) => "make the focused floating pane one cell shorter".into(),
             Action::NewWindow => "open a new OS window".into(),
             Action::Quit => "quit Prismattyc".into(),
             Action::OpenConfig => "edit the config file".into(),
@@ -776,6 +791,7 @@ impl Action {
             | Action::FocusLastPane
             | Action::ZoomPane
             | Action::FloatPane
+            | Action::ResizeFloat(_)
             | Action::MovePanePrevTab
             | Action::MovePaneNextTab
             | Action::BreakPane
@@ -867,6 +883,9 @@ impl Action {
             Action::FloatPane => {
                 Some("Docks the floating pane whichever pane has focus. A single pane stays tiled.")
             }
+            Action::ResizeFloat(_) => Some(
+                "The focused floating pane stays inside the window and at least the minimum grid. Drag an edge to resize with the pointer.",
+            ),
             Action::SwapPanePrev | Action::SwapPaneNext => {
                 Some("Panes trade places; splits and ratios stay; focus follows the pane.")
             }
@@ -1616,6 +1635,10 @@ pub fn default_chords(action: Action) -> Vec<&'static str> {
         Action::MoveTabLeft | Action::MoveTabRight => vec![],
         Action::ZoomPane => vec!["ctrl+shift+z"],
         Action::FloatPane => vec!["ctrl+alt+shift+f"],
+        Action::ResizeFloat(0) => vec!["ctrl+alt+shift+right"],
+        Action::ResizeFloat(1) => vec!["ctrl+alt+shift+left"],
+        Action::ResizeFloat(2) => vec!["ctrl+alt+shift+down"],
+        Action::ResizeFloat(_) => vec!["ctrl+alt+shift+up"],
         Action::PresetSingle
         | Action::PresetSplitH
         | Action::PresetSplitV

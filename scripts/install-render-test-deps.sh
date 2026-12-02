@@ -12,11 +12,17 @@ privilege=()
 if [ "$(id -u)" -ne 0 ]; then
   privilege=(sudo)
 fi
-# A stalled mirror can hang apt for most of a CI job. Bound the network part
-# (index update and package download) and retry it; the install itself is local.
-fetch="$(dirname "$0")/fetch-with-time-limit.sh"
-"$fetch" 60 3 "${privilege[@]}" apt-get update -qq
-"$fetch" 180 3 "${privilege[@]}" apt-get install -y -qq --no-install-recommends \
-  --download-only "${packages[@]}"
-"${privilege[@]}" apt-get install -y -qq --no-install-recommends "${packages[@]}"
+# A stalled mirror can hang apt for most of a CI job. CI sets APT_DEBS_DIR to a
+# cached directory of .deb files, so a warm run needs no download; without it,
+# and on a cold cache, the network steps are bounded and retried.
+here="$(dirname "$0")"
+if [ -n "${APT_DEBS_DIR:-}" ]; then
+  "$here/apt-install-cached.sh" "$APT_DEBS_DIR" "${packages[@]}"
+else
+  fetch="$here/fetch-with-time-limit.sh"
+  "$fetch" 60 3 "${privilege[@]}" apt-get update -qq
+  "$fetch" 180 3 "${privilege[@]}" apt-get install -y -qq --no-install-recommends \
+    --download-only "${packages[@]}"
+  "${privilege[@]}" apt-get install -y -qq --no-install-recommends "${packages[@]}"
+fi
 command -v Xvfb >/dev/null

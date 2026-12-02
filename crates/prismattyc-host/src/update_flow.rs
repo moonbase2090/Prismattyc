@@ -33,6 +33,10 @@ pub(super) enum Action {
     Continue,
     /// Restart the pmux server after the last session ends.
     RestartWhenIdle,
+    /// The session server was down. Install, then start the new server.
+    StartAndRetry,
+    /// Re-check the server: save it if it is running, otherwise restore.
+    SkipAndContinue,
     Cancel,
     Restore,
     KeepSaved,
@@ -69,6 +73,13 @@ pub(super) enum Event {
     Doing(&'static str),
     /// Move the bar of a step that has no fraction.
     Tick,
+    /// A session server the update would save is not running. Nothing was saved.
+    SessionServersDown {
+        plan: Plan,
+        save: bool,
+        views: Vec<restart::WindowState>,
+        down: Vec<DownServer>,
+    },
     Installed(Result<Box<Resume>, String>),
     Restored(Result<String, String>),
 }
@@ -242,7 +253,20 @@ pub(super) enum Flow {
     Confirm(Plan),
     /// Installing and restarting; the flag stops the meter's ticker.
     Installing(Meter, Arc<AtomicBool>),
+    /// Stopped before saving because a session server is not running.
+    Preflight {
+        plan: Plan,
+        save: bool,
+        views: Vec<restart::WindowState>,
+    },
     Restore(Box<Resume>),
+}
+
+/// A session server the update would save, and why it cannot be saved yet.
+#[derive(Clone, Debug)]
+pub(super) struct DownServer {
+    socket: PathBuf,
+    message: String,
 }
 
 fn show(app: &mut App, text: &str, actions: &[(&str, Action)]) {
@@ -385,32 +409,20 @@ pub(super) fn action(app: &mut App, action: Action) {
             } else {
                 Vec::new()
             };
-            let meter = Meter::new(plan.update_available);
-            let stop = Arc::new(AtomicBool::new(false));
-            // The dialog turns into the update's progress.
-            restart_modal::show_progress(app, &meter);
-            app.full_update = Flow::Installing(meter, stop.clone());
-            let ticker = app.event_proxy.clone();
-            let ticking = stop.clone();
-            std::thread::spawn(move || {
-                while !ticking.load(Ordering::Relaxed) {
-                    std::thread::sleep(TICK);
-                    if ticker
-                        .send_event(UserAction::FullUpdate(Event::Tick))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            });
-            let proxy = app.event_proxy.clone();
-            std::thread::spawn(move || {
-                let report = |event| {
-                    let _ = proxy.send_event(UserAction::FullUpdate(event));
-                };
-                let result = install(plan, save, views, &report).map_err(|e| format!("{e:#}"));
-                report(Event::Installed(result.map(Box::new)));
-            });
+            begin_install(app, plan, save, views, false);
+        }
+        Action::StartAndRetry | Action::SkipAndContinue => {
+            // Re-probe inside the install. A server KeepAlive brought back is
+            // saved. One that is still down is restored from its workspace
+            // by the new binary, after the release is installed. The binary
+            // that just ran out of files is not started again first.
+            let Flow::Preflight {
+                plan, save, views, ..
+            } = std::mem::replace(&mut app.full_update, Flow::Idle)
+            else {
+                return;
+            };
+            begin_install(app, plan, save, views, true);
         }
         Action::Restore => {
             let Flow::Restore(resume) = &app.full_update else {
@@ -437,14 +449,22 @@ pub(super) fn action(app: &mut App, action: Action) {
         }
         Action::RestartWhenIdle => {}
         Action::Cancel => {
+            let preflight = matches!(
+                app.full_update,
+                Flow::Preflight { .. } | Flow::Installing(..)
+            );
+            if let Flow::Installing(_, stop) = &app.full_update {
+                stop.store(true, Ordering::Relaxed);
+            }
             withdraw_idle_restart();
             restart_modal::close(app);
             app.full_update = Flow::Idle;
-            show(
-                app,
-                "Update canceled. Your sessions are still running.",
-                &[],
-            );
+            let text = if preflight {
+                "Update canceled. Nothing was saved."
+            } else {
+                "Update canceled. Your sessions are still running."
+            };
+            show(app, text, &[]);
         }
         Action::KeepSaved => {
             app.full_update = Flow::Idle;
@@ -529,6 +549,26 @@ pub(super) fn event(app: &mut App, event: Event) {
             true
         }),
         Event::Tick => refresh_meter(app, Meter::tick),
+        Event::SessionServersDown {
+            plan,
+            save,
+            views,
+            down,
+        } => {
+            // Cancel during the probe leaves the flow idle. A late report
+            // must not open the dialog again.
+            let Flow::Installing(_, stop) = &app.full_update else {
+                return;
+            };
+            stop.store(true, Ordering::Relaxed);
+            let message = down
+                .iter()
+                .map(|server| server.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            restart_modal::show_preflight(app, &message);
+            app.full_update = Flow::Preflight { plan, save, views };
+        }
         Event::Installed(Err(error)) => {
             let text = format!("The operation could not finish.\n{error}");
             let again = check_again(app);
@@ -556,7 +596,11 @@ pub(super) fn event(app: &mut App, event: Event) {
             }
             if let Err(error) = relaunch(&resume) {
                 app.full_update = Flow::Restore(resume.clone());
-                show(app, &format!("{}\nCould not restart the app: {error:#}. Quit and reopen Prismattyc. Your session configuration is saved at {}.", resume.notice, resume.backup.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "no backup was requested".into())), &[]);
+                show(
+                    app,
+                    &relaunch_failure_text(&resume.notice, &error, resume.backup.as_deref()),
+                    &[],
+                );
             }
         }
         Event::Restored(Ok(text)) => {
@@ -645,57 +689,362 @@ pub(super) fn snapshot_path(prefix: &str) -> Result<PathBuf> {
     )))
 }
 
+/// Session servers the update would save: the main socket, and each other
+/// daemon that has a Spaces identity next to it.
+fn session_server_sockets(main: &Path) -> Vec<PathBuf> {
+    let mut sockets = vec![main.to_path_buf()];
+    let Some(dir) = main.parent() else {
+        return sockets;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return sockets;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(socket_name) = name.strip_suffix(".spaces-identity") else {
+            continue;
+        };
+        if socket_name.is_empty() {
+            continue;
+        }
+        let socket = entry.path().with_file_name(socket_name);
+        if socket != *main && !sockets.iter().any(|have| have == &socket) {
+            sockets.push(socket);
+        }
+    }
+    sockets
+}
+
+fn subjects_for(main: bool, space_names: &[String]) -> Vec<String> {
+    if main {
+        return vec!["Main session server".to_string()];
+    }
+    if space_names.is_empty() {
+        return vec!["Session server".to_string()];
+    }
+    space_names
+        .iter()
+        .map(|name| format!("Space {name}"))
+        .collect()
+}
+
+fn server_notice(subjects: &[String], open_files: bool) -> String {
+    let reason = if open_files {
+        "it stopped after running out of open files"
+    } else {
+        "not responding"
+    };
+    subjects
+        .iter()
+        .map(|subject| format!("{subject} isn't running; {reason}."))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn log_reports_open_files(socket: &Path) -> bool {
+    let path = socket.with_extension("log");
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    use std::io::{Read, Seek, SeekFrom};
+    let start = meta.len().saturating_sub(256 * 1024);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains("Too many open files") || text.contains("os error 24") || text.contains("EMFILE")
+}
+
+fn socket_connect_error(text: &str) -> bool {
+    let connect = text.contains("connect ") || text.contains(".sock");
+    connect && (text.contains("os error") || text.contains("No such file"))
+}
+
+fn space_names(socket: &Path) -> Vec<String> {
+    prismattyc_mux::list_spaces(&prismattyc_mux::spaces_dir_for_socket(socket))
+        .map(|spaces| spaces.into_iter().map(|space| space.name).collect())
+        .unwrap_or_default()
+}
+
+/// Servers that are not answering, excluding ones the user chose to skip.
+/// The message names the server and never includes a socket path.
+fn unreachable_servers(main: &Path, skipped: &[PathBuf]) -> Vec<DownServer> {
+    let mut down = Vec::new();
+    for socket in session_server_sockets(main) {
+        if skipped.iter().any(|path| path == &socket) {
+            continue;
+        }
+        if prismattyc_mux::probe_socket_liveness(&socket) == prismattyc_mux::SocketLiveness::Live {
+            continue;
+        }
+        let subjects = subjects_for(socket == *main, &space_names(&socket));
+        let open_files = log_reports_open_files(&socket);
+        down.push(DownServer {
+            message: server_notice(&subjects, open_files),
+            socket,
+        });
+    }
+    down
+}
+
+/// How the main session server is restarted.
+enum MainRestart {
+    /// A snapshot was just written, so stopping its sessions is allowed.
+    Snapshot,
+    /// It is down. Do not stop anything; start from the saved workspace.
+    RestoreSaved,
+}
+
+fn begin_install(
+    app: &mut App,
+    plan: Plan,
+    save: bool,
+    views: Vec<restart::WindowState>,
+    after_preflight: bool,
+) {
+    let meter = Meter::new(plan.update_available);
+    let stop = Arc::new(AtomicBool::new(false));
+    // The dialog turns into the update's progress.
+    restart_modal::show_progress(app, &meter);
+    app.full_update = Flow::Installing(meter, stop.clone());
+    let ticker = app.event_proxy.clone();
+    let ticking = stop.clone();
+    std::thread::spawn(move || {
+        while !ticking.load(Ordering::Relaxed) {
+            std::thread::sleep(TICK);
+            if ticker
+                .send_event(UserAction::FullUpdate(Event::Tick))
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let proxy = app.event_proxy.clone();
+    let cancel = stop.clone();
+    std::thread::spawn(move || {
+        let report = |event| {
+            let _ = proxy.send_event(UserAction::FullUpdate(event));
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let socket = host_mux_socket().unwrap_or_default();
+        // Always re-probe. A server that came back is saved; one that is
+        // still down is not stopped.
+        let down = unreachable_servers(&socket, &[]);
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let main_down = down.iter().any(|server| server.socket == socket);
+        if !after_preflight && !down.is_empty() {
+            report(Event::SessionServersDown {
+                plan,
+                save,
+                views,
+                down,
+            });
+            return;
+        }
+        let mode = if main_down {
+            MainRestart::RestoreSaved
+        } else {
+            MainRestart::Snapshot
+        };
+        let result = install(plan, save, views, mode, &report).map_err(|error| {
+            let text = format!("{error:#}");
+            if socket_connect_error(&text) {
+                server_notice(&["Main session server".to_string()], false)
+            } else {
+                text
+            }
+        });
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        report(Event::Installed(result.map(Box::new)));
+    });
+}
+
 fn install(
     plan: Plan,
     save: bool,
     views: Vec<restart::WindowState>,
+    mode: MainRestart,
     report: &dyn Fn(Event),
 ) -> Result<Resume> {
     let pmux = find_mux_bin();
-    require_same_sessions(&plan, &pmux)?;
-    let file = snapshot_path("update")?;
-    report(Event::Doing("Saving the session configuration"));
-    run(&pmux, &["session-config", "save", &file.to_string_lossy()])?;
-    let backup = save.then_some(file.clone());
-    let result = complete_install(&plan, &pmux, &file, !save, report);
+    let (file, delete_consent, restore_saved) = match mode {
+        MainRestart::RestoreSaved => {
+            report(Event::Doing("Checking the session servers"));
+            (None, true, true)
+        }
+        MainRestart::Snapshot => {
+            require_same_sessions(&plan, &pmux)?;
+            let file = snapshot_path("update")?;
+            report(Event::Doing("Saving the session configuration"));
+            run(&pmux, &["session-config", "save", &file.to_string_lossy()])?;
+            (Some(file), !save, false)
+        }
+    };
+    // A server one protocol generation behind gets a consent-only file: the
+    // sessions a live update may keep, with no layouts. It is not a backup,
+    // so nothing offers to restore it or says it is saved. Neither is a file
+    // that cannot be read back.
+    let saved = file.as_deref().map(SavedFile::read);
+    let consent_only = matches!(saved, Some(SavedFile::ConsentOnly));
+    let backup = restorable_backup(file.clone(), save, restore_saved, saved.as_ref());
+    let result = complete_install(
+        &plan,
+        &pmux,
+        file.as_deref(),
+        delete_consent,
+        restore_saved,
+        report,
+    );
     match result {
-        Ok((notice, restored, steps)) => Ok(Resume {
-            notice,
-            backup,
-            views: if restored.is_some() {
-                views
-            } else {
-                Vec::new()
-            },
-            restored,
-            progress: Some(Carried {
-                installed: plan.installed.clone(),
-                available: plan.update_available.then(|| plan.available.clone()),
-                meter: None,
-                open_windows: restart_progress("Opening the windows", steps + 3, steps),
-            }),
-        }),
-        Err(error) => {
-            if !save {
-                let _ = std::fs::remove_file(&file);
+        Ok((notice, restored, steps)) => {
+            // The consent served its update; nothing restores it later.
+            if consent_only {
+                if let Some(path) = &file {
+                    let _ = std::fs::remove_file(path);
+                }
             }
-            let context = backup.map_or_else(
-                || {
-                    "No restore backup was requested; the temporary session snapshot was discarded"
-                        .into()
+            Ok(Resume {
+                notice,
+                backup,
+                views: if restored.is_some() {
+                    views
+                } else {
+                    Vec::new()
                 },
-                |path| format!("Session configuration remains saved at {}", path.display()),
-            );
-            Err(error).context(context)
+                restored,
+                progress: Some(Carried {
+                    installed: plan.installed.clone(),
+                    available: plan.update_available.then(|| plan.available.clone()),
+                    meter: None,
+                    open_windows: restart_progress("Opening the windows", steps + 3, steps),
+                }),
+            })
+        }
+        Err(error) => {
+            if !save || consent_only {
+                if let Some(path) = &file {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            Err(error).context(failure_context(backup.as_deref(), saved.as_ref()))
         }
     }
+}
+
+/// What a saved session configuration turned out to be when read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SavedFile {
+    /// A configuration `pmux session-config restore` brings back.
+    Restorable,
+    /// Written for a server of the previous protocol generation: the
+    /// sessions a live update may keep, with no layouts. Restore refuses it.
+    ConsentOnly,
+    /// It could not be read back, so it is not offered as anything.
+    Unreadable(String),
+}
+
+impl SavedFile {
+    fn read(path: &Path) -> Self {
+        let value = std::fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
+            });
+        match value {
+            Ok(value) if value.get("consent_only").and_then(Value::as_bool) == Some(true) => {
+                Self::ConsentOnly
+            }
+            Ok(_) => Self::Restorable,
+            Err(error) => Self::Unreadable(error),
+        }
+    }
+}
+
+/// What a failed update says about the sessions' configuration.
+fn failure_context(backup: Option<&Path>, saved: Option<&SavedFile>) -> String {
+    match (backup, saved) {
+        (Some(path), _) => format!("Session configuration remains saved at {}", path.display()),
+        (None, Some(SavedFile::ConsentOnly)) => "The pmux server speaks an older protocol, so its \
+            sessions were not saved as a backup; a refused live update stops nothing"
+            .into(),
+        (None, Some(SavedFile::Unreadable(error))) => format!(
+            "The session configuration could not be read back ({error}), so no backup is \
+             offered"
+        ),
+        (None, Some(SavedFile::Restorable)) => {
+            "No restore backup was requested; the temporary session snapshot was discarded".into()
+        }
+        (None, None) => "Nothing was saved.".into(),
+    }
+}
+
+/// What the update says when the app could not restart itself.
+fn relaunch_failure_text(notice: &str, error: &anyhow::Error, backup: Option<&Path>) -> String {
+    let saved = match backup {
+        Some(path) => format!("Your session configuration is saved at {}.", path.display()),
+        None => "No session configuration backup was saved.".into(),
+    };
+    format!("{notice}\nCould not restart the app: {error:#}. Quit and reopen Prismattyc. {saved}")
+}
+
+/// The saved file the user may restore later: one asked for (`save`), from
+/// this update's snapshot, and read back as restorable.
+fn restorable_backup(
+    file: Option<PathBuf>,
+    save: bool,
+    restore_saved: bool,
+    saved: Option<&SavedFile>,
+) -> Option<PathBuf> {
+    file.filter(|_| save && !restore_saved && saved == Some(&SavedFile::Restorable))
+}
+
+/// Arguments for `pmux restart` of the session server.
+///
+/// `--stop-sessions` is included only when a snapshot was just written
+/// (`consent`). A down server is started from its saved workspace and is
+/// not stopped.
+fn restart_daemon_args(
+    consent: Option<&Path>,
+    delete_consent: bool,
+    restore_saved: bool,
+) -> Vec<String> {
+    let mut restart = vec!["restart".to_string(), "--daemon".to_string()];
+    if let Some(consent) = consent {
+        restart.push("--stop-sessions".to_string());
+        restart.push("--consented-config".to_string());
+        restart.push(consent.to_string_lossy().into_owned());
+        if delete_consent {
+            restart.push("--delete-consented-config".to_string());
+        }
+    } else if restore_saved {
+        restart.push("--restore-workspace".to_string());
+    }
+    restart
 }
 
 fn complete_install(
     plan: &Plan,
     pmux: &Path,
-    consent: &Path,
+    consent: Option<&Path>,
     delete_consent: bool,
+    restore_saved: bool,
     report: &dyn Fn(Event),
 ) -> Result<(String, Option<Restored>, usize)> {
     if plan.update_available {
@@ -715,8 +1064,10 @@ fn complete_install(
     report(Event::Doing("Checking the installed versions"));
     let installed_versions: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
     verify_installed_versions(&installed_versions, plan.target())?;
-    report(Event::Doing("Checking the sessions"));
-    require_same_sessions(plan, &installed)?;
+    if consent.is_some() {
+        report(Event::Doing("Checking the sessions"));
+        require_same_sessions(plan, &installed)?;
+    }
     // Every other open app process must restart too, or it keeps running the
     // old release while this result reports success. They restart first, while
     // their sessions still exist: a window whose sessions were already stopped
@@ -734,23 +1085,13 @@ fn complete_install(
                 .context("The files are installed, but restarting the other app windows failed. No sessions were stopped")?,
         )
     };
-    let consent = consent.to_string_lossy();
-    let mut restart = vec![
-        "restart".to_string(),
-        "--daemon".to_string(),
-        "--stop-sessions".to_string(),
-        "--consented-config".to_string(),
-        consent.into_owned(),
-    ];
-    if delete_consent {
-        restart.push("--delete-consented-config".to_string());
-    }
+    let mut restart = restart_daemon_args(consent, delete_consent, restore_saved);
     restart.extend(["--worker".to_string(), "--json".to_string()]);
     let restart_args = restart.iter().map(String::as_str).collect::<Vec<_>>();
     let (restarted, steps) = restart_daemon(&installed, &restart_args, report)
         .context("The files are installed, but the daemon restart failed")?;
     let live = updated_live(&restarted);
-    let restored = (!delete_consent)
+    let restored = (consent.is_some() && !delete_consent)
         .then(|| Restored::from_report(&restarted))
         .flatten();
     report(restart_step("Restarting the MCP adapter", steps + 1, steps));
@@ -1387,6 +1728,89 @@ pub(super) fn begin_idle_restart(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_configuration_read_back_as_restorable_is_offered_as_a_backup() {
+        let dir = std::env::temp_dir().join(format!("consent-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let consent = dir.join("consent.json");
+        std::fs::write(
+            &consent,
+            r#"{"version":1,"consent_only":true,"session_ids":[1],"owners":[["work",null]],"space":{"version":1,"saved_at_unix":0,"sessions":[]}}"#,
+        )
+        .unwrap();
+        let saved = dir.join("saved.json");
+        std::fs::write(
+            &saved,
+            r#"{"version":1,"session_ids":[1],"owners":[["work",null]],"space":{"version":1,"saved_at_unix":0,"sessions":[]}}"#,
+        )
+        .unwrap();
+        let missing = dir.join("missing.json");
+        let garbled = dir.join("garbled.json");
+        std::fs::write(&garbled, b"{not json").unwrap();
+
+        assert_eq!(SavedFile::read(&consent), SavedFile::ConsentOnly);
+        assert_eq!(SavedFile::read(&saved), SavedFile::Restorable);
+        assert!(matches!(
+            SavedFile::read(&missing),
+            SavedFile::Unreadable(_)
+        ));
+        assert!(matches!(
+            SavedFile::read(&garbled),
+            SavedFile::Unreadable(_)
+        ));
+
+        // Save and restart: only the restorable file becomes the backup.
+        let backup = |path: &Path| {
+            restorable_backup(
+                Some(path.to_owned()),
+                true,
+                false,
+                Some(&SavedFile::read(path)),
+            )
+        };
+        assert_eq!(backup(&saved), Some(saved.clone()));
+        assert_eq!(backup(&consent), None);
+        assert_eq!(backup(&missing), None, "a missing file is not a backup");
+        assert_eq!(backup(&garbled), None);
+        // Restart without saving, or restoring what was saved: no backup.
+        let restorable = Some(&SavedFile::Restorable);
+        assert_eq!(
+            restorable_backup(Some(saved.clone()), false, false, restorable),
+            None
+        );
+        assert_eq!(
+            restorable_backup(Some(saved.clone()), true, true, restorable),
+            None
+        );
+
+        // What a failed update says.
+        assert_eq!(
+            failure_context(Some(&saved), Some(&SavedFile::Restorable)),
+            format!("Session configuration remains saved at {}", saved.display())
+        );
+        let unreadable = SavedFile::read(&missing);
+        let text = failure_context(None, Some(&unreadable));
+        assert!(text.contains("could not be read back"), "{text}");
+        assert!(!text.contains("remains saved"), "{text}");
+        let text = failure_context(None, Some(&SavedFile::ConsentOnly));
+        assert!(text.contains("not saved as a backup"), "{text}");
+
+        // What a failed relaunch says, with and without a backup.
+        let error = anyhow::anyhow!("no app bundle");
+        let text = relaunch_failure_text("Updated.", &error, None);
+        assert!(
+            text.contains("No session configuration backup was saved."),
+            "{text}"
+        );
+        assert!(!text.contains("saved at"), "{text}");
+        let text = relaunch_failure_text("Updated.", &error, Some(&saved));
+        assert!(
+            text.contains(&format!("saved at {}", saved.display())),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[cfg(unix)]
     /// Tests that run commands through [`run`] hold this, so the check that
@@ -2054,5 +2478,131 @@ echo '{"status":"restart_results"}'"#,
             [("Restarting the daemon and sessions".into(), 1, 4)]
         );
         std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_down_session_server_is_named_without_a_socket_error() {
+        let open_files = server_notice(&["Main session server".into()], true);
+        assert_eq!(
+            open_files,
+            "Main session server isn't running; it stopped after running out of open files."
+        );
+        let quiet = server_notice(&["Space lab".into()], false);
+        assert_eq!(quiet, "Space lab isn't running; not responding.");
+        assert_eq!(
+            subjects_for(true, &["lab".into()]),
+            ["Main session server".to_string()]
+        );
+        assert_eq!(
+            subjects_for(false, &["lab".into(), "notes".into()]),
+            ["Space lab".to_string(), "Space notes".to_string()]
+        );
+        assert!(socket_connect_error(
+            "connect /tmp/prismattyc-501/pmux.sock: No such file or directory (os error 2)"
+        ));
+        let replaced = server_notice(&["Main session server".into()], false);
+        assert!(!replaced.contains("pmux.sock"));
+        assert!(!replaced.contains("os error"));
+    }
+
+    #[test]
+    fn a_down_server_is_restored_and_a_saved_one_is_the_only_stop() {
+        let saved = PathBuf::from("/tmp/prismattyc-consent.json");
+        let snapshot = restart_daemon_args(Some(&saved), false, false);
+        assert!(snapshot.iter().any(|arg| arg == "--stop-sessions"));
+        assert!(snapshot.windows(2).any(|pair| {
+            pair[0] == "--consented-config" && pair[1] == "/tmp/prismattyc-consent.json"
+        }));
+        assert!(!snapshot.iter().any(|arg| arg == "--restore-workspace"));
+
+        let restored = restart_daemon_args(None, true, true);
+        assert!(restored.iter().any(|arg| arg == "--restore-workspace"));
+        assert!(
+            !restored.iter().any(|arg| arg == "--stop-sessions"),
+            "a down server is not stopped: {restored:?}"
+        );
+        assert!(!restored.iter().any(|arg| arg == "--consented-config"));
+
+        let plain = restart_daemon_args(None, false, false);
+        assert!(!plain.iter().any(|arg| arg == "--stop-sessions"));
+        assert!(!plain.iter().any(|arg| arg == "--restore-workspace"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_stops_before_saving_when_the_session_server_is_down() {
+        let dir = std::env::temp_dir().join(format!(
+            "update-preflight-{}-{}",
+            std::process::id(),
+            prismattyc_mux::host_render_status::unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("pmux.sock");
+        std::fs::write(
+            dir.join("pmux-lab.sock.spaces-identity"),
+            b"preflight-lab\n",
+        )
+        .unwrap();
+        let mut log = std::fs::File::create(main.with_extension("log")).unwrap();
+        use std::io::Write;
+        // A long prefix, then the crash line, so the tail reader still sees it.
+        writeln!(log, "pmuxd: listening").unwrap();
+        writeln!(
+            log,
+            "Error: Internal: live pane runtime failed: spawn \"/bin/zsh\" for pane 529: Too many open files (os error 24)"
+        )
+        .unwrap();
+        drop(log);
+
+        let down = unreachable_servers(&main, &[]);
+        assert_eq!(down.len(), 2, "{down:?}");
+        let main_down = down.iter().find(|server| server.socket == main).unwrap();
+        assert_eq!(
+            main_down.message,
+            "Main session server isn't running; it stopped after running out of open files."
+        );
+        assert!(!main_down.message.contains(&*main.to_string_lossy()));
+        assert!(!main_down.message.contains("os error"));
+        let space = down
+            .iter()
+            .find(|server| server.socket == dir.join("pmux-lab.sock"))
+            .unwrap();
+        assert!(
+            space.message.contains("isn't running") && space.message.contains("not responding"),
+            "{}",
+            space.message
+        );
+        assert!(!space.message.contains("pmux-lab.sock"));
+
+        let skipped = unreachable_servers(&main, std::slice::from_ref(&main));
+        assert!(
+            skipped.iter().all(|server| server.socket != main),
+            "a skipped server is not reported again"
+        );
+        assert_eq!(skipped.len(), 1);
+
+        // A server that answers the handshake is left out of the list.
+        let domain = prismattyc_mux::Domain::bootstrap("preflight").unwrap();
+        let window = domain.sessions().next().unwrap().windows[0];
+        let plane = prismattyc_mux::ControlPlane::new(
+            domain,
+            [prismattyc_mux::WindowBounds {
+                window_id: window.get(),
+                cols: 80,
+                rows: 24,
+            }],
+            Some(8),
+        )
+        .unwrap();
+        let live = dir.join("pmux-live.sock");
+        std::fs::write(dir.join("pmux-live.sock.spaces-identity"), b"live\n").unwrap();
+        let server = prismattyc_mux::ControlServer::bind(&live, plane).unwrap();
+        let with_live = unreachable_servers(&main, &[]);
+        assert!(
+            with_live.iter().all(|server| server.socket != live),
+            "a running session server is not blocked: {with_live:?}"
+        );
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

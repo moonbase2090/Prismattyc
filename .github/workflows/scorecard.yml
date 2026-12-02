@@ -53,7 +53,7 @@ jobs:
         uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
         with:
           path: ${{ runner.temp }}/apt-debs
-          key: apt-debs-v2-render-deps-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
+          key: apt-debs-v3-render-deps-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
       - name: Install real-window test display
         env:
           APT_DEBS_DIR: ${{ runner.temp }}/apt-debs

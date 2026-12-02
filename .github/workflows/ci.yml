@@ -421,7 +421,7 @@ jobs:
         uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
         with:
           path: ${{ runner.temp }}/apt-debs
-          key: apt-debs-v2-render-deps-test-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
+          key: apt-debs-v3-render-deps-test-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
 
       - name: Install real-window test display
         env:
@@ -504,7 +504,7 @@ jobs:
         uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
         with:
           path: ${{ runner.temp }}/apt-debs
-          key: apt-debs-v2-render-deps-preview-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
+          key: apt-debs-v3-render-deps-preview-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
 
       - name: Install real-window test display
         env:
@@ -669,7 +669,7 @@ jobs:
         uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
         with:
           path: ${{ runner.temp }}/apt-debs
-          key: apt-debs-v2-windows-check-gcc-mingw-w64-x86-64-${{ steps.apt_week.outputs.week }}
+          key: apt-debs-v3-windows-check-gcc-mingw-w64-x86-64-${{ steps.apt_week.outputs.week }}
 
       - name: Install Rust toolchain and MinGW
         run: |
@@ -734,7 +734,7 @@ jobs:
         uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
         with:
           path: ${{ runner.temp }}/apt-debs
-          key: apt-debs-v2-windows-test-gcc-mingw-w64-x86-64-wine64-${{ steps.apt_week.outputs.week }}
+          key: apt-debs-v3-windows-test-gcc-mingw-w64-x86-64-wine64-${{ steps.apt_week.outputs.week }}
 
       - name: Install Rust toolchain, MinGW, and Wine
         run: |

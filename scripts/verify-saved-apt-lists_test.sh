@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The check accepts signed, matching package lists and saved packages, and
-# refuses anything else: a changed Packages file or package, a changed or
-# foreign-signed InRelease, an index with no signed InRelease, or a compressed
-# index. It uses real gpg signatures.
+# The check accepts package lists and saved packages that a repository's own
+# configured source signed, and refuses or drops anything else: a changed
+# Packages file or package, an InRelease signed by a key that belongs to a
+# different source, lists that match no configured source, a compressed index.
+# It uses real gpg signatures.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,43 +29,75 @@ mkkey() {
 mkkey "$work/good" "archive@example.invalid"
 mkkey "$work/other" "other@example.invalid"
 
-# Build a cache directory: a signed InRelease ($2 signs it) listing a Packages
-# file, which lists one package whose .deb is saved next to the lists.
+# apt configuration with one deb822 source per "host:keyring" argument; a keyring
+# of "-" names no Signed-By, so that source uses the trusted keyrings.
+mkapt() {
+  local dir="$1"
+  shift
+  mkdir -p "$dir/sources.list.d" "$dir/trusted.gpg.d"
+  : >"$dir/sources.list.d/test.sources"
+  local spec host ring
+  for spec in "$@"; do
+    host="${spec%%:*}"
+    ring="${spec#*:}"
+    {
+      printf 'Types: deb\nURIs: http://%s/ubuntu/\nSuites: noble\n' "$host"
+      [ "$ring" = "-" ] || printf 'Signed-By: %s\n' "$ring"
+      printf '\n'
+    } >>"$dir/sources.list.d/test.sources"
+  done
+}
+
+PK=mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages
+IR=mirror.example_ubuntu_dists_noble_InRelease
+
+# Build a cache directory: an InRelease for host $3 (signed by the key home $2)
+# listing a Packages file, which lists one package whose .deb is saved next to
+# the lists.
 mklists() {
-  local dir="$1" signer="$2" l="$1/lists"
+  local dir="$1" signer="$2" host="${3:-mirror.example}" l="$1/lists"
+  local pk="${host}_ubuntu_dists_noble_main_binary-amd64_Packages"
+  local ir="${host}_ubuntu_dists_noble_InRelease"
   mkdir -p "$l"
   printf 'deb bytes\n' >"$dir/alpha_1%3a1.0_amd64.deb"
   local dsize ddigest
   dsize=$(wc -c <"$dir/alpha_1%3a1.0_amd64.deb" | tr -d ' ')
   ddigest=$(shasum -a 256 "$dir/alpha_1%3a1.0_amd64.deb" | cut -d' ' -f1)
   printf 'Package: alpha\nVersion: 1:1.0\nArchitecture: amd64\nSize: %s\nSHA256: %s\nFilename: pool/main/a/alpha/alpha_1.0_amd64.deb\n' \
-    "$dsize" "$ddigest" >"$l/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages"
+    "$dsize" "$ddigest" >"$l/$pk"
   local size digest
-  size=$(wc -c <"$l/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages" | tr -d ' ')
-  digest=$(shasum -a 256 "$l/mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages" | cut -d' ' -f1)
+  size=$(wc -c <"$l/$pk" | tr -d ' ')
+  digest=$(shasum -a 256 "$l/$pk" | cut -d' ' -f1)
   printf 'Origin: Test\nSuite: noble\nSHA256:\n %s %s main/binary-amd64/Packages\n' \
     "$digest" "$size" >"$work/release"
-  GNUPGHOME="$signer" gpg --batch --quiet --clearsign --output "$l/mirror.example_ubuntu_dists_noble_InRelease" "$work/release"
+  GNUPGHOME="$signer" gpg --batch --quiet --clearsign --output "$l/$ir" "$work/release"
 }
 
-PK=mirror.example_ubuntu_dists_noble_main_binary-amd64_Packages
-IR=mirror.example_ubuntu_dists_noble_InRelease
+# Add a second repository's InRelease and Packages (no package of its own).
+addrepo() {
+  local dir="$1" signer="$2" host="$3" l="$1/lists"
+  local pk="${host}_ubuntu_dists_noble_main_binary-amd64_Packages"
+  printf 'Package: beta\nVersion: 1.0\nArchitecture: amd64\nSize: 1\nSHA256: 00\nFilename: x\n' >"$l/$pk"
+  local size digest
+  size=$(wc -c <"$l/$pk" | tr -d ' ')
+  digest=$(shasum -a 256 "$l/$pk" | cut -d' ' -f1)
+  printf 'Suite: noble\nSHA256:\n %s %s main/binary-amd64/Packages\n' "$digest" "$size" >"$work/release2"
+  GNUPGHOME="$signer" gpg --batch --quiet --clearsign --output "$l/${host}_ubuntu_dists_noble_InRelease" "$work/release2"
+}
 
 expect() {
-  local label="$1" want="$2" dir="$3"
+  local label="$1" want="$2" dir="$3" apt="$4"
   local code=0
-  python3 "$verify" "$dir" --keyring "$work/good/ring.gpg" >"$work/out" 2>"$work/err" || code=$?
+  python3 "$verify" "$dir" --apt-dir "$apt" >"$work/out" 2>"$work/err" || code=$?
   if [ "$code" -ne "$want" ]; then
     fail "$label: exit $code, want $want: $(cat "$work/err")"
   fi
 }
 
-mklists "$work/ok" "$work/good"
-expect "signed and matching lists and packages are accepted" 0 "$work/ok"
+mkapt "$work/apt" "mirror.example:$work/good/ring.gpg"
 
-mklists "$work/changed" "$work/good"
-printf 'Package: alpha\nVersion: 1:2.0\nArchitecture: amd64\nSize: 10\nSHA256: 00\nFilename: x\n' >"$work/changed/lists/$PK"
-expect "a changed Packages file is refused" 1 "$work/changed"
+mklists "$work/ok" "$work/good"
+expect "signed and matching lists and packages are accepted" 0 "$work/ok" "$work/apt"
 
 mklists "$work/samelen" "$work/good"
 python3 - "$work/samelen/lists/$PK" <<'PY'
@@ -74,7 +107,19 @@ data = bytearray(open(p, "rb").read())
 data[data.index(b"1.0")] = ord("2")
 open(p, "wb").write(data)
 PY
-expect "a Packages file changed to the same length is refused" 1 "$work/samelen"
+expect "a Packages file changed to the same length is refused" 1 "$work/samelen" "$work/apt"
+
+mklists "$work/badpkg" "$work/good"
+printf 'tampered\n' >"$work/badpkg/alpha_1%3a1.0_amd64.deb"
+expect "a saved package that differs from its Packages entry is refused" 1 "$work/badpkg" "$work/apt"
+
+mklists "$work/samepkg" "$work/good"
+printf 'DEB BYTES\n' >"$work/samepkg/alpha_1%3a1.0_amd64.deb"
+expect "a saved package changed to the same length is refused" 1 "$work/samepkg" "$work/apt"
+
+mklists "$work/unlisted" "$work/good"
+printf 'deb bytes\n' >"$work/unlisted/beta_1.0_amd64.deb"
+expect "a saved package no Packages entry lists is refused" 1 "$work/unlisted" "$work/apt"
 
 # A file name may carry a variant label (amd64v3) that only Filename names.
 mklists "$work/variant" "$work/good"
@@ -90,101 +135,98 @@ open(work + "/release3", "w").write(release)
 subprocess.run(["gpg", "--batch", "--quiet", "--yes", "--clearsign", "--output", ir, work + "/release3"],
                env={"GNUPGHOME": home, "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"}, check=True)
 PY
-expect "a package file named with a variant label from Filename is accepted" 0 "$work/variant"
+expect "a package file named with a variant label from Filename is accepted" 0 "$work/variant" "$work/apt"
 mv "$work/variant/alpha_1%3a1.0_amd64v3.deb" "$work/variant/alpha_1%3a1.0_amd64v9.deb"
-expect "a package file with a label no entry names is refused" 1 "$work/variant"
-
-mklists "$work/badpkg" "$work/good"
-printf 'tampered\n' >"$work/badpkg/alpha_1%3a1.0_amd64.deb"
-expect "a saved package that differs from its Packages entry is refused" 1 "$work/badpkg"
-
-mklists "$work/samepkg" "$work/good"
-printf 'DEB BYTES\n' >"$work/samepkg/alpha_1%3a1.0_amd64.deb"
-expect "a saved package changed to the same length is refused" 1 "$work/samepkg"
-
-mklists "$work/unlisted" "$work/good"
-printf 'deb bytes\n' >"$work/unlisted/beta_1.0_amd64.deb"
-expect "a saved package no Packages entry lists is refused" 1 "$work/unlisted"
+expect "a package file with a label no entry names is refused" 1 "$work/variant" "$work/apt"
 
 mklists "$work/resigned" "$work/good"
 sed -i.bak 's/^Suite: noble/Suite: other/' "$work/resigned/lists/$IR"
-expect "an edited InRelease is refused" 1 "$work/resigned"
+expect "an edited InRelease is refused" 1 "$work/resigned" "$work/apt"
 
 mklists "$work/trailing" "$work/good"
 printf 'SHA256:\n 00 1 main/binary-amd64/Packages\n' >>"$work/trailing/lists/$IR"
-expect "text after the signature is refused" 1 "$work/trailing"
+expect "text after the signature is refused" 1 "$work/trailing" "$work/apt"
 
 mklists "$work/leading" "$work/good"
 { printf 'SHA256:\n 00 1 main/binary-amd64/Packages\n'; cat "$work/leading/lists/$IR"; } >"$work/lead.tmp"
 mv "$work/lead.tmp" "$work/leading/lists/$IR"
-expect "text before the signed block is refused" 1 "$work/leading"
+expect "text before the signed block is refused" 1 "$work/leading" "$work/apt"
 
 mklists "$work/foreign" "$work/other"
-expect "an InRelease signed by an untrusted key is refused" 1 "$work/foreign"
+expect "an InRelease signed by a key its source does not name is refused" 1 "$work/foreign" "$work/apt"
 
-mklists "$work/orphan" "$work/good"
-cp "$work/orphan/lists/$PK" "$work/orphan/lists/elsewhere.example_dists_jammy_main_binary-amd64_Packages"
-expect "a Packages file with no InRelease is dropped, the verified repository kept" 0 "$work/orphan"
-[ ! -e "$work/orphan/lists/elsewhere.example_dists_jammy_main_binary-amd64_Packages" ] || fail "orphan Packages file was kept"
-[ -e "$work/orphan/lists/$PK" ] || fail "the verified Packages file was removed"
+mklists "$work/compressed" "$work/good"
+: >"$work/compressed/lists/$PK.xz"
+expect "a compressed index is refused" 1 "$work/compressed" "$work/apt"
 
-# Two repositories: one signed by an untrusted key is dropped, the other kept,
-# and a package only the dropped one lists is still refused.
+mkdir -p "$work/bare/lists"
+printf 'x\n' >"$work/bare/lists/$PK"
+expect "lists with no InRelease are refused" 1 "$work/bare" "$work/apt"
+
+mkdir -p "$work/empty/lists"
+expect "an empty lists directory is refused" 1 "$work/empty" "$work/apt"
+
+# Per source: two sources, each with its own key. A repository signed with the
+# other source's key is dropped, the other repository kept.
+mkapt "$work/apt2" "mirror.example:$work/good/ring.gpg" "second.example:$work/other/ring.gpg"
 mklists "$work/two" "$work/good"
-cp "$work/two/lists/$PK" "$work/two/lists/second.example_dists_noble_main_binary-amd64_Packages"
-GNUPGHOME="$work/other" gpg --batch --quiet --clearsign --output "$work/two/lists/second.example_dists_noble_InRelease" "$work/release"
-expect "a repository signed by an untrusted key is dropped and the rest kept" 0 "$work/two"
-[ ! -e "$work/two/lists/second.example_dists_noble_InRelease" ] && [ ! -e "$work/two/lists/second.example_dists_noble_main_binary-amd64_Packages" ] \
-  || fail "the unverified repository's lists were kept"
+addrepo "$work/two" "$work/good" second.example
+expect "a repository signed with another source's key is dropped, the rest kept" 0 "$work/two" "$work/apt2"
+[ ! -e "$work/two/lists/second.example_ubuntu_dists_noble_InRelease" ] \
+  && [ ! -e "$work/two/lists/second.example_ubuntu_dists_noble_main_binary-amd64_Packages" ] \
+  || fail "the repository signed with the wrong source's key was kept"
 [ -e "$work/two/lists/$IR" ] || fail "the verified repository's InRelease was removed"
 
+mklists "$work/twook" "$work/good"
+addrepo "$work/twook" "$work/other" second.example
+expect "each repository signed with its own source's key is accepted" 0 "$work/twook" "$work/apt2"
+[ -e "$work/twook/lists/second.example_ubuntu_dists_noble_InRelease" ] || fail "a correctly signed second repository was dropped"
+
+# A package only a dropped repository lists is refused.
 mklists "$work/onlybad" "$work/good"
 printf 'beta bytes\n' >"$work/onlybad/beta_1.0_amd64.deb"
 bsize=$(wc -c <"$work/onlybad/beta_1.0_amd64.deb" | tr -d ' ')
 bdigest=$(shasum -a 256 "$work/onlybad/beta_1.0_amd64.deb" | cut -d' ' -f1)
 printf 'Package: beta\nVersion: 1.0\nArchitecture: amd64\nSize: %s\nSHA256: %s\nFilename: x\n' "$bsize" "$bdigest" \
-  >"$work/onlybad/lists/second.example_dists_noble_main_binary-amd64_Packages"
-psize=$(wc -c <"$work/onlybad/lists/second.example_dists_noble_main_binary-amd64_Packages" | tr -d ' ')
-pdigest=$(shasum -a 256 "$work/onlybad/lists/second.example_dists_noble_main_binary-amd64_Packages" | cut -d' ' -f1)
-printf 'Suite: noble\nSHA256:\n %s %s main/binary-amd64/Packages\n' "$pdigest" "$psize" >"$work/release2"
-GNUPGHOME="$work/other" gpg --batch --quiet --clearsign --output "$work/onlybad/lists/second.example_dists_noble_InRelease" "$work/release2"
-expect "a package only a dropped repository lists is refused" 1 "$work/onlybad"
+  >"$work/onlybad/lists/second.example_ubuntu_dists_noble_main_binary-amd64_Packages"
+psize=$(wc -c <"$work/onlybad/lists/second.example_ubuntu_dists_noble_main_binary-amd64_Packages" | tr -d ' ')
+pdigest=$(shasum -a 256 "$work/onlybad/lists/second.example_ubuntu_dists_noble_main_binary-amd64_Packages" | cut -d' ' -f1)
+printf 'Suite: noble\nSHA256:\n %s %s main/binary-amd64/Packages\n' "$pdigest" "$psize" >"$work/release4"
+GNUPGHOME="$work/good" gpg --batch --quiet --clearsign --output "$work/onlybad/lists/second.example_ubuntu_dists_noble_InRelease" "$work/release4"
+expect "a package only a dropped repository lists is refused" 1 "$work/onlybad" "$work/apt2"
 
-mklists "$work/compressed" "$work/good"
-: >"$work/compressed/lists/$PK.xz"
-expect "a compressed index is refused" 1 "$work/compressed"
+# Lists that match no configured source are dropped.
+mklists "$work/nosource" "$work/good"
+addrepo "$work/nosource" "$work/good" unconfigured.example
+expect "lists matching no configured source are dropped, the rest kept" 0 "$work/nosource" "$work/apt"
+[ ! -e "$work/nosource/lists/unconfigured.example_ubuntu_dists_noble_InRelease" ] || fail "lists matching no source were kept"
 
-mkdir -p "$work/bare/lists"
-printf 'x\n' >"$work/bare/lists/$PK"
-expect "lists with no InRelease are refused" 1 "$work/bare"
+# A source with no Signed-By uses apt's trusted keyrings, and no one else's.
+mkapt "$work/apt3" "mirror.example:-" "second.example:$work/other/ring.gpg"
+cp "$work/good/ring.gpg" "$work/apt3/trusted.gpg.d/archive.gpg"
+mklists "$work/trusted" "$work/good"
+expect "a source with no Signed-By accepts a trusted keyring's key" 0 "$work/trusted" "$work/apt3"
+mklists "$work/trustedbad" "$work/other"
+expect "a source with no Signed-By refuses another source's Signed-By key" 1 "$work/trustedbad" "$work/apt3"
 
-mkdir -p "$work/empty/lists"
-expect "an empty lists directory is refused" 1 "$work/empty"
+# One-line sources: options, scheme and trailing slash.
+mkdir -p "$work/apt4"
+printf 'deb [arch=amd64 signed-by=%s] https://mirror.example/ubuntu/ noble main\n' "$work/good/ring.gpg" >"$work/apt4/sources.list"
+mklists "$work/oneline" "$work/good"
+expect "a one-line source with signed-by is matched and accepted" 0 "$work/oneline" "$work/apt4"
 
-# Without --keyring the trusted keys come from apt's own configuration.
-mklists "$work/viasource" "$work/good"
-mkdir -p "$work/apt/sources.list.d" "$work/apt/trusted.gpg.d"
-printf 'Types: deb\nURIs: http://mirror.example/ubuntu\nSuites: noble\nSigned-By: %s\n' "$work/good/ring.gpg" >"$work/apt/sources.list.d/one.sources"
-code=0
-python3 "$verify" "$work/viasource" --apt-dir "$work/apt" >"$work/out" 2>"$work/err" || code=$?
-[ "$code" -eq 0 ] || fail "a key named by a source's Signed-By is trusted: exit $code: $(cat "$work/err")"
+# mirror+file: the list names the mirrors that lists may come from.
+mkdir -p "$work/apt5/sources.list.d"
+printf 'http://other.example/ubuntu/\tpriority:1\nhttp://mirror.example/ubuntu/\tpriority:2\n' >"$work/mirrors.txt"
+printf 'Types: deb\nURIs: mirror+file:%s\nSuites: noble\nSigned-By: %s\n' "$work/mirrors.txt" "$work/good/ring.gpg" >"$work/apt5/sources.list.d/m.sources"
+mklists "$work/mirror" "$work/good"
+expect "a mirror+file source matches the lists of a mirror it names" 0 "$work/mirror" "$work/apt5"
 
-printf 'deb [arch=amd64 signed-by=%s] http://other.example noble main\n' "$work/other/ring.gpg" >"$work/apt/sources.list"
-code=0
-python3 "$verify" "$work/viasource" --apt-dir "$work/apt" >"$work/out" 2>"$work/err" || code=$?
-[ "$code" -eq 0 ] || fail "a bracketed signed-by key is trusted too: exit $code: $(cat "$work/err")"
-
-mklists "$work/nokey" "$work/good"
-mkdir -p "$work/apt2/sources.list.d"
-printf 'Types: deb\nURIs: http://mirror.example/ubuntu\nSuites: noble\n' >"$work/apt2/sources.list.d/one.sources"
-code=0
-python3 "$verify" "$work/nokey" --apt-dir "$work/apt2" >"$work/out" 2>"$work/err" || code=$?
-[ "$code" -eq 1 ] || fail "with no trusted key configured the lists are refused: exit $code"
-
-mklists "$work/wrongkey" "$work/other"
-code=0
-python3 "$verify" "$work/wrongkey" --apt-dir "$work/apt" >"$work/out" 2>"$work/err" || code=$?
-[ "$code" -eq 0 ] || fail "a list signed by a key some source names is accepted: exit $code"
+# A Signed-By that is not a binary keyring file gives no key: the lists are dropped.
+mkdir -p "$work/apt6/sources.list.d"
+printf 'Types: deb\nURIs: http://mirror.example/ubuntu/\nSuites: noble\nSigned-By: 0123456789ABCDEF0123456789ABCDEF01234567\n' >"$work/apt6/sources.list.d/f.sources"
+mklists "$work/fingerprint" "$work/good"
+expect "a Signed-By fingerprint gives no keyring, so the lists are dropped" 1 "$work/fingerprint" "$work/apt6"
 
 code=0
 python3 "$verify" 2>/dev/null || code=$?

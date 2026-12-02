@@ -11,8 +11,9 @@
 # versions. Restored files are not trusted as they stand: before the privileged
 # install, verify-saved-apt-lists.py checks the lists' signatures and digests and
 # every saved .deb's digest offline (apt does not check packages already in its
-# archive directory). When that fails, the saved packages are deleted and fresh
-# lists and packages are downloaded and authenticated by apt as usual. DEB_DIR is left owned by the calling user, with no lock or partial
+# archive directory). When that fails or cannot run, the whole restored
+# directory is emptied and fresh lists and packages are downloaded and
+# authenticated by apt as usual. DEB_DIR is left owned by the calling user, with no lock or partial
 # files, so actions/cache can save it.
 set -euo pipefail
 
@@ -52,8 +53,10 @@ if "$verify" "$dir" >"$log" 2>&1; then
     exit 0
   fi
 else
-  # Do not let apt reuse a package that failed verification.
-  find "$dir" -mindepth 1 -maxdepth 1 -name '*.deb' -exec rm -f {} +
+  # The check failed or could not run. Nothing restored is trusted, so start
+  # from an empty directory: apt must not reuse a saved index or package.
+  find "$dir" -mindepth 1 -delete
+  mkdir -p "$dir/lists/partial"
 fi
 
 echo "apt-install-cached: saved packages are missing, unverified or do not cover this install; downloading. The offline attempt said:"

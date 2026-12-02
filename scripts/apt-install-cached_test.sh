@@ -43,11 +43,13 @@ esac
 S
 chmod +x "$work/bin/sudo" "$work/bin/apt-get"
 
-# Logs its call; FAKE_VERIFY=fail makes it refuse the saved lists.
+# Logs its call; FAKE_VERIFY=fail makes it refuse the saved lists and
+# FAKE_VERIFY=crash makes it fail the way a broken verifier would.
 cat >"$work/bin/verifier" <<'S'
 #!/usr/bin/env bash
 echo "verify $1" >>"$FAKE_LOG"
 [ "${FAKE_VERIFY:-ok}" = fail ] && { echo "lists not verified" >&2; exit 1; }
+[ "${FAKE_VERIFY:-ok}" = crash ] && { echo "Traceback: verifier crashed" >&2; exit 2; }
 exit 0
 S
 chmod +x "$work/bin/verifier"
@@ -79,14 +81,27 @@ want="verify $work/warm"$'\n'"install $(opts "$work/warm") --no-download alpha b
 # Files that do not verify are never used: no offline install is tried, the
 # saved packages are deleted, and fresh lists and packages are fetched before
 # the final offline install.
-mkdir -p "$work/unverified"
+mkdir -p "$work/unverified/lists"
 : >"$work/unverified/poisoned_1.0_amd64.deb"
+: >"$work/unverified/lists/stale_Packages"
 FAKE_VERIFY=fail FAKE_OFFLINE=ok run unverified "$work/unverified" alpha beta || fail "unverified: exit $?"
 [ ! -e "$work/unverified/poisoned_1.0_amd64.deb" ] || fail "unverified: a package that failed verification was kept for apt to reuse"
+[ ! -e "$work/unverified/lists/stale_Packages" ] || fail "unverified: a saved index that failed verification was kept for apt to reuse"
 o="$(opts "$work/unverified")"
 want="verify $work/unverified"$'\n'"update -qq -o APT::Update::Error-Mode=any -o Dir::State::lists=$work/unverified/lists"$'\n'"install $o --download-only -o Dir::State::status=EMPTY alpha beta"$'\n'"install $o --no-download alpha beta"
 [ "$(cat "$work/unverified.log")" = "$want" ] || fail "unverified: calls differ: $(cat "$work/unverified.log")"
 grep -q "lists not verified" "$work/unverified.out" || fail "unverified: reason not shown: $(cat "$work/unverified.out")"
+
+# A verifier that errors is treated the same way: nothing restored is reused.
+mkdir -p "$work/crashed/lists"
+: >"$work/crashed/poisoned_1.0_amd64.deb"
+: >"$work/crashed/lists/stale_Packages"
+FAKE_VERIFY=crash FAKE_OFFLINE=ok run crashed "$work/crashed" alpha beta || fail "crashed: exit $?"
+[ ! -e "$work/crashed/poisoned_1.0_amd64.deb" ] && [ ! -e "$work/crashed/lists/stale_Packages" ] \
+  || fail "crashed: restored files were kept after the verifier failed"
+if grep -q -e 'no-download' "$work/crashed.log" && [ "$(grep -c -e 'no-download' "$work/crashed.log")" -ne 1 ]; then
+  fail "crashed: an offline install was tried before fresh packages: $(cat "$work/crashed.log")"
+fi
 
 # Cold: verified lists that do not cover it, so update, download, then install
 # offline. The index update is strict and the final install does not download.

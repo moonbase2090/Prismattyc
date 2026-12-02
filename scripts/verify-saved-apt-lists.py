@@ -11,11 +11,12 @@ are already in its archive directory, so this is the only check they get.
 Anything it cannot prove makes the check fail, and the caller then discards the
 saved packages and downloads fresh ones that apt authenticates.
 
-Trusted keys are the ones apt uses: /etc/apt/trusted.gpg, trusted.gpg.d and the
-Signed-By keyring of each configured source (--apt-dir changes /etc/apt;
---keyring replaces the whole set).
+Each repository's lists are checked against its own configured source: the
+InRelease must be signed by a key in that source's Signed-By keyring (or, for a
+source that names none, in apt's trusted keyrings), and lists that match no
+configured source are dropped. --apt-dir changes /etc/apt.
 
-Usage: verify-saved-apt-lists.py DEB_DIR [--apt-dir DIR] [--keyring FILE ...]
+Usage: verify-saved-apt-lists.py DEB_DIR [--apt-dir DIR]
 Exit status: 0 verified, 1 not verified, 2 usage.
 """
 import glob
@@ -26,33 +27,112 @@ import subprocess
 import sys
 import tempfile
 
-SIGNED_BY = re.compile(r"[Ss]igned-[Bb]y\s*[:=]\s*([^\s\]]+)")
+URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:(//)?")
 
 
-def apt_keyrings(apt_dir):
-    """The binary keyrings apt itself would use: the trusted keyrings and every
-    Signed-By file named by a configured source."""
+APT_QUOTED = set('\\|{}[]<>"^~_=!@#$%^&*')
+
+
+def quote_for_list_name(text):
+    """apt's file-name quoting for lists: '/' becomes '_', other odd bytes %xx."""
+    out = []
+    for ch in text:
+        if ch == "/":
+            out.append("_")
+        elif ch in APT_QUOTED or not (0x20 < ord(ch) < 0x7F):
+            out.append("%%%02x" % ord(ch))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def list_prefix(uri, suite):
+    """The file-name prefix apt gives the lists of one source URI and suite."""
+    body = URI_SCHEME.sub("", uri).rstrip("/")
+    return f"{quote_for_list_name(body)}_dists_{quote_for_list_name(suite)}_"
+
+
+def mirror_uris(uri, apt_dir):
+    """Expand mirror+file:LIST to the mirrors the list names; others stay as is."""
+    if not uri.startswith("mirror+file:"):
+        return [uri]
+    path = uri[len("mirror+file:") :]
+    uris = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                fields = line.split()
+                if fields and not fields[0].startswith("#"):
+                    uris.append(fields[0])
+    except OSError:
+        pass
+    return uris
+
+
+def trusted_keyrings(apt_dir):
     found = [os.path.join(apt_dir, "trusted.gpg")]
     for pattern in ("trusted.gpg.d/*.gpg", "trusted.gpg.d/*.pgp"):
         found += sorted(glob.glob(os.path.join(apt_dir, pattern)))
-    sources = [os.path.join(apt_dir, "sources.list")]
-    for pattern in ("sources.list.d/*.list", "sources.list.d/*.sources"):
-        sources += sorted(glob.glob(os.path.join(apt_dir, pattern)))
-    for source in sources:
+    return [k for k in found if os.path.isfile(k)]
+
+
+def source_keyrings(signed_by, apt_dir):
+    """Keyrings that may sign one source: its Signed-By files, or apt's trusted
+    keyrings when it names none. A Signed-By value that is not a binary keyring
+    file (a fingerprint, an inline key, an armored file) gives no keyring."""
+    if not signed_by:
+        return trusted_keyrings(apt_dir)
+    paths = [v.strip() for v in signed_by.split(",") if v.strip()]
+    return [
+        v for v in paths if os.path.isabs(v) and v.endswith((".gpg", ".pgp")) and os.path.isfile(v)
+    ]
+
+
+def deb822_entries(text):
+    for stanza in re.split(r"\n\s*\n", text):
+        fields = {}
+        for line in stanza.splitlines():
+            if line[:1] not in (" ", "\t", "#") and ":" in line:
+                key, _, value = line.partition(":")
+                fields.setdefault(key.strip().lower(), value.strip())
+        if "deb" not in fields.get("types", "").split() or fields.get("enabled", "yes").lower() == "no":
+            continue
+        for uri in fields.get("uris", "").split():
+            for suite in fields.get("suites", "").split():
+                yield uri, suite, fields.get("signed-by", "")
+
+
+ONE_LINE = re.compile(r"^\s*deb\s+(?:\[([^\]]*)\]\s+)?(\S+)\s+(\S+)")
+
+
+def one_line_entries(text):
+    for line in text.splitlines():
+        match = ONE_LINE.match(line)
+        if match:
+            options = dict(o.split("=", 1) for o in (match.group(1) or "").split() if "=" in o)
+            yield match.group(2), match.group(3), options.get("signed-by", "")
+
+
+def apt_sources(apt_dir):
+    """Map list-file prefix -> keyrings of the configured sources that use it."""
+    sources = {}
+    files = [(os.path.join(apt_dir, "sources.list"), one_line_entries)]
+    files += [(f, one_line_entries) for f in sorted(glob.glob(os.path.join(apt_dir, "sources.list.d/*.list")))]
+    files += [(f, deb822_entries) for f in sorted(glob.glob(os.path.join(apt_dir, "sources.list.d/*.sources")))]
+    for path, parse in files:
         try:
-            with open(source, encoding="utf-8", errors="replace") as handle:
+            with open(path, encoding="utf-8", errors="replace") as handle:
                 text = handle.read()
         except OSError:
             continue
-        for path in SIGNED_BY.findall(text):
-            if os.path.isabs(path) and path.endswith((".gpg", ".pgp")):
-                found.append(path)
-    return [k for k in dict.fromkeys(found) if os.path.isfile(k)]
-
-
-def fail(message):
-    print(f"verify-saved-apt-lists: not verified: {message}", file=sys.stderr)
-    return 1
+        for uri, suite, signed_by in parse(text):
+            if suite.endswith("/"):
+                continue
+            keyrings = source_keyrings(signed_by, apt_dir)
+            for real in mirror_uris(uri, apt_dir):
+                found = sources.setdefault(list_prefix(real, suite), [])
+                found += [k for k in keyrings if k not in found]
+    return sources
 
 
 BEGIN_SIGNED = "-----BEGIN PGP SIGNED MESSAGE-----\n"
@@ -135,7 +215,6 @@ def decode_list_name(name):
 
 def main(argv):
     args = argv[1:]
-    keyrings = []
     apt_dir = "/etc/apt"
     if "--apt-dir" in args:
         i = args.index("--apt-dir")
@@ -143,21 +222,12 @@ def main(argv):
             return 2
         apt_dir = args[i + 1]
         del args[i : i + 2]
-    while "--keyring" in args:
-        i = args.index("--keyring")
-        if i + 1 >= len(args):
-            return 2
-        keyrings.append(args[i + 1])
-        del args[i : i + 2]
     if len(args) != 1:
         print(__doc__, file=sys.stderr)
         return 2
     deb_dir = args[0]
     lists = os.path.join(deb_dir, "lists")
-    if not keyrings:
-        keyrings = apt_keyrings(apt_dir)
-    if not keyrings:
-        return fail("no trusted keyring found")
+    configured = apt_sources(apt_dir)
     if not os.path.isdir(lists):
         return fail(f"{lists} is not a directory")
 
@@ -169,9 +239,13 @@ def main(argv):
         if name.endswith("_InRelease"):
             prefix = name[: -len("InRelease")]
             prefixes.add(prefix)
-            text = signed_text(os.path.join(lists, name), keyrings)
+            keyrings = configured.get(prefix)
+            if keyrings is None:
+                bad[prefix] = f"{name} matches no configured apt source"
+                continue
+            text = signed_text(os.path.join(lists, name), keyrings) if keyrings else None
             if text is None:
-                bad[prefix] = f"{name} has no valid signature from a trusted key"
+                bad[prefix] = f"{name} has no valid signature from a key of its own source"
             else:
                 signed_tables[prefix] = sha256_table(text)
 

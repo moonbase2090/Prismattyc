@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The launch splash wordmark no longer freezes or stutters halfway through lighting, which could leave only the first letters solid and the rest faded. This showed up intermittently on both macOS and Windows when the first paint was late or overran a frame. The intro now keeps requesting and presenting frames until it has settled. A restore countdown sitting behind the splash no longer drops that wake, and it also does not keep the host waking every millisecond.
 - Opening a Space, or any `pmux` command, no longer says "pmuxd exited while this client was connected" when the server is still running. The server serves up to 256 control connections at once instead of 64: every agent's mail watcher and every attached window holds one, and a second window that attached every session used to push a busy desktop past the limit, so the next command was cut off. A connection over the limit is now told so ("pmuxd is serving its limit of 256 control connections; close idle clients…"), and a connection that closes while the server is still running names its process and log instead of reporting an exit. `PMUX_MAX_CONTROL_CLIENTS` sets the limit (1 to 4096).
 - The pmux server's log no longer grows without end. Past 32 MiB it moves to `pmux.log.1`, replacing an older copy, both when a new server starts and every minute while one runs. A pane with mail and no agent logs that once per new letter instead of once a minute while the letter waits.
 

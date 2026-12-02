@@ -932,6 +932,18 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_tick_leaves_the_next_frame_already_due() {
+        let mut splash = Splash::new(true);
+        splash.shown_at = Instant::now() - Duration::from_millis(400);
+        splash.last_tick_ms = 0;
+        let next = splash.next_frame_at().expect("main page animates");
+        assert!(
+            next <= Instant::now(),
+            "a late first paint must still wake, not sit in Wait"
+        );
+    }
+
+    #[test]
     fn tick_quantizes_frames_and_only_on_main_page() {
         let mut splash = Splash::new(true);
         splash.last_tick_ms = 0;

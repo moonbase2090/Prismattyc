@@ -99,20 +99,21 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 const UP_WAIT: Duration = Duration::from_secs(30);
 
 // `print!` and `println!` in this binary and its modules go through
-// `output`, so a reader that closes early stops pmux quietly.
-#[path = "pmux/output.rs"]
-mod output;
+// `cli_output`, so a reader that closes early stops pmux quietly. Unit tests
+// keep std's macros, whose output the test harness captures.
+#[cfg(not(test))]
 macro_rules! print {
     ($($arg:tt)*) => {
-        $crate::output::print(format_args!($($arg)*))
+        prismattyc_mux::cli_output::print(format_args!($($arg)*))
     };
 }
+#[cfg(not(test))]
 macro_rules! println {
     () => {
-        $crate::output::print(format_args!("\n"))
+        prismattyc_mux::cli_output::print(format_args!("\n"))
     };
     ($($arg:tt)*) => {
-        $crate::output::print(format_args!("{}\n", format_args!($($arg)*)))
+        prismattyc_mux::cli_output::print(format_args!("{}\n", format_args!($($arg)*)))
     };
 }
 
@@ -545,6 +546,8 @@ fn parse_argv(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 }
 
 fn main() -> Result<()> {
+    // A reader that closes pmux's output early ends pmux quietly.
+    prismattyc_mux::cli_output::stop_when_reader_goes();
     // Before anything starts a child: see keep_std_handles_private.
     prismattyc_mux::platform::keep_std_handles_private();
     if prismattyc_mux::plugins::print_bundled_identity()? {
@@ -8039,7 +8042,9 @@ fn pane_screen_text(
 fn write_save_buffer(path: &Path, text: &str) -> Result<()> {
     if path.as_os_str() == "-" {
         let mut out = io::stdout().lock();
-        output::checked(out.write_all(text.as_bytes()).and_then(|()| out.flush()))?;
+        prismattyc_mux::cli_output::checked(
+            out.write_all(text.as_bytes()).and_then(|()| out.flush()),
+        )?;
         return Ok(());
     }
     std::fs::write(path, text).with_context(|| format!("write {}", path.display()))

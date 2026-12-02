@@ -44,7 +44,7 @@ pub(super) fn run(paths: &Paths, args: Vec<String>) -> Result<()> {
         .map_err(std::io::Error::from)
         .and_then(|()| writeln!(out))
         .and_then(|()| out.flush());
-    crate::output::checked(written)?;
+    prismattyc_mux::cli_output::checked(written)?;
     Ok(())
 }
 

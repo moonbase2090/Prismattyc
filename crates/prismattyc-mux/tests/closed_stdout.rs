@@ -1,10 +1,11 @@
 //! A reader that closes pmux's output early, as `pmux ls | head` or
-//! `pmux ls | grep -q` does, ends pmux quietly and successfully instead of
-//! a panic or an error.
+//! `pmux ls | grep -q` does, ends pmux quietly by SIGPIPE, as it ends other
+//! command-line tools, instead of a panic or an error message.
 #![cfg(unix)]
 
 mod support;
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -74,16 +75,23 @@ impl Drop for Home {
 fn a_reader_that_closes_early_ends_pmux_quietly() {
     let home = Home::new();
     home.run(&["up"]);
-    // Each command has output to write: help text, the session list, and
-    // the pane's screen through a direct write rather than `println!`.
-    let cases: [&[&str]; 3] = [&["--help"], &["ls"], &["save-buffer", "default", "-"]];
+    // Each command has output to write. Help text and the session list come
+    // from pmux itself; the pane's screen through a direct write; the
+    // plug-in list and the update help from library code the CLI calls.
+    let cases: [&[&str]; 5] = [
+        &["--help"],
+        &["ls"],
+        &["save-buffer", "default", "-"],
+        &["plugin", "list"],
+        &["update", "--help"],
+    ];
     for args in cases {
         let read = home.run(args);
         assert!(!read.stdout.is_empty(), "pmux {args:?} printed nothing");
 
         let unread = home.run_into_closed_pipe(args);
         assert!(
-            unread.status.success() && unread.stderr.is_empty(),
+            unread.status.signal() == Some(libc::SIGPIPE) && unread.stderr.is_empty(),
             "pmux {args:?} into a closed pipe: {:?}, stderr {:?}",
             unread.status,
             String::from_utf8_lossy(&unread.stderr)

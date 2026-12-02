@@ -138,8 +138,9 @@ jobs:
 
       # Native proof on each OS: the server saves when the system ends it
       # (SIGTERM on Linux and macOS, WM_ENDSESSION on Windows).
+      # Same release binaries as the crash-recovery step.
       - name: Prove the server saves when the system ends it
-        run: python scripts/test-save-on-shutdown.py --bins target/supervision-proof/release
+        run: python scripts/test-save-on-shutdown.py --bins target/plugin-proof/release
 
       # Native proof on each OS: an app pane's input follows the server
       # through a restart instead of dropping every key.

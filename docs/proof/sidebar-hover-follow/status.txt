@@ -1,14 +1,15 @@
 headless presented-frame capture (production graphite paint_sidebar)
-revision: reviewed pull request head
+revision: $PRISMATTYC_PROOF_REVISION (git rev-parse HEAD of the tree under test)
 size: 800x480
 
 environment:
-  os: clean VM, Linux aarch64 (Debian bookworm)
+  os: fresh Debian bookworm container (Linux aarch64) inside a Linux virtual machine
   rustc: 1.90.0 (1159e78c4 2025-09-14)
   host: aarch64-unknown-linux-gnu
   packages: pkg-config libfontconfig1-dev libfreetype6-dev
 
 command:
+  export PRISMATTYC_PROOF_REVISION="$(git rev-parse HEAD)"
   cargo test --locked -p prismattyc-host --bin prismattyc-host \
     sidebar_hover_highlight_follows_and_clears_in_presented_frames -- --nocapture
 

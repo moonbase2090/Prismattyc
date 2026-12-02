@@ -491,3 +491,54 @@ fn a_snapshot_of_exactly_the_limit_restores_and_one_byte_more_is_refused() {
     assert_eq!((terminal.columns(), terminal.rows()), (30, 5));
     assert!(runs(&terminal, 0).0.starts_with("from the pane"));
 }
+
+#[test]
+fn keys_encode_with_the_modes_the_program_set() {
+    use prismattyc_keys::Mods;
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::NONE
+    };
+    let mut terminal = PageTerminal::new(20, 4, 0);
+    let key = |t: &PageTerminal, key: &str, code: &str, mods: Mods| t.encode_key(key, code, mods);
+
+    assert_eq!(
+        key(&terminal, "c", "KeyC", ctrl).as_deref(),
+        Some(&[0x03][..])
+    );
+    assert_eq!(key(&terminal, "Shift", "ShiftLeft", Mods::NONE), None);
+    assert_eq!(
+        key(&terminal, "ArrowUp", "ArrowUp", Mods::NONE).as_deref(),
+        Some(&b"\x1b[A"[..])
+    );
+    assert_eq!(
+        key(&terminal, "Enter", "Enter", ctrl).as_deref(),
+        Some(&b"\x1b[27;5;13~"[..])
+    );
+
+    // DECCKM: unmodified arrows switch to SS3.
+    terminal.feed(b"\x1b[?1h");
+    assert_eq!(
+        key(&terminal, "ArrowUp", "ArrowUp", Mods::NONE).as_deref(),
+        Some(&b"\x1bOA"[..])
+    );
+
+    // modifyOtherKeys level 1 leaves Ctrl+Enter as CR.
+    terminal.feed(b"\x1b[>4;1m");
+    assert_eq!(
+        key(&terminal, "Enter", "Enter", ctrl).as_deref(),
+        Some(&b"\r"[..])
+    );
+
+    // Kitty report-all wins over modifyOtherKeys and DECCKM's Enter rules.
+    terminal.feed(b"\x1b[>9u");
+    assert_eq!(
+        key(&terminal, "Enter", "Enter", ctrl).as_deref(),
+        Some(&b"\x1b[13;5u"[..])
+    );
+    // Kitty disambiguate keeps arrows in CSI form under DECCKM.
+    assert_eq!(
+        key(&terminal, "ArrowUp", "ArrowUp", Mods::NONE).as_deref(),
+        Some(&b"\x1b[A"[..])
+    );
+}

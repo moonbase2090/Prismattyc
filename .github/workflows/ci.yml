@@ -145,6 +145,11 @@ jobs:
       - name: Prove the server saves when the system ends it
         run: python scripts/test-save-on-shutdown.py --bins target/supervision-proof/release
 
+      # Native proof on each OS: an app pane's input follows the server
+      # through a restart instead of dropping every key.
+      - name: Prove pane input follows a restarted server
+        run: cargo test --locked -p prismattyc-host --bin prismattyc-host -- --exact attach_log::tests::writer_follows_the_server_through_a_restart attach_log::tests::a_write_whose_reply_was_lost_is_never_sent_twice
+
       - name: Build the complete matched native installation
         if: runner.os != 'macOS'
         env:
@@ -371,6 +376,35 @@ jobs:
           [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           rustup target add wasm32-unknown-unknown
           cargo check -p prismattyc-labs --target wasm32-unknown-unknown --locked
+
+      - name: Check the emulator's parser and screen state on wasm32
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-emulator --target wasm32-unknown-unknown --no-default-features --locked
+
+      - name: Test the emulator's parser and screen state without the PTY
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          cargo test -p prismattyc-emulator --no-default-features --locked --no-fail-fast
+
+      - name: Check the page terminal core on wasm32
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-web --target wasm32-unknown-unknown --locked
 
   test:
     name: Test

@@ -3723,6 +3723,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "prismattyc-web"
+version = "0.3.86"
+dependencies = [
+ "prismattyc-core",
+ "prismattyc-emulator",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "prismattyc-winres"
 version = "0.3.86"
 dependencies = [

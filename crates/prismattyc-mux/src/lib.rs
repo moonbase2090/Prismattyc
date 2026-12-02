@@ -44,6 +44,7 @@ pub mod mail_liveness;
 pub mod mailbox;
 mod pane_log;
 mod pane_log_persist;
+pub mod pane_stream;
 mod process_lock;
 pub mod procinfo;
 pub mod program_resume;

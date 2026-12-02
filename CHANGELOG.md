@@ -7,6 +7,7 @@
 ### Fixed
 
 - The Spaces sidebar hover highlight follows the pointer from row to row and clears when the pointer leaves the sidebar. It used to stay on the first row it lit.
+- The launch splash wordmark no longer freezes or stutters halfway through lighting, which could leave only the first letters solid and the rest faded. This showed up intermittently on both macOS and Windows when the first paint was late or overran a frame. The intro now keeps requesting and presenting frames until it has settled. A restore countdown sitting behind the splash no longer drops that wake, and it also does not keep the host waking every millisecond.
 
 ## [0.3.87] - 2026-12-02
 

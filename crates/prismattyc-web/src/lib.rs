@@ -8,6 +8,7 @@
 
 use prismattyc_core::{CellRange, Color, Style, UnderlineStyle};
 use prismattyc_emulator::{CursorShape, Emulator, EmulatorStateV1};
+use prismattyc_keys::{encode, Mods};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -527,6 +528,24 @@ impl PageTerminal {
             cursor_keys_app: self.emulator.cursor_keys_app(),
             bracketed_paste: self.emulator.bracketed_paste(),
         }
+    }
+
+    /// The bytes a key press sends the program, from the desktop app's
+    /// encoder and this terminal's keyboard modes. `key` and `code` are a
+    /// browser `KeyboardEvent`'s values. `None` when the key writes nothing.
+    pub fn encode_key(&self, key: &str, code: &str, mods: Mods) -> Option<Vec<u8>> {
+        let modes = self.input_modes();
+        encode::encode(
+            encode::Key::from_key_value(key),
+            encode::Code::from_name(code),
+            None,
+            mods,
+            encode::Modes {
+                kitty_flags: modes.kitty_flags,
+                modify_other_keys: modes.modify_other_keys,
+                cursor_keys_app: modes.cursor_keys_app,
+            },
+        )
     }
 
     /// Bytes the emulator owes the program (DSR, DA and similar replies), in order.

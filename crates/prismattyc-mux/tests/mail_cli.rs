@@ -508,10 +508,21 @@ fn a_full_daemon_says_so_instead_of_claiming_it_exited() {
     drop(held);
 }
 
+/// Sends one request and reads one response line. A refused connection may
+/// already be closed when the request is written; its refusal is still waiting
+/// to be read, so a broken pipe on the write is not the answer.
 fn roundtrip(stream: &mut UnixStream, request: &ControlRequest) -> ControlResponse {
     let mut bytes = serde_json::to_vec(request).expect("encode request");
     bytes.push(b'\n');
-    stream.write_all(&bytes).expect("write request");
+    if let Err(error) = stream.write_all(&bytes) {
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ),
+            "write request: {error:?}"
+        );
+    }
     let mut line = String::new();
     BufReader::new(stream.try_clone().expect("clone stream"))
         .read_line(&mut line)

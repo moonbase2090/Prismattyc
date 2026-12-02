@@ -2110,20 +2110,19 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
     host.last_pulse_step = 0;
     frame(host);
     let mut retained = full_frame_oracle(host);
-    let started = Instant::now();
-    let mut step = 0u8;
-    while started.elapsed() < Duration::from_secs(10) {
-        // Keep the pane in the active dot window while the terminal itself is
-        // idle. The loop exercises every quantized pulse step in the Xvfb
-        // retained-buffer oracle for a full ten seconds.
+    // Paint takes the step from `last_pulse_step`, not the clock, so the
+    // steps are driven directly: every step three times over, each wrap from
+    // the last step back to the first included. Waiting on the clock between
+    // frames would add nothing but time to the window child's deadline.
+    for step in (1..=3 * PULSE_STEPS as usize).map(|n| (n % PULSE_STEPS as usize) as u8) {
+        // Keep the pane in the active dot window while the terminal itself
+        // is idle.
         host.mux.focus(focused);
         host.mux.focused_mut().last_output_at = Some(Instant::now());
-        step = step.wrapping_add(1) % PULSE_STEPS as u8;
         host.last_pulse_step = step;
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
         assert_eq!(retained, full_frame_oracle(host));
-        thread::sleep(Duration::from_millis(70));
     }
     host.tab_strip_mode = prior_tab_strip_mode;
 }

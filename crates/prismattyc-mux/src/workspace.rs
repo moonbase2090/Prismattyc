@@ -102,6 +102,15 @@ pub(crate) fn socket_key(socket: &Path) -> String {
     )
 }
 
+/// The saved-workspace version this build writes.
+pub const WORKSPACE_VERSION: u32 = 1;
+
+/// The versions this build restores. A server of the previous protocol
+/// generation saves the workspace a live update falls back to, so a change
+/// to the file keeps the previous version here, with its reader, until that
+/// generation is left behind.
+pub const READABLE_WORKSPACE_VERSIONS: &[u32] = &[WORKSPACE_VERSION];
+
 pub fn load(socket: &Path) -> Result<Option<Workspace>> {
     load_from(&path(socket))
 }
@@ -115,7 +124,7 @@ pub fn load_from(path: &Path) -> Result<Option<Workspace>> {
     };
     let saved: Workspace = serde_json::from_slice(&bytes).context("parse saved workspace")?;
     ensure!(
-        saved.version == 1,
+        READABLE_WORKSPACE_VERSIONS.contains(&saved.version),
         "unsupported workspace version {}",
         saved.version
     );
@@ -164,7 +173,7 @@ impl Workspace {
             .space_open_runs_commands
             .unwrap_or_default();
         let mut saved = Self {
-            version: 1,
+            version: WORKSPACE_VERSION,
             next_ids: NextIds {
                 session: 1,
                 window: 1,
@@ -427,7 +436,7 @@ impl Workspace {
             });
         }
         Ok(Self {
-            version: 1,
+            version: WORKSPACE_VERSION,
             next_ids,
             sessions,
             view: None,

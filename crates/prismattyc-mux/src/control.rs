@@ -42,7 +42,13 @@ use crate::{
 /// The control protocol's generation. Within a generation requests and
 /// replies only grow, so clients and servers of different releases still
 /// connect; a request from another generation is refused. See [`crate::compat`].
-pub const PROTOCOL_VERSION: u16 = 1;
+/// The `test-next-generation` feature (never in a release) builds one ahead,
+/// to prove updating a server of this generation.
+pub const PROTOCOL_VERSION: u16 = if cfg!(feature = "test-next-generation") {
+    2
+} else {
+    1
+};
 const DEFAULT_EVENT_CAPACITY: usize = 256;
 const MAX_EVENT_CAPACITY: usize = 4096;
 const MAX_EVENT_BATCH: usize = 256;
@@ -18858,6 +18864,148 @@ function Read-Exact([int]$Count) {
             crate::activity::ActivityKind::TurnFinished
         );
         assert_eq!(server.plane().lock().unwrap().sequence(), 0);
+    }
+
+    #[test]
+    fn the_previous_generations_update_requests_reach_todays_server() {
+        use crate::compat::previous::{Connection, Refused};
+        // The server here is this build's. Built a generation ahead
+        // (`test-next-generation`) it rightly refuses the previous
+        // generation's requests; the cross-generation proof covers that.
+        if crate::compat::previous::GENERATION != PROTOCOL_VERSION {
+            return;
+        }
+        let (plane, _, _) = fixture(8);
+        let expected: Vec<(u64, String)> = plane
+            .domain
+            .sessions()
+            .map(|session| (session.id.get(), session.name.clone()))
+            .collect();
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let mut old = Connection::open(server.path(), Duration::from_secs(5)).unwrap();
+
+        let info = old.server_info().unwrap();
+        assert_eq!(info.package_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.pid, std::process::id());
+        let sessions: Vec<(u64, String)> = old
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .map(|session| (session.id, session.name))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(sessions, expected);
+
+        // A refusal comes back as the server worded it.
+        let error = old.shutdown_server(999).unwrap_err();
+        let refused = error.downcast_ref::<Refused>().expect("a refusal");
+        assert_eq!(refused.request, "shutdown_server");
+        assert!(!refused.code.is_empty(), "{refused:?}");
+        let error = old
+            .handoff_upgrade(999, Path::new("/nonexistent/pmuxd"))
+            .unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
+
+        // The idle stop checks and stops in one step: refused while a
+        // session runs, accepted once the sessions are gone.
+        let client = old.register_client().unwrap();
+        assert!(client > 0);
+        let error = old.shutdown_idle(client).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<Refused>()
+                .map(|refused| refused.request),
+            Some("shutdown_idle"),
+            "{error:#}"
+        );
+        for (session_id, _) in &expected {
+            old.destroy_session(*session_id).unwrap();
+        }
+        assert!(old.sessions().unwrap().is_empty());
+        old.shutdown_idle(client).unwrap();
+        drop(server);
+    }
+
+    /// The previous protocol generation's saved workspace and live-update
+    /// record, written once from a live pane by
+    /// `write_the_previous_generations_files`. Replace them only when the
+    /// previous generation moves on; never to make a reader change pass.
+    #[cfg(unix)]
+    fn previous_generation_file(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/previous-generation")
+            .join(name)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "writes the previous generation's files; run only when the generation is bumped"]
+    fn write_the_previous_generations_files() {
+        let (mut plane, _, _) = live_fixture("previous-generation");
+        let workspace = plane.saved_workspace().unwrap();
+        let live = plane.live.as_mut().unwrap();
+        live.quiesce_for_handoff(crate::handoff::QUIESCE_TIMEOUT)
+            .unwrap();
+        let panes = live.export_handoff().unwrap();
+        let record = crate::handoff::HandoffRecord {
+            format: crate::handoff::HANDOFF_FORMAT,
+            from_version: env!("CARGO_PKG_VERSION").into(),
+            listener_fd: 3,
+            lock_fd: 4,
+            workspace: workspace.clone(),
+            panes: panes.iter().map(|(pane, _)| pane.clone()).collect(),
+        };
+        let dir = previous_generation_file("");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            previous_generation_file("workspace.json"),
+            serde_json::to_vec_pretty(&workspace).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            previous_generation_file(&format!(
+                "handoff-format-{}.json",
+                crate::handoff::HANDOFF_FORMAT
+            )),
+            serde_json::to_vec_pretty(&record).unwrap(),
+        )
+        .unwrap();
+        let _ = plane.live.as_mut().unwrap().resume_after_handoff();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn this_build_takes_over_from_the_previous_generations_files() {
+        let workspace = crate::workspace::load_from(&previous_generation_file("workspace.json"))
+            .unwrap()
+            .expect("the previous generation's workspace");
+        assert!(!workspace.sessions.is_empty());
+        assert!(workspace.sessions.iter().any(|session| session
+            .windows
+            .iter()
+            .any(|window| !window.panes.is_empty())));
+
+        // The record's format is one this build lists in its probe, so the
+        // previous server hands over, and the record reads.
+        let formats = crate::handoff::READABLE_HANDOFF_FORMATS;
+        let mut read = 0;
+        for format in formats {
+            let path = previous_generation_file(&format!("handoff-format-{format}.json"));
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let record: crate::handoff::HandoffRecord = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            crate::handoff::check_format(record.format).unwrap();
+            assert!(!record.panes.is_empty(), "a live pane was handed over");
+            assert_eq!(record.workspace.sessions.len(), workspace.sessions.len());
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "no previous-generation record among formats {formats:?}"
+        );
     }
 
     /// A pane stream's client: the open line, then frames.

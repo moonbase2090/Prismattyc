@@ -98,6 +98,24 @@ use prismattyc_mux::{
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const UP_WAIT: Duration = Duration::from_secs(30);
 
+// `print!` and `println!` in this binary and its modules go through
+// `output`, so a reader that closes early stops pmux quietly.
+#[path = "pmux/output.rs"]
+mod output;
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::output::print(format_args!($($arg)*))
+    };
+}
+macro_rules! println {
+    () => {
+        $crate::output::print(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::output::print(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
 #[path = "pmux/activity_emit.rs"]
 mod activity_emit;
 #[path = "pmux/dir.rs"]
@@ -8021,8 +8039,7 @@ fn pane_screen_text(
 fn write_save_buffer(path: &Path, text: &str) -> Result<()> {
     if path.as_os_str() == "-" {
         let mut out = io::stdout().lock();
-        out.write_all(text.as_bytes())?;
-        out.flush()?;
+        output::checked(out.write_all(text.as_bytes()).and_then(|()| out.flush()))?;
         return Ok(());
     }
     std::fs::write(path, text).with_context(|| format!("write {}", path.display()))

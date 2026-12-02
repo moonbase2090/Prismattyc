@@ -68,6 +68,7 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use prismattyc_mux::cli_output::ReaderGone;
 use prismattyc_mux::walkthrough::{
     boss_matches, bundled_boss, bundled_catalog, detect_step, load_progress, mux_detected,
     progress_path, reset_progress, save_progress, scoped_boss_space, BossVerdict, Catalog, Cursor,
@@ -97,6 +98,25 @@ use prismattyc_mux::{
 
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const UP_WAIT: Duration = Duration::from_secs(30);
+
+// `print!` and `println!` in this binary and its modules go through
+// `cli_output`, so a reader that closes early stops pmux quietly. Unit tests
+// keep std's macros, whose output the test harness captures.
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => {
+        prismattyc_mux::cli_output::print(format_args!($($arg)*))
+    };
+}
+#[cfg(not(test))]
+macro_rules! println {
+    () => {
+        prismattyc_mux::cli_output::print(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        prismattyc_mux::cli_output::print(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
 
 #[path = "pmux/activity_emit.rs"]
 mod activity_emit;
@@ -405,6 +425,39 @@ enum Cli {
     },
 }
 
+/// How a reader that closes this command's output early ends it: with
+/// success when the command only reads (help, lists, a pane's screen), by
+/// SIGPIPE when it may change something and so may not have finished. A
+/// command not named here counts as one that changes something.
+fn when_reader_goes(cli: &Cli) -> ReaderGone {
+    let (verb, rest) = match cli {
+        Cli::Help | Cli::Version => return ReaderGone::Succeed,
+        // Help printed before a usage error: the status stays a failure.
+        Cli::MissingCommand | Cli::Unknown { .. } => return ReaderGone::Signal,
+        Cli::Verb { verb, rest, .. } => (verb, rest),
+    };
+    let first = rest.first().map(String::as_str);
+    let only_reads = matches!(first, Some("--help" | "-h"))
+        || match verb {
+            Verb::Ls
+            | Verb::Whoami
+            | Verb::SaveBuffer
+            | Verb::RenderStatus
+            | Verb::Clients
+            | Verb::Versions
+            | Verb::Dir
+            | Verb::Completions => true,
+            Verb::Plugin => matches!(first, None | Some("list" | "inspect" | "pending")),
+            Verb::Space | Verb::Layout => first == Some("ls"),
+            _ => false,
+        };
+    if only_reads {
+        ReaderGone::Succeed
+    } else {
+        ReaderGone::Signal
+    }
+}
+
 const VERBS: &[(&str, Verb)] = &[
     ("tutorial", Verb::Tutorial),
     ("skills", Verb::Skills),
@@ -527,6 +580,9 @@ fn parse_argv(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 }
 
 fn main() -> Result<()> {
+    // A reader that closes pmux's output early ends pmux quietly; how is
+    // decided once the command line is read.
+    prismattyc_mux::cli_output::stop_when_reader_goes(ReaderGone::Signal);
     // Before anything starts a child: see keep_std_handles_private.
     prismattyc_mux::platform::keep_std_handles_private();
     if prismattyc_mux::plugins::print_bundled_identity()? {
@@ -539,6 +595,7 @@ fn main() -> Result<()> {
     // same code here is allowed because `main` is already above 30
     // (PT-280).
     let cli = parse_argv(std::env::args().skip(1))?;
+    prismattyc_mux::cli_output::stop_when_reader_goes(when_reader_goes(&cli));
     let Cli::Verb {
         globals,
         verb,
@@ -4093,6 +4150,13 @@ fn cmd_doctor(paths: &Paths, key: Option<String>) -> Result<()> {
     println!(
         "pmuxd running version: {daemon_version} (installed pmux: {})",
         env!("CARGO_PKG_VERSION")
+    );
+    println!(
+        "{}",
+        protocol_report(prismattyc_mux::compat::negotiate(
+            &paths.socket,
+            std::time::Duration::from_secs(2),
+        ))
     );
     let registered = client.request(|request_id| ControlRequest::RegisterClient {
         version: PROTOCOL_VERSION,
@@ -8014,8 +8078,9 @@ fn pane_screen_text(
 fn write_save_buffer(path: &Path, text: &str) -> Result<()> {
     if path.as_os_str() == "-" {
         let mut out = io::stdout().lock();
-        out.write_all(text.as_bytes())?;
-        out.flush()?;
+        prismattyc_mux::cli_output::checked(
+            out.write_all(text.as_bytes()).and_then(|()| out.flush()),
+        )?;
         return Ok(());
     }
     std::fs::write(path, text).with_context(|| format!("write {}", path.display()))
@@ -8807,6 +8872,35 @@ impl Client {
     }
 }
 
+/// `pmux doctor`'s line for the server's protocol generation and features.
+fn protocol_report(answer: Result<prismattyc_mux::compat::ServerCompat>) -> String {
+    use prismattyc_mux::compat::ServerCompat;
+    match answer {
+        Ok(ServerCompat::Compatible { features, .. }) => {
+            let missing: Vec<&str> = prismattyc_mux::compat::FEATURES
+                .iter()
+                .filter(|feature| !features.contains(feature.name))
+                .map(|feature| feature.label)
+                .collect();
+            if missing.is_empty() {
+                format!(
+                    "pmuxd protocol: generation {PROTOCOL_VERSION}, every feature this pmux uses"
+                )
+            } else {
+                format!(
+                    "pmuxd protocol: generation {PROTOCOL_VERSION}; it lacks {} (update it to use them)",
+                    missing.join(", ")
+                )
+            }
+        }
+        Ok(ServerCompat::Mismatch { server_generation }) => format!(
+            "pmuxd protocol: generation {server_generation}, not {PROTOCOL_VERSION}. {}",
+            prismattyc_mux::compat::mismatch_message(server_generation).0
+        ),
+        Err(error) => format!("pmuxd protocol: unknown ({error:#})"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9475,6 +9569,38 @@ mod tests {
             globals: Globals::default(),
             verb,
             rest: argv(rest),
+        }
+    }
+
+    #[test]
+    fn only_commands_that_read_succeed_when_their_reader_goes() {
+        let ends = |words: &[&str]| when_reader_goes(&parse_argv(argv(words)).unwrap());
+        for reads in [
+            &["--help"][..],
+            &["--version"],
+            &["ls"],
+            &["list"],
+            &["save-buffer", "work", "-"],
+            &["plugin", "list"],
+            &["plugin"],
+            &["space", "ls"],
+            &["update", "--help"],
+            &["uninstall", "-h"],
+        ] {
+            assert_eq!(ends(reads), ReaderGone::Succeed, "{reads:?}");
+        }
+        for changes in [
+            &["new", "--no-attach", "work"][..],
+            &["update"],
+            &["uninstall", "--yes"],
+            &["plugin", "install", "monitor"],
+            &["space", "open", "desk"],
+            &["restart"],
+            &["send", "work", "--help"],
+            &[],
+            &["no-such-command"],
+        ] {
+            assert_eq!(ends(changes), ReaderGone::Signal, "{changes:?}");
         }
     }
 

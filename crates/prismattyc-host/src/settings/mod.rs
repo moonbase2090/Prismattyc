@@ -203,7 +203,9 @@ impl Panel {
         match self.server {
             ServerState::Running => Some(CardAction::Stop),
             ServerState::Stopped { .. } | ServerState::Failed(_) => Some(CardAction::Start),
-            ServerState::Starting => None,
+            // Stop saves every session first, with requests of this app's
+            // generation, which a server of another generation refuses.
+            ServerState::Starting | ServerState::Incompatible { .. } => None,
         }
     }
 
@@ -237,10 +239,17 @@ impl Panel {
             ServerState::Starting => ("Starting", StatusTone::Notice),
             ServerState::Stopped { .. } => ("Stopped", StatusTone::Notice),
             ServerState::Failed(_) => ("Failed", StatusTone::Failed),
+            ServerState::Incompatible { .. } => ("Needs update", StatusTone::Failed),
         };
         let status = match (&self.server, self.live) {
             _ if self.server_busy => "Update or restart in progress".to_owned(),
             (ServerState::Failed(message), _) => message.lines().next().unwrap_or("").to_owned(),
+            (
+                ServerState::Incompatible {
+                    server_generation, ..
+                },
+                _,
+            ) => prismattyc_mux::compat::mismatch_message(*server_generation).0,
             (ServerState::Running, Some((sessions, spaces))) => {
                 format!("pmux server · {}", counts_label(sessions, spaces))
             }

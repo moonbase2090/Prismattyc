@@ -15,6 +15,8 @@ path = "src/main.rs"
 default = []
 # opt-in wgpu present. Softbuffer stays the default path.
 gpu = ["dep:wgpu", "dep:pollster"]
+# Test only, never in a release: see prismattyc-mux's feature of this name.
+test-next-generation = ["prismattyc-mux/test-next-generation"]
 
 [dependencies]
 prismattyc-process = { path = "../prismattyc-process" }

@@ -59,6 +59,9 @@ arboard = "3.6"
 # activity-monitor tool, which only uses the library, leaves it out.
 default = ["logind"]
 logind = ["dep:zbus"]
+# Test only, never in a release: build this crate one protocol generation
+# ahead, to prove an update of a server of the current generation.
+test-next-generation = []
 
 [dev-dependencies]
 wit-component = "=0.239.0"

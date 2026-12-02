@@ -39,8 +39,16 @@ use crate::{
     GeometryError, PaneId, PaneLayout, SessionId, WindowId, DEFAULT_MIN_COLS, DEFAULT_MIN_ROWS,
 };
 
-/// First public control-plane protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// The control protocol's generation. Within a generation requests and
+/// replies only grow, so clients and servers of different releases still
+/// connect; a request from another generation is refused. See [`crate::compat`].
+/// The `test-next-generation` feature (never in a release) builds one ahead,
+/// to prove updating a server of this generation.
+pub const PROTOCOL_VERSION: u16 = if cfg!(feature = "test-next-generation") {
+    2
+} else {
+    1
+};
 const DEFAULT_EVENT_CAPACITY: usize = 256;
 const MAX_EVENT_CAPACITY: usize = 4096;
 const MAX_EVENT_BATCH: usize = 256;
@@ -54,6 +62,7 @@ const _: () = assert!(
 /// Pane-state recovery is streamed in bounded response frames.
 const PANE_STATE_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_PANE_STATE_BYTES: usize = 256 * 1024 * 1024;
+mod pane_stream;
 mod pane_write;
 pub use pane_write::PaneWriteSubmit;
 
@@ -559,10 +568,6 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn write_ended_with_cr(data: &str) -> bool {
-    data.as_bytes().last() == Some(&b'\r')
-}
-
 fn dirty_input_still_open(
     last_controller_write_at_ms: Option<u64>,
     last_write_ended_with_cr: bool,
@@ -607,6 +612,13 @@ pub enum ControlRequest {
         version: u16,
         request_id: u64,
     },
+    /// The bootstrap question: the server's generation, release and features.
+    /// Always framed as generation 1 and answered whatever the client's
+    /// generation, so any client can learn which server it reached.
+    Hello {
+        version: u16,
+        request_id: u64,
+    },
     /// A pane's working directory, for the go-to-directory picker.
     PaneDirectory {
         version: u16,
@@ -639,6 +651,17 @@ pub enum ControlRequest {
         /// Idle wait after catch-up. Zero returns catch-up and ends.
         #[serde(default)]
         timeout_ms: u32,
+    },
+    /// Open a binary pane stream on this connection (see `crate::pane_stream`).
+    /// After a successful reply the connection carries only binary frames.
+    OpenPaneStream {
+        version: u16,
+        request_id: u64,
+        pane_id: u64,
+        /// The last pane-log event the client has; 0 starts from a snapshot.
+        from_seq: u64,
+        cols: u16,
+        rows: u16,
     },
     /// Stream a pane's complete emulator snapshot for a fresh host replica.
     ReadPaneState {
@@ -1171,6 +1194,10 @@ impl ControlRequest {
                 version,
                 request_id,
             }
+            | Self::Hello {
+                version,
+                request_id,
+            }
             | Self::PaneDirectory {
                 version,
                 request_id,
@@ -1195,6 +1222,11 @@ impl ControlRequest {
                 ..
             }
             | Self::ReadPaneState {
+                version,
+                request_id,
+                ..
+            }
+            | Self::OpenPaneStream {
                 version,
                 request_id,
                 ..
@@ -1522,6 +1554,8 @@ impl ControlRequest {
             | Self::PublishActivity { .. }
             | Self::ReadActivity { .. }
             | Self::ServerInfo { .. }
+            | Self::Hello { .. }
+            | Self::OpenPaneStream { .. }
             | Self::PaneDirectory { .. }
             | Self::Ping { .. }
             | Self::Snapshot { .. }
@@ -1625,6 +1659,23 @@ pub enum ControlResponseData {
     ServerInfo {
         package_version: String,
         pid: u32,
+    },
+    /// A pane stream is open; binary frames follow on this connection.
+    PaneStreamOpened {
+        /// The pane-log event the first frames continue after.
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        /// Who holds the pane's input lease, if anyone.
+        lease: Option<u64>,
+        /// This connection's client, registered when the stream opened.
+        client_id: u64,
+    },
+    /// The answer to `hello`. A client ignores feature names it does not know.
+    Hello {
+        generation: u16,
+        package_version: String,
+        features: Vec<String>,
     },
     PaneDirectory {
         directory: crate::dir_list::PaneDirectory,
@@ -1868,7 +1919,7 @@ pub struct ControlError {
 }
 
 impl ControlError {
-    fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -2511,6 +2562,8 @@ pub struct ControlPlane {
     latest_client: HashMap<u64, ClientId>,
     /// Clients that sent `Resize { host: true }`.
     host_clients: HashSet<ClientId>,
+    /// Clients that opened a pane stream, least recently sized first.
+    stream_clients: Vec<ClientId>,
     /// `[mux] remote_size` policy.
     remote_size: RemoteSizePolicy,
     /// Per-pane inject hide/stuck watermark.
@@ -2644,6 +2697,7 @@ impl ControlPlane {
             host_viewports,
             latest_client: HashMap::new(),
             host_clients: HashSet::new(),
+            stream_clients: Vec::new(),
             remote_size: RemoteSizePolicy::Latest,
             mail_inject: HashMap::new(),
             mail_inject_last: HashMap::new(),
@@ -3178,10 +3232,10 @@ impl ControlPlane {
         }
     }
 
-    fn drain_live(&mut self) {
-        let (notices, activity) = match self.live.as_mut() {
+    fn drain_live(&mut self) -> bool {
+        let (notices, activity, more) = match self.live.as_mut() {
             Some(live) => live.drain(),
-            None => return,
+            None => return false,
         };
         if let Some(sink) = self.supervisor.as_ref() {
             for notice in notices {
@@ -3198,6 +3252,7 @@ impl ControlPlane {
             }
             self.emit_output_activity(tick.pane_id, tick.revision, tick.child_alive, tick.nbytes);
         }
+        more
     }
 
     pub fn sequence(&self) -> u64 {
@@ -4805,6 +4860,11 @@ impl ControlPlane {
                 ),
             );
         }
+        // Hello is answered across generations: it is how a client learns
+        // which side to update.
+        if let ControlRequest::Hello { .. } = request {
+            return ControlResponse::ok(request_id, crate::compat::hello());
+        }
         if version != PROTOCOL_VERSION {
             return ControlResponse::error(
                 request_id,
@@ -4854,6 +4914,7 @@ impl ControlPlane {
                 package_version: env!("CARGO_PKG_VERSION").into(),
                 pid: std::process::id(),
             }),
+            ControlRequest::Hello { .. } => Ok(crate::compat::hello()),
             ControlRequest::Ping { .. } => Ok(ControlResponseData::Pong),
             ControlRequest::PaneDirectory { pane_id, .. } => {
                 let directory = self
@@ -4880,6 +4941,10 @@ impl ControlPlane {
             ControlRequest::ReadPaneState { .. } => Err(ControlError::new(
                 ControlErrorCode::Internal,
                 "ReadPaneState is served on the client thread, never under the plane lock",
+            )),
+            ControlRequest::OpenPaneStream { .. } => Err(ControlError::new(
+                ControlErrorCode::Internal,
+                "a pane stream is served on the client thread, never under the plane lock",
             )),
             ControlRequest::RegisterClient { .. } => {
                 let client = self.domain.mint_client().map_err(control_domain_error)?;
@@ -4999,6 +5064,7 @@ impl ControlPlane {
                 self.client_viewports.remove(&client);
                 self.client_agents.remove(&client);
                 self.host_clients.remove(&client);
+                self.stream_clients.retain(|stream| *stream != client);
                 for window_raw in viewport_windows {
                     let owner_before = self.size_owner_for(window_raw);
                     if self.latest_client.get(&window_raw) == Some(&client) {
@@ -5035,73 +5101,7 @@ impl ControlPlane {
                         format!("write payload exceeds {MAX_SPAWN_BYTES} bytes"),
                     ));
                 }
-                let client = self.require_active_client(client_raw)?;
-                let pane = pane_id(pane_raw)?;
-                self.require_client_space(client, pane)?;
-                if self.host_clients.contains(&client) {
-                    self.mark_host_latest(pane);
-                }
-                // Holder, or lease-free when no controller. Observers of a
-                // held pane still fail.
-                self.domain
-                    .allow_write(pane, client)
-                    .map_err(control_domain_error)?;
-                // Authoritative dirty gate (PT-140): a lease-free writer must
-                // not land bytes in a partial line someone else is typing.
-                // The holder is exempt — its own keystrokes are the dirt.
-                let controller = self.domain.controller(pane).map_err(control_domain_error)?;
-                if controller.is_none() && self.pane_ledger(pane_raw).dirty_input {
-                    return Err(ControlError::new(
-                        ControlErrorCode::InputDirty,
-                        "pane has unsubmitted input; take the lease (pmux send --force) to write",
-                    ));
-                }
-                let siblings = self.sync_siblings(pane, pane_raw);
-                let nbytes = data.len();
-                let ended_cr = write_ended_with_cr(&data);
-                let clears_attention = self.attention.contains_key(&pane_raw);
-                if clears_attention {
-                    self.ensure_sequence_capacity()?;
-                }
-                let live = self.live.as_mut().ok_or_else(|| {
-                    ControlError::new(
-                        ControlErrorCode::InputRouteUnavailable,
-                        "controller authority verified, but this plane has no live PTY runtime",
-                    )
-                })?;
-                let bytes = data.into_bytes();
-                match live.write(pane_raw, bytes.clone()) {
-                    Ok(()) => {
-                        for sibling in siblings {
-                            // Sibling fan-out is best-effort. Swallow
-                            // Backpressure/Disconnected/UnknownPane; the
-                            // focused pane already accepted the write.
-                            let _ = live.write(sibling, bytes.clone());
-                        }
-                        let now = now_unix_ms();
-                        self.write_ledger.insert(pane_raw, (now, ended_cr));
-                        self.last_input_at_ms.insert(pane_raw, now);
-                        if clears_attention {
-                            self.attention.remove(&pane_raw);
-                            self.team_attention.remove(&pane_raw);
-                            let _ = self.emit(Event::PaneAttentionCleared { pane_id: pane_raw });
-                        }
-                        Ok(ControlResponseData::WriteQueued {
-                            pane_id: pane_raw,
-                            nbytes,
-                        })
-                    }
-                    Err(LiveWriteError::Backpressure) => Err(ControlError::new(
-                        ControlErrorCode::Backpressure,
-                        "pane input queue is full; retry later",
-                    )),
-                    Err(LiveWriteError::UnknownPane | LiveWriteError::Disconnected) => {
-                        Err(ControlError::new(
-                            ControlErrorCode::InputRouteUnavailable,
-                            "live PTY input route is unavailable",
-                        ))
-                    }
-                }
+                self.write_pane_bytes(client_raw, pane_raw, data.into_bytes())
             }
             ControlRequest::ReadPane {
                 client_id: client_raw,
@@ -6824,6 +6824,17 @@ impl ControlPlane {
             .map(Into::into)
     }
 
+    /// The viewport of the page stream that most recently sized this window
+    /// and is still connected.
+    fn remaining_stream_viewport(&self, window_raw: u64) -> Option<Viewport> {
+        self.stream_clients.iter().rev().find_map(|client| {
+            self.client_viewports
+                .get(client)
+                .and_then(|views| views.get(&window_raw))
+                .map(|view| (*view).into())
+        })
+    }
+
     fn remaining_viewport(&self, window_raw: u64) -> Option<Viewport> {
         if let Some(client) = self.latest_client.get(&window_raw) {
             if let Some(view) = self
@@ -6865,6 +6876,18 @@ impl ControlPlane {
     }
 
     fn apply_disconnect_viewport(&mut self, window_raw: u64) -> Result<(), ControlError> {
+        let host_present = self.host_clients.iter().any(|client| {
+            self.client_viewports
+                .get(client)
+                .is_some_and(|views| views.contains_key(&window_raw))
+        });
+        // A page stream still showing this window keeps its size when another
+        // viewer leaves, unless a desktop host shows it too.
+        if !host_present {
+            if let Some(view) = self.remaining_stream_viewport(window_raw) {
+                return self.apply_chosen_viewport(window_raw, view);
+            }
+        }
         let Some(view) = disconnect_decision(
             self.host_viewport(window_raw),
             self.remaining_viewport(window_raw),
@@ -6987,6 +7010,82 @@ impl ControlPlane {
             has_more: through_sequence < self.sequence,
             events,
         })
+    }
+
+    /// Write `bytes` to a pane for `client_raw`, as `WritePane` does: the
+    /// lease holder, or anyone when no one holds it and no one is mid-line.
+    pub(super) fn write_pane_bytes(
+        &mut self,
+        client_raw: u64,
+        pane_raw: u64,
+        bytes: Vec<u8>,
+    ) -> Result<ControlResponseData, ControlError> {
+        let client = self.require_active_client(client_raw)?;
+        let pane = pane_id(pane_raw)?;
+        self.require_client_space(client, pane)?;
+        if self.host_clients.contains(&client) {
+            self.mark_host_latest(pane);
+        }
+        // Holder, or lease-free when no controller. Observers of a
+        // held pane still fail.
+        self.domain
+            .allow_write(pane, client)
+            .map_err(control_domain_error)?;
+        // Authoritative dirty gate (PT-140): a lease-free writer must
+        // not land bytes in a partial line someone else is typing.
+        // The holder is exempt — its own keystrokes are the dirt.
+        let controller = self.domain.controller(pane).map_err(control_domain_error)?;
+        if controller.is_none() && self.pane_ledger(pane_raw).dirty_input {
+            return Err(ControlError::new(
+                ControlErrorCode::InputDirty,
+                "pane has unsubmitted input; take the lease (pmux send --force) to write",
+            ));
+        }
+        let siblings = self.sync_siblings(pane, pane_raw);
+        let nbytes = bytes.len();
+        let ended_cr = bytes.last() == Some(&b'\r');
+        let clears_attention = self.attention.contains_key(&pane_raw);
+        if clears_attention {
+            self.ensure_sequence_capacity()?;
+        }
+        let live = self.live.as_mut().ok_or_else(|| {
+            ControlError::new(
+                ControlErrorCode::InputRouteUnavailable,
+                "controller authority verified, but this plane has no live PTY runtime",
+            )
+        })?;
+        match live.write(pane_raw, bytes.clone()) {
+            Ok(()) => {
+                for sibling in siblings {
+                    // Sibling fan-out is best-effort. Swallow
+                    // Backpressure/Disconnected/UnknownPane; the
+                    // focused pane already accepted the write.
+                    let _ = live.write(sibling, bytes.clone());
+                }
+                let now = now_unix_ms();
+                self.write_ledger.insert(pane_raw, (now, ended_cr));
+                self.last_input_at_ms.insert(pane_raw, now);
+                if clears_attention {
+                    self.attention.remove(&pane_raw);
+                    self.team_attention.remove(&pane_raw);
+                    let _ = self.emit(Event::PaneAttentionCleared { pane_id: pane_raw });
+                }
+                Ok(ControlResponseData::WriteQueued {
+                    pane_id: pane_raw,
+                    nbytes,
+                })
+            }
+            Err(LiveWriteError::Backpressure) => Err(ControlError::new(
+                ControlErrorCode::Backpressure,
+                "pane input queue is full; retry later",
+            )),
+            Err(LiveWriteError::UnknownPane | LiveWriteError::Disconnected) => {
+                Err(ControlError::new(
+                    ControlErrorCode::InputRouteUnavailable,
+                    "live PTY input route is unavailable",
+                ))
+            }
+        }
     }
 
     fn subscribe_has_work(
@@ -7775,6 +7874,9 @@ pub struct ControlServer {
     attention_thread: Option<thread::JoinHandle<()>>,
     plane: Arc<Mutex<ControlPlane>>,
     plugins: Arc<crate::plugins::Service>,
+    /// Wakes a blocked `accept` when the server stops.
+    #[cfg(unix)]
+    accept_wake: Option<UnixStream>,
 }
 
 impl ControlServer {
@@ -7832,6 +7934,14 @@ impl ControlServer {
         let thread_plane = Arc::clone(&plane);
         let thread_shutdown = Arc::clone(&shutdown);
         let clients = Arc::new(AtomicUsize::new(0));
+        #[cfg(unix)]
+        let (accept_wake_read, accept_wake_write) = match UnixStream::pair() {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+        };
         let accept_thread = match thread::Builder::new()
             .name("prism-control-accept".into())
             .spawn(move || {
@@ -7842,6 +7952,8 @@ impl ControlServer {
                     thread_shutdown,
                     clients,
                     thread_plugins,
+                    #[cfg(unix)]
+                    accept_wake_read,
                 )
             }) {
             Ok(thread) => thread,
@@ -7856,19 +7968,44 @@ impl ControlServer {
             match thread::Builder::new()
                 .name("prism-server-runtime".into())
                 .spawn(move || {
+                    // Idle, mail, and pane-log persistence are periodic. Output
+                    // delivery waits on the reader instead of this interval.
+                    const PERIODIC: Duration = Duration::from_millis(100);
+                    let watch = {
+                        let guard = maintenance_plane
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.pane_log_watch()
+                    };
+                    let mut last_periodic = Instant::now();
                     while !maintenance_stop.load(Ordering::Acquire) {
-                        let watch = {
-                            let mut guard = maintenance_plane
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.drain_live();
-                            guard.maybe_persist_pane_logs();
-                            guard.retry_mail_nudges();
-                            guard.check_pane_idle();
-                            guard.pane_log_watch()
+                        let waited = last_periodic.elapsed();
+                        let timeout = if waited >= PERIODIC {
+                            Duration::ZERO
+                        } else {
+                            PERIODIC.saturating_sub(waited)
                         };
-                        watch.ring_pending();
-                        thread::sleep(Duration::from_millis(4));
+                        let _ = watch.wait_output(timeout);
+                        if maintenance_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut more = true;
+                        while more && !maintenance_stop.load(Ordering::Acquire) {
+                            let ring = {
+                                let mut guard = maintenance_plane
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                more = guard.drain_live();
+                                if last_periodic.elapsed() >= PERIODIC {
+                                    guard.maybe_persist_pane_logs();
+                                    guard.retry_mail_nudges();
+                                    guard.check_pane_idle();
+                                    last_periodic = Instant::now();
+                                }
+                                guard.pane_log_watch()
+                            };
+                            ring.ring_pending();
+                        }
                     }
                 }) {
                 Ok(thread) => Some(thread),
@@ -7894,6 +8031,8 @@ impl ControlServer {
             attention_thread,
             plane,
             plugins,
+            #[cfg(unix)]
+            accept_wake: Some(accept_wake_write),
         })
     }
 
@@ -7991,7 +8130,16 @@ impl Drop for ControlServer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pane_log_watch();
+        watch.notify_output();
         watch.ring();
+        #[cfg(unix)]
+        if let Some(wake) = self.accept_wake.take() {
+            let _ = (&wake).write_all(&[1]);
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::local_socket::connect_timeout(&self.path, Duration::from_millis(250));
+        }
         if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
         }
@@ -8048,42 +8196,91 @@ fn accept_loop(
     shutdown: Arc<ShutdownGate>,
     clients: Arc<AtomicUsize>,
     plugins: Arc<crate::plugins::Service>,
+    #[cfg(unix)] wake: UnixStream,
 ) {
-    while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
-                    clients.fetch_sub(1, Ordering::AcqRel);
-                    drop(stream);
-                    continue;
-                }
-                let client_plane = Arc::clone(&plane);
-                let client_stop = Arc::clone(&stop);
-                let client_shutdown = Arc::clone(&shutdown);
-                let client_count = Arc::clone(&clients);
-                let client_plugins = plugins.clone();
-                if thread::Builder::new()
-                    .name("prism-control-client".into())
-                    .spawn(move || {
-                        let _guard = ClientCountGuard(client_count);
-                        let _ = handle_client(
-                            stream,
-                            client_plane,
-                            client_stop,
-                            client_shutdown,
-                            client_plugins,
-                        );
-                    })
-                    .is_err()
-                {
-                    clients.fetch_sub(1, Ordering::AcqRel);
+    #[cfg(unix)]
+    {
+        use rustix::event::{PollFd, PollFlags};
+        use rustix::io::Errno;
+        let _ = listener.set_nonblocking(true);
+        while !stop.load(Ordering::Acquire) {
+            let mut fds = [
+                PollFd::new(&listener, PollFlags::IN),
+                PollFd::new(&wake, PollFlags::IN),
+            ];
+            match rustix::event::poll(&mut fds, None) {
+                Ok(_) => {}
+                Err(Errno::INTR) => continue,
+                Err(_) => break,
+            }
+            if stop.load(Ordering::Acquire)
+                || fds[1].revents().intersects(PollFlags::IN | PollFlags::HUP)
+            {
+                break;
+            }
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        spawn_client(stream, &plane, &stop, &shutdown, &clients, &plugins)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => break,
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = listener.set_nonblocking(false);
+        while !stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    spawn_client(stream, &plane, &stop, &shutdown, &clients, &plugins);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn spawn_client(
+    stream: UnixStream,
+    plane: &Arc<Mutex<ControlPlane>>,
+    stop: &Arc<AtomicBool>,
+    shutdown: &Arc<ShutdownGate>,
+    clients: &Arc<AtomicUsize>,
+    plugins: &Arc<crate::plugins::Service>,
+) {
+    if clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+        clients.fetch_sub(1, Ordering::AcqRel);
+        drop(stream);
+        return;
+    }
+    let client_plane = Arc::clone(plane);
+    let client_stop = Arc::clone(stop);
+    let client_shutdown = Arc::clone(shutdown);
+    let client_count = Arc::clone(clients);
+    let client_plugins = plugins.clone();
+    if thread::Builder::new()
+        .name("prism-control-client".into())
+        .spawn(move || {
+            let _guard = ClientCountGuard(client_count);
+            let _ = handle_client(
+                stream,
+                client_plane,
+                client_stop,
+                client_shutdown,
+                client_plugins,
+            );
+        })
+        .is_err()
+    {
+        clients.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -8584,6 +8781,7 @@ fn handle_client_loop(
         let is_mail_wait = matches!(request, ControlRequest::MailWait { .. });
         let is_subscribe = matches!(request, ControlRequest::SubscribePane { .. });
         let is_pane_state = matches!(request, ControlRequest::ReadPaneState { .. });
+        let is_pane_stream = matches!(request, ControlRequest::OpenPaneStream { .. });
         let claimed_client = request.claimed_client_id();
         let response = if request_id != 0 && request_id <= state.last_request_id {
             ControlResponse::error(
@@ -8731,6 +8929,38 @@ fn handle_client_loop(
                 }
                 handle_subscribe_pane(plane, &request, request_id, stop, writer)?;
                 continue;
+            }
+        } else if is_pane_stream {
+            if request_id == 0 {
+                ControlResponse::error(
+                    request_id,
+                    ControlError::new(
+                        ControlErrorCode::InvalidRequest,
+                        "request_id must be non-zero",
+                    ),
+                )
+            } else if version != PROTOCOL_VERSION {
+                state.last_request_id = request_id;
+                ControlResponse::error(
+                    request_id,
+                    ControlError::new(
+                        ControlErrorCode::IncompatibleVersion,
+                        format!("protocol {version} is incompatible with {PROTOCOL_VERSION}"),
+                    ),
+                )
+            } else {
+                state.last_request_id = request_id;
+                match pane_stream::open(plane, &request, state.connection_client) {
+                    Ok(opened) => {
+                        state.connection_client = Some(opened.client_id);
+                        let response = ControlResponse::ok(request_id, opened.reply());
+                        write_response(writer, &response, stop)?;
+                        // The connection now carries only binary frames, and
+                        // ends with the stream.
+                        return pane_stream::serve(plane, reader, writer, stop, &opened);
+                    }
+                    Err(error) => ControlResponse::error(request_id, error),
+                }
             }
         } else if is_pane_state {
             if request_id == 0 {
@@ -9780,6 +10010,39 @@ function Read-Exact([int]$Count) {
         assert_eq!(
             error_code(&incompatible),
             ControlErrorCode::IncompatibleVersion
+        );
+        // Hello is answered across generations, and its envelope carries the
+        // server's own generation, so a client of another one learns which
+        // side to update.
+        let hello = request(
+            &mut stream,
+            &ControlRequest::Hello {
+                version: 99,
+                request_id: 7,
+            },
+        );
+        assert_eq!(hello.version, PROTOCOL_VERSION);
+        let ControlResponseBody::Ok {
+            response:
+                ControlResponseData::Hello {
+                    generation,
+                    package_version,
+                    features,
+                },
+        } = &hello.body
+        else {
+            panic!("hello is answered whatever the client's generation: {hello:?}");
+        };
+        assert_eq!(*generation, PROTOCOL_VERSION);
+        assert_eq!(package_version, env!("CARGO_PKG_VERSION"));
+        assert!(features
+            .iter()
+            .any(|name| name == crate::compat::PANE_DIRECTORY));
+        assert!(
+            features
+                .iter()
+                .any(|name| name == crate::compat::PANE_STREAM),
+            "page clients learn the pane stream from hello"
         );
         let stale = request(
             &mut stream,
@@ -13588,6 +13851,97 @@ function Read-Exact([int]$Count) {
         // The fixture child is a shell; inject tests model an agent pane.
         plane.set_inject_agent_override(Some(crate::InjectAgent::Claude));
         (plane, window.get(), pane.get())
+    }
+
+    #[test]
+    fn burst_input_is_echoed_in_order_and_shutdown_wakes() {
+        let (plane, _, pane) = live_fixture("burst");
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let mut stream = UnixStream::connect(server.path()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let client = registered_client(request(
+            &mut stream,
+            &ControlRequest::RegisterClient {
+                version: PROTOCOL_VERSION,
+                request_id: 1,
+            },
+        ));
+        let lease = request(
+            &mut stream,
+            &ControlRequest::AcquireLease {
+                version: PROTOCOL_VERSION,
+                request_id: 2,
+                client_id: client,
+                pane_id: pane,
+            },
+        );
+        assert!(matches!(lease.body, ControlResponseBody::Ok { .. }));
+        let lines = ["alpha", "beta", "gamma", "delta"];
+        for (index, line) in lines.iter().enumerate() {
+            let wrote = request(
+                &mut stream,
+                &ControlRequest::WritePane {
+                    version: PROTOCOL_VERSION,
+                    request_id: 3 + index as u64,
+                    client_id: client,
+                    pane_id: pane,
+                    data: format!("{line}\n"),
+                },
+            );
+            assert!(
+                matches!(wrote.body, ControlResponseBody::Ok { .. }),
+                "write {line}: {:?}",
+                wrote.body
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut text = String::new();
+        let mut read_id = 20u64;
+        while Instant::now() < deadline {
+            read_id += 1;
+            let response = request(
+                &mut stream,
+                &ControlRequest::ReadPane {
+                    version: PROTOCOL_VERSION,
+                    request_id: read_id,
+                    client_id: client,
+                    pane_id: pane,
+                },
+            );
+            if let ControlResponseBody::Ok {
+                response: ControlResponseData::PaneContent { content },
+            } = response.body
+            {
+                text = content.lines.join("\n");
+                if lines
+                    .iter()
+                    .all(|line| text.contains(&format!("ECHO:{line}")))
+                {
+                    break;
+                }
+            }
+        }
+        let mut cursor = 0;
+        for line in lines {
+            let needle = format!("ECHO:{line}");
+            let found = text[cursor..].find(&needle).unwrap_or_else(|| {
+                panic!("missing {needle} in order, screen:\n{text}");
+            });
+            cursor += found + needle.len();
+        }
+        let started = Instant::now();
+        drop(stream);
+        drop(server);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown must wake the accept and runtime threads"
+        );
     }
 
     /// Pseudoconsole hosts this process started for a console `cols` wide.
@@ -18700,5 +19054,646 @@ function Read-Exact([int]$Count) {
             crate::activity::ActivityKind::TurnFinished
         );
         assert_eq!(server.plane().lock().unwrap().sequence(), 0);
+    }
+
+    #[test]
+    fn the_previous_generations_update_requests_reach_todays_server() {
+        use crate::compat::previous::{Connection, Refused};
+        // The server here is this build's. Built a generation ahead
+        // (`test-next-generation`) it rightly refuses the previous
+        // generation's requests; the cross-generation proof covers that.
+        if crate::compat::previous::GENERATION != PROTOCOL_VERSION {
+            return;
+        }
+        let (plane, _, _) = fixture(8);
+        let expected: Vec<(u64, String)> = plane
+            .domain
+            .sessions()
+            .map(|session| (session.id.get(), session.name.clone()))
+            .collect();
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let mut old = Connection::open(server.path(), Duration::from_secs(5)).unwrap();
+
+        let info = old.server_info().unwrap();
+        assert_eq!(info.package_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.pid, std::process::id());
+        let sessions: Vec<(u64, String)> = old
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .map(|session| (session.id, session.name))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(sessions, expected);
+
+        // A refusal comes back as the server worded it.
+        let error = old.shutdown_server(999).unwrap_err();
+        let refused = error.downcast_ref::<Refused>().expect("a refusal");
+        assert_eq!(refused.request, "shutdown_server");
+        assert!(!refused.code.is_empty(), "{refused:?}");
+        let error = old
+            .handoff_upgrade(999, Path::new("/nonexistent/pmuxd"))
+            .unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
+
+        // The idle stop checks and stops in one step: refused while a
+        // session runs, accepted once the sessions are gone.
+        let client = old.register_client().unwrap();
+        assert!(client > 0);
+        let error = old.shutdown_idle(client).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<Refused>()
+                .map(|refused| refused.request),
+            Some("shutdown_idle"),
+            "{error:#}"
+        );
+        for (session_id, _) in &expected {
+            old.destroy_session(*session_id).unwrap();
+        }
+        assert!(old.sessions().unwrap().is_empty());
+        old.shutdown_idle(client).unwrap();
+        drop(server);
+    }
+
+    /// The previous protocol generation's saved workspace and live-update
+    /// record, written once from a live pane by
+    /// `write_the_previous_generations_files`. Replace them only when the
+    /// previous generation moves on; never to make a reader change pass.
+    #[cfg(unix)]
+    fn previous_generation_file(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/previous-generation")
+            .join(name)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "writes the previous generation's files; run only when the generation is bumped"]
+    fn write_the_previous_generations_files() {
+        let (mut plane, _, _) = live_fixture("previous-generation");
+        let workspace = plane.saved_workspace().unwrap();
+        let live = plane.live.as_mut().unwrap();
+        live.quiesce_for_handoff(crate::handoff::QUIESCE_TIMEOUT)
+            .unwrap();
+        let panes = live.export_handoff().unwrap();
+        let record = crate::handoff::HandoffRecord {
+            format: crate::handoff::HANDOFF_FORMAT,
+            from_version: env!("CARGO_PKG_VERSION").into(),
+            listener_fd: 3,
+            lock_fd: 4,
+            workspace: workspace.clone(),
+            panes: panes.iter().map(|(pane, _)| pane.clone()).collect(),
+        };
+        let dir = previous_generation_file("");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            previous_generation_file("workspace.json"),
+            serde_json::to_vec_pretty(&workspace).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            previous_generation_file(&format!(
+                "handoff-format-{}.json",
+                crate::handoff::HANDOFF_FORMAT
+            )),
+            serde_json::to_vec_pretty(&record).unwrap(),
+        )
+        .unwrap();
+        let _ = plane.live.as_mut().unwrap().resume_after_handoff();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn this_build_takes_over_from_the_previous_generations_files() {
+        let workspace = crate::workspace::load_from(&previous_generation_file("workspace.json"))
+            .unwrap()
+            .expect("the previous generation's workspace");
+        assert!(!workspace.sessions.is_empty());
+        assert!(workspace.sessions.iter().any(|session| session
+            .windows
+            .iter()
+            .any(|window| !window.panes.is_empty())));
+
+        // The record's format is one this build lists in its probe, so the
+        // previous server hands over, and the record reads.
+        let formats = crate::handoff::READABLE_HANDOFF_FORMATS;
+        let mut read = 0;
+        for format in formats {
+            let path = previous_generation_file(&format!("handoff-format-{format}.json"));
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let record: crate::handoff::HandoffRecord = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            crate::handoff::check_format(record.format).unwrap();
+            assert!(!record.panes.is_empty(), "a live pane was handed over");
+            assert_eq!(record.workspace.sessions.len(), workspace.sessions.len());
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "no previous-generation record among formats {formats:?}"
+        );
+    }
+
+    /// A pane stream's client: the open line, then frames.
+    struct StreamClient {
+        reader: BufReader<UnixStream>,
+        writer: UnixStream,
+    }
+
+    impl StreamClient {
+        fn open(path: &Path, pane: u64, from_seq: u64) -> (Self, ControlResponse) {
+            use std::io::BufRead;
+            let mut writer = UnixStream::connect(path).unwrap();
+            writer
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            serde_json::to_writer(
+                &mut writer,
+                &ControlRequest::OpenPaneStream {
+                    version: PROTOCOL_VERSION,
+                    request_id: 1,
+                    pane_id: pane,
+                    from_seq,
+                    cols: 80,
+                    rows: 24,
+                },
+            )
+            .unwrap();
+            writer.write_all(b"\n").unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let reply: ControlResponse = serde_json::from_str(&line).unwrap();
+            (Self { reader, writer }, reply)
+        }
+
+        fn send(&mut self, frame: crate::pane_stream::ClientFrame) {
+            let mut bytes = Vec::new();
+            frame.encode(&mut bytes).unwrap();
+            self.writer.write_all(&bytes).unwrap();
+        }
+
+        fn next(&mut self) -> crate::pane_stream::ServerFrame {
+            crate::pane_stream::ServerFrame::read(&mut self.reader)
+                .unwrap()
+                .expect("a frame")
+        }
+
+        /// Read frames until one matches, returning everything read.
+        fn until(
+            &mut self,
+            what: &str,
+            mut done: impl FnMut(&crate::pane_stream::ServerFrame) -> bool,
+        ) -> Vec<crate::pane_stream::ServerFrame> {
+            let started = Instant::now();
+            let mut seen = Vec::new();
+            loop {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "no {what} in {seen:?}"
+                );
+                let frame = self.next();
+                let hit = done(&frame);
+                seen.push(frame);
+                if hit {
+                    return seen;
+                }
+            }
+        }
+    }
+
+    fn stream_output(frames: &[crate::pane_stream::ServerFrame]) -> String {
+        frames
+            .iter()
+            .filter_map(|frame| match frame {
+                crate::pane_stream::ServerFrame::Output { bytes, .. } => {
+                    Some(String::from_utf8_lossy(bytes).into_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pane_stream_starts_from_a_snapshot_echoes_input_and_releases_the_lease() {
+        use crate::pane_stream::{ClientFrame, ServerFrame};
+        let (plane, _, pane) = live_fixture("stream");
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let (mut stream, reply) = StreamClient::open(server.path(), pane, 0);
+        let ControlResponseBody::Ok {
+            response:
+                ControlResponseData::PaneStreamOpened {
+                    cols,
+                    rows,
+                    lease,
+                    client_id,
+                    ..
+                },
+        } = reply.body
+        else {
+            panic!("the stream opens: {reply:?}");
+        };
+        assert_eq!((cols, rows, lease), (80, 24, None));
+        // The lease comes first, then the pane's whole state.
+        assert_eq!(stream.next(), ServerFrame::Lease { holder: 0 });
+        let mut state = Vec::new();
+        let through_seq = loop {
+            let ServerFrame::Snapshot {
+                through_seq,
+                total,
+                offset,
+                data,
+            } = stream.next()
+            else {
+                panic!("a snapshot after the lease");
+            };
+            assert_eq!(offset, state.len() as u64);
+            state.extend_from_slice(&data);
+            if state.len() as u64 == total {
+                break through_seq;
+            }
+        };
+        let _: prismattyc_emulator::EmulatorStateV1 =
+            serde_json::from_slice(&state).expect("the snapshot is emulator state");
+        stream.send(ClientFrame::Ack { seq: through_seq });
+
+        // A key takes the lease, and the shell's echo comes back as output
+        // with sequence numbers after the snapshot.
+        stream.send(ClientFrame::Input {
+            bytes: b"pane-stream-42\r".to_vec(),
+        });
+        let typed = Instant::now();
+        let mut output = String::new();
+        let seen = stream.until("the echo", |frame| {
+            if let ServerFrame::Output { bytes, .. } = frame {
+                output.push_str(&String::from_utf8_lossy(bytes));
+            }
+            output.contains("ECHO:pane-stream-42")
+        });
+        assert!(
+            seen.contains(&ServerFrame::Lease { holder: client_id }),
+            "the first key takes the lease: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|frame| match frame {
+                ServerFrame::Output { seq, .. } => *seq > through_seq,
+                _ => true,
+            }),
+            "output continues after the snapshot"
+        );
+        assert!(stream_output(&seen).contains("ECHO:pane-stream-42"));
+
+        stream.send(ClientFrame::Ping { token: 7 });
+        stream.until("the pong", |frame| *frame == ServerFrame::Pong { token: 7 });
+
+        // With no more keys the lease is given back at its idle deadline,
+        // not on the reader's next 500 ms tick (which lands at 1000 ms).
+        stream.until("the lease released", |frame| {
+            *frame == ServerFrame::Lease { holder: 0 }
+        });
+        let idle = typed.elapsed();
+        assert!(
+            idle >= Duration::from_millis(700) && idle < Duration::from_millis(950),
+            "the lease came back after {idle:?}"
+        );
+
+        // The page's size reaches the pane, and comes back as SIZE.
+        stream.send(ClientFrame::Resize {
+            cols: 100,
+            rows: 30,
+            cell_px_w: 9,
+            cell_px_h: 18,
+        });
+        let seen = stream.until("the size", |frame| {
+            matches!(
+                frame,
+                ServerFrame::Size {
+                    cols: 100,
+                    rows: 30,
+                    ..
+                }
+            )
+        });
+        let ServerFrame::Size { seq, .. } = seen.last().unwrap() else {
+            unreachable!()
+        };
+        assert!(*seq > through_seq, "SIZE carries its event seq");
+        drop(stream);
+        drop(server);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_stream_snapshot_carries_only_the_newest_scrollback() {
+        use super::pane_stream::SNAPSHOT_SCROLLBACK_ROWS;
+        use crate::pane_stream::ServerFrame;
+        const LINES: usize = 3 * SNAPSHOT_SCROLLBACK_ROWS;
+        let domain = Domain::bootstrap("live").unwrap();
+        let session = domain.sessions().next().unwrap();
+        let window = session.windows[0];
+        let pane = domain.window(window).unwrap().layout.panes()[0];
+        let plane = ControlPlane::new_live(
+            domain,
+            [WindowBounds {
+                window_id: window.get(),
+                cols: 80,
+                rows: 24,
+            }],
+            Some(32),
+            [(
+                pane.get(),
+                sh_c(&format!("seq -f 'line-%g' 1 {LINES}; exec cat")),
+            )],
+            None,
+        )
+        .unwrap();
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let number = |row: &prismattyc_core::RowStateV1| -> Option<usize> {
+            row.text.trim_end().strip_prefix("line-")?.parse().ok()
+        };
+
+        // One stream waits until the pane printed its last line: as output,
+        // or in a fresh snapshot if the log moved past that stream meanwhile.
+        let last = format!("line-{LINES}");
+        let (mut watcher, _) = StreamClient::open(server.path(), pane.get(), 0);
+        let (mut output, mut snapshot) = (String::new(), Vec::new());
+        watcher.until(&last, |frame| match frame {
+            ServerFrame::Output { bytes, .. } => {
+                output.push_str(&String::from_utf8_lossy(bytes));
+                output.contains(&last)
+            }
+            ServerFrame::Snapshot {
+                total,
+                offset,
+                data,
+                ..
+            } => {
+                if *offset == 0 {
+                    snapshot.clear();
+                }
+                snapshot.extend_from_slice(data);
+                snapshot.len() as u64 == *total
+                    && String::from_utf8_lossy(&snapshot).contains(&last)
+            }
+            _ => false,
+        });
+
+        // A stream opened after that starts from a snapshot holding it all.
+        let (mut stream, _) = StreamClient::open(server.path(), pane.get(), 0);
+        let mut bytes = Vec::new();
+        stream.until("the snapshot", |frame| match frame {
+            ServerFrame::Snapshot { total, data, .. } => {
+                bytes.extend_from_slice(data);
+                bytes.len() as u64 == *total
+            }
+            _ => false,
+        });
+        let state: EmulatorStateV1 = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            state
+                .screen
+                .primary
+                .rows
+                .iter()
+                .any(|row| number(row) == Some(LINES)),
+            "the snapshot shows {last}"
+        );
+
+        // The pane holds all the history (its limit is 10,000 rows); the
+        // snapshot carries the newest rows only, in order, right above the
+        // screen.
+        let first_on_screen = number(&state.screen.primary.rows[0]).expect("a line on top");
+        let carried: Vec<usize> = state
+            .screen
+            .scrollback
+            .iter()
+            .map(|row| number(row).expect("a numbered line"))
+            .collect();
+        assert_eq!(carried.len(), SNAPSHOT_SCROLLBACK_ROWS);
+        assert_eq!(
+            carried,
+            (first_on_screen - SNAPSHOT_SCROLLBACK_ROWS..first_on_screen).collect::<Vec<_>>()
+        );
+        assert!(
+            first_on_screen > SNAPSHOT_SCROLLBACK_ROWS + 1,
+            "the pane has more history than a snapshot carries"
+        );
+        // A client rebuilds the pane from it.
+        let rebuilt = prismattyc_emulator::Emulator::import_state(state).unwrap();
+        assert_eq!(
+            rebuilt.screen().scrollback().len(),
+            SNAPSHOT_SCROLLBACK_ROWS
+        );
+    }
+
+    #[test]
+    fn a_pane_stream_reports_who_holds_the_lease_and_ends_when_the_shell_exits() {
+        use crate::pane_stream::{ClientFrame, ServerFrame};
+        let (plane, _, pane) = live_fixture("streamlease");
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let mut other = UnixStream::connect(server.path()).unwrap();
+        let other_id = registered_client(request(
+            &mut other,
+            &ControlRequest::RegisterClient {
+                version: PROTOCOL_VERSION,
+                request_id: 1,
+            },
+        ));
+        let acquired = request(
+            &mut other,
+            &ControlRequest::AcquireLease {
+                version: PROTOCOL_VERSION,
+                request_id: 2,
+                client_id: other_id,
+                pane_id: pane,
+            },
+        );
+        assert!(matches!(acquired.body, ControlResponseBody::Ok { .. }));
+
+        let (mut stream, reply) = StreamClient::open(server.path(), pane, 0);
+        assert!(matches!(
+            reply.body,
+            ControlResponseBody::Ok {
+                response: ControlResponseData::PaneStreamOpened {
+                    lease: Some(holder),
+                    ..
+                },
+            } if holder == other_id
+        ));
+        stream.until("the snapshot's last piece", |frame| {
+            matches!(frame, ServerFrame::Snapshot { total, offset, data, .. }
+                if offset + data.len() as u64 == *total)
+        });
+        // Someone else is typing: the keys are not written, and the stream
+        // says who holds the lease.
+        stream.send(ClientFrame::Input {
+            bytes: b"not-written\r".to_vec(),
+        });
+        let seen = stream.until("the holder", |frame| {
+            *frame == ServerFrame::Lease { holder: other_id }
+        });
+        assert!(!stream_output(&seen).contains("not-written"));
+
+        // The holder lets go; the stream's keys reach the shell, and the
+        // shell exiting ends the stream with its status.
+        let released = request(
+            &mut other,
+            &ControlRequest::ReleaseLease {
+                version: PROTOCOL_VERSION,
+                request_id: 3,
+                client_id: other_id,
+                pane_id: pane,
+            },
+        );
+        assert!(matches!(released.body, ControlResponseBody::Ok { .. }));
+        stream.until("the free lease", |frame| {
+            *frame == ServerFrame::Lease { holder: 0 }
+        });
+        stream.send(ClientFrame::Input {
+            bytes: b"now-written\r".to_vec(),
+        });
+        let mut output = String::new();
+        stream.until("the echo", |frame| {
+            if let ServerFrame::Output { bytes, .. } = frame {
+                output.push_str(&String::from_utf8_lossy(bytes));
+            }
+            output.contains("ECHO:now-written")
+        });
+        assert!(
+            !output.contains("ECHO:not-written"),
+            "held keys were dropped"
+        );
+        if cfg!(windows) {
+            // The Windows fixture is a PowerShell loop with no end-of-input key.
+            return;
+        }
+        // End of input ends the fixture's read loop, and with it the shell.
+        stream.send(ClientFrame::Input {
+            bytes: b"\x04".to_vec(),
+        });
+        let seen = stream.until("the exit", |frame| {
+            matches!(frame, ServerFrame::Exit { .. })
+        });
+        assert_eq!(seen.last(), Some(&ServerFrame::Exit { status: 0 }));
+        assert!(
+            crate::pane_stream::ServerFrame::read(&mut stream.reader)
+                .map(|frame| frame.is_none())
+                .unwrap_or(true),
+            "the stream ends after its exit"
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn closing_one_stream_keeps_the_size_the_others_set() {
+        use crate::pane_stream::{ClientFrame, ServerFrame};
+        let (plane, _, pane) = live_fixture("streamsize");
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let snapshot_done = |frame: &ServerFrame| {
+            matches!(frame, ServerFrame::Snapshot { total, offset, data, .. }
+                if offset + data.len() as u64 == *total)
+        };
+        let open_at = |cols: u16, rows: u16| {
+            let mut stream = StreamClient::open(server.path(), pane, 0).0;
+            stream.until("the snapshot", snapshot_done);
+            stream.send(ClientFrame::Resize {
+                cols,
+                rows,
+                cell_px_w: 9,
+                cell_px_h: 18,
+            });
+            stream
+        };
+        let mut kept = open_at(120, 36);
+        kept.until("its size", |frame| {
+            matches!(
+                frame,
+                ServerFrame::Size {
+                    cols: 120,
+                    rows: 36,
+                    ..
+                }
+            )
+        });
+        let leaving = open_at(100, 30);
+        kept.until("the newer stream's size", |frame| {
+            matches!(
+                frame,
+                ServerFrame::Size {
+                    cols: 100,
+                    rows: 30,
+                    ..
+                }
+            )
+        });
+        // The newer stream leaves: the pane goes back to the size of the
+        // stream still showing it, not to its own starting size.
+        drop(leaving);
+        let seen = kept.until("the remaining stream's size", |frame| {
+            matches!(frame, ServerFrame::Size { .. })
+        });
+        assert!(
+            matches!(
+                seen.last(),
+                Some(ServerFrame::Size {
+                    cols: 120,
+                    rows: 36,
+                    ..
+                })
+            ),
+            "{seen:?}"
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn a_first_key_that_cannot_be_written_still_gives_the_lease_back() {
+        use crate::pane_stream::{ClientFrame, ServerFrame};
+        // The pane's input queue is full and stays full.
+        let (mut plane, _, pane) = live_fixture("backpressure");
+        plane
+            .live
+            .as_mut()
+            .unwrap()
+            .force_write_backpressure_for_test(pane);
+
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let (mut stream, opened) = StreamClient::open(server.path(), pane, 0);
+        let ControlResponseBody::Ok {
+            response: ControlResponseData::PaneStreamOpened { client_id, .. },
+        } = opened.body
+        else {
+            panic!("{opened:?}")
+        };
+        stream.until("the snapshot", |frame| {
+            matches!(frame, ServerFrame::Snapshot { total, offset, data, .. }
+                if offset + data.len() as u64 == *total)
+        });
+        // The key takes the lease, but its write is refused for backpressure.
+        let typed = Instant::now();
+        stream.send(ClientFrame::Input {
+            bytes: b"k".to_vec(),
+        });
+        stream.until("the stream's lease", |frame| {
+            *frame == ServerFrame::Lease { holder: client_id }
+        });
+        stream.until("the lease given back", |frame| {
+            *frame == ServerFrame::Lease { holder: 0 }
+        });
+        assert!(
+            typed.elapsed() < Duration::from_secs(3),
+            "the lease came back after {:?}",
+            typed.elapsed()
+        );
+        drop(server);
     }
 }

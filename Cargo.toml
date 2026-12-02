@@ -10,6 +10,7 @@ members = [
     "crates/prismattyc-labs",
     "crates/prismattyc-mux",
     "crates/prismattyc-protocol",
+    "crates/prismattyc-web",
     "crates/prismattyc-render",
     "crates/pmux-mcp",
     "crates/pmux-plugin-api",

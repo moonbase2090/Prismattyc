@@ -19049,6 +19049,111 @@ function Read-Exact([int]$Count) {
         drop(server);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_stream_snapshot_carries_only_the_newest_scrollback() {
+        use super::pane_stream::SNAPSHOT_SCROLLBACK_ROWS;
+        use crate::pane_stream::ServerFrame;
+        const LINES: usize = 3 * SNAPSHOT_SCROLLBACK_ROWS;
+        let domain = Domain::bootstrap("live").unwrap();
+        let session = domain.sessions().next().unwrap();
+        let window = session.windows[0];
+        let pane = domain.window(window).unwrap().layout.panes()[0];
+        let plane = ControlPlane::new_live(
+            domain,
+            [WindowBounds {
+                window_id: window.get(),
+                cols: 80,
+                rows: 24,
+            }],
+            Some(32),
+            [(
+                pane.get(),
+                sh_c(&format!("seq -f 'line-%g' 1 {LINES}; exec cat")),
+            )],
+            None,
+        )
+        .unwrap();
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let number = |row: &prismattyc_core::RowStateV1| -> Option<usize> {
+            row.text.trim_end().strip_prefix("line-")?.parse().ok()
+        };
+
+        // One stream waits until the pane printed its last line: as output,
+        // or in a fresh snapshot if the log moved past that stream meanwhile.
+        let last = format!("line-{LINES}");
+        let (mut watcher, _) = StreamClient::open(server.path(), pane.get(), 0);
+        let (mut output, mut snapshot) = (String::new(), Vec::new());
+        watcher.until(&last, |frame| match frame {
+            ServerFrame::Output { bytes, .. } => {
+                output.push_str(&String::from_utf8_lossy(bytes));
+                output.contains(&last)
+            }
+            ServerFrame::Snapshot {
+                total,
+                offset,
+                data,
+                ..
+            } => {
+                if *offset == 0 {
+                    snapshot.clear();
+                }
+                snapshot.extend_from_slice(data);
+                snapshot.len() as u64 == *total
+                    && String::from_utf8_lossy(&snapshot).contains(&last)
+            }
+            _ => false,
+        });
+
+        // A stream opened after that starts from a snapshot holding it all.
+        let (mut stream, _) = StreamClient::open(server.path(), pane.get(), 0);
+        let mut bytes = Vec::new();
+        stream.until("the snapshot", |frame| match frame {
+            ServerFrame::Snapshot { total, data, .. } => {
+                bytes.extend_from_slice(data);
+                bytes.len() as u64 == *total
+            }
+            _ => false,
+        });
+        let state: EmulatorStateV1 = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            state
+                .screen
+                .primary
+                .rows
+                .iter()
+                .any(|row| number(row) == Some(LINES)),
+            "the snapshot shows {last}"
+        );
+
+        // The pane holds all the history (its limit is 10,000 rows); the
+        // snapshot carries the newest rows only, in order, right above the
+        // screen.
+        let first_on_screen = number(&state.screen.primary.rows[0]).expect("a line on top");
+        let carried: Vec<usize> = state
+            .screen
+            .scrollback
+            .iter()
+            .map(|row| number(row).expect("a numbered line"))
+            .collect();
+        assert_eq!(carried.len(), SNAPSHOT_SCROLLBACK_ROWS);
+        assert_eq!(
+            carried,
+            (first_on_screen - SNAPSHOT_SCROLLBACK_ROWS..first_on_screen).collect::<Vec<_>>()
+        );
+        assert!(
+            first_on_screen > SNAPSHOT_SCROLLBACK_ROWS + 1,
+            "the pane has more history than a snapshot carries"
+        );
+        // A client rebuilds the pane from it.
+        let rebuilt = prismattyc_emulator::Emulator::import_state(state).unwrap();
+        assert_eq!(
+            rebuilt.screen().scrollback().len(),
+            SNAPSHOT_SCROLLBACK_ROWS
+        );
+    }
+
     #[test]
     fn a_pane_stream_reports_who_holds_the_lease_and_ends_when_the_shell_exits() {
         use crate::pane_stream::{ClientFrame, ServerFrame};

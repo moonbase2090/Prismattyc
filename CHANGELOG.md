@@ -4,7 +4,7 @@
 
 ### Changed
 
-- `pmux restart`, `pmux update`, the app's **Restart…** and the macOS updater keep running sessions running: they hand them to the new pmux server, with the same programs, screens and scrollback, instead of leaving the server on the old version. When the new server refuses or does not answer within 20 seconds, the sessions are saved, the old server stops in order and they come back with their layouts and scrollback, their programs started again. The restart is deferred only when both fail, with the reason. `live_update = false` skips the hand-over and restores instead. The receipt names the sessions that kept running, the ones restored and any that did not come back.
+- `pmux restart`, `pmux update`, the app's **Restart…** and the macOS updater keep running sessions running: they hand them to the new pmux server, with the same programs, screens and scrollback, instead of leaving the server on the old version. When the new server refuses or does not answer within 20 seconds, the sessions are saved, the old server stops in order and they come back with their layouts and scrollback, their programs started again. The restart is deferred only when both fail, with the reason. `live_update = false` skips the hand-over and restores instead. A server one protocol generation older is only handed over: when it refuses, or live updates are off, its sessions keep running and the restart is deferred. The receipt names the sessions that kept running, the ones restored and any that did not come back.
 
 ### Fixed
 

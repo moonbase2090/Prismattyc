@@ -245,7 +245,11 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     let mut results = Vec::new();
     if opts.daemon {
         if !sessions.is_empty() && !opts.stop_sessions && !opts.restore_workspace {
-            hand_off_running(paths, &opts, &mut results);
+            if previous {
+                hand_off_previous(paths, &sessions, &mut results)?;
+            } else {
+                hand_off_running(paths, &opts, &mut results);
+            }
         } else {
             // Run lifecycle verbs as children so their progress cannot corrupt JSON.
             let executable = prismattyc_mux::release_update::installed_binary("pmux")
@@ -838,6 +842,76 @@ fn hand_off_running(paths: &Paths, opts: &Options, results: &mut Vec<serde_json:
             format!("the sessions could not be handed over or restored: {error:#}"),
         ),
     }
+}
+
+/// A plain restart of a server one protocol generation behind. It is handed
+/// over live. That server cannot be asked for a workspace in a shape this
+/// build is sure to read, so when it refuses, or live updates are off, it
+/// keeps running its sessions and nothing is stopped. Only a hand-over that
+/// stopped the old server without a new one answering is restored, from the
+/// workspace the old server wrote before handing over.
+fn hand_off_previous(
+    paths: &Paths,
+    sessions: &[(u64, String)],
+    results: &mut Vec<serde_json::Value>,
+) -> Result<()> {
+    let deferred = |results: &mut Vec<serde_json::Value>, why: String| {
+        results.push(json!({"component":"daemon","status":"deferred","detail":why}));
+        results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));
+    };
+    let binary = match live_update_binary() {
+        Ok(binary) => binary,
+        Err(reason) => {
+            deferred(
+                results,
+                format!("the pmux server speaks an older protocol and {reason}, so its sessions keep running"),
+            );
+            return Ok(());
+        }
+    };
+    let names: Vec<String> = sessions.iter().map(|(_, name)| name.clone()).collect();
+    // Hand over, check, plug-ins.
+    let mut steps = Steps { index: 0, count: 3 };
+    steps.start("Handing the sessions to the new pmux server");
+    match previous_live_update(paths, &binary) {
+        LiveUpdate::Done { version } => {
+            results.push(
+                json!({"component":"daemon","status":"updated_live","version":version,
+                "from_generation":prismattyc_mux::compat::previous::GENERATION}),
+            );
+            steps.start("Checking the sessions");
+            results.push(kept_sessions(paths, names));
+        }
+        LiveUpdate::Off(reason) | LiveUpdate::Refused(reason) => {
+            deferred(
+                results,
+                format!("the pmux server speaks an older protocol and did not hand over its sessions: {reason}. Its sessions keep running; nothing was stopped."),
+            );
+            return Ok(());
+        }
+        LiveUpdate::Lost(reason) => {
+            results
+                .push(json!({"component":"daemon","status":"live_update_failed","detail":reason}));
+            if prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(true) {
+                deferred(
+                    results,
+                    format!("the live update did not finish and the old pmux server still holds its socket: {reason}"),
+                );
+                return Ok(());
+            }
+            steps.add(1);
+            steps.start("Starting the new daemon");
+            let executable = prismattyc_mux::release_update::installed_binary("pmux")
+                .unwrap_or(std::env::current_exe()?);
+            start_daemon(&executable, paths, true)?;
+            results.push(json!({"component":"daemon","status":"restarted"}));
+            steps.start("Checking the restored sessions");
+            results.push(restored_sessions(paths, names));
+        }
+    }
+    steps.start("Reconciling the official plug-ins");
+    results.push(reconciled_plugins(paths));
+    Ok(())
 }
 
 /// The private copy of the update workspace the restore worker reads. The

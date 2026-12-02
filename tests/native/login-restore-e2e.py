@@ -1063,6 +1063,47 @@ def restart_falls_back(f):
     return {"case": "restart-falls-back", "refused": "restored", "scrollback": "kept", "result": "PASS"}
 
 
+def restart_previous(f):
+    """A plain restart of a server one protocol generation behind: it is only
+    handed over. When that server will not hand over, its sessions keep
+    running and the restart is deferred, since its workspace cannot be read."""
+    f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
+    daemon = f.daemon()
+    pane_id, pid = live_session(f)
+    f.env["PMUX_TEST_PREVIOUS_GENERATION"] = "1"
+    try:
+        receipt = last_json(f.cli("restart", "--json"))
+    finally:
+        f.env.pop("PMUX_TEST_PREVIOUS_GENERATION", None)
+    daemon_steps = component(receipt, "daemon")
+    assert [c["status"] for c in daemon_steps] == ["updated_live"], receipt
+    assert daemon_steps[0].get("from_generation") == 1, receipt
+    assert pane_of(f, "live")["child_pid"] == pid, "the program must keep running"
+    assert daemon.poll() is None, "the server exited instead of exec'ing"
+    f.cli("stop")
+    daemon.wait(timeout=20)
+
+    refuser = stand_in(f, "pmuxd-refuses",
+                       'case " $* " in *" --handoff-probe "*) exit 1;; esac\nexec "$REAL" "$@"\n')
+    f.env["PMUX_SERVER"] = str(refuser)
+    daemon = f.daemon()
+    # The server brings the stopped session back; its program is new.
+    wait_for(lambda: any(s["name"] == "live" for s in f.snapshot()), "the restored session")
+    pid = pane_of(f, "live")["child_pid"]
+    f.env["PMUX_TEST_PREVIOUS_GENERATION"] = "1"
+    try:
+        receipt = last_json(f.cli("restart", "--json"))
+    finally:
+        f.env.pop("PMUX_TEST_PREVIOUS_GENERATION", None)
+    daemon_steps = component(receipt, "daemon")
+    assert [c["status"] for c in daemon_steps] == ["deferred"], receipt
+    assert "older protocol" in daemon_steps[0]["detail"], receipt
+    assert pane_of(f, "live")["child_pid"] == pid, "a refused older server keeps its sessions"
+    os.kill(pid, 0)
+    assert daemon.poll() is None, "nothing may stop the older server"
+    return {"case": "restart-previous", "handed_over": "kept", "refused": "deferred", "result": "PASS"}
+
+
 def restart_hand_off_timeout(f):
     """A hand-over that never answers fails closed within its deadline and restores the sessions."""
     f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
@@ -1118,13 +1159,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -1152,7 +1193,8 @@ def main():
                           "live-update-previous": lambda: live_update_previous(fixture),
                           "restart-hands-off": lambda: restart_hands_off(fixture),
                           "restart-falls-back": lambda: restart_falls_back(fixture),
-                          "restart-hand-off-timeout": lambda: restart_hand_off_timeout(fixture)}[name]()
+                          "restart-hand-off-timeout": lambda: restart_hand_off_timeout(fixture),
+                          "restart-previous": lambda: restart_previous(fixture)}[name]()
                 print(json.dumps(result), flush=True)
             finally:
                 if args.out:

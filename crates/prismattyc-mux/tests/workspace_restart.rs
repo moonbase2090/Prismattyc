@@ -216,3 +216,10 @@ fn a_hand_off_that_never_answers_fails_closed_and_restores() {
     let proof = run("restart-hand-off-timeout");
     assert_eq!(proof["sessions"], "restored");
 }
+
+#[test]
+fn an_older_generation_server_is_handed_over_or_left_running() {
+    let proof = run("restart-previous");
+    assert_eq!(proof["handed_over"], "kept");
+    assert_eq!(proof["refused"], "deferred");
+}

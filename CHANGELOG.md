@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The Spaces sidebar hover highlight follows the pointer from row to row and clears when the pointer leaves the sidebar. It used to stay on the first row it lit.
+
 ## [0.3.87] - 2026-12-02
 
 ### Changed

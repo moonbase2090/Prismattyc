@@ -92,6 +92,13 @@ expect() {
   if [ "$code" -ne "$want" ]; then
     fail "$label: exit $code, want $want: $(cat "$work/err")"
   fi
+  # A crash exits 1 like a refusal, so a refusal must name its reason.
+  if grep -q 'Traceback' "$work/err"; then
+    fail "$label: the verifier crashed: $(cat "$work/err")"
+  fi
+  if [ "$want" -eq 1 ] && ! grep -q 'not verified\|dropped' "$work/err" "$work/out"; then
+    fail "$label: refused without a reason: $(cat "$work/err")"
+  fi
 }
 
 mkapt "$work/apt" "mirror.example:$work/good/ring.gpg"

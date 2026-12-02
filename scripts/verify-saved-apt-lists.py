@@ -213,6 +213,11 @@ def decode_list_name(name):
     return name.replace("_", "/").replace("%5f", "_")
 
 
+def fail(message):
+    print(f"verify-saved-apt-lists: not verified: {message}", file=sys.stderr)
+    return 1
+
+
 def main(argv):
     args = argv[1:]
     apt_dir = "/etc/apt"

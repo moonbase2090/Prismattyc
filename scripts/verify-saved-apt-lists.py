@@ -78,28 +78,44 @@ def trusted_keyrings(apt_dir):
 
 def source_keyrings(signed_by, apt_dir):
     """Keyrings that may sign one source: its Signed-By files, or apt's trusted
-    keyrings when it names none. A Signed-By value that is not a binary keyring
-    file (a fingerprint, an inline key, an armored file) gives no keyring."""
-    if not signed_by:
+    keyrings when it names none. Anything this check cannot honour exactly (a
+    fingerprint, an inline key, a continuation line, a missing or armored file,
+    a list mixing those with files) gives no keyring, so the source's lists are
+    dropped rather than trusted more widely than apt would."""
+    if signed_by is None:
         return trusted_keyrings(apt_dir)
-    paths = [v.strip() for v in signed_by.split(",") if v.strip()]
-    return [
-        v for v in paths if os.path.isabs(v) and v.endswith((".gpg", ".pgp")) and os.path.isfile(v)
-    ]
+    if not signed_by.strip() or "\n" in signed_by:
+        return []
+    paths = [v.strip() for v in signed_by.split(",")]
+    for v in paths:
+        if not (v and os.path.isabs(v) and v.endswith((".gpg", ".pgp")) and os.path.isfile(v)):
+            return []
+    return paths
 
 
 def deb822_entries(text):
     for stanza in re.split(r"\n\s*\n", text):
         fields = {}
+        current = None
         for line in stanza.splitlines():
-            if line[:1] not in (" ", "\t", "#") and ":" in line:
+            if line[:1] == "#":
+                continue
+            if line[:1] in (" ", "\t"):
+                if current is not None:
+                    fields[current] += "\n" + line.strip()
+            elif ":" in line:
                 key, _, value = line.partition(":")
-                fields.setdefault(key.strip().lower(), value.strip())
+                current = key.strip().lower()
+                if current in fields:
+                    # A repeated field: apt's reading is not ours to guess.
+                    fields[current] += "\n" + value.strip()
+                else:
+                    fields[current] = value.strip()
         if "deb" not in fields.get("types", "").split() or fields.get("enabled", "yes").lower() == "no":
             continue
         for uri in fields.get("uris", "").split():
             for suite in fields.get("suites", "").split():
-                yield uri, suite, fields.get("signed-by", "")
+                yield uri, suite, fields.get("signed-by")
 
 
 ONE_LINE = re.compile(r"^\s*deb\s+(?:\[([^\]]*)\]\s+)?(\S+)\s+(\S+)")
@@ -109,13 +125,21 @@ def one_line_entries(text):
     for line in text.splitlines():
         match = ONE_LINE.match(line)
         if match:
-            options = dict(o.split("=", 1) for o in (match.group(1) or "").split() if "=" in o)
-            yield match.group(2), match.group(3), options.get("signed-by", "")
+            options = {}
+            for o in (match.group(1) or "").split():
+                key, _, value = o.partition("=")
+                options.setdefault(key, []).append(value)
+            odd = [k for k in options if k.startswith("signed-by") and k != "signed-by"]
+            signed_by = options.get("signed-by")
+            if odd or (signed_by is not None and len(signed_by) != 1):
+                signed_by = ["\n"]
+            yield match.group(2), match.group(3), (signed_by[0] if signed_by else None)
 
 
 def apt_sources(apt_dir):
     """Map list-file prefix -> keyrings of the configured sources that use it."""
     sources = {}
+    conflicts = set()
     files = [(os.path.join(apt_dir, "sources.list"), one_line_entries)]
     files += [(f, one_line_entries) for f in sorted(glob.glob(os.path.join(apt_dir, "sources.list.d/*.list")))]
     files += [(f, deb822_entries) for f in sorted(glob.glob(os.path.join(apt_dir, "sources.list.d/*.sources")))]
@@ -132,8 +156,13 @@ def apt_sources(apt_dir):
             # apt names the lists after the mirror list file itself (seen on the
             # runner image) or after a mirror it names; accept both.
             for real in [uri] + mirror_uris(uri, apt_dir):
-                found = sources.setdefault(list_prefix(real, suite), [])
-                found += [k for k in keyrings if k not in found]
+                prefix = list_prefix(real, suite)
+                if prefix in sources and sorted(sources[prefix]) != sorted(keyrings):
+                    # Two definitions that disagree about who may sign: trust none.
+                    sources[prefix] = []
+                    conflicts.add(prefix)
+                elif prefix not in conflicts:
+                    sources[prefix] = list(keyrings)
     return sources
 
 
@@ -305,7 +334,10 @@ def main(argv):
     for name in debs:
         with open(os.path.join(deb_dir, name), "rb") as handle:
             data = handle.read()
-        if (len(data), hashlib.sha256(data).hexdigest()) not in expected.get(name, ()):
+        entries = expected.get(name, set())
+        if len(entries) > 1:
+            return fail(f"{name} is listed with different digests by different repositories")
+        if (len(data), hashlib.sha256(data).hexdigest()) not in entries:
             return fail(f"{name} does not match any signed Packages entry")
     count = sum(len(f) for f in good.values())
     print(

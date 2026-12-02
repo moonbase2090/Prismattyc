@@ -245,6 +245,46 @@ printf 'Types: deb\nURIs: http://mirror.example/ubuntu/\nSuites: noble\nSigned-B
 mklists "$work/fingerprint" "$work/good"
 expect "a Signed-By fingerprint gives no keyring, so the lists are dropped" 1 "$work/fingerprint" "$work/apt6"
 
+# Source forms this check cannot honour exactly fail closed: the lists that a
+# widened reading would accept are dropped, so nothing verifies.
+mkdir -p "$work/apt8/sources.list.d"
+printf 'Types: deb\nURIs: http://mirror.example/ubuntu/\nSuites: noble\nSigned-By: %s\n 0123456789ABCDEF0123456789ABCDEF01234567\n' "$work/good/ring.gpg" >"$work/apt8/sources.list.d/c.sources"
+mklists "$work/continued" "$work/good"
+expect "a Signed-By with a continuation line is not read as its first line" 1 "$work/continued" "$work/apt8"
+
+mkdir -p "$work/apt9/sources.list.d"
+printf 'Types: deb\nURIs: http://mirror.example/ubuntu/\nSuites: noble\nSigned-By: %s,0123456789ABCDEF0123456789ABCDEF01234567\n' "$work/good/ring.gpg" >"$work/apt9/sources.list.d/c.sources"
+mklists "$work/ringfpr" "$work/good"
+expect "a Signed-By naming a keyring and a fingerprint does not trust the whole keyring" 1 "$work/ringfpr" "$work/apt9"
+
+mkdir -p "$work/apt10"
+printf 'deb [signed-by=%s signed-by+=0123456789ABCDEF0123456789ABCDEF01234567] http://mirror.example/ubuntu/ noble main\n' "$work/good/ring.gpg" >"$work/apt10/sources.list"
+mklists "$work/oneopt" "$work/good"
+expect "a one-line signed-by option variant is not read as plain signed-by" 1 "$work/oneopt" "$work/apt10"
+
+mkdir -p "$work/apt11/sources.list.d"
+{
+  printf 'Types: deb\nURIs: http://mirror.example/ubuntu/\nSuites: noble\nSigned-By: %s\n\n' "$work/good/ring.gpg"
+  printf 'Types: deb\nURIs: http://mirror.example/ubuntu/\nSuites: noble\nSigned-By: %s\n' "$work/other/ring.gpg"
+} >"$work/apt11/sources.list.d/d.sources"
+mklists "$work/twodefs" "$work/good"
+expect "two definitions of one source that disagree on keys trust neither" 1 "$work/twodefs" "$work/apt11"
+
+# The same package file listed with different digests by two verified
+# repositories is ambiguous: apt's own choice is not reproduced here.
+mkapt "$work/apt12" "mirror.example:$work/good/ring.gpg" "second.example:$work/good/ring.gpg"
+mklists "$work/ambig" "$work/good"
+addrepo "$work/ambig" "$work/good" second.example
+SPK="$work/ambig/lists/second.example_ubuntu_dists_noble_main_binary-amd64_Packages"
+printf 'Package: alpha\nVersion: 1:1.0\nArchitecture: amd64\nSize: 99\nSHA256: %s\nFilename: pool/main/a/alpha/alpha_1.0_amd64.deb\n' \
+  "$(printf 'x' | shasum -a 256 | cut -d' ' -f1)" >"$SPK"
+spsize=$(wc -c <"$SPK" | tr -d ' ')
+spdigest=$(shasum -a 256 "$SPK" | cut -d' ' -f1)
+printf 'Suite: noble\nSHA256:\n %s %s main/binary-amd64/Packages\n' "$spdigest" "$spsize" >"$work/release5"
+GNUPGHOME="$work/good" gpg --batch --quiet --yes --clearsign --output "$work/ambig/lists/second.example_ubuntu_dists_noble_InRelease" "$work/release5"
+expect "a package listed with different digests by two repositories is refused" 1 "$work/ambig" "$work/apt12"
+grep -q 'different digests' "$work/err" || fail "the ambiguity was refused for another reason: $(cat "$work/err")"
+
 code=0
 python3 "$verify" 2>/dev/null || code=$?
 [ "$code" -eq 2 ] || fail "usage: exit $code, want 2"

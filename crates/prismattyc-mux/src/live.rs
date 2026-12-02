@@ -326,7 +326,11 @@ type PaneIoParts = (
 
 #[cfg(unix)]
 impl PaneIo {
-    fn start(session: &PtySession, pane_id: u64) -> Result<PaneIoParts> {
+    fn start(
+        session: &PtySession,
+        pane_id: u64,
+        output: std::sync::Arc<PaneLogWatch>,
+    ) -> Result<PaneIoParts> {
         let mut child_writer = std::fs::File::from(session.dup_master()?);
         let pty_reader = std::fs::File::from(session.dup_master()?);
         let (wake, wake_reader) = std::os::unix::net::UnixStream::pair()?;
@@ -350,7 +354,7 @@ impl PaneIo {
         let budget = ByteBudget::new(PTY_OUTPUT_BUDGET_BYTES);
         let reader = thread::Builder::new()
             .name(format!("prism-server-pane-{pane_id}-read"))
-            .spawn(move || read_pty(pty_reader, &wake_reader, &from_pty_tx, &budget))?;
+            .spawn(move || read_pty(pty_reader, &wake_reader, &from_pty_tx, &budget, &output))?;
         Ok((
             from_pty_rx,
             to_child_tx,
@@ -407,6 +411,7 @@ fn read_pty(
     wake: &std::os::unix::net::UnixStream,
     tx: &mpsc::SyncSender<std::io::Result<PtyChunk>>,
     budget: &ByteBudget,
+    output: &PaneLogWatch,
 ) {
     use std::os::fd::AsRawFd;
 
@@ -432,6 +437,7 @@ fn read_pty(
                 continue;
             }
             let _ = tx.send(Err(error));
+            output.notify_output();
             return;
         }
         if fds[1].revents != 0 {
@@ -448,11 +454,13 @@ fn read_pty(
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 let _ = tx.send(Err(error));
+                output.notify_output();
                 return;
             }
         };
         if count == 0 {
             let _ = tx.send(Ok(PtyChunk::eof()));
+            output.notify_output();
             return;
         }
         let Some((bytes, reservation)) = budget
@@ -464,6 +472,7 @@ fn read_pty(
                 std::io::ErrorKind::InvalidData,
                 "PTY output chunk exceeds byte budget",
             )));
+            output.notify_output();
             return;
         };
         if tx
@@ -475,6 +484,7 @@ fn read_pty(
         {
             return;
         }
+        output.notify_output();
     }
 }
 
@@ -497,6 +507,7 @@ type ReaderDelay = ();
 fn start_windows_io(
     session: &mut PtySession,
     pane_id: u64,
+    output: std::sync::Arc<PaneLogWatch>,
 ) -> Result<(
     mpsc::Receiver<std::io::Result<PtyChunk>>,
     mpsc::SyncSender<Vec<u8>>,
@@ -535,6 +546,7 @@ fn start_windows_io(
                 match pty_reader.read(&mut buffer) {
                     Ok(0) => {
                         let _ = from_pty_tx.send(Ok(PtyChunk::eof()));
+                        output.notify_output();
                         break;
                     }
                     Ok(count) => {
@@ -555,6 +567,7 @@ fn start_windows_io(
                                 std::io::ErrorKind::InvalidData,
                                 "PTY output chunk exceeds byte budget",
                             )));
+                            output.notify_output();
                             break;
                         };
                         if from_pty_tx
@@ -566,9 +579,11 @@ fn start_windows_io(
                         {
                             break;
                         }
+                        output.notify_output();
                     }
                     Err(error) => {
                         let _ = from_pty_tx.send(Err(error));
+                        output.notify_output();
                         break;
                     }
                 }
@@ -704,10 +719,11 @@ impl LivePane {
             .filter(|s| !s.is_empty());
         let child_pid = session.process_id();
         #[cfg(unix)]
-        let (from_pty_rx, to_child_tx, io) = PaneIo::start(&session, pane_id)?;
+        let (from_pty_rx, to_child_tx, io) =
+            PaneIo::start(&session, pane_id, std::sync::Arc::clone(&watch))?;
         #[cfg(windows)]
         let (from_pty_rx, to_child_tx, reader_thread, reader_publish_delay_ms) =
-            start_windows_io(&mut session, pane_id)?;
+            start_windows_io(&mut session, pane_id, std::sync::Arc::clone(&watch))?;
         #[cfg(all(windows, not(test)))]
         let () = reader_publish_delay_ms;
 
@@ -806,7 +822,8 @@ impl LivePane {
             let _ = self.io.reader.take();
             let _ = self.io.writer.take();
         }
-        let (from_pty_rx, to_child_tx, io) = PaneIo::start(&self.session, pane_id)?;
+        let (from_pty_rx, to_child_tx, io) =
+            PaneIo::start(&self.session, pane_id, std::sync::Arc::clone(&self.watch))?;
         self.from_pty_rx = from_pty_rx;
         self.to_child_tx = to_child_tx;
         self.io = io;
@@ -864,7 +881,8 @@ impl LivePane {
             .with_context(|| format!("pane {} has no program pid", record.pane_id))?;
         let session = PtySession::adopt(master, pid, record.exited)?;
         let (emulator, cols, rows, cell_w, cell_h) = restored_screen(&record);
-        let (from_pty_rx, to_child_tx, io) = PaneIo::start(&session, record.pane_id)?;
+        let (from_pty_rx, to_child_tx, io) =
+            PaneIo::start(&session, record.pane_id, std::sync::Arc::clone(&watch))?;
         Ok(Self {
             emulator,
             session,
@@ -917,7 +935,7 @@ impl LivePane {
         };
         let child_pid = session.process_id().or(record.pid);
         let (from_pty_rx, to_child_tx, reader_thread, reader_publish_delay_ms) =
-            start_windows_io(&mut session, record.pane_id)?;
+            start_windows_io(&mut session, record.pane_id, std::sync::Arc::clone(&watch))?;
         #[cfg(not(test))]
         let () = reader_publish_delay_ms;
         Ok(Self {
@@ -1143,15 +1161,18 @@ impl LivePane {
 
     /// Drain PTY output. Returns a cell-exit notice if this tick observed the
     /// liveness edge for a Hive-seated pane, plus bytes and attention drained.
-    fn drain(&mut self, pane_id: u64) -> (Option<CellExitNotice>, usize, Option<String>) {
+    /// The bool is set when the per-pane cap was hit and more bytes may still
+    /// be queued.
+    fn drain(&mut self, pane_id: u64) -> (Option<CellExitNotice>, usize, Option<String>, bool) {
         if !self.child_alive() {
-            return (None, 0, None);
+            return (None, 0, None, false);
         }
         self.refresh_resume_owner();
         let mut died = false;
         let mut nbytes = 0usize;
         let mut attention = None;
-        for _ in 0..MAX_DRAIN_PER_PANE {
+        let mut more = false;
+        for index in 0..MAX_DRAIN_PER_PANE {
             match self.from_pty_rx.try_recv() {
                 Ok(Ok(chunk)) if chunk.bytes.is_empty() => {
                     died = true;
@@ -1168,6 +1189,9 @@ impl LivePane {
                     break;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
+            }
+            if index + 1 == MAX_DRAIN_PER_PANE {
+                more = true;
             }
         }
         #[cfg(windows)]
@@ -1232,7 +1256,7 @@ impl LivePane {
         } else {
             None
         };
-        (notice, nbytes, attention)
+        (notice, nbytes, attention, more && !died)
     }
 
     fn content(&self, pane_id: u64) -> PaneContent {
@@ -1997,14 +2021,17 @@ impl LiveRuntime {
     }
 
     /// Drain all panes. Returns Hive death notices plus per-pane output ticks
-    /// (revision or child-alive change this pass).
-    pub(crate) fn drain(&mut self) -> (Vec<CellExitNotice>, Vec<OutputActivityTick>) {
+    /// (revision or child-alive change this pass). The bool is set when a
+    /// pane still has queued output after this pass.
+    pub(crate) fn drain(&mut self) -> (Vec<CellExitNotice>, Vec<OutputActivityTick>, bool) {
         let mut notices = Vec::new();
         let mut activity = Vec::new();
+        let mut more = false;
         for (&pane_id, runtime) in self.panes.iter_mut() {
             let before_revision = runtime.revision;
             let before_alive = runtime.child_alive();
-            let (notice, nbytes, attention) = runtime.drain(pane_id);
+            let (notice, nbytes, attention, pane_more) = runtime.drain(pane_id);
+            more |= pane_more;
             if let Some(notice) = notice {
                 notices.push(notice);
             }
@@ -2021,7 +2048,7 @@ impl LiveRuntime {
                 });
             }
         }
-        (notices, activity)
+        (notices, activity, more)
     }
 
     pub(crate) fn log_status(&mut self, pane_id: u64, text: Option<String>) {
@@ -2219,6 +2246,15 @@ impl LiveRuntime {
         replay_event(&mut pane.emulator, &event);
         pane.record(event);
         pane.revision = pane.revision.saturating_add(1);
+    }
+
+    /// A live pane's size in cells.
+    pub(crate) fn pane_cells(&self, pane_id: u64) -> Option<(u16, u16)> {
+        let pane = self.panes.get(&pane_id)?;
+        Some((
+            u16::try_from(pane.cols).unwrap_or(u16::MAX),
+            u16::try_from(pane.rows).unwrap_or(u16::MAX),
+        ))
     }
 
     pub(crate) fn pane_gone(&self, pane_id: u64) -> bool {
@@ -2710,7 +2746,7 @@ mod tests {
         .expect("spawn");
         let mut notices = Vec::new();
         for _ in 0..200 {
-            let (tick, _) = runtime.drain();
+            let (tick, _, _) = runtime.drain();
             notices.extend(tick);
             if !notices.is_empty() {
                 break;
@@ -2752,7 +2788,7 @@ mod tests {
             "output must precede exit: {events:?}"
         );
 
-        let (later_notices, _) = runtime.drain();
+        let (later_notices, _, _) = runtime.drain();
         assert!(
             later_notices.is_empty(),
             "duplicate exit notice: {later_notices:?}"
@@ -2794,7 +2830,7 @@ mod tests {
 
         let mut notices = Vec::new();
         for _ in 0..400 {
-            let (tick, _) = runtime.drain();
+            let (tick, _, _) = runtime.drain();
             notices.extend(tick);
             if !notices.is_empty() {
                 break;

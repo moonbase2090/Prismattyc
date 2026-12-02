@@ -297,7 +297,9 @@ fn verify_timers_and_hover(host: &mut HostState) {
     host.mux
         .focused_mut()
         .emulator
-        .feed(b"\x1b[Hhttps://moonbase2090.com/");
+        // Erase the row first. An earlier printf can leave `OK%d` on it, and
+        // the hover reads through the cells that follow the URL.
+        .feed(b"\x1b[H\x1b[2Khttps://moonbase2090.com/");
     host.hyperlink_hover
         .update(host.mux.focused_id(), host.mux.focused().content(), 0, 0);
     assert_eq!(

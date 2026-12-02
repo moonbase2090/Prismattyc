@@ -3701,6 +3701,7 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
  "wit-component",
+ "zbus",
 ]
 
 [[package]]
@@ -3719,6 +3720,17 @@ name = "prismattyc-render"
 version = "0.3.86"
 dependencies = [
  "prismattyc-core",
+]
+
+[[package]]
+name = "prismattyc-web"
+version = "0.3.86"
+dependencies = [
+ "js-sys",
+ "prismattyc-core",
+ "prismattyc-emulator",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]

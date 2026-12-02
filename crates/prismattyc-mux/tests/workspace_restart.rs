@@ -80,6 +80,20 @@ fn quick_crashes_stop_after_five_and_up_and_restart_print_the_cause() {
 }
 
 #[test]
+fn sigterm_mid_output_keeps_the_layout_and_the_scrollback_tail() {
+    let proof = run("sigterm-save");
+    assert_eq!(proof["exit"], 0);
+    assert_eq!(proof["layout"], "restored");
+}
+
+#[test]
+fn workspace_snapshots_list_and_restore_an_earlier_layout() {
+    let proof = run("snapshots-cli");
+    assert_eq!(proof["restored_earlier"], true);
+    assert_eq!(proof["kept_replaced"], true);
+}
+
+#[test]
 fn a_crash_restores_the_sessions_with_login_restore_off() {
     let proof = run("crash-restore-login-off");
     assert!(proof["restored"].as_u64().unwrap() >= 1);
@@ -102,6 +116,13 @@ fn a_fresh_start_does_not_import_an_old_session_from_a_saved_space() {
 fn a_fresh_start_survives_a_first_attempt_that_fails() {
     let proof = run("stale-save-fresh-retry");
     assert_eq!(proof["sessions_after"], serde_json::json!(["default"]));
+}
+
+#[test]
+fn an_adopted_daemon_gone_before_the_first_look_does_not_restore_an_old_save() {
+    let proof = run("adopt-gone-first-look");
+    assert_eq!(proof["sessions_after"], serde_json::json!(["default"]));
+    assert_eq!(proof["set_aside"], true);
 }
 
 #[test]
@@ -146,6 +167,18 @@ fn a_failed_live_update_leaves_the_server_or_restores_the_sessions() {
     assert_eq!(proof["probe_refused"], "unchanged");
     assert_eq!(proof["exec_failed"], "restored");
     assert_eq!(proof["import_failed"], "restored");
+}
+
+#[test]
+fn a_newer_pmux_updates_a_server_of_the_previous_generation_live() {
+    let proof = run("live-update-previous");
+    assert_eq!(proof["versions"], "previous");
+    assert_eq!(proof["changed"], "refused, nothing stopped");
+    assert_eq!(proof["restart"], "updated_live");
+    assert_eq!(proof["program"], "kept");
+    assert_eq!(proof["screen"], "kept");
+    assert_eq!(proof["consent_restore"], "refused");
+    assert_eq!(proof["delete"], "consented sessions ended");
 }
 
 #[test]

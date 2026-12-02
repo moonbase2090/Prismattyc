@@ -5,12 +5,20 @@
 //! [`vte::Perform`]. The collector is constructed only for a pane with native
 //! sessions on, so the classic path pays about one null check, not a scan.
 
+#[cfg(feature = "pty")]
 use std::collections::BTreeMap;
+#[cfg(feature = "pty")]
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+#[cfg(feature = "pty")]
+use std::io::Read;
+#[cfg(feature = "pty")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+#[cfg(feature = "pty")]
+use anyhow::anyhow;
+use anyhow::Result;
+#[cfg(feature = "pty")]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use prismattyc_core::{
     Color, Screen, ScreenStateV1, Style, UnderlineStyle, MAX_HYPERLINK_URI_BYTES,
@@ -58,6 +66,7 @@ impl CursorShape {
 ///
 /// Producers (Claude Code Kitty graphics) divide by `cols`/`rows` to get cell
 /// size; `0×0` made them emit a postage-stamp PNG. Zero cell metrics clamp to 1.
+#[cfg(feature = "pty")]
 pub fn pty_size_with_cell_pixels(cols: usize, rows: usize, cell_w: u32, cell_h: u32) -> PtySize {
     let cols = cols.min(u16::MAX as usize);
     let rows = rows.min(u16::MAX as usize);
@@ -1800,6 +1809,7 @@ pub struct ChildTermIdentity {
 /// Apps probe these to enable kitty graphics, VTE-specific behavior, etc.
 /// Leaving them set while forcing a Prismattyc `TERM` would still leak the outer
 /// host's richer identity.
+#[cfg(feature = "pty")]
 const CHILD_ENV_STRIP: &[&str] = &[
     "ALACRITTY_LOG",
     "ALACRITTY_SOCKET",
@@ -1829,6 +1839,7 @@ const CHILD_ENV_STRIP: &[&str] = &[
 /// Agent sandboxes and CI shells export these so tool output stays plain; a
 /// daemon started from such a shell would pass them to every pane. Shell
 /// profiles run after spawn, so users who want them keep them.
+#[cfg(feature = "pty")]
 const CHILD_ENV_COLOR_STRIP: &[&str] = &[
     "CARGO_TERM_COLOR",
     "CLICOLOR",
@@ -2089,6 +2100,7 @@ pub fn child_term_identity() -> ChildTermIdentity {
 /// truecolor and 256 (not 16), points `TERMINFO` at the bundled database when
 /// found, and removes outer-host identity variables in [`CHILD_ENV_STRIP`]
 /// plus inherited color suppressors in [`CHILD_ENV_COLOR_STRIP`].
+#[cfg(feature = "pty")]
 pub fn apply_child_term_env(command: &mut CommandBuilder) {
     let identity = child_term_identity();
     command.env("TERM", identity.term);
@@ -2140,6 +2152,7 @@ pub struct TtyModes {
 }
 
 /// A child process connected to a native pseudo-terminal.
+#[cfg(feature = "pty")]
 pub struct PtySession {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -2230,11 +2243,12 @@ fn percent_decode_path(input: &str) -> Option<String> {
 
 /// Descriptors mapped into a child: owned parent descriptor and child target number.
 /// Off unix there are no descriptor mappings, so the list can only be empty.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 pub type ChildFdList = Vec<(std::os::fd::OwnedFd, std::os::fd::RawFd)>;
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "pty"))]
 pub type ChildFdList = Vec<(std::convert::Infallible, i32)>;
 
+#[cfg(feature = "pty")]
 impl PtySession {
     pub fn spawn<I, S>(program: &str, arguments: I, size: PtySize) -> Result<Self>
     where
@@ -2605,20 +2619,21 @@ impl PtySession {
 /// a shell that a live update hands to the next pmux server. The descriptor it
 /// holds is a duplicate, so leaking the writer leaks one descriptor until exec
 /// closes it.
+#[cfg(feature = "pty")]
 pub fn release_writer(writer: Box<dyn Write + Send>) {
     std::mem::forget(writer);
 }
 
 /// A program adopted after a live update: a child of this process known only
 /// by pid.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 #[derive(Debug)]
 struct AdoptedChild {
     pid: u32,
     status: Option<portable_pty::ExitStatus>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 impl AdoptedChild {
     fn new(pid: u32) -> Self {
         Self { pid, status: None }
@@ -2657,7 +2672,7 @@ impl AdoptedChild {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 impl portable_pty::ChildKiller for AdoptedChild {
     fn kill(&mut self) -> std::io::Result<()> {
         if self.status.is_some() {
@@ -2682,7 +2697,7 @@ impl portable_pty::ChildKiller for AdoptedChild {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 impl Child for AdoptedChild {
     fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
         self.reap(libc::WNOHANG)
@@ -2701,13 +2716,13 @@ impl Child for AdoptedChild {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 #[derive(Debug)]
 struct AdoptedKiller {
     pid: u32,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 impl portable_pty::ChildKiller for AdoptedKiller {
     fn kill(&mut self) -> std::io::Result<()> {
         let pid = libc::pid_t::try_from(self.pid)
@@ -2725,6 +2740,7 @@ impl portable_pty::ChildKiller for AdoptedKiller {
     }
 }
 
+#[cfg(feature = "pty")]
 impl Drop for PtySession {
     fn drop(&mut self) {
         // Only kill if not already reaped (wait-then-Drop must not
@@ -2733,7 +2749,7 @@ impl Drop for PtySession {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 fn unread_input_bytes_on_tty(tty_name: &Path) -> Option<usize> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -2763,7 +2779,7 @@ fn unread_input_bytes_on_tty(tty_name: &Path) -> Option<usize> {
     usize::try_from(queued).ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pty"))]
 mod from_parts_tests {
     use super::PtySession;
     use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
@@ -2920,7 +2936,7 @@ mod tests {
     static TERMINFO_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// True if `pid` still exists. Linux uses `/proc`; other Unix uses `kill -0`.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     fn test_pid_alive(pid: u32) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -3754,6 +3770,74 @@ mod tests {
     }
 
     #[test]
+    fn damage_tracks_scroll_clear_wide_chars_and_cursor_moves_without_stale_cells() {
+        let mut emulator = Emulator::new(6, 4, 8);
+        let _ = emulator.take_damage();
+        let _ = emulator.feed("A宽B".as_bytes());
+        let continuation = (0..emulator.screen().columns())
+            .find(|col| emulator.screen().view_cell(0, 0, *col).wide_cont)
+            .expect("wide character occupies a continuation cell");
+        let typed = emulator.take_damage();
+        assert!(typed.is_cell_dirty(0, 0), "A");
+        assert!(
+            typed.is_cell_dirty(0, continuation),
+            "wide continuation must be dirty or the next paint keeps the old cell"
+        );
+        assert!(
+            !typed.is_cell_dirty(0, continuation + 3),
+            "cells past the cursor stay clean"
+        );
+        assert!(!typed.is_cell_dirty(1, 0), "the next row is untouched");
+
+        let before = emulator.screen().cursor();
+        let _ = emulator.feed(b"\x1b[4;1H");
+        let after = emulator.screen().cursor();
+        let moved = emulator.take_damage();
+        assert!(
+            moved.is_cell_dirty(before.row, before.column),
+            "old cursor cell {before:?}"
+        );
+        assert!(
+            moved.is_cell_dirty(after.row, after.column),
+            "new cursor cell {after:?}"
+        );
+        assert!(
+            !moved.is_cell_dirty(1, 5),
+            "a cursor move does not dirty an untouched cell"
+        );
+        assert!(moved.scroll_events().is_empty());
+
+        let _ = emulator.feed(b"\n");
+        let scrolled = emulator.take_damage();
+        assert_eq!(scrolled.scroll_events().len(), 1);
+        assert!(
+            scrolled.is_cell_dirty(3, 0),
+            "the blank row opened by the scroll is dirty"
+        );
+        assert!(
+            !scrolled.is_cell_dirty(0, 1),
+            "a cell that only moved by scrolling is not left dirty in its new row"
+        );
+        let _ = emulator.feed(b"\x1b[2J");
+        let cleared = emulator.take_damage();
+        assert_eq!(cleared.dirty_row_count(), 4);
+        for row in 0..4 {
+            for col in 0..6 {
+                assert!(
+                    cleared.is_cell_dirty(row, col),
+                    "clear must dirty {row},{col}"
+                );
+            }
+        }
+        let _ = emulator.take_damage();
+        assert_eq!(
+            emulator.take_damage().dirty_cell_count(),
+            0,
+            "damage does not stick after it is taken"
+        );
+    }
+
+    #[test]
     fn take_damage_after_key_newline_and_clear() {
         let mut emulator = Emulator::new(4, 3, 10);
         let _ = emulator.take_damage();
@@ -3866,6 +3950,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn pty_size_with_cell_pixels_is_window_not_per_cell() {
         let size = pty_size_with_cell_pixels(80, 24, 10, 23);
@@ -4084,7 +4169,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn real_pty_captures_child_output() {
         let mut session = PtySession::spawn(
@@ -4105,7 +4190,7 @@ mod tests {
     }
 
     /// second take_reader must error (not silent empty EOF cursor).
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn take_reader_is_one_shot() {
         let mut session = PtySession::spawn(
@@ -4133,7 +4218,7 @@ mod tests {
         session.wait().ok();
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn real_pty_resize_updates_child_winsize() {
         // Child prints TIOCGWINSZ rows/cols after a short wait so the host can resize first.
@@ -4183,7 +4268,7 @@ mod tests {
     }
 
     /// Drop/kill_and_reap must terminate an abandoned child (no zombies).
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn pty_session_drop_kills_and_reaps_child() {
         let size = PtySize {
@@ -4206,7 +4291,7 @@ mod tests {
     }
 
     // dual-sign: successful wait then Drop must not call kill again.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn pty_session_wait_then_drop_does_not_re_kill() {
         let size = PtySize {
@@ -4224,6 +4309,7 @@ mod tests {
         drop(session);
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn apply_child_term_env_forces_prism_identity() {
         let _guard = TERMINFO_ENV_LOCK.lock().expect("lock");
@@ -4282,6 +4368,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn apply_child_term_env_strips_inherited_color_suppressors() {
         let mut command = CommandBuilder::new("/bin/sh");
@@ -4331,6 +4418,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn prism_color_env_selects_256_and_16() {
         let _guard = TERMINFO_ENV_LOCK.lock().expect("lock");
@@ -4540,7 +4628,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&xdg);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn spawned_child_terminfo_uses_stable_xdg_path() {
         let _guard = TERMINFO_ENV_LOCK.lock().expect("lock");
@@ -4614,7 +4702,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&xdg);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn real_pty_child_sees_prism_term_not_outer() {
         // Even if the host process env looks like a richer outer terminal, the
@@ -5098,7 +5186,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "pty"))]
 mod child_fd_tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -5526,7 +5614,7 @@ mod child_fd_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "pty"))]
 mod handoff_tests {
     use super::*;
     use std::time::{Duration, Instant};

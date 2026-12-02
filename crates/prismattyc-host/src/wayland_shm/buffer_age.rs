@@ -248,6 +248,8 @@ mod tests {
                     row_height: 1,
                     dirty_rows: vec![row],
                     blit: None,
+                    cell_width: 0,
+                    cell_spans: Vec::new(),
                 }],
                 false,
             )

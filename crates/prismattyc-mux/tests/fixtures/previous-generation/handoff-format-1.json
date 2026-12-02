@@ -1,0 +1,424 @@
+{
+  "format": 1,
+  "from_version": "0.3.86",
+  "listener_fd": 3,
+  "lock_fd": 4,
+  "workspace": {
+    "version": 1,
+    "next_ids": {
+      "session": 2,
+      "window": 2,
+      "pane": 2
+    },
+    "sessions": [
+      {
+        "id": 1,
+        "name": "live",
+        "agent_id": null,
+        "space_id": null,
+        "windows": [
+          {
+            "id": 1,
+            "title": "main",
+            "bounds": {
+              "window_id": 1,
+              "cols": 80,
+              "rows": 24
+            },
+            "layout": {
+              "kind": "leaf",
+              "pane_id": 1
+            },
+            "panes": [
+              {
+                "id": 1,
+                "title": "",
+                "title_pinned": false,
+                "spawn": {
+                  "program": "/bin/sh",
+                  "argv": [
+                    "-c",
+                    "printf 'previous-generation\\n'; while IFS= read -r line; do printf 'ECHO:%s\\n' \"$line\"; done"
+                  ],
+                  "cwd": "/tmp",
+                  "env": {}
+                }
+              }
+            ],
+            "sync_input": false
+          }
+        ]
+      }
+    ],
+    "view": null
+  },
+  "panes": [
+    {
+      "pane_id": 1,
+      "fd": 5,
+      "pid": 61316,
+      "exited": false,
+      "cols": 80,
+      "rows": 24,
+      "outer_rows": 24,
+      "cell_px": [
+        10,
+        20
+      ],
+      "revision": 0,
+      "snapshot": {
+        "format_version": 1,
+        "screen": {
+          "columns": 80,
+          "rows": 24,
+          "styles": [
+            {
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "underline_style": "None",
+              "inverse": false,
+              "foreground": "Default",
+              "background": "Default",
+              "underline_color": "Default"
+            }
+          ],
+          "primary": {
+            "rows": [
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              },
+              {
+                "text": "                                                                                ",
+                "styles": [
+                  {
+                    "len": 80,
+                    "style": 0
+                  }
+                ],
+                "hyperlinks": [],
+                "wrapped": false
+              }
+            ],
+            "cursor": {
+              "row": 0,
+              "column": 0
+            },
+            "saved_cursor": {
+              "cursor": {
+                "row": 0,
+                "column": 0
+              },
+              "wrap_pending": false,
+              "style": 0
+            },
+            "style": 0,
+            "wrap_pending": false,
+            "scroll_top": 0,
+            "scroll_bottom": 23
+          },
+          "alternate": null,
+          "alternate_active": false,
+          "scrollback": [],
+          "max_scrollback": 10000,
+          "max_scrollback_bytes": 100663296,
+          "scrolled_lines": 0,
+          "content_epoch": 0,
+          "origin_mode": false,
+          "autowrap": true,
+          "retain_alt_history": true,
+          "alt_history_rows": 0,
+          "full_clears": 0,
+          "active_hyperlink": null,
+          "hyperlinks": []
+        },
+        "collects_apc": false,
+        "bracketed_paste": false,
+        "cursor_visible": true,
+        "cursor_shape": "Block",
+        "cursor_blink": false,
+        "mouse": {
+          "m1000": false,
+          "m1002": false,
+          "m1003": false,
+          "sgr": false,
+          "wheel_only": false
+        },
+        "focus_report": false,
+        "keyboard_main": {
+          "flags": 0,
+          "stack": []
+        },
+        "keyboard_alt": {
+          "flags": 0,
+          "stack": []
+        },
+        "modify_other_keys": 0,
+        "cursor_keys_app": false,
+        "cwd": null,
+        "cell_width_px": 10,
+        "cell_height_px": 20,
+        "graphics": {
+          "images": [],
+          "registry": [],
+          "virtuals": [],
+          "retained_bytes": 0,
+          "next_id": 1
+        }
+      },
+      "snapshot_seq": 0,
+      "tail": [],
+      "resume_token": "OkA3Cfd9nP5MZ2kWCCRlU8OHxrEGKIWqKxucPkPbOlQ"
+    }
+  ]
+}

@@ -37,6 +37,23 @@ pub const HANDOFF_FORMAT: u32 = 1;
 #[cfg(windows)]
 pub const HANDOFF_FORMAT: u32 = 2;
 
+/// The record formats this build can take over from. A server of the
+/// previous protocol generation hands its sessions over only to a binary
+/// that lists its format, so a change to the record keeps the previous
+/// format here, with its reader, until that generation is left behind.
+pub const READABLE_HANDOFF_FORMATS: &[u32] = &[HANDOFF_FORMAT];
+
+/// Refuse a record this build cannot take over.
+pub(crate) fn check_format(format: u32) -> std::io::Result<()> {
+    if READABLE_HANDOFF_FORMATS.contains(&format) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("live-update record format {format} is not one of {READABLE_HANDOFF_FORMATS:?}"),
+    ))
+}
+
 /// How a record reaches a pane: its PTY master's descriptor on unix, its
 /// pane holder on Windows.
 #[cfg(unix)]
@@ -117,7 +134,7 @@ impl ProbeReply {
     pub fn current() -> Self {
         Self {
             package_version: env!("CARGO_PKG_VERSION").to_string(),
-            handoff_formats: vec![HANDOFF_FORMAT],
+            handoff_formats: READABLE_HANDOFF_FORMATS.to_vec(),
         }
     }
 }
@@ -235,15 +252,7 @@ pub(crate) fn read_record(fd: std::os::fd::OwnedFd) -> std::io::Result<HandoffRe
     let file = std::fs::File::from(fd);
     let record: HandoffRecord = serde_json::from_reader(std::io::BufReader::new(file))
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    if record.format != HANDOFF_FORMAT {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "live-update record format {} is not {HANDOFF_FORMAT}",
-                record.format
-            ),
-        ));
-    }
+    check_format(record.format)?;
     Ok(record)
 }
 
@@ -448,15 +457,7 @@ pub(crate) fn read_record_file(path: &std::path::Path) -> std::io::Result<Handof
     let _ = std::fs::remove_file(path);
     let record: HandoffRecord = serde_json::from_slice(&bytes?)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    if record.format != HANDOFF_FORMAT {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "live-update record format {} is not {HANDOFF_FORMAT}",
-                record.format
-            ),
-        ));
-    }
+    check_format(record.format)?;
     Ok(record)
 }
 

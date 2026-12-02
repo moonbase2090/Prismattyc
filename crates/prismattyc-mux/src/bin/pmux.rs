@@ -9279,6 +9279,7 @@ mod tests {
         (socket, server)
     }
 
+    #[cfg(unix)]
     const REFUSAL: &str = concat!(
         r#"{"version":1,"request_id":0,"status":"error","error":{"code":"backpressure","message":"pmuxd is serving its limit of 2 control connections; close idle clients such as mail watchers or extra windows, then retry"}}"#,
         "\n"

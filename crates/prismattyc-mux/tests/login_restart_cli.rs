@@ -345,14 +345,22 @@ fn exits_within(mut child: Child, timeout: Duration) -> bool {
     let pid = child.id() as libc::id_t;
     let (sent, exited) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        // SAFETY: a zeroed siginfo_t is a valid buffer for waitid to fill.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: waits for our own child to exit and leaves it unreaped.
-        // Once the child is reaped this returns ECHILD instead.
-        unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
-        let _ = sent.send(());
+        let _ = sent.send(watch_exit(|| {
+            // SAFETY: a zeroed siginfo_t is a valid buffer for waitid to fill.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: waits for our own child to exit and leaves it unreaped.
+            let waited =
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if waited == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }));
     });
-    let _ = exited.recv_timeout(timeout);
+    // Only a reported exit ends the wait early. A failed watch is not an
+    // exit: the child is still killed and reaped below, then the test fails.
+    let watched = exited.recv_timeout(timeout);
     // An exit that came after the timeout but before this check still
     // counts: the child is unreaped either way, so this sees it.
     let done = child.try_wait().expect("check the child").is_some();
@@ -360,7 +368,76 @@ fn exits_within(mut child: Child, timeout: Duration) -> bool {
         child.kill().expect("kill the child");
     }
     child.wait().expect("reap the child");
+    if let Ok(Err(error)) = watched {
+        panic!("watching the child for its exit failed: {error}");
+    }
     done
+}
+
+/// Runs `wait` until it reports the exit or fails. An interrupted wait is
+/// not an answer, so it is tried again.
+fn watch_exit(mut wait: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    loop {
+        match wait() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            answer => return answer,
+        }
+    }
+}
+
+/// An interrupted wait is tried again; any other error is reported as an
+/// error, never as the child's exit.
+#[test]
+fn an_interrupted_watch_waits_again_and_an_error_is_not_an_exit() {
+    let interrupted = || std::io::Error::from_raw_os_error(libc::EINTR);
+    let mut answers = vec![Ok(()), Err(interrupted()), Err(interrupted())];
+    let mut calls = 0;
+    assert!(watch_exit(|| {
+        calls += 1;
+        answers.pop().unwrap()
+    })
+    .is_ok());
+    assert_eq!(calls, 3, "both interrupted waits were tried again");
+
+    let mut answers = vec![
+        Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+        Err(interrupted()),
+    ];
+    let failed = watch_exit(|| answers.pop().unwrap()).unwrap_err();
+    assert_eq!(failed.raw_os_error(), Some(libc::EINVAL));
+}
+
+/// A test's private directory, removed when the test ends, also when it
+/// fails. Declare it before any server in it: locals drop in reverse order,
+/// so the server is stopped first, and a `pmux up` supervisor left for the
+/// directory exits once the directory is gone.
+struct PrivateDir(PathBuf);
+
+impl std::ops::Deref for PrivateDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A failed assertion still removes the test's directory.
+#[test]
+fn a_failed_test_still_removes_its_private_directory() {
+    let root = PrivateDir(temp_root("unwind"));
+    let path = root.to_path_buf();
+    std::fs::write(path.join("pmux.log"), b"left by the failed test").unwrap();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _root = root;
+        panic!("an assertion failed");
+    }));
+    assert!(unwound.is_err());
+    assert!(!path.exists(), "{} was left behind", path.display());
 }
 
 /// Whether `pid` is still an unreaped child of this process.
@@ -640,7 +717,9 @@ fn an_open_window_that_stopped_renewing_its_registration_is_reported_idle() {
 
 #[test]
 fn restart_plans_and_cooperative_components() {
-    let root = temp_root("restart");
+    // Removed however the test ends: its daemon restart leaves a `pmux up`
+    // supervisor that exits only once this directory is gone.
+    let root = PrivateDir(temp_root("restart"));
     let missing = root.join("missing.sock");
 
     let help = ok(&pmux(&missing, &root, &[], &["restart", "--help"]));
@@ -767,9 +846,6 @@ fn restart_plans_and_cooperative_components() {
     let status = ok(&pmux(&missing, &root, &[], &["login", "status"]));
     assert!(status.contains("login restore: disabled"), "{status}");
     assert!(status.contains("login registration: absent"), "{status}");
-    // The restart above put the replacement daemon under a `pmux up`
-    // supervisor. Removing the private directory is what tells it to go.
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]

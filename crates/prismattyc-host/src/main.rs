@@ -19176,6 +19176,7 @@ fn mux_command_for(action: keybind::Action) -> Option<MuxCommand> {
         | Action::BarColorNext
         | Action::BarColorPrev
         | Action::OpenConfig
+        | Action::FullSettings
         | Action::CommandPalette
         | Action::PaletteFilterNext
         | Action::PaletteFilterPrev
@@ -21875,6 +21876,7 @@ enum ActionRoute {
     SpaceRailFocus,
     SpaceRailContextMenu,
     SpaceSettings,
+    FullSettings,
     UndoSpaceChange,
     SpaceRailMove(i32),
     SaveSpace,
@@ -21912,6 +21914,7 @@ fn action_route(action: keybind::Action) -> ActionRoute {
         Action::SpaceRailFocus => ActionRoute::SpaceRailFocus,
         Action::SpaceRailContextMenu => ActionRoute::SpaceRailContextMenu,
         Action::SpaceSettings => ActionRoute::SpaceSettings,
+        Action::FullSettings => ActionRoute::FullSettings,
         Action::UndoSpaceChange => ActionRoute::UndoSpaceChange,
         Action::SpaceRailNext => ActionRoute::SpaceRailMove(1),
         Action::SpaceRailPrev => ActionRoute::SpaceRailMove(-1),
@@ -22162,6 +22165,10 @@ fn dispatch_action(
         ActionRoute::Noop => Dispatch::Handled,
         ActionRoute::SpaceSettings => {
             space_panel::settings(host);
+            Dispatch::Handled
+        }
+        ActionRoute::FullSettings => {
+            settings::open(host);
             Dispatch::Handled
         }
         ActionRoute::UndoSpaceChange => {
@@ -24755,6 +24762,7 @@ mod tests {
             (Action::NewWindow, ActionRoute::OpenWindow),
             (Action::Quit, ActionRoute::Quit),
             (Action::OpenConfig, ActionRoute::OpenConfig),
+            (Action::FullSettings, ActionRoute::FullSettings),
             (Action::ScrollLineUp, ActionRoute::Scroll(1)),
             (Action::ScrollLineDown, ActionRoute::Scroll(-1)),
             (Action::Paste, ActionRoute::Paste),

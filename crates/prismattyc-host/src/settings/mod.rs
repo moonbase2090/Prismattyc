@@ -992,7 +992,7 @@ impl Panel {
                         self.notice
                             .push_str(" Current file refreshed after a newer reload.");
                     }
-                    return (true, !self.config.settings_panel.unwrap_or(false));
+                    return (true, !self.config.settings_panel.unwrap_or(true));
                 }
                 Err(error) => {
                     self.notice = format!("Could not save: {error}");

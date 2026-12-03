@@ -8,6 +8,7 @@
 
 - The Spaces sidebar hover highlight follows the pointer from row to row and clears when the pointer leaves the sidebar. It used to stay on the first row it lit.
 - The launch splash wordmark no longer freezes or stutters halfway through lighting, which could leave only the first letters solid and the rest faded. This showed up intermittently on both macOS and Windows when the first paint was late or overran a frame. The intro now keeps requesting and presenting frames until it has settled. A restore countdown sitting behind the splash no longer drops that wake, and it also does not keep the host waking every millisecond.
+- `pmux up` no longer reports "server exited during start — stopped unexpectedly" when the server it found was still going away, for example right after a failed live update. The supervisor starts a new server, and `pmux up` now waits for it.
 - The chrome repaints when something that shows in it changes. Ctrl+Shift+B changes the chrome color again, and the Spaces tree, its collapse state, the space rail and the bar and tab text show a change right away instead of waiting for the next unrelated repaint. Every field of the window state is now classified as painted or not, so a new one cannot be added without saying how a change to it reaches the screen. The Spaces header's expand-all and collapse-all icon now matches the tree it sits above, where it used to show the state from the frame before.
 
 ## [0.3.87] - 2026-12-02

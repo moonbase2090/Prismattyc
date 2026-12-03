@@ -102,6 +102,15 @@ pub(crate) fn socket_key(socket: &Path) -> String {
     )
 }
 
+/// The saved-workspace version this build writes.
+pub const WORKSPACE_VERSION: u32 = 1;
+
+/// The versions this build restores. A server of the previous protocol
+/// generation saves the workspace a live update falls back to, so a change
+/// to the file keeps the previous version here, with its reader, until that
+/// generation is left behind.
+pub const READABLE_WORKSPACE_VERSIONS: &[u32] = &[WORKSPACE_VERSION];
+
 pub fn load(socket: &Path) -> Result<Option<Workspace>> {
     load_from(&path(socket))
 }
@@ -115,7 +124,7 @@ pub fn load_from(path: &Path) -> Result<Option<Workspace>> {
     };
     let saved: Workspace = serde_json::from_slice(&bytes).context("parse saved workspace")?;
     ensure!(
-        saved.version == 1,
+        READABLE_WORKSPACE_VERSIONS.contains(&saved.version),
         "unsupported workspace version {}",
         saved.version
     );
@@ -164,7 +173,7 @@ impl Workspace {
             .space_open_runs_commands
             .unwrap_or_default();
         let mut saved = Self {
-            version: 1,
+            version: WORKSPACE_VERSION,
             next_ids: NextIds {
                 session: 1,
                 window: 1,
@@ -427,7 +436,7 @@ impl Workspace {
             });
         }
         Ok(Self {
-            version: 1,
+            version: WORKSPACE_VERSION,
             next_ids,
             sessions,
             view: None,
@@ -647,6 +656,20 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+/// Write the running plane's workspace now, as a checkpoint would, whatever
+/// the checkpoint setting. Used when the system ends the daemon. Returns the
+/// number of sessions saved.
+pub fn save_now(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
+    let mut saved = plane
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .saved_workspace()?;
+    saved.refresh_process_metadata()?;
+    saved.view = crate::attach_tabs::load(&crate::attach_tabs::layout_path_from_socket(socket));
+    saved.save(socket)?;
+    Ok(saved.sessions.len())
+}
+
 /// The worker copies metadata under the plane lock, then serializes and writes
 /// outside it. No filesystem work is added to the render or PTY drain paths.
 pub struct Checkpointer {
@@ -781,6 +804,15 @@ impl Checkpointer {
                         if previous != bytes {
                             saved.save(&socket)?;
                             previous = bytes;
+                            // A rolling copy at most every 15 minutes, on
+                            // this thread, so layouts from earlier stay.
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |since| since.as_secs());
+                            if let Err(error) = crate::workspace_snapshots::maybe_take(&socket, now)
+                            {
+                                eprintln!("pmuxd: workspace snapshot failed: {error:#}");
+                            }
                         }
                         Ok(())
                     })();

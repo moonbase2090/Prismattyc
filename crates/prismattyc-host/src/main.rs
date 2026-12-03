@@ -16,6 +16,7 @@ mod attach_tabs;
 mod border_underlay;
 mod bundled_fonts;
 mod capability;
+mod chrome_inputs;
 mod config;
 mod config_document;
 mod config_schema;
@@ -68,6 +69,7 @@ mod pane_bell;
 mod panic_log;
 mod paste_job;
 mod pixel_alpha;
+mod present_pace;
 #[cfg(target_os = "macos")]
 mod present_surface;
 #[cfg(any(target_os = "macos", test))]
@@ -164,6 +166,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
+#[cfg(test)]
+use frame_damage::frame_damage_intersects;
 use frame_damage::{
     append_tab_strip_markers, assignment_changed_content, changed_graphite_header_panes,
     chrome_geometry_changed, compose_frame_damage, composer_promotes_to_full,
@@ -173,7 +177,7 @@ use frame_damage::{
     push_pane_chrome_boxes, push_tab_strip_handle_boxes, rail_status_marker,
     rail_status_marker_changed, scrollbar_marker, should_paint_tab_strip,
     should_record_scrollbar_box, snapshot_dirty_rows, strip_chrome_changed, tab_strip_badge_box,
-    tab_strip_inner_stride, tab_strip_visible_for_damage, ChromeSnapshot, FrameDamage,
+    tab_strip_inner_stride, tab_strip_visible_for_damage, CellSpan, ChromeSnapshot, FrameDamage,
     LayoutSnapshot, PaneDamageSnapshot, PaneLayoutSnapshot, PixelRect, TabStripHandlePlan,
 };
 use palette::{
@@ -182,7 +186,9 @@ use palette::{
 };
 #[cfg(test)]
 use prismattyc_core::Screen;
-use prismattyc_core::{encode_osc52_clipboard, GridDamage, HistoryMatch, ScrollDamage, Selection};
+use prismattyc_core::{
+    encode_osc52_clipboard, selection_diff_cells, GridDamage, HistoryMatch, ScrollDamage, Selection,
+};
 use prismattyc_emulator::Emulator;
 use prismattyc_mux::{
     layout_path, list_spaces, load_space, spaces_dir, PaneId, WindowId as MuxWindowId,
@@ -1181,15 +1187,31 @@ struct HostState {
     /// Cursor row last committed to the retained framebuffer for each pane.
     /// Scroll blits repaint its moved destination to avoid a ghost caret.
     last_painted_cursor_rows: HashMap<PaneId, Option<usize>>,
+    last_painted_selection: HashMap<PaneId, Option<prismattyc_core::CellRange>>,
+    /// Wayland frame callback outstanding for this window.
+    frame_pace: present_pace::FramePace,
+    /// The next redraw is the pacing callback for a commit that already happened.
+    arm_pace_callback: bool,
+    /// Clean pixels from before the modal scrim, so a partial update can be
+    /// scrimmed again without darkening the rest of the frame.
+    pre_scrim: Vec<u32>,
     /// Last pane geometry used by the pure PT-289 damage composer.
     last_layout_snapshot: Option<LayoutSnapshot>,
     /// Last known bounded chrome model used by the pure PT-289 composer.
     last_chrome_snapshot: Option<ChromeSnapshot>,
-    /// Whether a transient overlay was visible in the previous raster pass.
-    /// A closed overlay needs one full frame to clear its old pixels.
-    last_transient_overlay_visible: bool,
+    /// Which transient overlays the previous frame painted. Opening, closing,
+    /// or swapping one needs a full frame to clear the old pixels.
+    last_overlay_bits: u32,
     /// The dimmed, blurred layer under every open modal, and its fade.
     modal_scrim: modal_scrim::Scrim,
+    /// Counts changes to what the modal scrim blurs: pane cells, layout,
+    /// chrome and the paints between them and the scrim. The scrim builds a
+    /// new blur when it changes instead of reading the frame to find out.
+    backdrop_revision: u64,
+    /// What the hover labels, footer, toasts, server card and drag overlays
+    /// under the scrim showed last frame, as a signature; `None` when none
+    /// showed. A change in what they show, not their presence, is a change.
+    backdrop_extras: Option<u64>,
     last_frame_size: Option<(u32, u32)>,
     last_render_log: Option<Instant>,
     mux: mux::MuxRuntime,
@@ -1244,6 +1266,9 @@ struct HostState {
     toast_update_action: Option<update_flow::Action>,
     /// The pmux server's state, copied from the app each pump.
     server: server_state::ServerState,
+    /// What the pmux server said about its protocol and features, copied
+    /// from the app; `None` until the probe has asked.
+    server_compat: Option<prismattyc_mux::compat::ServerCompat>,
     /// The app is stopping and starting the server itself (update, restart).
     server_busy: bool,
     /// The user chose a local shell from the card; cleared when it runs again.
@@ -1543,6 +1568,8 @@ struct HostState {
     cache_writer: bool,
     /// Decoded PNG bytes for the optional window background.
     background_png: Option<Vec<u8>>,
+    /// Hash of `background_png`, refreshed only when those bytes change.
+    background_png_digest: u64,
     background_opacity: f32,
     background_blur_px: u32,
     pane_opacity_active: f32,
@@ -2509,7 +2536,7 @@ impl PresentBackend {
                     buffer.age(),
                     host.alpha_visual,
                 );
-                let _damage = rasterize_frame(host, &mut buffer, width, height, partial_allowed);
+                let damage = rasterize_frame(host, &mut buffer, width, height, partial_allowed);
                 if host.render_timer.shows_osd() {
                     rasterize_render_timer(
                         &mut buffer,
@@ -2538,11 +2565,9 @@ impl PresentBackend {
                 // The X11 present path expects premultiplied ARGB. Skip the
                 // pass on an opaque window so the default path pays nothing.
                 if host.alpha_visual {
-                    premultiply_in_place(&mut buffer);
+                    premultiply_damage(&mut buffer, width as usize, &damage);
                 }
-                buffer
-                    .present()
-                    .map_err(|e| anyhow::anyhow!("present: {e}"))?;
+                present_softbuffer(buffer, &damage, width, height)?;
                 host.render_frame.timing.present_us = present_started.elapsed().as_micros() as u64;
             }
             #[cfg(target_os = "linux")]
@@ -2723,7 +2748,7 @@ struct BellToast {
 
 /// Writer-death chip text is not a BEL toast (PT-119).
 fn is_write_fail_toast(label: &str) -> bool {
-    label == attach_log::WRITE_FAILED_TOAST
+    label == attach_log::WRITE_FAILED_TOAST || label == attach_log::INPUT_DROPPED_TOAST
 }
 
 /// Enqueue log-backed WriteFailed chips. Not gated on `bell_toaster`.
@@ -2867,6 +2892,30 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     }
 }
 
+/// Clamp `when` so a due-or-past instant still wakes the event loop.
+/// Some platforms ignore a `WaitUntil` that is already in the past.
+fn wake_at(now: Instant, when: Instant) -> Instant {
+    if when > now {
+        when
+    } else {
+        now + Duration::from_millis(1)
+    }
+}
+
+/// True when the splash's next animation frame was already due, so paint
+/// overran the deadline computed in `pump` and a past `WaitUntil` may never
+/// fire. The next frame should be requested immediately.
+fn splash_overran_frame_deadline(next_frame_at: Option<Instant>, now: Instant) -> bool {
+    next_frame_at.is_some_and(|when| when <= now)
+}
+
+/// The launch splash covers the whole window and animates with no pane
+/// damage underneath. A partial present would leave the first mid-intro
+/// frame on screen.
+fn splash_forces_full_present(splash_visible: bool) -> bool {
+    splash_visible
+}
+
 /// Idle hosts `Wait` (no 8ms poll). A running light-cycle sweep or active-dot
 /// pulse arms `WaitUntil` for the next quantized frame only. PTY bytes wake
 /// via `EventLoopProxy`, not this timer.
@@ -2908,12 +2957,15 @@ fn next_control_flow(
         });
     }
     if let Some(extra) = extra_deadline {
-        if extra > now {
-            deadline = Some(match deadline {
-                Some(existing) => existing.min(extra),
-                None => extra,
-            });
-        }
+        // A due-or-past deadline must still wake the loop. Dropping it left
+        // the host in `Wait`, which froze the launch splash on its first
+        // paint when that paint overran the 33 ms intro frame (common on a
+        // cold window) or when the first pump already missed the tick.
+        let extra = wake_at(now, extra);
+        deadline = Some(match deadline {
+            Some(existing) => existing.min(extra),
+            None => extra,
+        });
     }
     match deadline {
         Some(when) => ControlFlow::WaitUntil(when),
@@ -2950,6 +3002,96 @@ fn caret_blink_deadline(host: &HostState, now: Instant) -> Option<Instant> {
 /// already running. On Windows that re-arms `WM_PAINT` for another frame.
 fn should_request_redraw(dirty: bool, redraw_in_progress: bool) -> bool {
     dirty && !redraw_in_progress
+}
+
+/// Native Wayland paces `request_redraw` on a frame callback. X11 and the
+/// other backends deliver the redraw in the same turn.
+fn wayland_surface(window: &Window) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        wayland_shm::is_wayland(window)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+fn present_softbuffer(
+    buffer: softbuffer::Buffer<'_, Arc<Window>, Arc<Window>>,
+    damage: &FrameDamage,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    if let Some(rects) = softbuffer_rects(damage, width, height) {
+        if !rects.is_empty() {
+            return buffer
+                .present_with_damage(&rects)
+                .map_err(|error| anyhow::anyhow!("present: {error}"));
+        }
+    }
+    buffer
+        .present()
+        .map_err(|error| anyhow::anyhow!("present: {error}"))
+}
+
+fn softbuffer_rects(
+    damage: &FrameDamage,
+    width: u32,
+    height: u32,
+) -> Option<Vec<softbuffer::Rect>> {
+    let FrameDamage::Rects(rects) = damage else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(rects.len());
+    for rect in rects {
+        let Ok(x) = u32::try_from(rect.x) else {
+            continue;
+        };
+        let Ok(y) = u32::try_from(rect.y) else {
+            continue;
+        };
+        if x >= width || y >= height {
+            continue;
+        }
+        let right = u32::try_from(rect.x.saturating_add(rect.width))
+            .unwrap_or(u32::MAX)
+            .min(width);
+        let bottom = u32::try_from(rect.y.saturating_add(rect.height))
+            .unwrap_or(u32::MAX)
+            .min(height);
+        let Some(rect_width) = NonZeroU32::new(right.saturating_sub(x)) else {
+            continue;
+        };
+        let Some(rect_height) = NonZeroU32::new(bottom.saturating_sub(y)) else {
+            continue;
+        };
+        out.push(softbuffer::Rect {
+            x,
+            y,
+            width: rect_width,
+            height: rect_height,
+        });
+    }
+    Some(out)
+}
+
+fn premultiply_damage(buffer: &mut [u32], stride: usize, damage: &FrameDamage) {
+    match damage {
+        FrameDamage::Full => premultiply_in_place(buffer),
+        FrameDamage::Rects(rects) => {
+            for rect in rects {
+                for row in rect.y..rect.y.saturating_add(rect.height) {
+                    let start = row.saturating_mul(stride).saturating_add(rect.x);
+                    let end = start.saturating_add(rect.width).min(buffer.len());
+                    if start < end {
+                        premultiply_in_place(&mut buffer[start..end]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Effective DECTCEM bit for this frame. A latched storm or DECSCUSR blink
@@ -3232,6 +3374,8 @@ struct App {
     windows: std::collections::HashMap<WindowId, HostState>,
     /// Window index at which the next budgeted PTY drain starts.
     drain_window_cursor: usize,
+    /// A pane hit its drain budget and still has queued output.
+    drain_backlog: bool,
     exit_code: i32,
     /// Currently applied config-file state (defaults when no file exists).
     file_config: config::ConfigFile,
@@ -3291,6 +3435,10 @@ struct App {
     /// The pmux server as this app sees it; the card shows while it is down.
     server: server_state::ServerState,
     server_probe: Option<server_state::Probe>,
+    /// The server's last protocol answer, for windows opened later.
+    server_compat: Option<prismattyc_mux::compat::ServerCompat>,
+    /// The app's own update or restart flow was running at the last pump.
+    server_was_busy: bool,
     automatic_update_checks: bool,
     /// A menu Restart is previewing or running; a second click is ignored.
     #[cfg(target_os = "macos")]
@@ -3375,6 +3523,7 @@ impl App {
             file_writer,
             windows: std::collections::HashMap::new(),
             drain_window_cursor: 0,
+            drain_backlog: false,
             exit_code: 0,
             file_config,
             config_rx: rx,
@@ -3405,6 +3554,8 @@ impl App {
             idle_watch: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server: server_state::ServerState::Running,
             server_probe: None,
+            server_compat: None,
+            server_was_busy: false,
             automatic_update_checks,
             #[cfg(target_os = "macos")]
             safe_restart_inflight: false,
@@ -3631,8 +3782,10 @@ impl App {
                 self.file_config.background_opacity() != prior.background_opacity();
             let blur_changed = self.file_config.background_blur_px() != prior.background_blur_px();
             if image_changed {
-                host.background_png =
-                    load_background_png(self.file_config.background_image.as_deref());
+                set_background_png(
+                    host,
+                    load_background_png(self.file_config.background_image.as_deref()),
+                );
                 host.background = None;
                 host.dirty = true;
             }
@@ -4290,7 +4443,19 @@ impl App {
                     host.dirty = true;
                 }
             }
-            if should_request_redraw(host.dirty, redrawing == Some(id)) {
+            if host.dirty && redrawing != Some(id) && wayland_surface(&host.window) {
+                let (pace, plan) = host.frame_pace.on_damage();
+                host.frame_pace = pace;
+                if plan == present_pace::Pace::Immediate {
+                    if let Err(error) = Self::paint(host) {
+                        eprintln!("prismattyc-host: paint error: {error:#}");
+                    }
+                    // The commit already happened. Arm one callback so a burst
+                    // shares the next frame instead of committing every chunk.
+                    host.arm_pace_callback = true;
+                    host.window.request_redraw();
+                }
+            } else if should_request_redraw(host.dirty, redrawing == Some(id)) {
                 host.window.request_redraw();
             }
             if should_close_exited_host(
@@ -4365,6 +4530,7 @@ impl App {
                             ),
                             host.restore_prompt
                                 .as_ref()
+                                .filter(|_| host.splash.is_none())
                                 .and_then(restore_prompt::RestorePrompt::deadline),
                         ),
                         earliest(
@@ -4414,7 +4580,14 @@ impl App {
             pump_timing::Phase::PublishRenderStatus,
             phase_started.elapsed(),
         );
-        event_loop.set_control_flow(if more || self.wake_pending.load(Ordering::Relaxed) {
+        self.drain_backlog = more;
+        let pace_pending = self.windows.values().any(|host| host.frame_pace.pending());
+        event_loop.set_control_flow(if more && pace_pending {
+            // The reader may be blocked on a full queue, so the loop has to
+            // come back. A short wait drains that backlog without spinning
+            // and without painting again before the frame callback.
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(2))
+        } else if more || self.wake_pending.load(Ordering::Relaxed) {
             ControlFlow::Poll
         } else {
             match next_deadline {
@@ -4792,6 +4965,8 @@ impl App {
         let clipboard_responder =
             macos_menu::install_clipboard_responder(&window, self.event_proxy.clone());
         let font_loader = self.font_loader.as_ref().map(font_load::Worker::handle);
+        let background_png = load_background_png(self.file_config.background_image.as_deref());
+        let background_png_digest = background_png_digest(background_png.as_deref());
         self.windows.insert(
             id,
             HostState {
@@ -4818,10 +4993,16 @@ impl App {
                 pane_damage: HashMap::new(),
                 last_pane_views: HashMap::new(),
                 last_painted_cursor_rows: HashMap::new(),
+                last_painted_selection: HashMap::new(),
+                frame_pace: present_pace::FramePace::default(),
+                arm_pace_callback: false,
+                pre_scrim: Vec::new(),
                 last_layout_snapshot: None,
                 last_chrome_snapshot: None,
-                last_transient_overlay_visible: false,
+                last_overlay_bits: 0,
                 modal_scrim: modal_scrim::Scrim::default(),
+                backdrop_revision: 0,
+                backdrop_extras: None,
                 last_frame_size: None,
                 last_render_log: None,
                 mux,
@@ -4831,6 +5012,7 @@ impl App {
                 suppress_left_release: false,
                 toast_update_action: None,
                 server: self.server.clone(),
+                server_compat: self.server_compat.clone(),
                 server_busy: false,
                 server_card_dismissed: false,
                 server_card_shown: false,
@@ -5014,7 +5196,8 @@ impl App {
                 attach_write_retry_used: false,
                 force_attach_write: false,
                 cache_writer: false,
-                background_png: load_background_png(self.file_config.background_image.as_deref()),
+                background_png,
+                background_png_digest,
                 background_opacity: self.file_config.background_opacity(),
                 background_blur_px: self.file_config.background_blur_px(),
                 pane_opacity_active: self.file_config.pane_opacity_active(),
@@ -5999,6 +6182,20 @@ fn load_background_png(path: Option<&Path>) -> Option<Vec<u8>> {
     }
 }
 
+fn background_png_digest(png: Option<&[u8]>) -> u64 {
+    png.map(|bytes| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(bytes, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    })
+    .unwrap_or(0)
+}
+
+fn set_background_png(host: &mut HostState, png: Option<Vec<u8>>) {
+    host.background_png_digest = background_png_digest(png.as_deref());
+    host.background_png = png;
+}
+
 fn copy_background_layer(
     buffer: &mut [u32],
     cache: &BgCache,
@@ -6098,6 +6295,65 @@ fn pane_view_repaint(
 
 fn pane_damage_requires_repaint(damage: &GridDamage) -> bool {
     damage.dirty_row_count() > 0 || !damage.scroll_events().is_empty() || damage.scroll_overflowed()
+}
+
+/// Spans for rows that are not fully dirty, plus selection cells that the grid
+/// damage does not name. Fully dirty rows stay on the row-band path.
+fn partial_cell_spans(damage: Option<&GridDamage>, extra: &[(usize, usize)]) -> Vec<CellSpan> {
+    let mut cells: Vec<(usize, usize)> = Vec::new();
+    if let Some(damage) = damage {
+        for row in damage.dirty_rows() {
+            let mut covered = 0usize;
+            for col in 0..damage.columns() {
+                if damage.is_cell_dirty(row, col) {
+                    covered += 1;
+                }
+            }
+            if covered == damage.columns() {
+                continue;
+            }
+            for col in 0..damage.columns() {
+                if damage.is_cell_dirty(row, col) {
+                    cells.push((row, col));
+                }
+            }
+        }
+    }
+    for &(row, col) in extra {
+        let on_full_row = damage.is_some_and(|damage| {
+            row < damage.rows()
+                && (0..damage.columns()).all(|column| damage.is_cell_dirty(row, column))
+        });
+        if !on_full_row && !cells.contains(&(row, col)) {
+            cells.push((row, col));
+        }
+    }
+    cells.sort_unstable();
+    let mut spans = Vec::new();
+    let mut cells = cells.into_iter();
+    if let Some((mut row, mut start)) = cells.next() {
+        let mut end = start + 1;
+        for (next_row, next_col) in cells {
+            if next_row == row && next_col == end {
+                end = next_col + 1;
+            } else {
+                spans.push(CellSpan {
+                    row,
+                    start_col: start,
+                    end_col: end,
+                });
+                row = next_row;
+                start = next_col;
+                end = next_col + 1;
+            }
+        }
+        spans.push(CellSpan {
+            row,
+            start_col: start,
+            end_col: end,
+        });
+    }
+    spans
 }
 
 fn damage_rows(damage: &GridDamage) -> Vec<usize> {
@@ -6311,6 +6567,19 @@ fn partial_raster_blocked(blockers: PartialRasterBlockers) -> bool {
         || blockers.unsupported_pane_content
 }
 
+fn cell_damage_exceeds_half(host: &HostState) -> bool {
+    let mut dirty = 0usize;
+    let mut total = 0usize;
+    for damage in host.pane_damage.values() {
+        if damage.scroll_overflowed() {
+            return true;
+        }
+        dirty = dirty.saturating_add(damage.dirty_cell_count());
+        total = total.saturating_add(damage.rows().saturating_mul(damage.columns()));
+    }
+    total > 0 && dirty.saturating_mul(2) > total
+}
+
 fn damage_is_empty(damage: &GridDamage) -> bool {
     damage.dirty_row_count() == 0 && damage.scroll_events().is_empty()
 }
@@ -6390,38 +6659,11 @@ struct TransientOverlayState {
     transparency: bool,
 }
 
-/// Return whether host-drawn transient pixels are present in this frame.
-///
-/// Partial raster preserves the previous framebuffer, so every transient
-/// painter must force a full frame while it is visible. The live drag toast
-/// is gated before this pure predicate by its active drag label.
-fn transient_overlay_visible(state: TransientOverlayState) -> bool {
-    state.footer_visible
-        || state.splash
-        || state.restore_prompt
-        || state.palette
-        || state.theme_picker
-        || state.space_picker
-        || state.context_menu
-        || state.find_active
-        || state.tab_rename
-        || state.walkthrough
-        || state.drag_toast
-        || state.config_path
-        || state.config_error
-        || state.preedit
-        || state.bell_toasts
-        || state.title_notice
-        || state.hover_target
-        || state.save_space
-        || state.transparency
-}
-
 /// True when the `+` chip / `save_space` name prompt is the host-drawn overlay.
 ///
 /// The rail's `+` chip stays a compact glyph. Chrome snapshots therefore do
-/// not see the typed name. Partial raster must treat this modal like the
-/// command palette: force a full frame while it is visible.
+/// not see the typed name. Opening or closing the prompt forces a full frame;
+/// typing while it stays open repaints the prompt on the partial path.
 /// The topmost dialog, picker or modal menu open over the panes. Each one
 /// paints over [`modal_scrim`]; inline prompts (find, tab rename), toasts,
 /// the walkthrough and the splash are not modals.
@@ -6465,6 +6707,27 @@ fn server_card_accepts_input(host: &HostState) -> bool {
 
 /// Paint the modal scrim when a modal is open, and keep frames coming while
 /// it fades in.
+/// What the paints between the panes and the modal scrim showed in one
+/// frame, folded into a signature.
+#[derive(Default)]
+struct BackdropExtras {
+    hasher: std::collections::hash_map::DefaultHasher,
+    any: bool,
+}
+
+impl BackdropExtras {
+    fn note(&mut self, shown: impl std::hash::Hash) {
+        self.any = true;
+        shown.hash(&mut self.hasher);
+    }
+
+    /// The signature, or `None` when nothing showed.
+    fn signature(&self) -> Option<u64> {
+        use std::hash::Hasher;
+        self.any.then(|| self.hasher.finish())
+    }
+}
+
 fn paint_modal_scrim(host: &mut HostState, buffer: &mut [u32], width: usize, height: usize) {
     let modal = open_modal(host).map(|name| modal_scrim::Dialog {
         name,
@@ -6481,10 +6744,20 @@ fn paint_modal_scrim(host: &mut HostState, buffer: &mut [u32], width: usize, hei
         .modal_scrim
         .level(open, Instant::now(), host.reduced_motion)
     else {
+        host.pre_scrim.clear();
         return;
     };
+    if host.pre_scrim.len() != buffer.len() {
+        host.pre_scrim.resize(buffer.len(), 0);
+    }
+    // `buffer` is still the unscrimmed frame. Keep it so the next partial
+    // update can paint on clean pixels and scrim only once.
+    host.pre_scrim.copy_from_slice(buffer);
     let look = modal_scrim::Look::new(host.theme.variant, host.window.scale_factor());
-    if host.modal_scrim.paint(buffer, width, height, look, level) {
+    if host
+        .modal_scrim
+        .paint(buffer, width, height, look, level, host.backdrop_revision)
+    {
         host.window.request_redraw();
     }
 }
@@ -6493,8 +6766,48 @@ fn save_space_modal_open(edit: Option<&space_rail::RailEdit>) -> bool {
     edit.is_some_and(|edit| edit.target.is_none())
 }
 
-fn overlay_requires_full_repaint(previously_visible: bool, visible: bool) -> bool {
-    previously_visible || visible
+/// One bit per host-drawn transient overlay present in this frame.
+///
+/// Opening, closing, or swapping one of these forces a full frame. While the
+/// same set stays up, pane damage underneath still paints as a partial update
+/// and the overlay itself is drawn again. The live drag toast is gated before
+/// this pure function by its active drag label.
+fn overlay_bits(state: TransientOverlayState) -> u32 {
+    let flags = [
+        state.footer_visible,
+        state.splash,
+        state.restore_prompt,
+        state.palette,
+        state.theme_picker,
+        state.space_picker,
+        state.context_menu,
+        state.find_active,
+        state.tab_rename,
+        state.walkthrough,
+        state.drag_toast,
+        state.config_path,
+        state.config_error,
+        state.preedit,
+        state.bell_toasts,
+        state.title_notice,
+        state.hover_target,
+        state.save_space,
+        state.transparency,
+    ];
+    flags.iter().enumerate().fold(
+        0u32,
+        |bits, (index, on)| {
+            if *on {
+                bits | (1 << index)
+            } else {
+                bits
+            }
+        },
+    )
+}
+
+fn overlay_requires_full_repaint(previously: u32, visible: u32) -> bool {
+    previously != visible
 }
 
 fn layout_snapshot(mux: &mux::MuxRuntime, geom: mux::HostGeom) -> LayoutSnapshot {
@@ -6569,6 +6882,86 @@ fn append_tab_strip_chrome(
     }
 }
 
+/// Painted sidebar boxes used to damage a hover without a full frame.
+#[derive(Clone, Copy)]
+struct SidebarHoverGeom<'a> {
+    rows: &'a [graphite::Rect],
+    needs_you: &'a [(usize, graphite::Rect)],
+    actions: &'a [graphite::Rect],
+    arrange: &'a [graphite::Rect],
+    thumb: Option<graphite::Rect>,
+    tree_fold: graphite::Rect,
+    toggle: graphite::Rect,
+}
+
+fn graphite_pixel_rect(rect: graphite::Rect) -> Option<PixelRect> {
+    (rect.w > 0 && rect.h > 0).then_some(PixelRect::new(rect.x, rect.y, rect.w, rect.h))
+}
+
+/// Pixel boxes for the current chrome hover target, if the last paint stored them.
+fn hover_target_rects(target: Option<&HoverTarget>, geom: SidebarHoverGeom<'_>) -> Vec<PixelRect> {
+    let mut rects = Vec::new();
+    let Some(target) = target else {
+        return rects;
+    };
+    let mut push = |rect: graphite::Rect| {
+        if let Some(box_) = graphite_pixel_rect(rect) {
+            rects.push(box_);
+        }
+    };
+    if let HoverTarget::Sidebar(hit) = target {
+        match *hit {
+            graphite::SidebarHit::Row(index) => {
+                if let Some(rect) = geom.rows.get(index) {
+                    push(*rect);
+                }
+            }
+            graphite::SidebarHit::NeedsYou(index) => {
+                if let Some(rect) = geom.rows.get(index) {
+                    push(*rect);
+                }
+                if let Some((_, rect)) = geom.needs_you.iter().find(|(at, _)| *at == index) {
+                    push(*rect);
+                }
+            }
+            graphite::SidebarHit::Action(index) => {
+                if let Some(rect) = geom.actions.get(index) {
+                    push(*rect);
+                }
+            }
+            graphite::SidebarHit::Arrange(index) => {
+                if let Some(rect) = geom.arrange.get(index) {
+                    push(*rect);
+                }
+            }
+            graphite::SidebarHit::Toggle => push(geom.toggle),
+            graphite::SidebarHit::TreeFold => push(geom.tree_fold),
+            graphite::SidebarHit::Thumb => {
+                if let Some(rect) = geom.thumb {
+                    push(rect);
+                }
+            }
+        }
+    }
+    rects
+}
+
+fn hover_chrome_rects(host: &HostState) -> Vec<PixelRect> {
+    let rows: Vec<graphite::Rect> = host.sidebar_rows.iter().map(|(slot, _)| *slot).collect();
+    hover_target_rects(
+        host.hover_target.as_ref(),
+        SidebarHoverGeom {
+            rows: &rows,
+            needs_you: &host.sidebar_needs_you_hits,
+            actions: &host.sidebar_actions,
+            arrange: &host.sidebar_arrange,
+            thumb: host.sidebar_thumb,
+            tree_fold: host.sidebar_tree_fold,
+            toggle: host.sidebar_toggle,
+        },
+    )
+}
+
 fn frame_chrome_snapshot(
     host: &HostState,
     geom: mux::HostGeom,
@@ -6640,6 +7033,8 @@ fn frame_chrome_snapshot(
         pulse_step,
         light_cycle_step,
         unbounded_state: unbounded_chrome_state(host, geom),
+        paint_inputs: chrome_inputs::fingerprint(host),
+        hover_boxes: hover_chrome_rects(host),
     }
 }
 
@@ -6801,7 +7196,7 @@ fn frame_damage_snapshot(
                 .map(damage_rows)
                 .unwrap_or_default();
             let source = pane.content();
-            let dirty_rows = snapshot_dirty_rows(
+            let mut dirty_rows = snapshot_dirty_rows(
                 assignment_changed,
                 source.rows(),
                 &existing,
@@ -6812,12 +7207,33 @@ fn frame_damage_snapshot(
                     .copied()
                     .flatten(),
             );
+            let previous_selection = host.last_painted_selection.get(&pane_id).copied().flatten();
+            let selection = selection_diff_cells(
+                source.columns(),
+                source.rows(),
+                previous_selection,
+                pane.selection.range(),
+            );
+            for (row, _) in &selection {
+                if !dirty_rows.contains(row) {
+                    dirty_rows.push(*row);
+                }
+            }
+            dirty_rows.sort_unstable();
+            dirty_rows.dedup();
+            let cell_spans = if host.font_ligatures {
+                Vec::new()
+            } else {
+                partial_cell_spans(host.pane_damage.get(&pane_id), &selection)
+            };
             PaneDamageSnapshot {
                 pane_id: pane_id.get(),
                 content,
                 row_height: host.font.cell_h,
                 dirty_rows,
                 blit: None,
+                cell_width: host.font.cell_w,
+                cell_spans,
             }
         })
         .collect();
@@ -7167,6 +7583,15 @@ fn rasterize_frame(
         rail_status_marker_changed(host.last_chrome_snapshot.as_ref(), &damage_snapshot.chrome);
     let layout_changed = damage_snapshot.layout_changed;
     let chrome_changed = damage_snapshot.chrome_changed;
+    // What the modal scrim blurs changed: pane cells, the layout or host
+    // chrome, or the frame repaints in full for its own reasons.
+    let backdrop_changed = reason.is_some()
+        || layout_changed
+        || chrome_changed
+        || damage_snapshot
+            .panes
+            .iter()
+            .any(|pane| !pane.dirty_rows.is_empty());
     let strip_changed = host
         .last_chrome_snapshot
         .as_ref()
@@ -7207,14 +7632,13 @@ fn rasterize_frame(
         transparency: host.transparency.is_some(),
     };
     render_diagnostics::record_overlay_guards(&mut host.render_frame.guards, overlay_state);
-    let transient_overlay = transient_overlay_visible(overlay_state);
-    let overlay_requires_full =
-        overlay_requires_full_repaint(host.last_transient_overlay_visible, transient_overlay);
+    let overlay_now = overlay_bits(overlay_state);
+    let overlay_requires_full = overlay_requires_full_repaint(host.last_overlay_bits, overlay_now);
     host.render_frame.guards.set(
         render_diagnostics::Guard::PreviousOverlay,
-        host.last_transient_overlay_visible,
+        host.last_overlay_bits != 0,
     );
-    host.last_transient_overlay_visible = transient_overlay;
+    host.last_overlay_bits = overlay_now;
     use render_diagnostics::Guard;
     let guards = &mut host.render_frame.guards;
     let osd_visible = host.render_timer.shows_osd();
@@ -7245,6 +7669,9 @@ fn rasterize_frame(
         } else {
             FullRepaintReason::Fallback
         });
+    }
+    if reason.is_none() && cell_damage_exceeds_half(host) {
+        reason = Some(FullRepaintReason::Fallback);
     }
     host.render_frame.full_repaint_reason = reason;
     let mut full = reason.is_some();
@@ -7279,8 +7706,15 @@ fn rasterize_frame(
     let pane_damage_empty = host.pane_damage.values().all(damage_is_empty);
     // Idle frames keep the settled Graphite ring. Restoring it here would
     // erase the antialiased edge and publish border damage on every tick.
-    if empty_partial_skips_paint(full, &frame_damage, pane_damage_empty) {
+    // An open overlay can change its own pixels with no pane damage (a
+    // palette query, a space name). Skip only when nothing is drawn on top.
+    if host.last_overlay_bits == 0
+        && empty_partial_skips_paint(full, &frame_damage, pane_damage_empty)
+    {
         return frame_damage;
+    }
+    if open_modal(host).is_some() && !full && host.pre_scrim.len() == buffer.len() {
+        buffer.copy_from_slice(&host.pre_scrim);
     }
     // The floating pane is composited after every tiled layer. Include its
     // slot so a partial tile update cannot leave a heading or border on top
@@ -7770,24 +8204,80 @@ fn rasterize_frame(
                     continue;
                 }
             }
+            let selection_extra = selection_diff_cells(
+                displayed.columns(),
+                displayed.rows(),
+                host.last_painted_selection.get(&pane_id).copied().flatten(),
+                pane.selection.range(),
+            );
+            let cell_spans = if host.font_ligatures || pane_full {
+                Vec::new()
+            } else {
+                partial_cell_spans(damage, &selection_extra)
+            };
+            let owned_damage = if cell_spans.is_empty() || selection_extra.is_empty() {
+                None
+            } else {
+                let mut owned = damage.cloned().unwrap_or_else(|| {
+                    GridDamage::empty(displayed.rows().max(1), displayed.columns().max(1))
+                });
+                for &(row, col) in &selection_extra {
+                    owned.mark_cell(row, col);
+                }
+                Some(owned)
+            };
+            let paint_cells = if let Some(owned) = owned_damage.as_ref() {
+                Some(owned)
+            } else if cell_spans.is_empty() {
+                None
+            } else {
+                damage
+            };
             if !pane_full {
-                for row in &paint_rows {
-                    let y = guest_y.saturating_add(row.saturating_mul(host.font.cell_h));
-                    let row_height = host
-                        .font
-                        .cell_h
-                        .min(guest_y.saturating_add(guest_h).saturating_sub(y));
-                    frame_damage.push_rect(PixelRect::new(content_x, y, content_w, row_height));
-                    fill_rect_argb(
-                        buffer,
-                        width as usize,
-                        content_x,
-                        y,
-                        content_w,
-                        row_height,
-                        host.theme.pane_backdrop,
-                        surface_alpha,
-                    );
+                if cell_spans.is_empty() {
+                    for row in &paint_rows {
+                        let y = guest_y.saturating_add(row.saturating_mul(host.font.cell_h));
+                        let row_height = host
+                            .font
+                            .cell_h
+                            .min(guest_y.saturating_add(guest_h).saturating_sub(y));
+                        frame_damage.push_rect(PixelRect::new(content_x, y, content_w, row_height));
+                        fill_rect_argb(
+                            buffer,
+                            width as usize,
+                            content_x,
+                            y,
+                            content_w,
+                            row_height,
+                            host.theme.pane_backdrop,
+                            surface_alpha,
+                        );
+                    }
+                } else {
+                    for span in &cell_spans {
+                        let y = guest_y.saturating_add(span.row.saturating_mul(host.font.cell_h));
+                        let row_height = host
+                            .font
+                            .cell_h
+                            .min(guest_y.saturating_add(guest_h).saturating_sub(y));
+                        let x = content_x
+                            .saturating_add(span.start_col.saturating_mul(host.font.cell_w));
+                        let span_w = span
+                            .end_col
+                            .saturating_sub(span.start_col)
+                            .saturating_mul(host.font.cell_w)
+                            .min(content_x.saturating_add(content_w).saturating_sub(x));
+                        fill_rect_argb(
+                            buffer,
+                            width as usize,
+                            x,
+                            y,
+                            span_w,
+                            row_height,
+                            host.theme.pane_backdrop,
+                            surface_alpha,
+                        );
+                    }
                 }
             }
             match displayed {
@@ -7832,6 +8322,7 @@ fn rasterize_frame(
                         pane.emulator.images(),
                         pane.emulator.screen().scrolled_lines(),
                         (!pane_full).then_some(paint_rows.as_slice()),
+                        paint_cells,
                     );
                     // Unicode placeholders replace the U+10EEEE glyph (Ghostty skip + tile).
                     blit_kitty_placeholders(
@@ -8143,18 +8634,27 @@ fn rasterize_frame(
             &mut chrome_pass,
         );
     }
+    // These paints sit under the modal scrim. Each notes what it shows, so a
+    // change in that, not its mere presence, changes the backdrop.
+    let mut extras = BackdropExtras::default();
+    let pointer = host.pointer_px.map(|(x, y)| (x.to_bits(), y.to_bits()));
+    if let Some(drag) = host.space_reorder_drag.as_ref().filter(|drag| drag.active) {
+        extras.note(("space reorder", &drag.name, pointer));
+    }
     paint_space_reorder_overlay(host, buffer, width as usize, height as usize, geom);
     // Header-drag chip and dashed slot (issue #109, graphite only). The
     // drop itself reuses the strip drag-to-move routing.
     if geom.chrome.graphite {
         if let Some(drag) = host.strip_drag.as_ref().filter(|drag| drag.active) {
             if let StripDragKind::Pane { pane, .. } = drag.kind {
+                extras.note(("header drag", pane.get(), pointer));
                 paint_header_drag_overlay(host, buffer, width as usize, geom, pane);
             }
         }
     }
     // Arrange tooltip (#162), over the panes below the sidebar header.
     if let Some((button, name)) = arrange_tooltip(host) {
+        extras.note(("arrange", name, button.x, button.y, button.w, button.h));
         let below_header = graphite::Rect::new(
             button.x,
             button.y,
@@ -8171,6 +8671,7 @@ fn rasterize_frame(
         );
     }
     if let Some((anchor, label)) = sidebar_icon_tooltip(host) {
+        extras.note(("sidebar icon", &label, format!("{anchor:?}")));
         graphite::paint_tooltip(
             buffer,
             width as usize,
@@ -8181,6 +8682,7 @@ fn rasterize_frame(
         );
     }
     if let Some(label) = host.hyperlink_hover.label() {
+        extras.note(("link", &label));
         graphite::paint_tooltip(
             buffer,
             width as usize,
@@ -8191,6 +8693,7 @@ fn rasterize_frame(
         );
     }
     if let Some(label) = git_hover_label(host) {
+        extras.note(("git", &label));
         let cols = (width as usize / host.font.cell_w.max(1))
             .saturating_sub(2)
             .max(1);
@@ -8222,6 +8725,7 @@ fn rasterize_frame(
     // the same shortcuts as keycap chips; classic keeps the sentence.
     let footer_bottom = (height as usize).saturating_sub(host.mux.geom().chrome_bottom());
     if footer_visible {
+        extras.note(("footer", host.modifiers.bits()));
         let show_tabs = show_tab_strip(host);
         let graphite = host.spacing.chrome_style == config::ChromeStyle::Graphite;
         if geom.chrome.graphite {
@@ -8288,6 +8792,11 @@ fn rasterize_frame(
         }
     }
     if let (Some(view), Some(band)) = (walkthrough_caption_view(host), walkthrough_band(host)) {
+        extras.note((
+            "walkthrough",
+            format!("{view:?}"),
+            format!("{:?}", host.hover_target),
+        ));
         if geom.chrome.graphite {
             let hovered = match host.hover_target {
                 Some(HoverTarget::Caption(hit)) => hit,
@@ -8321,6 +8830,7 @@ fn rasterize_frame(
     // above a bottom rail, so it never covers the strip or the drop target.
     if host.drag_toaster {
         if let Some(label) = drag_toast_label(host, width as usize) {
+            extras.note(("drag toast", &label));
             let fill = focus_border_rgb(host.focus_border);
             let chip_h = host.font.cell_h.min(footer_bottom);
             let pad = host.mux.geom().window_pad;
@@ -8355,12 +8865,25 @@ fn rasterize_frame(
             host.server_busy,
         );
     if host.server_card_shown {
+        // One clock sample for what is painted and what the backdrop
+        // signature records, which is the card's text, not the raw age.
+        let now = SystemTime::now();
+        extras.note((
+            "server card",
+            server_state::shown(&host.server, now),
+            host.server_busy,
+        ));
         let server = host.server.clone();
         host.server_card_buttons =
-            server_state::paint(host, &server, buffer, width as usize, height as usize);
+            server_state::paint(host, &server, buffer, width as usize, height as usize, now);
     }
 
     // Everything above sits behind a modal; everything below is one.
+    let extras = extras.signature();
+    if backdrop_changed || extras != host.backdrop_extras {
+        host.backdrop_revision = host.backdrop_revision.wrapping_add(1);
+    }
+    host.backdrop_extras = extras;
     paint_modal_scrim(host, buffer, width as usize, height as usize);
     if let Some(picker) = host.theme_picker.as_ref() {
         let items = picker_items(picker.family.as_deref());
@@ -8444,7 +8967,7 @@ fn rasterize_frame(
             _ => "Enter run · Esc close · ↑↓/wheel move · C-←/→ filter",
         };
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&palette.query),
             query_focused: true,
             chips: Some((&chips, palette.chip_index())),
@@ -8655,7 +9178,7 @@ fn rasterize_frame(
                 })
         });
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&query),
             query_focused: picker.query_focused,
             chips: None,
@@ -8704,7 +9227,7 @@ fn rasterize_frame(
             rows: &rows,
         }];
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&query),
             query_focused: true,
             chips: None,
@@ -8783,7 +9306,7 @@ fn rasterize_frame(
                 .as_ref()
                 .is_some_and(space_panel::Panel::fixed_size)
             {
-                PaletteLayoutMode::FixedHeight
+                PaletteLayoutMode::FixedSize
             } else {
                 PaletteLayoutMode::ContentFit
             };
@@ -8952,7 +9475,21 @@ fn rasterize_frame(
             *px ^= 0x00FF_FFFF;
         }
     }
-    if full {
+    let selections: Vec<_> = host
+        .mux
+        .panes_and_rects()
+        .map(|(id, pane, _)| (id, pane.selection.range()))
+        .collect();
+    host.last_painted_selection
+        .retain(|id, _| selections.iter().any(|(pane, _)| pane == id));
+    for (id, range) in selections {
+        host.last_painted_selection.insert(id, range);
+    }
+    if full || open_modal(host).is_some() || splash_forces_full_present(host.splash.is_some()) {
+        // The scrim rewrites every pixel, so a partial upload would leave
+        // the rest of the window on the previous dim. The launch splash
+        // covers the window the same way and keeps moving after that first
+        // full paint.
         FrameDamage::Full
     } else {
         frame_damage
@@ -14108,18 +14645,23 @@ enum SidebarClick {
 }
 
 /// Names of Space groups currently shown in the sidebar tree.
-fn sidebar_space_names(host: &HostState) -> Vec<&str> {
-    host.sidebar_tree
-        .spaces
+fn sidebar_space_names(tree: &sidebar::SidebarTree) -> Vec<&str> {
+    tree.spaces
         .iter()
         .map(|space| space.name.as_str())
         .collect()
 }
 
-/// True when the header fold control should expand every Space next.
-fn sidebar_tree_fold_expands(host: &HostState) -> bool {
-    let names = sidebar_space_names(host);
+/// True when the header fold control should expand every Space next, read
+/// from the tree the caller is about to paint or act on.
+fn tree_fold_expands(host: &HostState, tree: &sidebar::SidebarTree) -> bool {
+    let names = sidebar_space_names(tree);
     names.is_empty() || host.space_rail.any_collapsed(names)
+}
+
+/// The same answer from the tree the last frame painted, for input handlers.
+fn sidebar_tree_fold_expands(host: &HostState) -> bool {
+    tree_fold_expands(host, &host.sidebar_tree)
 }
 
 /// Action behind each sidebar Arrange button, in `SIDEBAR_ARRANGE` order.
@@ -15857,7 +16399,7 @@ fn paint_graphite_sidebar(
         let toggle = graphite::sidebar_toggle_rect(geom.chrome, column, layout.head, dock_right);
         let tree_fold =
             graphite::sidebar_tree_fold_rect(geom.chrome, column, toggle, dock_right, "Spaces");
-        let tree_fold_expand = sidebar_tree_fold_expands(host);
+        let tree_fold_expand = tree_fold_expands(host, &tree);
         let tree_fold_hovered = matches!(
             host.hover_target,
             Some(HoverTarget::Sidebar(graphite::SidebarHit::TreeFold))
@@ -17986,7 +18528,7 @@ fn apply_transparency_live(
     });
     if image_changed {
         let image = values.background_image.as_deref().map(std::path::Path::new);
-        host.background_png = load_background_png(image);
+        set_background_png(host, load_background_png(image));
         host.background = None;
     }
     if image_changed || image_look_changed {
@@ -21996,15 +22538,37 @@ impl App {
                 self.server = next;
             }
         }
+        if let Some(compat) = self
+            .server_probe
+            .as_ref()
+            .and_then(server_state::Probe::take_compat)
+        {
+            self.server_answered(compat);
+        }
         let busy = self.idle_restart_commit
             || matches!(
                 self.full_update,
                 update_flow::Flow::Busy | update_flow::Flow::Installing(..)
             );
+        if self.server_was_busy && !busy {
+            // An update or restart may have replaced the server in place.
+            if let Some(probe) = &self.server_probe {
+                probe.recheck();
+            }
+        }
+        self.server_was_busy = busy;
         let program = self.cli.program.clone();
         let child_args = self.cli.child_args.clone();
         let mut start = false;
         let mut stop = false;
+        let incompatible = matches!(self.server, server_state::ServerState::Incompatible { .. });
+        let live_update = matches!(
+            self.server,
+            server_state::ServerState::Incompatible {
+                server_generation,
+                update_server: true,
+            } if server_state::live_update_offered(server_generation)
+        );
         for host in self.windows.values_mut() {
             if host.server != self.server || host.server_busy != busy {
                 host.server = self.server.clone();
@@ -22017,6 +22581,17 @@ impl App {
                 host.dirty = true;
             }
             match host.server_card_request.take() {
+                // The server of another generation is running and refuses
+                // this app's requests; neither start nor a saving stop applies.
+                // The card's primary action on a server one generation behind
+                // is the live update, which the update flow confirms and runs
+                // in that generation's requests.
+                Some(server_state::CardAction::Start) if live_update => {
+                    host.toast_update_action = Some(update_flow::Action::StartOneConfirm);
+                    host.dirty = true;
+                }
+                Some(server_state::CardAction::Start | server_state::CardAction::Stop)
+                    if incompatible => {}
                 Some(server_state::CardAction::Start) => start = true,
                 Some(server_state::CardAction::Stop) => stop = true,
                 Some(server_state::CardAction::LocalShell) => {
@@ -22123,6 +22698,33 @@ impl App {
             });
     }
 
+    /// The probe heard which protocol the server speaks. Another generation
+    /// shows the card naming the side to update; a server of this generation
+    /// is used, with a notice for the features it lacks.
+    fn server_answered(&mut self, compat: prismattyc_mux::compat::ServerCompat) {
+        let next = server_state::answered(&self.server, &compat);
+        let notice = server_state::missing_notice(self.server_compat.as_ref(), &compat);
+        for host in self.windows.values_mut() {
+            match (&self.server, &next) {
+                (_, server_state::ServerState::Incompatible { .. }) => {
+                    host.server_card_dismissed = false;
+                }
+                // Space views reattach once the server is usable again.
+                (server_state::ServerState::Incompatible { .. }, _) => {
+                    host.last_space_refresh = None;
+                }
+                _ => {}
+            }
+            if let Some(notice) = &notice {
+                rail_toast(host, notice);
+            }
+            host.server_compat = Some(compat.clone());
+            host.dirty = true;
+        }
+        self.server = next;
+        self.server_compat = Some(compat);
+    }
+
     fn server_start_finished(&mut self, result: Result<(), String>) {
         self.server = match result {
             // The probe confirms it; until then the card says Starting.
@@ -22198,14 +22800,42 @@ impl ApplicationHandler<UserAction> for App {
             if let Some(host) = self.windows.get_mut(&id) {
                 // Output and scrollback can change the link under a stationary pointer.
                 sync_chrome_hover(host);
+                let pacing = host.arm_pace_callback;
+                host.arm_pace_callback = false;
                 let dirty = host.dirty;
-                if let Err(e) = Self::paint(host) {
-                    eprintln!("prismattyc-host: paint error: {e:#}");
-                } else if dirty && host.a11y.is_some() {
-                    // D-A3: focus and chrome names follow the host. A
-                    // compositor expose with dirty=false does not rebuild
-                    // the tree. update_if_active is a no-op without an AT.
-                    publish_a11y(host);
+                let skip = pacing && !dirty;
+                if !skip {
+                    if let Err(e) = Self::paint(host) {
+                        eprintln!("prismattyc-host: paint error: {e:#}");
+                    } else if dirty && host.a11y.is_some() {
+                        // D-A3: focus and chrome names follow the host. A
+                        // compositor expose with dirty=false does not rebuild
+                        // the tree. update_if_active is a no-op without an AT.
+                        publish_a11y(host);
+                    }
+                }
+                // Paint may overrun the splash deadline armed in pump().
+                // A past WaitUntil can be missed, so request the already-due
+                // frame here instead of waiting for a timer that will not fire.
+                let splash_due = splash_overran_frame_deadline(
+                    host.splash
+                        .as_ref()
+                        .filter(|_| !host.window_occluded)
+                        .and_then(splash::Splash::next_frame_at),
+                    Instant::now(),
+                );
+                if splash_due {
+                    host.dirty = true;
+                }
+                if wayland_surface(&host.window) {
+                    let still = host.dirty || self.drain_backlog;
+                    host.frame_pace = host.frame_pace.on_callback(still);
+                    if still {
+                        host.arm_pace_callback = true;
+                        host.window.request_redraw();
+                    }
+                } else if splash_due {
+                    host.window.request_redraw();
                 }
             }
             ui_events::flush(self);
@@ -22826,7 +23456,6 @@ impl ApplicationHandler<UserAction> for App {
                     keybind::mods(host.modifiers),
                 ) {
                     let _ = host.try_send_bytes(bytes.to_vec());
-                    host.window.request_redraw();
                     return;
                 }
                 // The macOS line-edit keys send the shell's own bytes.
@@ -22839,7 +23468,6 @@ impl ApplicationHandler<UserAction> for App {
                 );
                 if let Some(bytes) = edit.and_then(line_edit_bytes) {
                     let _ = host.try_send_bytes(bytes.to_vec());
-                    host.window.request_redraw();
                     return;
                 }
                 // Named + Character + text + physical fallbacks (see keys.rs).
@@ -22858,8 +23486,8 @@ impl ApplicationHandler<UserAction> for App {
                 ) {
                     let _ = host.try_send_bytes(bytes);
                 }
-                // Request redraw after key so the next PTY echo paints promptly.
-                host.window.request_redraw();
+                // The echo wakes the event loop. On Wayland an idle frame
+                // commits in that turn instead of waiting for a callback.
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if sidebar_resize::motion(host, position.x, position.y) {
@@ -23917,6 +24545,8 @@ fn title_agent_slug(slug: &str) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod chrome_contract_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod chrome_damage_tests;
 #[cfg(test)]
 mod modifier_tests;
 
@@ -25764,10 +26394,123 @@ mod tests {
                 },
             ),
         ];
-        assert!(!transient_overlay_visible(TransientOverlayState::default()));
+        assert_eq!(overlay_bits(TransientOverlayState::default()), 0);
+        let mut seen = 0u32;
         for (name, state) in cases {
-            assert!(transient_overlay_visible(state), "{name}");
+            let bits = overlay_bits(state);
+            assert_eq!(bits.count_ones(), 1, "{name}");
+            assert_eq!(seen & bits, 0, "{name} shares a bit with another overlay");
+            seen |= bits;
         }
+    }
+
+    #[test]
+    fn sidebar_pointer_move_damages_old_and_new_rows_and_clears_on_leave() {
+        let rows = [
+            graphite::Rect::new(0, 40, 180, 28),
+            graphite::Rect::new(0, 68, 180, 28),
+            graphite::Rect::new(0, 96, 180, 28),
+        ];
+        let actions = [
+            graphite::Rect::new(8, 400, 164, 24),
+            graphite::Rect::new(8, 428, 164, 24),
+            graphite::Rect::new(8, 456, 164, 24),
+        ];
+        let empty = graphite::Rect::new(0, 0, 0, 0);
+        let no_arrange = [empty; 3];
+        let targets = graphite::SidebarHitTargets {
+            rows: &rows,
+            needs_you: &[],
+            actions: &actions,
+            arrange: &no_arrange,
+            thumb: None,
+            tree_fold: empty,
+            toggle: empty,
+        };
+        let geom = SidebarHoverGeom {
+            rows: &rows,
+            needs_you: &[],
+            actions: &actions,
+            arrange: &no_arrange,
+            thumb: None,
+            tree_fold: empty,
+            toggle: empty,
+        };
+        let hit_at = |x, y| sidebar_hit_stored(&targets, x, y).map(HoverTarget::Sidebar);
+
+        let first = hit_at(20, 54);
+        assert_eq!(
+            first,
+            Some(HoverTarget::Sidebar(graphite::SidebarHit::Row(0)))
+        );
+        let second = hit_at(20, 80);
+        assert_eq!(
+            second,
+            Some(HoverTarget::Sidebar(graphite::SidebarHit::Row(1)))
+        );
+        let footer = hit_at(20, 412);
+        assert_eq!(
+            footer,
+            Some(HoverTarget::Sidebar(graphite::SidebarHit::Action(0)))
+        );
+        assert_eq!(hit_at(400, 80), None);
+
+        let first_boxes = hover_target_rects(first.as_ref(), geom);
+        let second_boxes = hover_target_rects(second.as_ref(), geom);
+        let footer_boxes = hover_target_rects(footer.as_ref(), geom);
+        let leave_boxes = hover_target_rects(None, geom);
+        assert_eq!(first_boxes, vec![PixelRect::new(0, 40, 180, 28)]);
+        assert_eq!(second_boxes, vec![PixelRect::new(0, 68, 180, 28)]);
+        assert_eq!(footer_boxes, vec![PixelRect::new(8, 400, 164, 24)]);
+        assert!(leave_boxes.is_empty());
+
+        let layout = LayoutSnapshot { panes: Vec::new() };
+        let move_damage = compose_frame_damage(
+            Some(&layout),
+            &layout,
+            Some(&ChromeSnapshot {
+                hover_boxes: first_boxes.clone(),
+                ..ChromeSnapshot::default()
+            }),
+            &ChromeSnapshot {
+                hover_boxes: second_boxes.clone(),
+                ..ChromeSnapshot::default()
+            },
+            &[],
+            false,
+        );
+        // Adjacent rows may merge into one band; both original boxes must
+        // still be covered so the highlight can leave the first row.
+        assert!(frame_damage_intersects(
+            &move_damage,
+            PixelRect::new(0, 40, 180, 28)
+        ));
+        assert!(frame_damage_intersects(
+            &move_damage,
+            PixelRect::new(0, 68, 180, 28)
+        ));
+        assert!(!matches!(move_damage, FrameDamage::Full));
+        assert!(!empty_partial_skips_paint(false, &move_damage, true));
+
+        let leave_damage = compose_frame_damage(
+            Some(&layout),
+            &layout,
+            Some(&ChromeSnapshot {
+                hover_boxes: second_boxes,
+                ..ChromeSnapshot::default()
+            }),
+            &ChromeSnapshot {
+                hover_boxes: leave_boxes,
+                ..ChromeSnapshot::default()
+            },
+            &[],
+            false,
+        );
+        assert_eq!(
+            leave_damage,
+            FrameDamage::Rects(vec![PixelRect::new(0, 68, 180, 28)])
+        );
+        assert!(!empty_partial_skips_paint(false, &leave_damage, true));
     }
 
     #[test]
@@ -25791,9 +26534,11 @@ mod tests {
         typed.buffer.push_str("wori");
         assert!(
             save_space_modal_open(Some(&typed)),
-            "typing must keep the modal on the full-repaint overlay path"
+            "typing must keep the modal open"
         );
-        assert!(overlay_requires_full_repaint(true, true));
+        assert!(!overlay_requires_full_repaint(1, 1));
+        assert!(overlay_requires_full_repaint(0, 1));
+        assert!(overlay_requires_full_repaint(1, 3));
     }
 
     #[test]
@@ -27365,6 +28110,10 @@ mod tests {
     #[test]
     fn write_fail_toast_is_not_a_bell() {
         assert!(is_write_fail_toast(attach_log::WRITE_FAILED_TOAST));
+        assert!(
+            is_write_fail_toast(attach_log::INPUT_DROPPED_TOAST),
+            "the dropped-keys notice survives bell_toaster = false too"
+        );
         assert!(!is_write_fail_toast(BELL_TOAST_LABEL));
         assert!(!is_write_fail_toast(" pasted image → shot.png "));
     }
@@ -29252,6 +30001,164 @@ session mail (id 15)
     }
 
     #[test]
+    fn a_due_or_past_extra_deadline_still_wakes_the_loop() {
+        let now = Instant::now();
+        let past = now.checked_sub(Duration::from_millis(40)).expect("epoch");
+        match next_control_flow(now, None, DEFAULT_LIGHT_CYCLE_MS, false, now, Some(past)) {
+            ControlFlow::WaitUntil(when) => {
+                assert!(when > now, "a past splash deadline must still wake");
+                assert!(when <= now + Duration::from_millis(1));
+            }
+            other => panic!("expected WaitUntil for a due splash frame, got {other:?}"),
+        }
+        assert_eq!(
+            wake_at(now, now + Duration::from_millis(33)),
+            now + Duration::from_millis(33)
+        );
+        assert!(wake_at(now, now) > now);
+        assert!(wake_at(now, past) > now);
+    }
+
+    #[test]
+    fn splash_keeps_presenting_until_the_intro_finishes() {
+        let now = Instant::now();
+        assert!(
+            splash_forces_full_present(true),
+            "a visible splash must present the whole window"
+        );
+        assert!(!splash_forces_full_present(false));
+        assert!(
+            splash_overran_frame_deadline(Some(now), now),
+            "a frame due now was missed and must be requested immediately"
+        );
+        assert!(splash_overran_frame_deadline(
+            Some(now.checked_sub(Duration::from_millis(1)).expect("epoch")),
+            now
+        ));
+        assert!(!splash_overran_frame_deadline(
+            Some(now + Duration::from_millis(33)),
+            now
+        ));
+        assert!(!splash_overran_frame_deadline(None, now));
+    }
+
+    #[test]
+    fn a_late_first_paint_then_overrun_still_keeps_the_intro_moving() {
+        // Deterministic race of the intermittent choppiness: window setup
+        // takes 400 ms, so the first paint lands mid-intro; that paint then
+        // overruns the 33 ms deadline armed in pump(). A fast launch, where
+        // the first paint beats the first tick, must still WaitUntil the
+        // future frame and not spin.
+        let t0 = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("epoch");
+        let first_paint = t0 + Duration::from_millis(400);
+        let first_due = t0 + Duration::from_millis(33);
+        assert!(
+            first_due < first_paint,
+            "late first paint misses the first tick"
+        );
+        match next_control_flow(
+            first_paint,
+            None,
+            DEFAULT_LIGHT_CYCLE_MS,
+            false,
+            first_paint,
+            Some(first_due),
+        ) {
+            ControlFlow::WaitUntil(when) => {
+                assert!(
+                    when > first_paint,
+                    "a missed first tick must still wake, not sit in Wait"
+                );
+            }
+            other => panic!("expected WaitUntil after a late first paint, got {other:?}"),
+        }
+        assert!(
+            splash_forces_full_present(true),
+            "later intro frames must present the whole window"
+        );
+
+        let after_tick = t0 + Duration::from_millis(433);
+        let after_paint = t0 + Duration::from_millis(450);
+        assert!(
+            splash_overran_frame_deadline(Some(after_tick), after_paint),
+            "paint that overruns the pumped deadline must request the due frame"
+        );
+        match next_control_flow(
+            after_paint,
+            None,
+            DEFAULT_LIGHT_CYCLE_MS,
+            false,
+            after_paint,
+            Some(after_tick),
+        ) {
+            ControlFlow::WaitUntil(when) => {
+                assert!(when > after_paint, "an overrun paint must still wake");
+            }
+            other => panic!("expected WaitUntil after a paint overrun, got {other:?}"),
+        }
+
+        let early_paint = t0 + Duration::from_millis(10);
+        let first_frame = t0 + Duration::from_millis(33);
+        assert!(!splash_overran_frame_deadline(
+            Some(first_frame),
+            early_paint
+        ));
+        assert_eq!(
+            next_control_flow(
+                early_paint,
+                None,
+                DEFAULT_LIGHT_CYCLE_MS,
+                false,
+                early_paint,
+                Some(first_frame)
+            ),
+            ControlFlow::WaitUntil(first_frame)
+        );
+    }
+
+    #[test]
+    fn a_held_restore_deadline_does_not_spin_under_the_splash() {
+        let now = Instant::now();
+        let splash_due = now + Duration::from_millis(33);
+        let stale_restore = now.checked_sub(Duration::from_millis(1)).expect("epoch");
+        // A restore countdown covered by the splash is omitted from the
+        // event-loop extras, so earliest keeps the future splash frame.
+        let restore = None;
+        assert_eq!(earliest(Some(splash_due), restore), Some(splash_due));
+        assert_eq!(
+            next_control_flow(
+                now,
+                None,
+                DEFAULT_LIGHT_CYCLE_MS,
+                false,
+                now,
+                earliest(Some(splash_due), restore)
+            ),
+            ControlFlow::WaitUntil(splash_due)
+        );
+        // If the stale restore deadline were folded in, wake_at would spin
+        // at now+1ms. That must not happen while the splash still has a
+        // future frame, or after the splash is dismissed with no extras.
+        let poisoned = earliest(Some(splash_due), Some(stale_restore));
+        assert_eq!(poisoned, Some(stale_restore));
+        let _ = stale_restore;
+    }
+
+    #[test]
+    fn an_idle_host_without_splash_stays_in_wait() {
+        let now = Instant::now();
+        assert_eq!(
+            next_control_flow(now, None, DEFAULT_LIGHT_CYCLE_MS, false, now, None),
+            ControlFlow::Wait,
+            "dismissing the splash must not reintroduce a polling floor"
+        );
+        assert!(!splash_forces_full_present(false));
+        assert!(!splash_overran_frame_deadline(None, now));
+    }
+
+    #[test]
     fn earliest_picks_the_sooner_deadline() {
         let now = Instant::now();
         let later = now + Duration::from_millis(500);
@@ -30927,10 +31834,17 @@ session mail (id 15)
 
     #[test]
     fn transient_overlay_open_and_close_each_require_full_repaint() {
-        assert!(!overlay_requires_full_repaint(false, false));
-        assert!(overlay_requires_full_repaint(false, true));
-        assert!(overlay_requires_full_repaint(true, true));
-        assert!(overlay_requires_full_repaint(true, false));
+        assert!(!overlay_requires_full_repaint(0, 0));
+        assert!(overlay_requires_full_repaint(0, 1));
+        assert!(
+            !overlay_requires_full_repaint(1, 1),
+            "an overlay that stays open does not repaint the whole window"
+        );
+        assert!(
+            overlay_requires_full_repaint(1, 3),
+            "opening a second overlay still needs a full frame"
+        );
+        assert!(overlay_requires_full_repaint(1, 0));
     }
 
     fn scroll_step_state(

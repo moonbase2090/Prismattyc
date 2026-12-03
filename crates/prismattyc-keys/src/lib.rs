@@ -16,6 +16,7 @@
 //! to a fixed input. Parsing is total; a bad chord never panics.
 
 pub mod context;
+pub mod encode;
 
 use std::collections::BTreeMap;
 use std::fmt;

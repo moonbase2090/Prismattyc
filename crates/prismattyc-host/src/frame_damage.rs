@@ -109,6 +109,23 @@ pub(crate) struct ChromeSnapshot {
     /// Signature for chrome that the bounded composer does not map to boxes.
     /// A changed signature requires a conservative full repaint.
     pub(crate) unbounded_state: String,
+    /// Fingerprint of every other host input that chrome paints from (bar
+    /// color, theme grounds, sidebar scroll, rail rows, and the rest). It is
+    /// computed from an exhaustive walk of the host state, so a new field has
+    /// to be classified before the build succeeds. A change repaints in full.
+    pub(crate) paint_inputs: u64,
+    /// Hovered chrome controls (sidebar rows, footer buttons, and similar).
+    /// A change damages only these boxes so a hover can move without a
+    /// full-window repaint.
+    pub(crate) hover_boxes: Vec<PixelRect>,
+}
+
+/// A horizontal run of dirty cells on one row. `end_col` is exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CellSpan {
+    pub(crate) row: usize,
+    pub(crate) start_col: usize,
+    pub(crate) end_col: usize,
 }
 
 /// Damage for one pane in cell-row coordinates.
@@ -120,6 +137,10 @@ pub(crate) struct PaneDamageSnapshot {
     pub(crate) dirty_rows: Vec<usize>,
     /// A scroll blit copies this box before the dirty rows are rasterized.
     pub(crate) blit: Option<PixelRect>,
+    /// Pixel width of one cell. Zero keeps [`Self::dirty_rows`] as full-width bands.
+    pub(crate) cell_width: usize,
+    /// Partial rows. A row listed here is not also emitted as a full-width band.
+    pub(crate) cell_spans: Vec<CellSpan>,
 }
 
 /// Fixed chrome damage budget for the PT-289 four-pane box.
@@ -185,6 +206,7 @@ pub(crate) fn chrome_geometry_changed(
             || prior.pulse_step != current.pulse_step
             || prior.light_cycle_step != current.light_cycle_step
             || prior.unbounded_state != current.unbounded_state
+            || prior.paint_inputs != current.paint_inputs
     })
 }
 
@@ -219,6 +241,26 @@ fn push_chrome_box_damage(
     true
 }
 
+/// Damage the previous and current hover boxes when the hovered control changes.
+/// Unchanged hover boxes add nothing, so an idle pointer does not dirty chrome.
+fn push_hover_box_damage(
+    damage: &mut FrameDamage,
+    prior: Option<&ChromeSnapshot>,
+    current: &ChromeSnapshot,
+) {
+    if prior.is_some_and(|prior| prior.hover_boxes == current.hover_boxes) {
+        return;
+    }
+    if let Some(prior) = prior {
+        for rect in &prior.hover_boxes {
+            damage.push_rect(*rect);
+        }
+    }
+    for rect in &current.hover_boxes {
+        damage.push_rect(*rect);
+    }
+}
+
 fn chrome_boxes_area(prior: Option<&ChromeSnapshot>, current: &ChromeSnapshot) -> usize {
     prior
         .map(|chrome| chrome.boxes.as_slice())
@@ -248,7 +290,10 @@ pub(crate) fn compose_frame_damage(
         return FrameDamage::Full;
     }
 
-    if prior_chrome.is_some_and(|prior| prior.unbounded_state != current_chrome.unbounded_state) {
+    if prior_chrome.is_some_and(|prior| {
+        prior.unbounded_state != current_chrome.unbounded_state
+            || prior.paint_inputs != current_chrome.paint_inputs
+    }) {
         return FrameDamage::Full;
     }
 
@@ -264,7 +309,11 @@ pub(crate) fn compose_frame_damage(
         if let Some(blit) = pane.blit {
             damage.push_rect(blit);
         }
+        let spanned: Vec<usize> = pane.cell_spans.iter().map(|span| span.row).collect();
         for row in &pane.dirty_rows {
+            if spanned.contains(row) {
+                continue;
+            }
             let y = content
                 .y
                 .saturating_add(row.saturating_mul(pane.row_height));
@@ -272,6 +321,25 @@ pub(crate) fn compose_frame_damage(
                 .row_height
                 .min(content.y.saturating_add(content.height).saturating_sub(y));
             damage.push_rect(PixelRect::new(content.x, y, content.width, row_height));
+        }
+        if pane.cell_width > 0 {
+            for span in &pane.cell_spans {
+                let y = content
+                    .y
+                    .saturating_add(span.row.saturating_mul(pane.row_height));
+                let row_height = pane
+                    .row_height
+                    .min(content.y.saturating_add(content.height).saturating_sub(y));
+                let x = content
+                    .x
+                    .saturating_add(span.start_col.saturating_mul(pane.cell_width));
+                let width = span
+                    .end_col
+                    .saturating_sub(span.start_col)
+                    .saturating_mul(pane.cell_width)
+                    .min(content.x.saturating_add(content.width).saturating_sub(x));
+                damage.push_rect(PixelRect::new(x, y, width, row_height));
+            }
         }
     }
 
@@ -302,6 +370,7 @@ pub(crate) fn compose_frame_damage(
         }
     }
 
+    push_hover_box_damage(&mut damage, prior_chrome, current_chrome);
     let chrome_changed = push_chrome_box_damage(&mut damage, prior_chrome, current_chrome);
     if chrome_changed && chrome_boxes_area(prior_chrome, current_chrome) > CHROME_DAMAGE_BUDGET_PX {
         return FrameDamage::Full;
@@ -965,6 +1034,41 @@ mod tests {
     }
 
     #[test]
+    fn a_dirty_cell_span_does_not_repaint_the_rest_of_the_row() {
+        let current = LayoutSnapshot {
+            panes: vec![PaneLayoutSnapshot {
+                id: 7,
+                slot: PixelRect::new(0, 0, 80, 40),
+                content: PixelRect::new(0, 0, 80, 40),
+            }],
+        };
+        let damage = compose_frame_damage(
+            Some(&current),
+            &current,
+            Some(&ChromeSnapshot::default()),
+            &ChromeSnapshot::default(),
+            &[PaneDamageSnapshot {
+                pane_id: 7,
+                content: PixelRect::new(0, 0, 80, 40),
+                row_height: 10,
+                dirty_rows: vec![1],
+                blit: None,
+                cell_width: 8,
+                cell_spans: vec![CellSpan {
+                    row: 1,
+                    start_col: 2,
+                    end_col: 4,
+                }],
+            }],
+            false,
+        );
+        assert_eq!(
+            damage,
+            FrameDamage::Rects(vec![PixelRect::new(16, 10, 16, 10)])
+        );
+    }
+
+    #[test]
     fn steady_four_pane_rows_are_partial_and_layout_changes_are_full() {
         let current = LayoutSnapshot {
             panes: (0..4)
@@ -986,6 +1090,8 @@ mod tests {
                 row_height: 8,
                 dirty_rows: vec![3],
                 blit: None,
+                cell_width: 0,
+                cell_spans: Vec::new(),
             }],
             false,
         );
@@ -1353,6 +1459,39 @@ mod tests {
     }
 
     #[test]
+    fn changed_paint_inputs_promote_to_full_and_equal_ones_do_not() {
+        let current = layout();
+        let prior_chrome = ChromeSnapshot {
+            paint_inputs: 1,
+            ..ChromeSnapshot::default()
+        };
+        let changed = ChromeSnapshot {
+            paint_inputs: 2,
+            ..ChromeSnapshot::default()
+        };
+        assert_eq!(
+            compose_frame_damage(
+                Some(&current),
+                &current,
+                Some(&prior_chrome),
+                &changed,
+                &[],
+                false,
+            ),
+            FrameDamage::Full
+        );
+        let unchanged = compose_frame_damage(
+            Some(&current),
+            &current,
+            Some(&prior_chrome),
+            &prior_chrome,
+            &[],
+            false,
+        );
+        assert_ne!(unchanged, FrameDamage::Full);
+    }
+
+    #[test]
     fn layout_transition_none_and_identical_table() {
         let current = layout();
         let cases = [
@@ -1382,6 +1521,8 @@ mod tests {
                     row_height: 8,
                     dirty_rows: vec![1],
                     blit: None,
+                    cell_width: 0,
+                    cell_spans: Vec::new(),
                 }][..],
                 FrameDamage::Full,
             ),
@@ -1394,6 +1535,8 @@ mod tests {
                     row_height: 8,
                     dirty_rows: vec![1],
                     blit: None,
+                    cell_width: 0,
+                    cell_spans: Vec::new(),
                 }][..],
                 FrameDamage::Full,
             ),
@@ -1406,6 +1549,8 @@ mod tests {
                     row_height: 8,
                     dirty_rows: Vec::new(),
                     blit: Some(PixelRect::new(4, 12, 92, 24)),
+                    cell_width: 0,
+                    cell_spans: Vec::new(),
                 }][..],
                 FrameDamage::Rects(vec![PixelRect::new(4, 12, 92, 24)]),
             ),
@@ -1530,6 +1675,8 @@ mod tests {
                 row_height: 8,
                 dirty_rows: vec![1],
                 blit: None,
+                cell_width: 0,
+                cell_spans: Vec::new(),
             }],
             false,
         );
@@ -1834,5 +1981,54 @@ mod tests {
             snapshot_dirty_rows(false, 2, &[], false, 0, Some(1)),
             Vec::<usize>::new()
         );
+    }
+
+    #[test]
+    fn hover_move_damages_old_and_new_boxes_only() {
+        let layout = LayoutSnapshot { panes: Vec::new() };
+        // Leave a gap so the boxes are not merged into one vertical band.
+        let old_row = PixelRect::new(0, 40, 180, 28);
+        let new_row = PixelRect::new(0, 96, 180, 28);
+        let prior = ChromeSnapshot {
+            hover_boxes: vec![old_row],
+            ..ChromeSnapshot::default()
+        };
+        let current = ChromeSnapshot {
+            hover_boxes: vec![new_row],
+            ..ChromeSnapshot::default()
+        };
+        let damage =
+            compose_frame_damage(Some(&layout), &layout, Some(&prior), &current, &[], false);
+        assert_eq!(damage, FrameDamage::Rects(vec![old_row, new_row]));
+        assert!(!empty_partial_skips_paint(false, &damage, true));
+    }
+
+    #[test]
+    fn leaving_hover_damages_the_old_box() {
+        let layout = LayoutSnapshot { panes: Vec::new() };
+        let row = PixelRect::new(0, 68, 180, 28);
+        let prior = ChromeSnapshot {
+            hover_boxes: vec![row],
+            ..ChromeSnapshot::default()
+        };
+        let current = ChromeSnapshot::default();
+        let damage =
+            compose_frame_damage(Some(&layout), &layout, Some(&prior), &current, &[], false);
+        assert_eq!(damage, FrameDamage::Rects(vec![row]));
+        assert!(!empty_partial_skips_paint(false, &damage, true));
+    }
+
+    #[test]
+    fn unchanged_hover_boxes_do_not_add_damage() {
+        let layout = LayoutSnapshot { panes: Vec::new() };
+        let row = PixelRect::new(0, 40, 180, 28);
+        let chrome = ChromeSnapshot {
+            hover_boxes: vec![row],
+            ..ChromeSnapshot::default()
+        };
+        let damage =
+            compose_frame_damage(Some(&layout), &layout, Some(&chrome), &chrome, &[], false);
+        assert_eq!(damage, FrameDamage::rects());
+        assert!(empty_partial_skips_paint(false, &damage, true));
     }
 }

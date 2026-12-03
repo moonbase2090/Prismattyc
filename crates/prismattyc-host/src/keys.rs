@@ -1,14 +1,23 @@
-//! Keyboard encoding for the windowed host (legacy xterm subset).
+//! The desktop app's side of the shared key encoder.
+//!
+//! `prismattyc_keys::encode` turns a key event into the bytes the child
+//! program reads; the browser page uses the same encoder. This module
+//! converts winit's key event into its types.
 //!
 //! winit delivers keys as [`Key::Named`], [`Key::Character`], and optional
 //! `text` / physical [`KeyCode`]. Terminal hosts must handle **all three** —
 //! Space was dropped because it arrives as `NamedKey::Space`, not `" "`.
-//!
-//! This module encodes host key events using the active Kitty or xterm
-//! keyboard mode reported by the focused child.
 
-use prismattyc_emulator::{KITTY_DISAMBIGUATE, KITTY_REPORT_ALL};
+use prismattyc_keys::encode::{self, Code, Named};
+use prismattyc_keys::Mods;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+
+/// Keyboard modes that change how a key is written to the child PTY.
+///
+/// `cursor_keys_app` is DECCKM. A matching host chord never reaches the
+/// encoder, nor do the macOS line-edit keys (the keymap's terminal context
+/// sends their bytes).
+pub(crate) type KeyModes = encode::Modes;
 
 /// Encode a winit key event for the child PTY.
 ///
@@ -23,24 +32,7 @@ pub fn encode_key_event(
     encode_key_event_with_modes(logical, physical, text, modifiers, KeyModes::default())
 }
 
-/// Keyboard modes that change how a key is written to the child PTY.
-///
-/// `cursor_keys_app` is DECCKM. A matching host chord never reaches the
-/// encoder, nor do the macOS line-edit keys (the keymap's terminal context
-/// sends their bytes).
-#[derive(Clone, Copy, Default)]
-pub(crate) struct KeyModes {
-    pub kitty_flags: u16,
-    pub modify_other_keys: u8,
-    /// DECCKM (`CSI ? 1 h`). Unmodified Home/End/arrows use SS3.
-    pub cursor_keys_app: bool,
-}
-
 /// Encode a host key event with the focused child's terminal keyboard modes.
-///
-/// Kitty `REPORT_ALL` takes precedence over xterm modifyOtherKeys. Kitty's
-/// disambiguate-only mode retains legacy Enter bytes so a shell can recover
-/// after a child exits without resetting terminal modes.
 pub fn encode_key_event_with_modes(
     logical: &Key,
     physical: PhysicalKey,
@@ -48,99 +40,18 @@ pub fn encode_key_event_with_modes(
     modifiers: ModifiersState,
     modes: KeyModes,
 ) -> Option<Vec<u8>> {
-    let shift = modifiers.shift_key();
-    let alt = modifiers.alt_key();
-    let ctrl = modifiers.control_key();
-    let super_key = modifiers.super_key();
-    let mod_param = xterm_mod_param(shift, alt, ctrl, super_key);
-    let flags = modes;
-
-    // 1) Named keys (Space, Enter, arrows, F-keys, …) — do this before `text`
-    // so Enter is always CR, not platform-dependent.
-    if let Key::Named(named) = logical {
-        if is_modifier_only(*named) {
-            return None;
-        }
-        if *named == NamedKey::Enter {
-            return Some(encode_enter(
-                mod_param,
-                alt,
-                modes.kitty_flags,
-                modes.modify_other_keys,
-            ));
-        }
-        if let Some(bytes) = encode_named_with_flags(*named, mod_param, shift, ctrl, flags) {
-            return Some(bytes);
-        }
-        // Unmapped named keys (media, browser, …): do not fall through to
-        // garbage text if any.
-        if !is_terminal_fallback_named(*named) {
-            return None;
-        }
-    }
-
-    // Command (Super) plus a character is an app chord, never terminal input.
-    // When no host action claimed it, dropping it beats typing the letter
-    // (issue #395: Cmd+C / Cmd+V inserted a literal c / v).
-    if super_key && matches!(logical, Key::Character(_)) {
-        return None;
-    }
-
-    // 2) Logical character (letters, digits, punctuation).
-    if let Key::Character(s) = logical {
-        return encode_character_str(s.as_str(), ctrl, alt, mod_param);
-    }
-
-    // 3) Composed / IME / some compositors only fill `text`.
-    if let Some(t) = text {
-        if !t.is_empty() && !super_key {
-            return encode_text_fallback(t, ctrl, alt, mod_param);
-        }
-    }
-
-    // 4) Physical key code when logical is Unidentified (rare, but real).
-    if let PhysicalKey::Code(code) = physical {
-        return encode_keycode_with_modes(code, mod_param, shift, ctrl, alt, modes);
-    }
-
-    None
-}
-
-fn encode_enter(mod_param: u8, alt: bool, kitty_flags: u16, modify_other_keys: u8) -> Vec<u8> {
-    if kitty_flags & KITTY_REPORT_ALL != 0 {
-        return if mod_param == 1 {
-            b"\x1b[13u".to_vec()
-        } else {
-            format!("\x1b[13;{mod_param}u").into_bytes()
-        };
-    }
-
-    // Kitty deliberately keeps Enter legacy in disambiguate-only mode. Alt
-    // retains its legacy ESC prefix; Ctrl/Shift remain CR for shell recovery.
-    if kitty_flags & KITTY_DISAMBIGUATE != 0 {
-        return if alt { b"\x1b\r".to_vec() } else { vec![b'\r'] };
-    }
-
-    let has_non_legacy_modifier = mod_param != 1;
-    let encode_modified = match modify_other_keys {
-        // Prismattyc's legacy host encoding already distinguishes modified
-        // Enter using xterm's CSI 27 form, matching its nested terminal.
-        0 => has_non_legacy_modifier,
-        // xterm level 1 encodes Alt/Meta combinations; Ctrl and Shift keep
-        // their traditional behavior.
-        1 => alt || (mod_param & 8 != 0),
-        // Level 2 encodes modified keys, and level 3 also encodes plain keys.
-        2 => has_non_legacy_modifier,
-        3 => true,
-        _ => false,
-    };
-    if encode_modified {
-        format!("\x1b[27;{mod_param};13~").into_bytes()
-    } else if alt {
-        b"\x1b\r".to_vec()
-    } else {
-        vec![b'\r']
-    }
+    encode::encode(
+        logical_key(logical),
+        physical_code(physical),
+        text,
+        Mods {
+            ctrl: modifiers.control_key(),
+            shift: modifiers.shift_key(),
+            alt: modifiers.alt_key(),
+            super_key: modifiers.super_key(),
+        },
+        modes,
+    )
 }
 
 /// Back-compat helper used by unit tests.
@@ -154,133 +65,56 @@ pub fn encode_key(key: &Key, modifiers: ModifiersState) -> Option<Vec<u8>> {
     )
 }
 
-fn encode_text_fallback(t: &str, ctrl: bool, alt: bool, mod_param: u8) -> Option<Vec<u8>> {
-    match t {
-        "\r" | "\n" => Some(vec![b'\r']),
-        "\t" => Some(vec![b'\t']),
-        "\u{1b}" => Some(vec![0x1b]),
-        "\u{7f}" | "\u{08}" => Some(vec![0x7f]),
-        _ => encode_character_str(t, ctrl, alt, mod_param),
+fn logical_key(key: &Key) -> encode::Key<'_> {
+    match key {
+        Key::Named(named) => named_key(*named).map_or(encode::Key::Ignored, encode::Key::Named),
+        Key::Character(text) => encode::Key::Character(text.as_str()),
+        Key::Unidentified(_) | Key::Dead(_) => encode::Key::Unidentified,
     }
 }
 
-fn encode_character_str(s: &str, ctrl: bool, alt: bool, _mod_param: u8) -> Option<Vec<u8>> {
-    let mut chars = s.chars();
-    let c = chars.next()?;
-    if chars.next().is_some() {
-        // Multi-codepoint cluster (emoji, etc.): send UTF-8 as-is.
-        return Some(s.as_bytes().to_vec());
-    }
-    encode_char(c, ctrl, alt)
-}
-
-fn encode_char(c: char, ctrl: bool, alt: bool) -> Option<Vec<u8>> {
-    if ctrl {
-        if let Some(b) = ctrl_byte(c) {
-            return Some(vec![b]);
-        }
-    }
-
-    let mut out = Vec::new();
-    if alt {
-        out.push(0x1b);
-    }
-    let mut buf = [0u8; 4];
-    let enc = c.encode_utf8(&mut buf);
-    out.extend_from_slice(enc.as_bytes());
-    Some(out)
-}
-
-/// ASCII control mapping for Ctrl+key (xterm/bash common set).
-fn ctrl_byte(c: char) -> Option<u8> {
-    let lower = c.to_ascii_lowercase();
-    if lower.is_ascii_lowercase() {
-        return Some((lower as u8) - b'a' + 1);
-    }
-    Some(match c {
-        '@' | ' ' | '2' => 0x00,       // NUL (Ctrl+Space / Ctrl+2 / Ctrl+@)
-        '[' | '3' => 0x1b,             // ESC
-        '\\' | '4' => 0x1c,            // FS
-        ']' | '5' => 0x1d,             // GS
-        '^' | '6' | '~' => 0x1e,       // RS
-        '_' | '7' | '?' | '/' => 0x1f, // US / sometimes DEL path
-        '8' => 0x7f,                   // DEL
-        // Digits 0/1 and other punctuation: no standard single-byte Ctrl.
+/// The encoder's name for a winit named key. Every other named key
+/// (modifiers, media, browser and editing keys) writes nothing.
+fn named_key(named: NamedKey) -> Option<Named> {
+    Some(match named {
+        NamedKey::Enter => Named::Enter,
+        NamedKey::Tab => Named::Tab,
+        NamedKey::Space => Named::Space,
+        NamedKey::Backspace => Named::Backspace,
+        NamedKey::Escape | NamedKey::Cancel => Named::Escape,
+        NamedKey::ArrowUp => Named::ArrowUp,
+        NamedKey::ArrowDown => Named::ArrowDown,
+        NamedKey::ArrowLeft => Named::ArrowLeft,
+        NamedKey::ArrowRight => Named::ArrowRight,
+        NamedKey::Home => Named::Home,
+        NamedKey::End => Named::End,
+        NamedKey::PageUp => Named::PageUp,
+        NamedKey::PageDown => Named::PageDown,
+        NamedKey::Delete => Named::Delete,
+        NamedKey::Insert => Named::Insert,
+        NamedKey::Clear => Named::Clear,
+        NamedKey::F1 => Named::F(1),
+        NamedKey::F2 => Named::F(2),
+        NamedKey::F3 => Named::F(3),
+        NamedKey::F4 => Named::F(4),
+        NamedKey::F5 => Named::F(5),
+        NamedKey::F6 => Named::F(6),
+        NamedKey::F7 => Named::F(7),
+        NamedKey::F8 => Named::F(8),
+        NamedKey::F9 => Named::F(9),
+        NamedKey::F10 => Named::F(10),
+        NamedKey::F11 => Named::F(11),
+        NamedKey::F12 => Named::F(12),
+        NamedKey::F13 => Named::F(13),
+        NamedKey::F14 => Named::F(14),
+        NamedKey::F15 => Named::F(15),
+        NamedKey::F16 => Named::F(16),
+        NamedKey::F17 => Named::F(17),
+        NamedKey::F18 => Named::F(18),
+        NamedKey::F19 => Named::F(19),
+        NamedKey::F20 => Named::F(20),
         _ => return None,
     })
-}
-
-#[cfg(test)]
-fn encode_named(named: NamedKey, mod_param: u8, shift: bool, ctrl: bool) -> Option<Vec<u8>> {
-    encode_named_with_flags(named, mod_param, shift, ctrl, KeyModes::default())
-}
-
-fn encode_named_with_flags(
-    named: NamedKey,
-    mod_param: u8,
-    shift: bool,
-    ctrl: bool,
-    flags: KeyModes,
-) -> Option<Vec<u8>> {
-    match named {
-        NamedKey::Enter => Some(vec![b'\r']),
-        NamedKey::Tab if shift => Some(b"\x1b[Z".to_vec()),
-        NamedKey::Tab => Some(vec![b'\t']),
-        NamedKey::Space if ctrl => Some(vec![0x00]),
-        NamedKey::Space => Some(vec![b' ']),
-        NamedKey::Backspace => Some(vec![0x7f]),
-        NamedKey::Escape | NamedKey::Cancel => Some(vec![0x1b]),
-
-        NamedKey::ArrowUp => Some(encode_cursor_key(b'A', mod_param, flags)),
-        NamedKey::ArrowDown => Some(encode_cursor_key(b'B', mod_param, flags)),
-        NamedKey::ArrowRight => Some(encode_cursor_key(b'C', mod_param, flags)),
-        NamedKey::ArrowLeft => Some(encode_cursor_key(b'D', mod_param, flags)),
-        NamedKey::Home => Some(encode_cursor_key(b'H', mod_param, flags)),
-        NamedKey::End => Some(encode_cursor_key(b'F', mod_param, flags)),
-        NamedKey::PageUp => Some(csi_mod("5", b'~', mod_param)),
-        NamedKey::PageDown => Some(csi_mod("6", b'~', mod_param)),
-        NamedKey::Delete => Some(csi_mod("3", b'~', mod_param)),
-        NamedKey::Insert => Some(csi_mod("2", b'~', mod_param)),
-
-        // Editing cluster (when compositors expose them as named).
-        NamedKey::Clear => Some(b"\x1b[3;5~".to_vec()), // uncommon; best-effort
-        NamedKey::Copy | NamedKey::Cut | NamedKey::Paste | NamedKey::Undo | NamedKey::Redo => None,
-
-        _ => encode_function_key(named, mod_param),
-    }
-}
-
-fn encode_function_key(named: NamedKey, mod_param: u8) -> Option<Vec<u8>> {
-    match named {
-        NamedKey::F1 => Some(plain_or_mod_f(b"\x1bOP", "1", b'P', mod_param)),
-        NamedKey::F2 => Some(plain_or_mod_f(b"\x1bOQ", "1", b'Q', mod_param)),
-        NamedKey::F3 => Some(plain_or_mod_f(b"\x1bOR", "1", b'R', mod_param)),
-        NamedKey::F4 => Some(plain_or_mod_f(b"\x1bOS", "1", b'S', mod_param)),
-        NamedKey::F5 => Some(csi_mod("15", b'~', mod_param)),
-        NamedKey::F6 => Some(csi_mod("17", b'~', mod_param)),
-        NamedKey::F7 => Some(csi_mod("18", b'~', mod_param)),
-        NamedKey::F8 => Some(csi_mod("19", b'~', mod_param)),
-        NamedKey::F9 => Some(csi_mod("20", b'~', mod_param)),
-        NamedKey::F10 => Some(csi_mod("21", b'~', mod_param)),
-        NamedKey::F11 => Some(csi_mod("23", b'~', mod_param)),
-        NamedKey::F12 => Some(csi_mod("24", b'~', mod_param)),
-        // xterm F13–F20 (common enough for some keyboards / bindings).
-        NamedKey::F13 => Some(csi_mod("25", b'~', mod_param)),
-        NamedKey::F14 => Some(csi_mod("26", b'~', mod_param)),
-        NamedKey::F15 => Some(csi_mod("28", b'~', mod_param)),
-        NamedKey::F16 => Some(csi_mod("29", b'~', mod_param)),
-        NamedKey::F17 => Some(csi_mod("31", b'~', mod_param)),
-        NamedKey::F18 => Some(csi_mod("32", b'~', mod_param)),
-        NamedKey::F19 => Some(csi_mod("33", b'~', mod_param)),
-        NamedKey::F20 => Some(csi_mod("34", b'~', mod_param)),
-
-        _ => None,
-    }
-}
-
-/// Named keys that may still have useful `text` (none today — reserved).
-fn is_terminal_fallback_named(_named: NamedKey) -> bool {
-    false
 }
 
 pub(crate) fn is_modifier_only(named: NamedKey) -> bool {
@@ -303,217 +137,377 @@ pub(crate) fn is_modifier_only(named: NamedKey) -> bool {
     )
 }
 
-fn encode_keycode_with_modes(
-    code: KeyCode,
-    mod_param: u8,
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
-    modes: KeyModes,
-) -> Option<Vec<u8>> {
-    if let Some(named) = physical_named_key(code) {
-        if named == NamedKey::Enter {
-            return Some(encode_enter(
-                mod_param,
-                alt,
-                modes.kitty_flags,
-                modes.modify_other_keys,
-            ));
-        }
-        return encode_named_with_flags(named, mod_param, shift, ctrl, modes);
-    }
-    let ch = physical_character(code, shift)?;
-    encode_char(ch, ctrl, alt)
-}
-
-#[cfg(test)]
-fn encode_keycode(
-    code: KeyCode,
-    mod_param: u8,
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
-) -> Option<Vec<u8>> {
-    encode_keycode_with_modes(code, mod_param, shift, ctrl, alt, KeyModes::default())
-}
-
-/// Unmodified Home/End/arrows: SS3 under DECCKM unless Kitty disambiguate
-/// is on. Any modifier stays the existing CSI `1 ; mod letter` form.
-fn encode_cursor_key(letter: u8, mod_param: u8, flags: KeyModes) -> Vec<u8> {
-    if mod_param == 1 && flags.cursor_keys_app && (flags.kitty_flags & KITTY_DISAMBIGUATE) == 0 {
-        vec![0x1b, b'O', letter]
-    } else {
-        csi_mod("1", letter, mod_param)
-    }
-}
-
-fn physical_named_key(code: KeyCode) -> Option<NamedKey> {
+/// The encoder's code for a winit physical key, when it uses that key.
+fn physical_code(physical: PhysicalKey) -> Option<Code> {
+    let PhysicalKey::Code(code) = physical else {
+        return None;
+    };
     Some(match code {
-        KeyCode::Space => NamedKey::Space,
-        KeyCode::Enter | KeyCode::NumpadEnter => NamedKey::Enter,
-        KeyCode::Tab => NamedKey::Tab,
-        KeyCode::Backspace => NamedKey::Backspace,
-        KeyCode::Escape => NamedKey::Escape,
-        KeyCode::ArrowUp => NamedKey::ArrowUp,
-        KeyCode::ArrowDown => NamedKey::ArrowDown,
-        KeyCode::ArrowRight => NamedKey::ArrowRight,
-        KeyCode::ArrowLeft => NamedKey::ArrowLeft,
-        KeyCode::Home => NamedKey::Home,
-        KeyCode::End => NamedKey::End,
-        KeyCode::PageUp => NamedKey::PageUp,
-        KeyCode::PageDown => NamedKey::PageDown,
-        KeyCode::Delete => NamedKey::Delete,
-        KeyCode::Insert => NamedKey::Insert,
-        KeyCode::F1 => NamedKey::F1,
-        KeyCode::F2 => NamedKey::F2,
-        KeyCode::F3 => NamedKey::F3,
-        KeyCode::F4 => NamedKey::F4,
-        KeyCode::F5 => NamedKey::F5,
-        KeyCode::F6 => NamedKey::F6,
-        KeyCode::F7 => NamedKey::F7,
-        KeyCode::F8 => NamedKey::F8,
-        KeyCode::F9 => NamedKey::F9,
-        KeyCode::F10 => NamedKey::F10,
-        KeyCode::F11 => NamedKey::F11,
-        KeyCode::F12 => NamedKey::F12,
+        KeyCode::KeyA => Code::KeyA,
+        KeyCode::KeyB => Code::KeyB,
+        KeyCode::KeyC => Code::KeyC,
+        KeyCode::KeyD => Code::KeyD,
+        KeyCode::KeyE => Code::KeyE,
+        KeyCode::KeyF => Code::KeyF,
+        KeyCode::KeyG => Code::KeyG,
+        KeyCode::KeyH => Code::KeyH,
+        KeyCode::KeyI => Code::KeyI,
+        KeyCode::KeyJ => Code::KeyJ,
+        KeyCode::KeyK => Code::KeyK,
+        KeyCode::KeyL => Code::KeyL,
+        KeyCode::KeyM => Code::KeyM,
+        KeyCode::KeyN => Code::KeyN,
+        KeyCode::KeyO => Code::KeyO,
+        KeyCode::KeyP => Code::KeyP,
+        KeyCode::KeyQ => Code::KeyQ,
+        KeyCode::KeyR => Code::KeyR,
+        KeyCode::KeyS => Code::KeyS,
+        KeyCode::KeyT => Code::KeyT,
+        KeyCode::KeyU => Code::KeyU,
+        KeyCode::KeyV => Code::KeyV,
+        KeyCode::KeyW => Code::KeyW,
+        KeyCode::KeyX => Code::KeyX,
+        KeyCode::KeyY => Code::KeyY,
+        KeyCode::KeyZ => Code::KeyZ,
+        KeyCode::Digit0 => Code::Digit0,
+        KeyCode::Digit1 => Code::Digit1,
+        KeyCode::Digit2 => Code::Digit2,
+        KeyCode::Digit3 => Code::Digit3,
+        KeyCode::Digit4 => Code::Digit4,
+        KeyCode::Digit5 => Code::Digit5,
+        KeyCode::Digit6 => Code::Digit6,
+        KeyCode::Digit7 => Code::Digit7,
+        KeyCode::Digit8 => Code::Digit8,
+        KeyCode::Digit9 => Code::Digit9,
+        KeyCode::Numpad0 => Code::Numpad0,
+        KeyCode::Numpad1 => Code::Numpad1,
+        KeyCode::Numpad2 => Code::Numpad2,
+        KeyCode::Numpad3 => Code::Numpad3,
+        KeyCode::Numpad4 => Code::Numpad4,
+        KeyCode::Numpad5 => Code::Numpad5,
+        KeyCode::Numpad6 => Code::Numpad6,
+        KeyCode::Numpad7 => Code::Numpad7,
+        KeyCode::Numpad8 => Code::Numpad8,
+        KeyCode::Numpad9 => Code::Numpad9,
+        KeyCode::NumpadAdd => Code::NumpadAdd,
+        KeyCode::NumpadSubtract => Code::NumpadSubtract,
+        KeyCode::NumpadMultiply => Code::NumpadMultiply,
+        KeyCode::NumpadDivide => Code::NumpadDivide,
+        KeyCode::NumpadDecimal => Code::NumpadDecimal,
+        KeyCode::NumpadEnter => Code::NumpadEnter,
+        KeyCode::Minus => Code::Minus,
+        KeyCode::Equal => Code::Equal,
+        KeyCode::BracketLeft => Code::BracketLeft,
+        KeyCode::BracketRight => Code::BracketRight,
+        KeyCode::Backslash => Code::Backslash,
+        KeyCode::Semicolon => Code::Semicolon,
+        KeyCode::Quote => Code::Quote,
+        KeyCode::Backquote => Code::Backquote,
+        KeyCode::Comma => Code::Comma,
+        KeyCode::Period => Code::Period,
+        KeyCode::Slash => Code::Slash,
+        KeyCode::Space => Code::Space,
+        KeyCode::Enter => Code::Enter,
+        KeyCode::Tab => Code::Tab,
+        KeyCode::Backspace => Code::Backspace,
+        KeyCode::Escape => Code::Escape,
+        KeyCode::ArrowUp => Code::ArrowUp,
+        KeyCode::ArrowDown => Code::ArrowDown,
+        KeyCode::ArrowLeft => Code::ArrowLeft,
+        KeyCode::ArrowRight => Code::ArrowRight,
+        KeyCode::Home => Code::Home,
+        KeyCode::End => Code::End,
+        KeyCode::PageUp => Code::PageUp,
+        KeyCode::PageDown => Code::PageDown,
+        KeyCode::Delete => Code::Delete,
+        KeyCode::Insert => Code::Insert,
+        KeyCode::F1 => Code::F1,
+        KeyCode::F2 => Code::F2,
+        KeyCode::F3 => Code::F3,
+        KeyCode::F4 => Code::F4,
+        KeyCode::F5 => Code::F5,
+        KeyCode::F6 => Code::F6,
+        KeyCode::F7 => Code::F7,
+        KeyCode::F8 => Code::F8,
+        KeyCode::F9 => Code::F9,
+        KeyCode::F10 => Code::F10,
+        KeyCode::F11 => Code::F11,
+        KeyCode::F12 => Code::F12,
         _ => return None,
     })
-}
-
-fn physical_character(code: KeyCode, shift: bool) -> Option<char> {
-    if let Some(letter) = physical_letter(code) {
-        return Some(if shift {
-            letter.to_ascii_uppercase()
-        } else {
-            letter
-        });
-    }
-    if let Some(number) = physical_number_or_operator(code) {
-        return Some(number);
-    }
-    let (plain, shifted) = physical_punctuation(code)?;
-    Some(if shift { shifted } else { plain })
-}
-
-fn physical_letter(code: KeyCode) -> Option<char> {
-    Some(match code {
-        KeyCode::KeyA => 'a',
-        KeyCode::KeyB => 'b',
-        KeyCode::KeyC => 'c',
-        KeyCode::KeyD => 'd',
-        KeyCode::KeyE => 'e',
-        KeyCode::KeyF => 'f',
-        KeyCode::KeyG => 'g',
-        KeyCode::KeyH => 'h',
-        KeyCode::KeyI => 'i',
-        KeyCode::KeyJ => 'j',
-        KeyCode::KeyK => 'k',
-        KeyCode::KeyL => 'l',
-        KeyCode::KeyM => 'm',
-        KeyCode::KeyN => 'n',
-        KeyCode::KeyO => 'o',
-        KeyCode::KeyP => 'p',
-        KeyCode::KeyQ => 'q',
-        KeyCode::KeyR => 'r',
-        KeyCode::KeyS => 's',
-        KeyCode::KeyT => 't',
-        KeyCode::KeyU => 'u',
-        KeyCode::KeyV => 'v',
-        KeyCode::KeyW => 'w',
-        KeyCode::KeyX => 'x',
-        KeyCode::KeyY => 'y',
-        KeyCode::KeyZ => 'z',
-        _ => return None,
-    })
-}
-
-fn physical_number_or_operator(code: KeyCode) -> Option<char> {
-    Some(match code {
-        KeyCode::Digit0 | KeyCode::Numpad0 => '0',
-        KeyCode::Digit1 | KeyCode::Numpad1 => '1',
-        KeyCode::Digit2 | KeyCode::Numpad2 => '2',
-        KeyCode::Digit3 | KeyCode::Numpad3 => '3',
-        KeyCode::Digit4 | KeyCode::Numpad4 => '4',
-        KeyCode::Digit5 | KeyCode::Numpad5 => '5',
-        KeyCode::Digit6 | KeyCode::Numpad6 => '6',
-        KeyCode::Digit7 | KeyCode::Numpad7 => '7',
-        KeyCode::Digit8 | KeyCode::Numpad8 => '8',
-        KeyCode::Digit9 | KeyCode::Numpad9 => '9',
-        KeyCode::NumpadAdd => '+',
-        KeyCode::NumpadSubtract => '-',
-        KeyCode::NumpadMultiply => '*',
-        KeyCode::NumpadDivide => '/',
-        KeyCode::NumpadDecimal => '.',
-        _ => return None,
-    })
-}
-
-fn physical_punctuation(code: KeyCode) -> Option<(char, char)> {
-    Some(match code {
-        KeyCode::Minus => ('-', '_'),
-        KeyCode::Equal => ('=', '+'),
-        KeyCode::BracketLeft => ('[', '{'),
-        KeyCode::BracketRight => (']', '}'),
-        KeyCode::Backslash => ('\\', '|'),
-        KeyCode::Semicolon => (';', ':'),
-        KeyCode::Quote => ('\'', '"'),
-        KeyCode::Backquote => ('`', '~'),
-        KeyCode::Comma => (',', '<'),
-        KeyCode::Period => ('.', '>'),
-        KeyCode::Slash => ('/', '?'),
-        _ => return None,
-    })
-}
-
-fn plain_or_mod_f(plain: &[u8], intermediate: &str, final_byte: u8, mod_param: u8) -> Vec<u8> {
-    if mod_param == 1 {
-        plain.to_vec()
-    } else {
-        csi_mod(intermediate, final_byte, mod_param)
-    }
-}
-
-fn csi_mod(intermediate: &str, final_byte: u8, mod_param: u8) -> Vec<u8> {
-    if mod_param == 1 {
-        if intermediate == "1" {
-            return vec![0x1b, b'[', final_byte];
-        }
-        let mut v = format!("\x1b[{intermediate}").into_bytes();
-        v.push(final_byte);
-        return v;
-    }
-    if intermediate == "1" && matches!(final_byte, b'A' | b'B' | b'C' | b'D' | b'H' | b'F') {
-        return format!("\x1b[1;{mod_param}{final}", final = final_byte as char).into_bytes();
-    }
-    format!(
-        "\x1b[{intermediate};{mod_param}{final}",
-        final = final_byte as char
-    )
-    .into_bytes()
-}
-
-/// xterm modifier parameter: 1 + shift + 2*alt + 4*ctrl (+ 8 super when present).
-fn xterm_mod_param(shift: bool, alt: bool, ctrl: bool, super_key: bool) -> u8 {
-    let mut p = 1u8;
-    if shift {
-        p += 1;
-    }
-    if alt {
-        p += 2;
-    }
-    if ctrl {
-        p += 4;
-    }
-    if super_key {
-        p += 8;
-    }
-    p
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use winit::keyboard::Key;
+
+    /// Modifier state for an xterm modifier parameter (1 + Shift + 2 Alt +
+    /// 4 Ctrl + 8 Super).
+    fn mods_for(mod_param: u8) -> ModifiersState {
+        let bits = mod_param - 1;
+        let mut m = ModifiersState::empty();
+        m.set(ModifiersState::SHIFT, bits & 1 != 0);
+        m.set(ModifiersState::ALT, bits & 2 != 0);
+        m.set(ModifiersState::CONTROL, bits & 4 != 0);
+        m.set(ModifiersState::SUPER, bits & 8 != 0);
+        m
+    }
+
+    /// A named key through the whole winit path.
+    fn encode_named(named: NamedKey, mod_param: u8, shift: bool, ctrl: bool) -> Option<Vec<u8>> {
+        let modifiers = mods_for(mod_param);
+        assert_eq!(
+            (modifiers.shift_key(), modifiers.control_key()),
+            (shift, ctrl)
+        );
+        encode_key_event_with_modes(
+            &Key::Named(named),
+            PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+            None,
+            modifiers,
+            KeyModes::default(),
+        )
+    }
+
+    /// A physical key with no logical value or text, through the whole
+    /// winit path.
+    fn encode_keycode_with_modes(
+        code: KeyCode,
+        mod_param: u8,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        modes: KeyModes,
+    ) -> Option<Vec<u8>> {
+        let modifiers = mods_for(mod_param);
+        assert_eq!(
+            (
+                modifiers.shift_key(),
+                modifiers.control_key(),
+                modifiers.alt_key()
+            ),
+            (shift, ctrl, alt)
+        );
+        encode_key_event_with_modes(
+            &Key::Unidentified(winit::keyboard::NativeKey::Unidentified),
+            PhysicalKey::Code(code),
+            None,
+            modifiers,
+            modes,
+        )
+    }
+
+    fn encode_keycode(
+        code: KeyCode,
+        mod_param: u8,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Option<Vec<u8>> {
+        encode_keycode_with_modes(code, mod_param, shift, ctrl, alt, KeyModes::default())
+    }
+
+    /// The encoder keeps its own copy of the Kitty flags it reads; they must
+    /// stay the emulator's values.
+    #[test]
+    fn the_encoder_reads_the_emulators_kitty_flags() {
+        assert_eq!(
+            encode::KITTY_DISAMBIGUATE,
+            prismattyc_emulator::KITTY_DISAMBIGUATE
+        );
+        assert_eq!(
+            encode::KITTY_REPORT_ALL,
+            prismattyc_emulator::KITTY_REPORT_ALL
+        );
+    }
+
+    /// The page reads browser key values; the desktop app reads winit's
+    /// named keys, whose names are the same values. Both must choose the
+    /// same encoder key.
+    #[test]
+    fn winit_named_keys_and_browser_key_values_agree() {
+        let keys = [
+            NamedKey::Enter,
+            NamedKey::Tab,
+            NamedKey::Backspace,
+            NamedKey::Escape,
+            NamedKey::Cancel,
+            NamedKey::ArrowUp,
+            NamedKey::ArrowDown,
+            NamedKey::ArrowLeft,
+            NamedKey::ArrowRight,
+            NamedKey::Home,
+            NamedKey::End,
+            NamedKey::PageUp,
+            NamedKey::PageDown,
+            NamedKey::Delete,
+            NamedKey::Insert,
+            NamedKey::Clear,
+            NamedKey::Copy,
+            NamedKey::Paste,
+            NamedKey::Shift,
+            NamedKey::Control,
+            NamedKey::Alt,
+            NamedKey::Meta,
+            NamedKey::Super,
+            NamedKey::CapsLock,
+            NamedKey::NumLock,
+            NamedKey::ContextMenu,
+            NamedKey::AudioVolumeUp,
+            NamedKey::BrowserBack,
+            NamedKey::F1,
+            NamedKey::F9,
+            NamedKey::F12,
+            NamedKey::F13,
+            NamedKey::F20,
+            NamedKey::F21,
+            NamedKey::F35,
+        ];
+        for named in keys {
+            let value = format!("{named:?}");
+            assert_eq!(
+                logical_key(&Key::Named(named)),
+                encode::Key::from_key_value(&value),
+                "{named:?}"
+            );
+        }
+        // The browser spells Space as the character; both are Space.
+        assert_eq!(
+            logical_key(&Key::Named(NamedKey::Space)),
+            encode::Key::from_key_value(" ")
+        );
+        // Every modifier on its own writes nothing.
+        for named in keys.into_iter().filter(|n| is_modifier_only(*n)) {
+            assert_eq!(logical_key(&Key::Named(named)), encode::Key::Ignored);
+        }
+    }
+
+    /// Each winit key code reaches the encoder as the code of the same name,
+    /// and every code the encoder knows has a winit key.
+    #[test]
+    fn winit_key_codes_map_to_the_code_of_the_same_name() {
+        let mut seen = Vec::new();
+        for raw in WINIT_CODES {
+            let ours = physical_code(PhysicalKey::Code(*raw));
+            assert_eq!(ours, Code::from_name(&format!("{raw:?}")), "{raw:?}");
+            seen.extend(ours);
+        }
+        for code in Code::ALL {
+            assert!(seen.contains(&code), "{code:?} has no winit key");
+        }
+        assert_eq!(
+            physical_code(PhysicalKey::Unidentified(
+                winit::keyboard::NativeKeyCode::Unidentified
+            )),
+            None
+        );
+    }
+
+    const WINIT_CODES: &[KeyCode] = &[
+        KeyCode::KeyA,
+        KeyCode::KeyB,
+        KeyCode::KeyC,
+        KeyCode::KeyD,
+        KeyCode::KeyE,
+        KeyCode::KeyF,
+        KeyCode::KeyG,
+        KeyCode::KeyH,
+        KeyCode::KeyI,
+        KeyCode::KeyJ,
+        KeyCode::KeyK,
+        KeyCode::KeyL,
+        KeyCode::KeyM,
+        KeyCode::KeyN,
+        KeyCode::KeyO,
+        KeyCode::KeyP,
+        KeyCode::KeyQ,
+        KeyCode::KeyR,
+        KeyCode::KeyS,
+        KeyCode::KeyT,
+        KeyCode::KeyU,
+        KeyCode::KeyV,
+        KeyCode::KeyW,
+        KeyCode::KeyX,
+        KeyCode::KeyY,
+        KeyCode::KeyZ,
+        KeyCode::Digit0,
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+        KeyCode::Numpad0,
+        KeyCode::Numpad1,
+        KeyCode::Numpad2,
+        KeyCode::Numpad3,
+        KeyCode::Numpad4,
+        KeyCode::Numpad5,
+        KeyCode::Numpad6,
+        KeyCode::Numpad7,
+        KeyCode::Numpad8,
+        KeyCode::Numpad9,
+        KeyCode::NumpadAdd,
+        KeyCode::NumpadSubtract,
+        KeyCode::NumpadMultiply,
+        KeyCode::NumpadDivide,
+        KeyCode::NumpadDecimal,
+        KeyCode::NumpadEnter,
+        KeyCode::NumpadEqual,
+        KeyCode::NumpadComma,
+        KeyCode::Minus,
+        KeyCode::Equal,
+        KeyCode::BracketLeft,
+        KeyCode::BracketRight,
+        KeyCode::Backslash,
+        KeyCode::IntlBackslash,
+        KeyCode::Semicolon,
+        KeyCode::Quote,
+        KeyCode::Backquote,
+        KeyCode::Comma,
+        KeyCode::Period,
+        KeyCode::Slash,
+        KeyCode::Space,
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Backspace,
+        KeyCode::Escape,
+        KeyCode::ArrowUp,
+        KeyCode::ArrowDown,
+        KeyCode::ArrowLeft,
+        KeyCode::ArrowRight,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Delete,
+        KeyCode::Insert,
+        KeyCode::F1,
+        KeyCode::F2,
+        KeyCode::F3,
+        KeyCode::F4,
+        KeyCode::F5,
+        KeyCode::F6,
+        KeyCode::F7,
+        KeyCode::F8,
+        KeyCode::F9,
+        KeyCode::F10,
+        KeyCode::F11,
+        KeyCode::F12,
+        KeyCode::F13,
+        KeyCode::F24,
+        KeyCode::ShiftLeft,
+        KeyCode::SuperRight,
+        KeyCode::CapsLock,
+        KeyCode::ContextMenu,
+        KeyCode::Paste,
+        KeyCode::IntlRo,
+        KeyCode::AudioVolumeUp,
+    ];
 
     fn named(n: NamedKey) -> Key {
         Key::Named(n)

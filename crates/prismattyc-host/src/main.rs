@@ -3278,6 +3278,12 @@ struct App {
     full_update: update_flow::Flow,
     /// Which dialog the in-flight check will open.
     update_confirm: update_flow::ConfirmStyle,
+    /// The restart about to run skipped the dialog: it may only hand the
+    /// sessions over, never stop them.
+    update_live_only: bool,
+    /// Why the last one-step restart could not hand the sessions over. The
+    /// next check opens the dialog with it instead of skipping it.
+    hand_off_refused: Option<String>,
     /// The idle watcher is preparing a restart of the pmux server.
     idle_restart_commit: bool,
     /// Set while the idle-restart watcher thread is running.
@@ -3393,6 +3399,8 @@ impl App {
             restart_view: None,
             full_update: update_flow::Flow::default(),
             update_confirm: update_flow::ConfirmStyle::Review,
+            update_live_only: false,
+            hand_off_refused: None,
             idle_restart_commit: false,
             idle_watch: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server: server_state::ServerState::Running,

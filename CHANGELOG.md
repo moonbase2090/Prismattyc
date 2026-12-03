@@ -5,7 +5,7 @@
 ### Changed
 
 - The sessions come back after a crash even when start at login is off. A daemon its supervisor started (the default since the server is supervised) now saves its workspace and starts from it, as a daemon with start at login on always has; start at login only decides whether the server starts when you log in. After a plain stop, the next `pmux up` brings the sessions back too. If the supervisor adopted a daemon that never kept the workspace current and it crashes, an older Save and stop is moved to `workspace-set-aside-<time>.json` instead of being restored.
-- **Review Update**, the Linux and Windows update notice and **Restart now** on the Plug-ins page no longer ask for confirmation when live updates are on: the running sessions move to the new pmux server and keep running, and the dialog shows the progress. With `live_update = false` they still ask.
+- **Review Update**, the Linux and Windows update notice and **Restart now** on the Plug-ins page no longer ask for confirmation when live updates are on: the running sessions move to the new pmux server and keep running, and the dialog shows the progress. If the hand-over cannot happen, nothing is stopped and the dialog asks, with the reason. With `live_update = false` they still ask.
 
 ### Added
 

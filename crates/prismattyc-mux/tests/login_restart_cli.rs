@@ -330,20 +330,97 @@ impl Drop for HostLaunches {
 /// Runs the stand-in app with `args` and says whether it exited in `timeout`.
 /// A stand-in that never exits is killed, so the test can fail cleanly.
 fn stand_in_exits(root: &Path, args: &[&str], timeout: Duration) -> bool {
-    let mut child = prismattyc_process::spawn(Command::new(host_stub(root)).args(args)).unwrap();
-    let pid = child.id();
+    exits_within(
+        prismattyc_process::spawn(Command::new(host_stub(root)).args(args)).unwrap(),
+        timeout,
+    )
+}
+
+/// Says whether `child` exits within `timeout`, and leaves it reaped. Only
+/// this thread kills or reaps the child. A helper thread watches for the exit
+/// without reaping it (`WNOWAIT`), so the pid stays this child's until the
+/// reap here, and a kill after the timeout can never reach a process that
+/// reused the pid.
+fn exits_within(mut child: Child, timeout: Duration) -> bool {
+    let pid = child.id() as libc::id_t;
     let (sent, exited) = std::sync::mpsc::channel();
-    let waiter = std::thread::spawn(move || {
-        let _ = child.wait();
+    std::thread::spawn(move || {
+        // SAFETY: a zeroed siginfo_t is a valid buffer for waitid to fill.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waits for our own child to exit and leaves it unreaped.
+        // Once the child is reaped this returns ECHILD instead.
+        unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
         let _ = sent.send(());
     });
-    let done = exited.recv_timeout(timeout).is_ok();
+    let _ = exited.recv_timeout(timeout);
+    // An exit that came after the timeout but before this check still
+    // counts: the child is unreaped either way, so this sees it.
+    let done = child.try_wait().expect("check the child").is_some();
     if !done {
-        // SAFETY: `pid` is our own child, which the waiter has not reaped.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        child.kill().expect("kill the child");
     }
-    waiter.join().unwrap();
+    child.wait().expect("reap the child");
     done
+}
+
+/// Whether `pid` is still an unreaped child of this process.
+fn unreaped(pid: u32) -> bool {
+    // SAFETY: WNOHANG with WNOWAIT only looks at the child; it neither
+    // blocks nor reaps it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let found = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    found == 0
+}
+
+/// A child that exited before the timeout was checked counts as exited, and
+/// is reaped, not killed.
+#[test]
+fn a_child_that_already_exited_counts_as_exited_and_is_reaped() {
+    let child = prismattyc_process::spawn(&mut Command::new("/usr/bin/true")).unwrap();
+    let pid = child.id();
+    // Wait for the exit without reaping, as a descheduled waiter would.
+    // SAFETY: a zeroed siginfo_t is a valid buffer; WNOWAIT leaves the
+    // child unreaped.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(waited, 0, "the child exits");
+    assert!(unreaped(pid));
+    assert!(
+        exits_within(child, Duration::ZERO),
+        "an exit before the timeout check is an exit"
+    );
+    assert!(!unreaped(pid), "the exited child is reaped");
+}
+
+/// A child that never exits is killed and reaped when the time runs out.
+#[test]
+fn a_child_that_never_exits_is_killed_and_reaped() {
+    // `cat` waits on a pipe this test holds open, so it cannot exit by
+    // itself. The test keeps the write end: `Child::wait` would close it.
+    let mut child =
+        prismattyc_process::spawn(Command::new("/bin/cat").stdin(Stdio::piped())).unwrap();
+    let input = child.stdin.take();
+    let pid = child.id();
+    assert!(
+        !exits_within(child, Duration::from_millis(200)),
+        "a blocked child did not exit"
+    );
+    assert!(!unreaped(pid), "the killed child is reaped");
+    drop(input);
 }
 
 /// A launch can come after the test stopped waiting for it: the receiver

@@ -481,26 +481,33 @@ struct MailInjectLog {
 
 /// Whether this attempt should be written to the daemon log.
 ///
-/// An unchanged deferred outcome for the same pane and queue revision is
-/// quiet. The next line, when one is due, carries how many were skipped.
+/// Ordinary injects are quiet. An anomaly (stuck, or skipped because it is
+/// stuck or exhausted) is logged, and an unchanged anomaly for the same pane
+/// and queue revision stays quiet until it has repeated or the window has
+/// passed. The next line then carries how many were skipped.
 fn next_mail_inject_log(
     previous: Option<MailInjectLog>,
     queue_rev: u64,
     outcome: MailInjectOutcome,
     now: u64,
 ) -> (bool, u32, MailInjectLog) {
-    let deferred = matches!(
+    let anomaly = matches!(
         outcome,
-        MailInjectOutcome::DeferredBusy
-            | MailInjectOutcome::DeferredDirty
-            | MailInjectOutcome::DeferredTyping
-            | MailInjectOutcome::DeferredNoAgent
-            | MailInjectOutcome::DeferredLease
-            | MailInjectOutcome::DeferredFocused
-            | MailInjectOutcome::DeferredHide
+        MailInjectOutcome::Stuck
+            | MailInjectOutcome::SkippedStuck
+            | MailInjectOutcome::SkippedExhausted
     );
+    if !anomaly {
+        let state = previous.unwrap_or(MailInjectLog {
+            queue_rev,
+            outcome,
+            suppressed: 0,
+            logged_at_ms: now,
+        });
+        return (false, 0, state);
+    }
     if let Some(previous) = previous {
-        if deferred && previous.queue_rev == queue_rev && previous.outcome == outcome {
+        if previous.queue_rev == queue_rev && previous.outcome == outcome {
             let suppressed = previous.suppressed.saturating_add(1);
             let due = suppressed >= MAIL_INJECT_LOG_REPEAT
                 || now.saturating_sub(previous.logged_at_ms) >= MAIL_INJECT_LOG_WINDOW_MS;
@@ -17906,36 +17913,44 @@ function Read-Exact([int]$Count) {
     }
 
     #[test]
-    fn an_unchanged_deferred_inject_is_logged_once_until_it_repeats() {
-        let first = next_mail_inject_log(None, 7, MailInjectOutcome::DeferredNoAgent, 1_000);
-        assert!(first.0, "the first outcome is logged");
+    fn an_unchanged_anomaly_is_logged_once_until_it_repeats() {
+        let wrote = next_mail_inject_log(None, 7, MailInjectOutcome::Wrote, 1_000);
+        assert!(!wrote.0, "a successful inject is not logged");
+        let deferred =
+            next_mail_inject_log(Some(wrote.2), 7, MailInjectOutcome::DeferredNoAgent, 1_000);
+        assert!(!deferred.0, "a deferral is not logged");
+        let first = next_mail_inject_log(Some(deferred.2), 7, MailInjectOutcome::Stuck, 1_000);
+        assert!(first.0, "an anomaly is logged");
         assert_eq!(first.1, 0);
-        let quiet = next_mail_inject_log(
-            Some(first.2),
-            7,
-            MailInjectOutcome::DeferredNoAgent,
-            1_000 + 1_000,
-        );
-        assert!(!quiet.0, "the same deferral is not logged again");
+        let quiet = next_mail_inject_log(Some(first.2), 7, MailInjectOutcome::Stuck, 1_000 + 1_000);
+        assert!(!quiet.0, "the same anomaly is not logged again");
         assert_eq!(quiet.2.suppressed, 1);
         let mut state = quiet.2;
         for _ in 0..(MAIL_INJECT_LOG_REPEAT - 2) {
-            let next =
-                next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredNoAgent, 2_000);
+            let next = next_mail_inject_log(Some(state), 7, MailInjectOutcome::Stuck, 2_000);
             assert!(!next.0);
             state = next.2;
         }
-        let summary =
-            next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredNoAgent, 2_000);
-        assert!(summary.0, "a run of identical deferrals logs a count");
+        let summary = next_mail_inject_log(Some(state), 7, MailInjectOutcome::Stuck, 2_000);
+        assert!(summary.0, "a run of identical anomalies logs a count");
         assert_eq!(summary.1, MAIL_INJECT_LOG_REPEAT);
-        let changed =
-            next_mail_inject_log(Some(summary.2), 7, MailInjectOutcome::DeferredBusy, 2_000);
-        assert!(changed.0, "a different outcome is logged");
+        let changed = next_mail_inject_log(
+            Some(summary.2),
+            7,
+            MailInjectOutcome::SkippedExhausted,
+            2_000,
+        );
+        assert!(changed.0, "a different anomaly is logged");
         assert_eq!(changed.1, 0);
-        let new_rev =
-            next_mail_inject_log(Some(changed.2), 8, MailInjectOutcome::DeferredBusy, 2_000);
+        let new_rev = next_mail_inject_log(
+            Some(changed.2),
+            8,
+            MailInjectOutcome::SkippedExhausted,
+            2_000,
+        );
         assert!(new_rev.0, "a new queue revision is logged");
+        let still_quiet = next_mail_inject_log(Some(new_rev.2), 8, MailInjectOutcome::Wrote, 2_000);
+        assert!(!still_quiet.0, "a success after an anomaly is not logged");
     }
 
     #[cfg(unix)]

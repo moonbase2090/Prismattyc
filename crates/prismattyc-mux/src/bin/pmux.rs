@@ -1253,6 +1253,7 @@ fn cmd_up(
         prismattyc_mux::private_fs::create_dir(dir)
             .with_context(|| format!("create {}", dir.display()))?;
     }
+    prismattyc_mux::crash_record::rotate_log_if_large(&paths.logfile);
     let log = prismattyc_mux::private_fs::append(&paths.logfile)
         .with_context(|| format!("open {}", paths.logfile.display()))?;
     let server = find_bin(&["PMUX_SERVER"], &["pmuxd"]);
@@ -1345,6 +1346,7 @@ fn start_supervisor(
         prismattyc_mux::private_fs::create_dir(dir)
             .with_context(|| format!("create {}", dir.display()))?;
     }
+    prismattyc_mux::crash_record::rotate_log_if_large(&paths.logfile);
     let log = prismattyc_mux::private_fs::append(&paths.logfile)
         .with_context(|| format!("open {}", paths.logfile.display()))?;
     let pmux = std::env::current_exe().context("locate pmux")?;
@@ -4464,6 +4466,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             return Ok(());
         }
         let mark = crash_record::log_len(&paths.logfile);
+        crash_record::rotate_log_if_large(&paths.logfile);
         let log = prismattyc_mux::private_fs::append(&paths.logfile)?;
         let mut command = Command::new(find_bin(&["PMUX_SERVER"], &["pmuxd"]));
         command.arg("--socket").arg(&paths.socket);
@@ -8720,8 +8723,9 @@ fn find_server_pid(socket: &Path) -> Option<u32> {
         .find(|&pid| inode.is_none_or(|inode| procinfo::pid_holds_socket(pid, inode)))
 }
 
-/// The log's last lines, reading only its final 64 KiB: the log is never
-/// rotated and can be hundreds of megabytes.
+/// The log's last lines, reading only its final 64 KiB. A spawn renames a
+/// log that has grown past the rotate limit; this still reads only the
+/// current file.
 fn log_tail(path: &Path, lines: usize) -> String {
     if !path.is_file() {
         return "<log unreadable>".to_string();

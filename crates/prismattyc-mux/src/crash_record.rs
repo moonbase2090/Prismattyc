@@ -99,6 +99,23 @@ pub fn log_len(log: &Path) -> u64 {
     std::fs::metadata(log).map_or(0, |meta| meta.len())
 }
 
+/// A daemon log at least this large is renamed aside before the next spawn.
+pub const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Rename `log` to `log.1` when it is at least [`LOG_ROTATE_BYTES`].
+/// A missing or smaller file is left alone. An existing `log.1` is replaced.
+pub fn rotate_log_if_large(log: &Path) {
+    let Ok(len) = std::fs::metadata(log).map(|meta| meta.len()) else {
+        return;
+    };
+    if len < LOG_ROTATE_BYTES {
+        return;
+    }
+    let rotated = PathBuf::from(format!("{}.1", log.display()));
+    let _ = std::fs::remove_file(&rotated);
+    let _ = std::fs::rename(log, rotated);
+}
+
 /// The last `lines` non-empty lines written to `log` at or after byte
 /// `from`, reading at most the final 64 KiB.
 pub fn log_tail(log: &Path, from: u64, lines: usize) -> Vec<String> {
@@ -480,6 +497,33 @@ mod tests {
         // A log shorter than the mark was truncated: read it from the start.
         std::fs::write(&log, "fresh\n").unwrap();
         assert_eq!(log_tail(&log, mark, 5), ["fresh"]);
+    }
+
+    #[test]
+    fn a_large_log_is_renamed_aside_before_the_next_spawn() {
+        let dir = scratch("rotate");
+        let log = dir.join("pmux.log");
+        let kept = dir.join("pmux.log.1");
+        std::fs::write(&log, "small\n").unwrap();
+        rotate_log_if_large(&log);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "small\n");
+        assert!(!kept.exists(), "a small log stays where it is");
+        let mut big = vec![b'x'; LOG_ROTATE_BYTES as usize];
+        big.extend_from_slice(b"tail\n");
+        std::fs::write(&log, &big).unwrap();
+        rotate_log_if_large(&log);
+        assert!(!log.exists(), "the large log is no longer the current file");
+        let saved = std::fs::read(&kept).unwrap();
+        assert!(saved.ends_with(b"tail\n"), "the renamed log keeps its end");
+        assert_eq!(saved.len(), big.len());
+        std::fs::write(&log, vec![b'y'; LOG_ROTATE_BYTES as usize]).unwrap();
+        rotate_log_if_large(&log);
+        assert_eq!(
+            std::fs::metadata(&kept).unwrap().len(),
+            LOG_ROTATE_BYTES,
+            "the next large log replaces the previous one"
+        );
+        assert!(!log.exists());
     }
 
     #[test]

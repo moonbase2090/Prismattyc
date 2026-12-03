@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The Spaces sidebar hover highlight moves with the pointer between rows and the New tab, New space and Commands buttons. On macOS, and anywhere the frame was repainted in part, the first highlight could stay lit while the pointer moved on, and the row under the pointer stayed dark until the pointer left the sidebar.
+
 ## [0.3.88] - 2026-12-02
 
 ### Fixed

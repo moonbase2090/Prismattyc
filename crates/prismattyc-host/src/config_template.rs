@@ -71,9 +71,9 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey {
         name: "settings_panel",
         group: ConfigGroup::Appearance,
-        doc: "Enable the complete settings panel; opt in from Space settings",
+        doc: "Open Full Settings from Spaces settings; set false for the compact menu",
         range: "true|false",
-        value: ConfigValue::Bool(false),
+        value: ConfigValue::Bool(true),
     },
     ConfigKey {
         name: "theme",

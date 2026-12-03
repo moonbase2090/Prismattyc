@@ -209,7 +209,8 @@ config_choice!(SpaceStartup { Ask => "ask", Restore => "restore", Fresh => "fres
 pub struct ConfigFile {
     /// Tab strip visibility: `auto`, `always`, or `multi` (default `auto`).
     pub tab_strip: Option<TabStripMode>,
-    /// Enable the complete settings editor. Off by default during rollout.
+    /// Open Full Settings from Spaces settings. On by default; set false for
+    /// the compact menu.
     pub settings_panel: Option<bool>,
     /// Open links with a plain click (default) or require Cmd/Ctrl-click.
     pub link_click: Option<crate::link_click::Mode>,

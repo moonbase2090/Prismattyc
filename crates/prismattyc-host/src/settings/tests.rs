@@ -29,9 +29,14 @@ impl Fixture {
         assert!(!self.panel.key(&Key::Named(key), modifiers, false));
     }
     fn settle(&mut self) {
+        let _ = self.settle_disabled();
+    }
+    fn settle_disabled(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut disabled = false;
         while self.panel.pending.is_some() {
-            self.panel.poll();
+            let (_, was_disabled) = self.panel.poll();
+            disabled |= was_disabled;
             assert!(Instant::now() < deadline, "writer timeout");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -40,6 +45,7 @@ impl Fixture {
             "{}",
             self.panel.notice
         );
+        disabled
     }
     fn editor_row(&mut self, predicate: impl Fn(&Command) -> bool) {
         let target = if let Focus::Editing(editor) = &self.panel.focus {
@@ -1874,5 +1880,34 @@ fn remapped_settings_keys_act_and_the_old_keys_do_not() {
     assert!(
         press(&mut fixture.panel, Key::Character("q".into()), none),
         "Q closes it"
+    );
+}
+
+#[test]
+fn settings_panel_defaults_on_and_only_explicit_false_falls_back() {
+    let mut fixture = Fixture::new("");
+    // Overwrite config without settings_panel so the omitted-key default is exercised.
+    std::fs::write(&fixture.panel.path, "tab_strip = \"auto\"\n").unwrap();
+    fixture.panel.refresh();
+    assert_eq!(fixture.panel.config.settings_panel, None);
+
+    // Saving an unrelated setting while settings_panel is omitted must NOT disable Full Settings.
+    fixture.open_key("tab_strip");
+    fixture.press(NamedKey::ArrowRight);
+    fixture.editor_row(|command| matches!(command, Command::Save));
+    fixture.press(NamedKey::Enter);
+    assert!(
+        !fixture.settle_disabled(),
+        "omitted settings_panel must default to true and keep Full Settings open"
+    );
+
+    // Explicitly setting settings_panel = false must request fallback to the compact menu.
+    fixture.open_key("settings_panel");
+    fixture.press(NamedKey::ArrowLeft);
+    fixture.editor_row(|command| matches!(command, Command::Save));
+    fixture.press(NamedKey::Enter);
+    assert!(
+        fixture.settle_disabled(),
+        "explicit settings_panel = false must fall back to the compact menu"
     );
 }

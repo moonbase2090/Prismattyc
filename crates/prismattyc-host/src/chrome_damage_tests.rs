@@ -373,7 +373,7 @@ fn verify_sidebar_hover_moves(host: &mut HostState, pixels: &mut Vec<u32>) {
 /// long tree at the top and scrolled, and each footer action. The pixels that
 /// change when the pointer arrives must include the pointer's row and stay
 /// within one row of it.
-fn verify_sidebar_highlight_under_pointer(host: &mut HostState, pixels: &mut Vec<u32>) {
+fn verify_sidebar_highlight_under_pointer(host: &mut HostState, pixels: &mut [u32]) {
     let size = host.window.inner_size();
     let width = size.width as usize;
     for scroll in [0, 6] {
@@ -382,7 +382,7 @@ fn verify_sidebar_highlight_under_pointer(host: &mut HostState, pixels: &mut Vec
         host.hover_target = None;
         host.dirty = true;
         rasterize_frame(host, pixels, size.width, size.height, false);
-        let plain = pixels.clone();
+        let plain = pixels.to_vec();
         let column_right = host.sidebar_list.right();
         for stop in sidebar_pointer_path(host) {
             let (x, y) = centre(stop);

@@ -830,11 +830,16 @@ fn a_saved_agent_resumes_instead_of_replaying_its_startup_prompt() {
                 .iter()
                 .find(|s| s["name"] == "seat")
                 .cloned();
-            if let Some(command) = seat.and_then(|s| {
-                s["windows"][0]["root"]["command"]
-                    .as_str()
-                    .map(str::to_owned)
-            }) {
+            // Until the server has seen the agent, a save keeps the pane's
+            // launch command. Wait for the agent's own resume command.
+            if let Some(command) = seat
+                .and_then(|s| {
+                    s["windows"][0]["root"]["command"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .filter(|command| !command.starts_with("/bin/bash "))
+            {
                 break command;
             }
         }

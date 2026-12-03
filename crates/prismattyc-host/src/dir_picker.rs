@@ -568,13 +568,45 @@ pub(super) fn handle_key(host: &mut HostState, event: &winit::event::KeyEvent) -
         event.text.as_deref(),
         host.modifiers,
     );
+    resolve(host, &typed, modifiers, (overlay, text));
+    true
+}
+
+/// Run a key the keymap already resolved through the picker, and act on it.
+fn resolve(
+    host: &mut HostState,
+    key: &Key,
+    modifiers: ModifiersState,
+    actions: (Option<&str>, Option<&str>),
+) {
     let verdict = host
         .dir_picker
         .as_mut()
         .expect("picker is open")
-        .key_resolved(&typed, modifiers, (overlay, text));
+        .key_resolved(key, modifiers, actions);
     apply(host, verdict);
-    true
+}
+
+/// A named key pressed in the open picker, through the window's keymap as
+/// [`handle_key`] resolves it (tests that cannot build a key event).
+#[cfg(test)]
+pub(super) fn press(host: &mut HostState, key: Key, physical: winit::keyboard::PhysicalKey) {
+    let action = |context| {
+        keybind::overlay_action(
+            &host.keymap,
+            context,
+            &key,
+            physical,
+            host.modifiers,
+            keybind::Facts::default(),
+        )
+    };
+    let actions = (
+        action(keybind::Context::DirPicker),
+        action(keybind::Context::Text),
+    );
+    let modifiers = host.modifiers;
+    resolve(host, &key, modifiers, actions);
 }
 
 /// A click on a row opens that folder in a new tab, as Enter does.

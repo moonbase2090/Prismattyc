@@ -1296,13 +1296,17 @@ fn verify_repaint_reasons(host: &mut HostState) {
 /// damage. With partial raster, such a frame presents only damaged regions
 /// (or none), so while it is open every frame must still be drawn and
 /// presented whole: otherwise the picker looks frozen while it still takes
-/// keys. Opening and closing it repaint fully; a selection move may reuse the
-/// retained frame but must present all of it.
-/// (Pixels are not compared with a full repaint here: the modal scrim fades
-/// in over time, so two paints a moment apart differ.)
+/// keys. Down goes through the window's keymap and the picker, as a key
+/// press does, and the frame after it must equal a full repaint, with the
+/// highlight gone from the old row and on the new one. Reduced motion keeps
+/// the modal scrim still, so the two paints can be compared.
 fn verify_dir_picker_frames(host: &mut HostState) {
+    use winit::keyboard::{KeyCode, NamedKey, PhysicalKey};
     let size = host.window.inner_size();
-    let mut pixels = vec![0; size.width as usize * size.height as usize];
+    let width = size.width as usize;
+    let mut pixels = vec![0; width * size.height as usize];
+    let motion = host.reduced_motion;
+    host.reduced_motion = true;
     paint_full(host, &mut pixels);
     paint_retained(host, &mut pixels);
     host.dir_picker = Some(dir_picker::loaded(
@@ -1315,21 +1319,71 @@ fn verify_dir_picker_frames(host: &mut HostState) {
         opened.full_repaint_reason.is_some(),
         "opening the picker must paint a full frame"
     );
-    // What a Down key does: only the selection moves.
-    host.dir_picker.as_mut().unwrap().selected = 3;
-    let moved = rasterize_frame(host, &mut pixels, size.width, size.height, true);
-    assert_eq!(
-        moved,
-        FrameDamage::Full,
-        "a moved selection must reach the screen"
+    paint_retained(host, &mut pixels);
+    let start = host.dir_picker.as_ref().unwrap().selected;
+    for step in 1..=2 {
+        let before = pixels.clone();
+        dir_picker::press(
+            host,
+            Key::Named(NamedKey::ArrowDown),
+            PhysicalKey::Code(KeyCode::ArrowDown),
+        );
+        let selected = host.dir_picker.as_ref().unwrap().selected;
+        assert_eq!(selected, start + step, "Down moves the selection");
+        let moved = rasterize_frame(host, &mut pixels, size.width, size.height, true);
+        assert_eq!(
+            moved,
+            FrameDamage::Full,
+            "a moved selection must reach the screen"
+        );
+        assert!(
+            pixels == full_frame_oracle(host),
+            "Down {step}: the retained frame must match a full repaint"
+        );
+        let layout = host
+            .palette_layout
+            .as_ref()
+            .expect("the picker was laid out");
+        let band = |row: usize| {
+            let top = layout
+                .rows
+                .iter()
+                .find(|laid| laid.global == row)
+                .unwrap()
+                .y;
+            let bottom = layout
+                .rows
+                .iter()
+                .find(|laid| laid.global == row + 1)
+                .map_or(top + 1, |laid| laid.y);
+            let view = layout.list_viewport;
+            (top..bottom)
+                .flat_map(|y| (view.x..view.x + view.width).map(move |x| y * width + x))
+                .filter(|index| before[*index] != pixels[*index])
+                .count()
+        };
+        assert!(
+            band(selected - 1) > 0,
+            "Down {step}: the highlight must leave row {}",
+            selected - 1
+        );
+        assert!(
+            band(selected) > 0,
+            "Down {step}: the highlight must reach row {selected}"
+        );
+    }
+    dir_picker::press(
+        host,
+        Key::Named(NamedKey::Escape),
+        PhysicalKey::Code(KeyCode::Escape),
     );
-    host.dir_picker = None;
-    host.palette_layout = None;
+    assert!(host.dir_picker.is_none(), "Escape closes the picker");
     let closed = paint_retained(host, &mut pixels);
     assert!(
         closed.full_repaint_reason.is_some(),
         "closing the picker must clear it"
     );
+    host.reduced_motion = motion;
 }
 
 fn verify_pixels_and_overlays(host: &mut HostState) {

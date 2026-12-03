@@ -96,6 +96,30 @@ impl Terminal {
         ]
     }
 
+    /// The bytes for a `keydown`, as the desktop app sends them, or
+    /// `undefined` when the key writes nothing. `key` and `code` are the
+    /// event's `key` and `code`; `meta` is Command on a Mac.
+    pub fn encode_key(
+        &self,
+        key: &str,
+        code: &str,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        meta: bool,
+    ) -> Option<Vec<u8>> {
+        self.0.encode_key(
+            key,
+            code,
+            prismattyc_keys::Mods {
+                ctrl,
+                shift,
+                alt,
+                super_key: meta,
+            },
+        )
+    }
+
     pub fn take_replies(&mut self) -> Vec<u8> {
         self.0.take_replies()
     }

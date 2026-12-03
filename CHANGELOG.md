@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.3.88] - 2026-12-02
+
+### Fixed
+
+- The Spaces sidebar hover highlight follows the pointer from row to row and clears when the pointer leaves the sidebar. It used to stay on the first row it lit.
+- The launch splash wordmark no longer freezes or stutters halfway through lighting, which could leave only the first letters solid and the rest faded. This showed up intermittently on both macOS and Windows when the first paint was late or overran a frame. The intro now keeps requesting and presenting frames until it has settled. A restore countdown sitting behind the splash no longer drops that wake, and it also does not keep the host waking every millisecond.
+- `pmux up` no longer reports "server exited during start — stopped unexpectedly" when the server it found was still going away, for example right after a failed live update. The supervisor starts a new server, and `pmux up` now waits for it.
+- The chrome repaints when something that shows in it changes. Ctrl+Shift+B changes the chrome color again, and the Spaces tree, its collapse state, the space rail and the bar and tab text show a change right away instead of waiting for the next unrelated repaint. Every field of the window state is now classified as painted or not, so a new one cannot be added without saying how a change to it reaches the screen. The Spaces header's expand-all and collapse-all icon now matches the tree it sits above, where it used to show the state from the frame before.
+
+## [0.3.87] - 2026-12-02
+
 ### Changed
 
 - The sessions come back after a crash even when start at login is off. A daemon its supervisor started (the default since the server is supervised) now saves its workspace and starts from it, as a daemon with start at login on always has; start at login only decides whether the server starts when you log in. After a plain stop, the next `pmux up` brings the sessions back too. If the supervisor adopted a daemon that never kept the workspace current and it crashes, an older Save and stop is moved to `workspace-set-aside-<time>.json` instead of being restored.
@@ -17,6 +28,7 @@
 
 ### Fixed
 
+- Typing shows on screen sooner. The pane output path no longer waits on a 4 ms polling timer: it wakes as soon as output arrives, repaints only the cells that changed, and commits an idle frame right away while a burst of output shares one frame. In a measurement of the server and a CPU buffer, the time from a keystroke to the paint dropped from about 4.1 ms to 0.07 ms. Through a real Wayland compositor the gain is smaller, about 0.2 to 0.3 ms per key, with fewer and smaller commits.
 - `pmux` stops quietly when whatever reads its output stops early, as `pmux ls | head` or `pmux ls | grep -q` does. It used to panic with `failed printing to stdout: Broken pipe`, or report `Error: Broken pipe` from `pmux save-buffer PANE -`. A command that only reads, such as `pmux ls`, `pmux save-buffer PANE -`, `pmux plugin list` or any `--help`, now exits with success, so the pipeline passes under `set -o pipefail`. A command that changes something, such as `pmux new`, `pmux update` or `pmux uninstall`, ends on SIGPIPE as other command-line tools do (a shell reports status 141), so a run cut short does not report success. A broken connection to the pmux server is still an error.
 - Typing works again after the pmux server restarts under an open window. After Save and stop then Start, or a crash and restart, a Space pane showed the restored session but dropped every key typed into it: the pane's output reconnected to the new server but its input stayed on the old connection. The input now reconnects too, scoped to the pane's Space as before.
 - The activity monitor's removal prompt says which key answers it when its usual keys are unbound: `q cancel` when Esc and `n` are unbound, or that no key answers when quit is unbound too. Its line used to be empty. The activity monitor package is now 1.6.1, and the bundled plug-in catalog is pmux-plugins-v1.7.0.
@@ -24,10 +36,6 @@
 - The space and session line in a terminal attach sits on its own row above the grid. The pane is one row shorter, so that line no longer covers the first row or the cursor.
 - A floating pane can be resized from any edge or corner, or with the resize keys while it is focused. The size stays inside the window, is saved with the workspace, and comes back on the next launch.
 - **Go to directory** (Ctrl+Shift+H, Cmd+Shift+G on macOS) no longer looks frozen after it opens on macOS and on Linux X11. The keys always worked, but moving the selection, typing or opening a folder did not reach the screen, because the window redrew only what the terminal had changed. Every open dialog, picker or modal menu, and a pane-header drag, now redraws the whole window.
-
-### Tests and documentation
-
-- The release text check passes on the repository with a private denylist loaded. Product text that a denylist term also matches, such as a documented command, passes once a maintainer has reviewed that exact line, and `--review-hashes` lists the lines still to review. Stored proof logs and two notes no longer carry local build paths or pane and reviewer names.
 
 ## [0.3.86] - 2026-11-30
 

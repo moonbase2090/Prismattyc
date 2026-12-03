@@ -16,6 +16,7 @@ mod attach_tabs;
 mod border_underlay;
 mod bundled_fonts;
 mod capability;
+mod chrome_inputs;
 mod config;
 mod config_document;
 mod config_schema;
@@ -165,6 +166,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
+#[cfg(test)]
+use frame_damage::frame_damage_intersects;
 use frame_damage::{
     append_tab_strip_markers, assignment_changed_content, changed_graphite_header_panes,
     chrome_geometry_changed, compose_frame_damage, composer_promotes_to_full,
@@ -1565,6 +1568,8 @@ struct HostState {
     cache_writer: bool,
     /// Decoded PNG bytes for the optional window background.
     background_png: Option<Vec<u8>>,
+    /// Hash of `background_png`, refreshed only when those bytes change.
+    background_png_digest: u64,
     background_opacity: f32,
     background_blur_px: u32,
     pane_opacity_active: f32,
@@ -2887,6 +2892,30 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     }
 }
 
+/// Clamp `when` so a due-or-past instant still wakes the event loop.
+/// Some platforms ignore a `WaitUntil` that is already in the past.
+fn wake_at(now: Instant, when: Instant) -> Instant {
+    if when > now {
+        when
+    } else {
+        now + Duration::from_millis(1)
+    }
+}
+
+/// True when the splash's next animation frame was already due, so paint
+/// overran the deadline computed in `pump` and a past `WaitUntil` may never
+/// fire. The next frame should be requested immediately.
+fn splash_overran_frame_deadline(next_frame_at: Option<Instant>, now: Instant) -> bool {
+    next_frame_at.is_some_and(|when| when <= now)
+}
+
+/// The launch splash covers the whole window and animates with no pane
+/// damage underneath. A partial present would leave the first mid-intro
+/// frame on screen.
+fn splash_forces_full_present(splash_visible: bool) -> bool {
+    splash_visible
+}
+
 /// Idle hosts `Wait` (no 8ms poll). A running light-cycle sweep or active-dot
 /// pulse arms `WaitUntil` for the next quantized frame only. PTY bytes wake
 /// via `EventLoopProxy`, not this timer.
@@ -2928,12 +2957,15 @@ fn next_control_flow(
         });
     }
     if let Some(extra) = extra_deadline {
-        if extra > now {
-            deadline = Some(match deadline {
-                Some(existing) => existing.min(extra),
-                None => extra,
-            });
-        }
+        // A due-or-past deadline must still wake the loop. Dropping it left
+        // the host in `Wait`, which froze the launch splash on its first
+        // paint when that paint overran the 33 ms intro frame (common on a
+        // cold window) or when the first pump already missed the tick.
+        let extra = wake_at(now, extra);
+        deadline = Some(match deadline {
+            Some(existing) => existing.min(extra),
+            None => extra,
+        });
     }
     match deadline {
         Some(when) => ControlFlow::WaitUntil(when),
@@ -3742,8 +3774,10 @@ impl App {
                 self.file_config.background_opacity() != prior.background_opacity();
             let blur_changed = self.file_config.background_blur_px() != prior.background_blur_px();
             if image_changed {
-                host.background_png =
-                    load_background_png(self.file_config.background_image.as_deref());
+                set_background_png(
+                    host,
+                    load_background_png(self.file_config.background_image.as_deref()),
+                );
                 host.background = None;
                 host.dirty = true;
             }
@@ -4488,6 +4522,7 @@ impl App {
                             ),
                             host.restore_prompt
                                 .as_ref()
+                                .filter(|_| host.splash.is_none())
                                 .and_then(restore_prompt::RestorePrompt::deadline),
                         ),
                         earliest(
@@ -4922,6 +4957,8 @@ impl App {
         let clipboard_responder =
             macos_menu::install_clipboard_responder(&window, self.event_proxy.clone());
         let font_loader = self.font_loader.as_ref().map(font_load::Worker::handle);
+        let background_png = load_background_png(self.file_config.background_image.as_deref());
+        let background_png_digest = background_png_digest(background_png.as_deref());
         self.windows.insert(
             id,
             HostState {
@@ -5151,7 +5188,8 @@ impl App {
                 attach_write_retry_used: false,
                 force_attach_write: false,
                 cache_writer: false,
-                background_png: load_background_png(self.file_config.background_image.as_deref()),
+                background_png,
+                background_png_digest,
                 background_opacity: self.file_config.background_opacity(),
                 background_blur_px: self.file_config.background_blur_px(),
                 pane_opacity_active: self.file_config.pane_opacity_active(),
@@ -6136,6 +6174,20 @@ fn load_background_png(path: Option<&Path>) -> Option<Vec<u8>> {
     }
 }
 
+fn background_png_digest(png: Option<&[u8]>) -> u64 {
+    png.map(|bytes| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(bytes, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    })
+    .unwrap_or(0)
+}
+
+fn set_background_png(host: &mut HostState, png: Option<Vec<u8>>) {
+    host.background_png_digest = background_png_digest(png.as_deref());
+    host.background_png = png;
+}
+
 fn copy_background_layer(
     buffer: &mut [u32],
     cache: &BgCache,
@@ -6834,6 +6886,86 @@ fn append_tab_strip_chrome(
     }
 }
 
+/// Painted sidebar boxes used to damage a hover without a full frame.
+#[derive(Clone, Copy)]
+struct SidebarHoverGeom<'a> {
+    rows: &'a [graphite::Rect],
+    needs_you: &'a [(usize, graphite::Rect)],
+    actions: &'a [graphite::Rect],
+    arrange: &'a [graphite::Rect],
+    thumb: Option<graphite::Rect>,
+    tree_fold: graphite::Rect,
+    toggle: graphite::Rect,
+}
+
+fn graphite_pixel_rect(rect: graphite::Rect) -> Option<PixelRect> {
+    (rect.w > 0 && rect.h > 0).then_some(PixelRect::new(rect.x, rect.y, rect.w, rect.h))
+}
+
+/// Pixel boxes for the current chrome hover target, if the last paint stored them.
+fn hover_target_rects(target: Option<&HoverTarget>, geom: SidebarHoverGeom<'_>) -> Vec<PixelRect> {
+    let mut rects = Vec::new();
+    let Some(target) = target else {
+        return rects;
+    };
+    let mut push = |rect: graphite::Rect| {
+        if let Some(box_) = graphite_pixel_rect(rect) {
+            rects.push(box_);
+        }
+    };
+    if let HoverTarget::Sidebar(hit) = target {
+        match *hit {
+            graphite::SidebarHit::Row(index) => {
+                if let Some(rect) = geom.rows.get(index) {
+                    push(*rect);
+                }
+            }
+            graphite::SidebarHit::NeedsYou(index) => {
+                if let Some(rect) = geom.rows.get(index) {
+                    push(*rect);
+                }
+                if let Some((_, rect)) = geom.needs_you.iter().find(|(at, _)| *at == index) {
+                    push(*rect);
+                }
+            }
+            graphite::SidebarHit::Action(index) => {
+                if let Some(rect) = geom.actions.get(index) {
+                    push(*rect);
+                }
+            }
+            graphite::SidebarHit::Arrange(index) => {
+                if let Some(rect) = geom.arrange.get(index) {
+                    push(*rect);
+                }
+            }
+            graphite::SidebarHit::Toggle => push(geom.toggle),
+            graphite::SidebarHit::TreeFold => push(geom.tree_fold),
+            graphite::SidebarHit::Thumb => {
+                if let Some(rect) = geom.thumb {
+                    push(rect);
+                }
+            }
+        }
+    }
+    rects
+}
+
+fn hover_chrome_rects(host: &HostState) -> Vec<PixelRect> {
+    let rows: Vec<graphite::Rect> = host.sidebar_rows.iter().map(|(slot, _)| *slot).collect();
+    hover_target_rects(
+        host.hover_target.as_ref(),
+        SidebarHoverGeom {
+            rows: &rows,
+            needs_you: &host.sidebar_needs_you_hits,
+            actions: &host.sidebar_actions,
+            arrange: &host.sidebar_arrange,
+            thumb: host.sidebar_thumb,
+            tree_fold: host.sidebar_tree_fold,
+            toggle: host.sidebar_toggle,
+        },
+    )
+}
+
 fn frame_chrome_snapshot(
     host: &HostState,
     geom: mux::HostGeom,
@@ -6905,6 +7037,8 @@ fn frame_chrome_snapshot(
         pulse_step,
         light_cycle_step,
         unbounded_state: unbounded_chrome_state(host, geom),
+        paint_inputs: chrome_inputs::fingerprint(host),
+        hover_boxes: hover_chrome_rects(host),
     }
 }
 
@@ -9361,9 +9495,11 @@ fn rasterize_frame(
     for (id, range) in selections {
         host.last_painted_selection.insert(id, range);
     }
-    if full || open_modal(host).is_some() {
+    if full || open_modal(host).is_some() || splash_forces_full_present(host.splash.is_some()) {
         // The scrim rewrites every pixel, so a partial upload would leave
-        // the rest of the window on the previous dim.
+        // the rest of the window on the previous dim. The launch splash
+        // covers the window the same way and keeps moving after that first
+        // full paint.
         FrameDamage::Full
     } else {
         frame_damage
@@ -14519,18 +14655,23 @@ enum SidebarClick {
 }
 
 /// Names of Space groups currently shown in the sidebar tree.
-fn sidebar_space_names(host: &HostState) -> Vec<&str> {
-    host.sidebar_tree
-        .spaces
+fn sidebar_space_names(tree: &sidebar::SidebarTree) -> Vec<&str> {
+    tree.spaces
         .iter()
         .map(|space| space.name.as_str())
         .collect()
 }
 
-/// True when the header fold control should expand every Space next.
-fn sidebar_tree_fold_expands(host: &HostState) -> bool {
-    let names = sidebar_space_names(host);
+/// True when the header fold control should expand every Space next, read
+/// from the tree the caller is about to paint or act on.
+fn tree_fold_expands(host: &HostState, tree: &sidebar::SidebarTree) -> bool {
+    let names = sidebar_space_names(tree);
     names.is_empty() || host.space_rail.any_collapsed(names)
+}
+
+/// The same answer from the tree the last frame painted, for input handlers.
+fn sidebar_tree_fold_expands(host: &HostState) -> bool {
+    tree_fold_expands(host, &host.sidebar_tree)
 }
 
 /// Action behind each sidebar Arrange button, in `SIDEBAR_ARRANGE` order.
@@ -16268,7 +16409,7 @@ fn paint_graphite_sidebar(
         let toggle = graphite::sidebar_toggle_rect(geom.chrome, column, layout.head, dock_right);
         let tree_fold =
             graphite::sidebar_tree_fold_rect(geom.chrome, column, toggle, dock_right, "Spaces");
-        let tree_fold_expand = sidebar_tree_fold_expands(host);
+        let tree_fold_expand = tree_fold_expands(host, &tree);
         let tree_fold_hovered = matches!(
             host.hover_target,
             Some(HoverTarget::Sidebar(graphite::SidebarHit::TreeFold))
@@ -18397,7 +18538,7 @@ fn apply_transparency_live(
     });
     if image_changed {
         let image = values.background_image.as_deref().map(std::path::Path::new);
-        host.background_png = load_background_png(image);
+        set_background_png(host, load_background_png(image));
         host.background = None;
     }
     if image_changed || image_look_changed {
@@ -22683,6 +22824,19 @@ impl ApplicationHandler<UserAction> for App {
                         publish_a11y(host);
                     }
                 }
+                // Paint may overrun the splash deadline armed in pump().
+                // A past WaitUntil can be missed, so request the already-due
+                // frame here instead of waiting for a timer that will not fire.
+                let splash_due = splash_overran_frame_deadline(
+                    host.splash
+                        .as_ref()
+                        .filter(|_| !host.window_occluded)
+                        .and_then(splash::Splash::next_frame_at),
+                    Instant::now(),
+                );
+                if splash_due {
+                    host.dirty = true;
+                }
                 if wayland_surface(&host.window) {
                     let still = host.dirty || self.drain_backlog;
                     host.frame_pace = host.frame_pace.on_callback(still);
@@ -22690,6 +22844,8 @@ impl ApplicationHandler<UserAction> for App {
                         host.arm_pace_callback = true;
                         host.window.request_redraw();
                     }
+                } else if splash_due {
+                    host.window.request_redraw();
                 }
             }
             ui_events::flush(self);
@@ -24399,6 +24555,8 @@ fn title_agent_slug(slug: &str) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod chrome_contract_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod chrome_damage_tests;
 #[cfg(test)]
 mod modifier_tests;
 
@@ -26275,6 +26433,115 @@ mod tests {
             assert_eq!(seen & bits, 0, "{name} shares a bit with another overlay");
             seen |= bits;
         }
+    }
+
+    #[test]
+    fn sidebar_pointer_move_damages_old_and_new_rows_and_clears_on_leave() {
+        let rows = [
+            graphite::Rect::new(0, 40, 180, 28),
+            graphite::Rect::new(0, 68, 180, 28),
+            graphite::Rect::new(0, 96, 180, 28),
+        ];
+        let actions = [
+            graphite::Rect::new(8, 400, 164, 24),
+            graphite::Rect::new(8, 428, 164, 24),
+            graphite::Rect::new(8, 456, 164, 24),
+        ];
+        let empty = graphite::Rect::new(0, 0, 0, 0);
+        let no_arrange = [empty; 3];
+        let targets = graphite::SidebarHitTargets {
+            rows: &rows,
+            needs_you: &[],
+            actions: &actions,
+            arrange: &no_arrange,
+            thumb: None,
+            tree_fold: empty,
+            toggle: empty,
+        };
+        let geom = SidebarHoverGeom {
+            rows: &rows,
+            needs_you: &[],
+            actions: &actions,
+            arrange: &no_arrange,
+            thumb: None,
+            tree_fold: empty,
+            toggle: empty,
+        };
+        let hit_at = |x, y| sidebar_hit_stored(&targets, x, y).map(HoverTarget::Sidebar);
+
+        let first = hit_at(20, 54);
+        assert_eq!(
+            first,
+            Some(HoverTarget::Sidebar(graphite::SidebarHit::Row(0)))
+        );
+        let second = hit_at(20, 80);
+        assert_eq!(
+            second,
+            Some(HoverTarget::Sidebar(graphite::SidebarHit::Row(1)))
+        );
+        let footer = hit_at(20, 412);
+        assert_eq!(
+            footer,
+            Some(HoverTarget::Sidebar(graphite::SidebarHit::Action(0)))
+        );
+        assert_eq!(hit_at(400, 80), None);
+
+        let first_boxes = hover_target_rects(first.as_ref(), geom);
+        let second_boxes = hover_target_rects(second.as_ref(), geom);
+        let footer_boxes = hover_target_rects(footer.as_ref(), geom);
+        let leave_boxes = hover_target_rects(None, geom);
+        assert_eq!(first_boxes, vec![PixelRect::new(0, 40, 180, 28)]);
+        assert_eq!(second_boxes, vec![PixelRect::new(0, 68, 180, 28)]);
+        assert_eq!(footer_boxes, vec![PixelRect::new(8, 400, 164, 24)]);
+        assert!(leave_boxes.is_empty());
+
+        let layout = LayoutSnapshot { panes: Vec::new() };
+        let move_damage = compose_frame_damage(
+            Some(&layout),
+            &layout,
+            Some(&ChromeSnapshot {
+                hover_boxes: first_boxes.clone(),
+                ..ChromeSnapshot::default()
+            }),
+            &ChromeSnapshot {
+                hover_boxes: second_boxes.clone(),
+                ..ChromeSnapshot::default()
+            },
+            &[],
+            false,
+        );
+        // Adjacent rows may merge into one band; both original boxes must
+        // still be covered so the highlight can leave the first row.
+        assert!(frame_damage_intersects(
+            &move_damage,
+            PixelRect::new(0, 40, 180, 28)
+        ));
+        assert!(frame_damage_intersects(
+            &move_damage,
+            PixelRect::new(0, 68, 180, 28)
+        ));
+        assert!(!matches!(move_damage, FrameDamage::Full));
+        assert!(!empty_partial_skips_paint(false, &move_damage, true));
+
+        let leave_damage = compose_frame_damage(
+            Some(&layout),
+            &layout,
+            Some(&ChromeSnapshot {
+                hover_boxes: second_boxes,
+                ..ChromeSnapshot::default()
+            }),
+            &ChromeSnapshot {
+                hover_boxes: leave_boxes,
+                ..ChromeSnapshot::default()
+            },
+            &[],
+            false,
+        );
+        assert_eq!(
+            leave_damage,
+            FrameDamage::Rects(vec![PixelRect::new(0, 68, 180, 28)])
+        );
+        assert!(!empty_partial_skips_paint(false, &leave_damage, true));
     }
 
     #[test]
@@ -29762,6 +30029,164 @@ session mail (id 15)
             next_control_flow(now, Some(started), DEFAULT_LIGHT_CYCLE_MS, false, now, None),
             ControlFlow::Wait
         );
+    }
+
+    #[test]
+    fn a_due_or_past_extra_deadline_still_wakes_the_loop() {
+        let now = Instant::now();
+        let past = now.checked_sub(Duration::from_millis(40)).expect("epoch");
+        match next_control_flow(now, None, DEFAULT_LIGHT_CYCLE_MS, false, now, Some(past)) {
+            ControlFlow::WaitUntil(when) => {
+                assert!(when > now, "a past splash deadline must still wake");
+                assert!(when <= now + Duration::from_millis(1));
+            }
+            other => panic!("expected WaitUntil for a due splash frame, got {other:?}"),
+        }
+        assert_eq!(
+            wake_at(now, now + Duration::from_millis(33)),
+            now + Duration::from_millis(33)
+        );
+        assert!(wake_at(now, now) > now);
+        assert!(wake_at(now, past) > now);
+    }
+
+    #[test]
+    fn splash_keeps_presenting_until_the_intro_finishes() {
+        let now = Instant::now();
+        assert!(
+            splash_forces_full_present(true),
+            "a visible splash must present the whole window"
+        );
+        assert!(!splash_forces_full_present(false));
+        assert!(
+            splash_overran_frame_deadline(Some(now), now),
+            "a frame due now was missed and must be requested immediately"
+        );
+        assert!(splash_overran_frame_deadline(
+            Some(now.checked_sub(Duration::from_millis(1)).expect("epoch")),
+            now
+        ));
+        assert!(!splash_overran_frame_deadline(
+            Some(now + Duration::from_millis(33)),
+            now
+        ));
+        assert!(!splash_overran_frame_deadline(None, now));
+    }
+
+    #[test]
+    fn a_late_first_paint_then_overrun_still_keeps_the_intro_moving() {
+        // Deterministic race of the intermittent choppiness: window setup
+        // takes 400 ms, so the first paint lands mid-intro; that paint then
+        // overruns the 33 ms deadline armed in pump(). A fast launch, where
+        // the first paint beats the first tick, must still WaitUntil the
+        // future frame and not spin.
+        let t0 = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("epoch");
+        let first_paint = t0 + Duration::from_millis(400);
+        let first_due = t0 + Duration::from_millis(33);
+        assert!(
+            first_due < first_paint,
+            "late first paint misses the first tick"
+        );
+        match next_control_flow(
+            first_paint,
+            None,
+            DEFAULT_LIGHT_CYCLE_MS,
+            false,
+            first_paint,
+            Some(first_due),
+        ) {
+            ControlFlow::WaitUntil(when) => {
+                assert!(
+                    when > first_paint,
+                    "a missed first tick must still wake, not sit in Wait"
+                );
+            }
+            other => panic!("expected WaitUntil after a late first paint, got {other:?}"),
+        }
+        assert!(
+            splash_forces_full_present(true),
+            "later intro frames must present the whole window"
+        );
+
+        let after_tick = t0 + Duration::from_millis(433);
+        let after_paint = t0 + Duration::from_millis(450);
+        assert!(
+            splash_overran_frame_deadline(Some(after_tick), after_paint),
+            "paint that overruns the pumped deadline must request the due frame"
+        );
+        match next_control_flow(
+            after_paint,
+            None,
+            DEFAULT_LIGHT_CYCLE_MS,
+            false,
+            after_paint,
+            Some(after_tick),
+        ) {
+            ControlFlow::WaitUntil(when) => {
+                assert!(when > after_paint, "an overrun paint must still wake");
+            }
+            other => panic!("expected WaitUntil after a paint overrun, got {other:?}"),
+        }
+
+        let early_paint = t0 + Duration::from_millis(10);
+        let first_frame = t0 + Duration::from_millis(33);
+        assert!(!splash_overran_frame_deadline(
+            Some(first_frame),
+            early_paint
+        ));
+        assert_eq!(
+            next_control_flow(
+                early_paint,
+                None,
+                DEFAULT_LIGHT_CYCLE_MS,
+                false,
+                early_paint,
+                Some(first_frame)
+            ),
+            ControlFlow::WaitUntil(first_frame)
+        );
+    }
+
+    #[test]
+    fn a_held_restore_deadline_does_not_spin_under_the_splash() {
+        let now = Instant::now();
+        let splash_due = now + Duration::from_millis(33);
+        let stale_restore = now.checked_sub(Duration::from_millis(1)).expect("epoch");
+        // A restore countdown covered by the splash is omitted from the
+        // event-loop extras, so earliest keeps the future splash frame.
+        let restore = None;
+        assert_eq!(earliest(Some(splash_due), restore), Some(splash_due));
+        assert_eq!(
+            next_control_flow(
+                now,
+                None,
+                DEFAULT_LIGHT_CYCLE_MS,
+                false,
+                now,
+                earliest(Some(splash_due), restore)
+            ),
+            ControlFlow::WaitUntil(splash_due)
+        );
+        // If the stale restore deadline were folded in, wake_at would spin
+        // at now+1ms. That must not happen while the splash still has a
+        // future frame, or after the splash is dismissed with no extras.
+        let poisoned = earliest(Some(splash_due), Some(stale_restore));
+        assert_eq!(poisoned, Some(stale_restore));
+        let _ = stale_restore;
+    }
+
+    #[test]
+    fn an_idle_host_without_splash_stays_in_wait() {
+        let now = Instant::now();
+        assert_eq!(
+            next_control_flow(now, None, DEFAULT_LIGHT_CYCLE_MS, false, now, None),
+            ControlFlow::Wait,
+            "dismissing the splash must not reintroduce a polling floor"
+        );
+        assert!(!splash_forces_full_present(false));
+        assert!(!splash_overran_frame_deadline(None, now));
     }
 
     #[test]

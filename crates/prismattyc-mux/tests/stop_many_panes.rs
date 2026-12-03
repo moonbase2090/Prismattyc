@@ -55,12 +55,12 @@ fn isolate(command: &mut Command, root: &Path) {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    Command::new("/bin/kill")
+    let mut command = Command::new("/bin/kill");
+    command
         .args(["-0", &pid.to_string()])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .stderr(Stdio::null());
+    prismattyc_process::status(&mut command).is_ok_and(|status| status.success())
 }
 
 fn ready_pids(dir: &Path) -> Vec<u32> {
@@ -84,11 +84,12 @@ fn ready_pids(dir: &Path) -> Vec<u32> {
 }
 
 fn kill_pid(pid: u32) {
-    let _ = Command::new("/bin/kill")
+    let mut command = Command::new("/bin/kill");
+    command
         .args(["-KILL", &pid.to_string()])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    let _ = prismattyc_process::status(&mut command);
 }
 
 struct ServerGuard {
@@ -105,11 +106,12 @@ impl Drop for ServerGuard {
         for pid in ready_pids(&self.root.join("ready")) {
             kill_pid(pid);
         }
-        let _ = Command::new("/usr/bin/pkill")
+        let mut command = Command::new("/usr/bin/pkill");
+        command
             .args(["-KILL", "-f", HANGUP_MARK])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        let _ = prismattyc_process::status(&mut command);
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

@@ -767,6 +767,9 @@ fn restart_plans_and_cooperative_components() {
     let status = ok(&pmux(&missing, &root, &[], &["login", "status"]));
     assert!(status.contains("login restore: disabled"), "{status}");
     assert!(status.contains("login registration: absent"), "{status}");
+    // The restart above put the replacement daemon under a `pmux up`
+    // supervisor. Removing the private directory is what tells it to go.
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]

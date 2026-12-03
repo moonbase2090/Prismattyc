@@ -35,7 +35,7 @@
 - A floating pane, including its title, border, and Dock button, stays above every tiled pane. Clicks on the area it covers reach the floating pane.
 - The space and session line in a terminal attach sits on its own row above the grid. The pane is one row shorter, so that line no longer covers the first row or the cursor.
 - A floating pane can be resized from any edge or corner, or with the resize keys while it is focused. The size stays inside the window, is saved with the workspace, and comes back on the next launch.
-- **Go to directory** (Ctrl+Shift+H, Cmd+Shift+G on macOS) no longer looks frozen after it opens on macOS and on Linux X11. The keys always worked, but moving the selection, typing or opening a folder did not reach the screen, because the window redrew only what the terminal had changed. Every open dialog, picker or modal menu, and a pane-header drag, now redraws the whole window.
+- **Go to directory** (Ctrl+Shift+H, Cmd+Shift+G on macOS) no longer looks frozen after it opens on macOS and on Linux X11. The keys always worked, but moving the selection, typing or opening a folder did not reach the screen, because the window redrew only what the terminal had changed. Every open dialog, picker or modal menu now redraws the whole window, and so does every move of a pane-header drag, so its chip no longer leaves copies behind.
 
 ## [0.3.86] - 2026-11-30
 

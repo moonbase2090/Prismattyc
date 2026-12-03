@@ -7666,7 +7666,10 @@ fn rasterize_frame(
         background: host.background_png.is_some(),
         bell_flash: host.bell_flash.is_some(),
         layout_transition: layout_changed,
-        transient_overlay: overlay_requires_full,
+        // The header-drag chip follows the pointer with no damage of its own,
+        // and its overlay bit stays the same while it moves: repaint every
+        // frame of the drag in full.
+        transient_overlay: overlay_requires_full || overlay_state.header_drag,
         unsupported_pane_content: unsupported_pane_content(*guards),
     };
     guards.set(Guard::Backend, blockers.partial_disallowed);

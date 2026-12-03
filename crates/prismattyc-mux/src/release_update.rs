@@ -754,7 +754,7 @@ fn read_capped_child_stdout(
     );
     ensure!(
         status.success(),
-        "no usable release from {REPOSITORY}; releases start at 0.2.0. Nothing was installed"
+        "could not fetch {url}: no network, or the download failed. Nothing was installed"
     );
     Ok(bytes)
 }
@@ -3945,6 +3945,25 @@ mod tests {
         assert!(!directory.join("stdin.txt").exists());
         let args = fs::read_to_string(directory.join("args.txt")).unwrap();
         assert!(!args.contains("--config"), "{args}");
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_download_says_the_fetch_failed() {
+        let directory = fake_curl_dir("offline");
+        let script = directory.join("curl");
+        fs::write(&script, "#!/bin/sh\nexit 7\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = fetch_release_json_with(script.to_str().unwrap(), API_URL, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no network") || error.contains("could not fetch"),
+            "{error}"
+        );
+        assert!(!error.contains("no usable release"), "{error}");
+        assert!(error.contains("Nothing was installed"), "{error}");
         fs::remove_dir_all(&directory).unwrap();
     }
 

@@ -118,6 +118,12 @@ impl RestorePrompt {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
+        // A countdown covered by the splash must not arm a past WaitUntil.
+        // That used to drop the splash frame deadline, and after the splash
+        // fix it would wake the host about every millisecond.
+        if self.held_for_splash {
+            return None;
+        }
         self.startup
             .is_none()
             .then_some(self.automatic_at)
@@ -596,6 +602,11 @@ pub(super) fn status(host: &HostState) -> serde_json::Value {
 }
 
 pub(super) fn paint(host: &mut HostState, buffer: &mut [u32], width: usize, height: usize) {
+    // The splash is painted underneath this call and owns the pointer until
+    // it is dismissed, so a card here would look clickable and not be.
+    if host.splash.is_some() {
+        return;
+    }
     let Some(prompt) = host.restore_prompt.as_ref() else {
         return;
     };
@@ -606,7 +617,7 @@ pub(super) fn paint(host: &mut HostState, buffer: &mut [u32], width: usize, heig
         rows: &rows,
     }];
     let frame = PaletteFrame {
-        layout_mode: PaletteLayoutMode::FixedHeight,
+        layout_mode: PaletteLayoutMode::ContentFit,
         query: None,
         query_focused: false,
         chips: None,
@@ -706,6 +717,21 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_countdown_held_for_splash_has_no_event_deadline() {
+        let mut prompt = prompt();
+        prompt.startup = None;
+        prompt.automatic_at = Some(Instant::now() - Duration::from_secs(1));
+        prompt.held_for_splash = true;
+        assert_eq!(
+            prompt.deadline(),
+            None,
+            "a held restore countdown must not wake the event loop"
+        );
+        prompt.held_for_splash = false;
+        assert_eq!(prompt.deadline(), prompt.automatic_at);
     }
 
     #[test]

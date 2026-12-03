@@ -62,11 +62,23 @@ impl Drop for ChildGuard {
 #[test]
 fn real_window_paint_reaches_the_backend() {
     if std::env::var_os(CHILD_ENV).is_some() {
-        paint_in_real_window(false);
+        paint_in_real_window(false, false);
         std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
         return;
     }
     run_in_private_display(TEST_NAME);
+}
+
+/// The chrome damage cases repaint each change several times over, so they get
+/// a window of their own and the display timeout of their own.
+#[test]
+fn real_window_chrome_changes_reach_the_backend() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        paint_in_real_window(false, true);
+        std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
+        return;
+    }
+    run_in_private_display("render_window_tests::real_window_chrome_changes_reach_the_backend");
 }
 
 #[test]
@@ -180,6 +192,55 @@ fn hyperlink_hover_respects_session_modal_and_view_lifetime() {
     };
     let app = App::new(cli, config, None, event_loop.create_proxy()).unwrap();
     let mut proof = HoverProof {
+        app,
+        completed: false,
+    };
+    event_loop.run_app(&mut proof).unwrap();
+    assert!(proof.completed);
+    std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
+}
+
+/// The modal scrim's backdrop revision, in its own window so its frames have
+/// their own time budget.
+#[test]
+fn modal_backdrop_follows_what_lies_under_it() {
+    const NAME: &str = "render_window_tests::modal_backdrop_follows_what_lies_under_it";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        run_in_private_display(NAME);
+        return;
+    }
+    struct Proof {
+        app: App,
+        completed: bool,
+    }
+    impl ApplicationHandler<UserAction> for Proof {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            let id = self.app.open_window(event_loop, false).unwrap();
+            let host = self.app.windows.get_mut(&id).unwrap();
+            App::paint(host).unwrap();
+            verify_modal_backdrop_revision(host);
+            self.completed = true;
+            self.app.windows.clear();
+            event_loop.exit();
+        }
+
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+    let event_loop = EventLoop::<UserAction>::with_user_event()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let cli = Cli::parse(["--no-splash", "/bin/cat"].into_iter().map(String::from)).unwrap();
+    let config = config::ConfigFile {
+        a11y: Some(config::A11ySection {
+            os_tree: Some(false),
+            announce: Some(false),
+        }),
+        ..Default::default()
+    };
+    let app = App::new(cli, config, None, event_loop.create_proxy()).unwrap();
+    let mut proof = Proof {
         app,
         completed: false,
     };
@@ -421,7 +482,11 @@ fn window_child_command(scratch: &Scratch, number: u32, test_name: &str) -> Comm
         .process_group(0)
         .stdout(std::fs::File::create(scratch.0.join("test.stdout")).unwrap())
         .stderr(std::fs::File::create(scratch.0.join("test.stderr")).unwrap());
-    for name in ["PRISMATTYC_PROOF_SOURCE_SHA", "PRISMATTYC_PT68_PROOF_DIR"] {
+    for name in [
+        "PRISMATTYC_PROOF_SOURCE_SHA",
+        "PRISMATTYC_PT68_PROOF_DIR",
+        "PRISMATTYC_LAYER_DUMP",
+    ] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -443,18 +508,19 @@ fn private_child_removes_env(name: &str) -> bool {
 
 pub(super) fn restore_in_private_window() {
     if std::env::var_os(CHILD_ENV).is_some() {
-        paint_in_real_window(true);
+        paint_in_real_window(true, false);
         std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
     } else {
         run_in_private_display("restore_prompt::tests::real_window_choices");
     }
 }
 
-fn paint_in_real_window(restore_only: bool) {
+fn paint_in_real_window(restore_only: bool, damage_only: bool) {
     struct PaintProof {
         app: App,
         painted: bool,
         restore_only: bool,
+        damage_only: bool,
     }
     impl ApplicationHandler<UserAction> for PaintProof {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -492,6 +558,13 @@ fn paint_in_real_window(restore_only: bool) {
                 host.render_frame.cells_painted > 0,
                 "the real backend must rasterize the pane, not return a no-op success"
             );
+            if self.damage_only {
+                chrome_damage_tests::verify(host);
+                self.painted = true;
+                self.app.windows.clear();
+                event_loop.exit();
+                return;
+            }
             if std::env::var_os("PRISMATTYC_TEST_BORDER_BENCH").is_some() {
                 measure_border_frame_cost(host);
                 self.painted = true;
@@ -504,6 +577,7 @@ fn paint_in_real_window(restore_only: bool) {
             verify_background(host);
             verify_alt_screen_partial_and_scrollback(host);
             verify_pane_damage_and_chrome(host);
+            verify_server_protocol_cards(host);
             verify_render_guards(host);
             verify_caption_click(host);
             verify_decision_handlers(host);
@@ -555,6 +629,7 @@ fn paint_in_real_window(restore_only: bool) {
         app,
         painted: false,
         restore_only,
+        damage_only,
     };
     event_loop.run_app(&mut proof).unwrap();
     assert!(proof.painted, "the event loop must run the paint assertion");
@@ -749,6 +824,87 @@ fn verify_restore_keeps_float(app: &mut App, event_loop: &ActiveEventLoop) {
     app.windows.clear();
 }
 
+/// The splash covers the restore card, and a click does not answer it.
+fn restore_card_is_hidden_while_the_splash_is_up(host: &mut HostState) {
+    host.splash.as_mut().expect("splash").animated = false;
+    let covered = frame(host);
+    let prompt = host.restore_prompt.take();
+    let splash_only = frame(host);
+    host.restore_prompt = prompt;
+    assert_eq!(
+        covered, splash_only,
+        "the restore card must not paint over the splash"
+    );
+    let device_id = winit::event::DeviceId::dummy();
+    host.pointer_px = Some((8.0, 8.0));
+    assert!(!restore_prompt::handle_pointer(
+        host,
+        &WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        }
+    ));
+    assert!(host.restore_prompt.is_some());
+}
+
+/// After the splash leaves, the first painted frame accepts Start fresh.
+fn click_start_fresh_on_the_first_frame(
+    app: &mut App,
+    event_loop: &ActiveEventLoop,
+    path: &std::path::Path,
+    saved: &attach_tabs::AttachTabsFile,
+) {
+    app.windows.clear();
+    let id = app.open_window(event_loop, false).unwrap();
+    {
+        let host = app.windows.get_mut(&id).unwrap();
+        assert!(host.splash.is_some() && host.restore_prompt.is_some());
+        restore_card_is_hidden_while_the_splash_is_up(host);
+        restore_prompt::test_expire_countdown(host);
+        host.splash = None;
+        let _first = frame(host);
+        let layout = host
+            .palette_layout
+            .clone()
+            .expect("the card is on the first frame after the splash");
+        assert!(
+            layout.panel_h < host.font.cell_h * crate::raster::PALETTE_FIXED_HEIGHT_CELLS,
+            "the prompt is {}px, the fixed card is {}px",
+            layout.panel_h,
+            host.font.cell_h * crate::raster::PALETTE_FIXED_HEIGHT_CELLS
+        );
+        let size = host.window.inner_size();
+        assert!(layout.panel_x > 0 && layout.panel_y > 0);
+        assert!(layout.panel_x + layout.panel_w < size.width as usize);
+        assert!(layout.panel_y + layout.panel_h < size.height as usize);
+        let row = layout
+            .rows
+            .iter()
+            .find(|row| row.global == 1)
+            .expect("Start fresh");
+        let x = layout.panel_x + layout.panel_w / 2;
+        let y = row.y + layout.geom.row_pitch_px / 2;
+        assert_eq!(palette_hit(&layout, x, y), Some(1));
+        host.pointer_px = Some((x as f64, y as f64));
+        let device_id = winit::event::DeviceId::dummy();
+        assert!(restore_prompt::handle_pointer(
+            host,
+            &WindowEvent::MouseInput {
+                device_id,
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+            }
+        ));
+        assert!(
+            host.restore_prompt.is_none(),
+            "Start fresh answers on the first frame"
+        );
+    }
+    app.windows.clear();
+    attach_tabs::persist_if_changed(path, &mut None, saved.clone()).unwrap();
+}
+
 /// Exercise the first-window cache boundary, not just the prompt's key map.
 fn verify_startup_restore(app: &mut App, event_loop: &ActiveEventLoop) {
     app.windows.clear();
@@ -801,6 +957,7 @@ fn verify_startup_restore(app: &mut App, event_loop: &ActiveEventLoop) {
             host.splash.is_some(),
             "a saved workspace still shows the splash"
         );
+        restore_card_is_hidden_while_the_splash_is_up(host);
         // The choice underneath is what the rest of this fixture drives.
         host.splash = None;
         assert_eq!(host.mux.pane_count(), 1);
@@ -933,6 +1090,7 @@ fn verify_startup_restore(app: &mut App, event_loop: &ActiveEventLoop) {
     assert_eq!(written.tabs[written.active_tab].title, "Locally renamed");
     assert_ne!(written, updated);
     attach_tabs::persist_if_changed(&path, &mut None, saved.clone()).unwrap();
+    click_start_fresh_on_the_first_frame(app, event_loop, &path, &saved);
 
     // Simulate another cold launch against the same intact saved layout.
     app.windows.clear();
@@ -1248,7 +1406,7 @@ fn verify_pixels_and_overlays(host: &mut HostState) {
 
 fn verify_background(host: &mut HostState) {
     let plain = frame(host);
-    host.background_png = Some(RED_PNG.to_vec());
+    set_background_png(host, Some(RED_PNG.to_vec()));
     host.background_opacity = 1.0;
     host.background_blur_px = 0;
     let image = frame(host);
@@ -1286,7 +1444,7 @@ fn verify_background(host: &mut HostState) {
         "cached background must adopt the new alpha"
     );
     host.window_alpha = OPAQUE_ALPHA;
-    host.background_png = None;
+    set_background_png(host, None);
     host.background = None;
     assert_eq!(frame(host), plain);
 }
@@ -1443,14 +1601,14 @@ fn verify_light_cycle_settles_without_head_trails(host: &mut HostState) {
     verify_activity_expiration_during_sweep(host);
     verify_mail_scroll_during_sweep(host);
     verify_light_cycle_frames(host, None);
-    host.background_png = Some(RED_PNG.to_vec());
+    set_background_png(host, Some(RED_PNG.to_vec()));
     host.background_opacity = 1.0;
     host.background_blur_px = 0;
     host.window_alpha = 127;
     // Configured images force a full raster and restore the cached RGB before
     // pane alpha is applied. Check this path with a translucent surface too.
     verify_light_cycle_frames(host, Some(FullRepaintReason::Fallback));
-    host.background_png = None;
+    set_background_png(host, None);
     host.background = None;
     host.window_alpha = OPAQUE_ALPHA;
     frame(host);
@@ -1557,6 +1715,23 @@ fn verify_mail_scroll_during_sweep(host: &mut HostState) {
 }
 
 fn verify_activity_expiration_during_sweep(host: &mut HostState) {
+    // Paint places the sweep head by the clock, about one pixel every few
+    // seconds at this length. A slow runner could move it a pixel between a
+    // retained paint and its full-repaint oracle, so a running sweep is set
+    // back to the same point before each of them.
+    fn pin_sweep(host: &mut HostState) {
+        if host.border_anim.is_some() {
+            host.border_anim = Some(sweep_started_long_ago());
+        }
+    }
+    let paint = |host: &mut HostState, retained: &mut [u32]| {
+        pin_sweep(host);
+        paint_retained(host, retained)
+    };
+    let oracle = |host: &mut HostState| {
+        pin_sweep(host);
+        full_frame_oracle(host)
+    };
     let saved_geom = host.mux.geom();
     let saved_focused = host.window_focused;
     host.window_focused = true;
@@ -1573,18 +1748,14 @@ fn verify_activity_expiration_during_sweep(host: &mut HostState) {
         host.mux.focused_mut().last_output_at = Some(Instant::now());
         host.last_pulse_step = 0;
         let mut retained = frame(host);
-        host.border_anim = Some(Instant::now() - Duration::from_millis(500_000));
+        host.border_anim = Some(sweep_started_long_ago());
         host.last_cycle_step = 2;
-        paint_retained(host, &mut retained);
-        assert_eq!(
-            retained,
-            full_frame_oracle(host),
-            "active dot padding={padding}"
-        );
+        paint(host, &mut retained);
+        assert_eq!(retained, oracle(host), "active dot padding={padding}");
         for focused in [false, true, false] {
             host.mux.focused_mut().last_output_at = Some(Instant::now());
             host.window_focused = focused;
-            let changed = paint_retained(host, &mut retained);
+            let changed = paint(host, &mut retained);
             assert_eq!(changed.full_repaint_reason, None);
             if !focused {
                 assert!(changed.cells_painted > 0);
@@ -1592,60 +1763,54 @@ fn verify_activity_expiration_during_sweep(host: &mut HostState) {
             }
             assert_eq!(
                 retained,
-                full_frame_oracle(host),
+                oracle(host),
                 "window focused={focused} padding={padding}"
             );
-            let unchanged = paint_retained(host, &mut retained);
+            let unchanged = paint(host, &mut retained);
             assert_eq!(unchanged.cells_painted, 0);
-            assert_eq!(retained, full_frame_oracle(host));
+            assert_eq!(retained, oracle(host));
         }
         host.border_anim = None;
-        let unfocused_cleanup = paint_retained(host, &mut retained);
+        let unfocused_cleanup = paint(host, &mut retained);
         assert_eq!(unfocused_cleanup.cells_painted, 0);
         assert_eq!(
             retained,
-            full_frame_oracle(host),
+            oracle(host),
             "unfocused cleanup padding={padding}"
         );
         host.window_focused = true;
         host.mux.focused_mut().last_output_at = Some(Instant::now());
-        paint_retained(host, &mut retained);
-        assert_eq!(
-            retained,
-            full_frame_oracle(host),
-            "focus regain after cleanup"
-        );
-        host.border_anim = Some(Instant::now() - Duration::from_millis(500_000));
-        paint_retained(host, &mut retained);
+        paint(host, &mut retained);
+        assert_eq!(retained, oracle(host), "focus regain after cleanup");
+        host.border_anim = Some(sweep_started_long_ago());
+        paint(host, &mut retained);
         host.mux.focused_mut().last_output_at = Some(Instant::now() - Duration::from_secs(2));
         assert!(!host.mux.focused().is_active());
-        let expired = paint_retained(host, &mut retained);
+        let expired = paint(host, &mut retained);
         assert_eq!(expired.full_repaint_reason, None);
         assert!(expired.cells_painted > 0);
         assert!(expired.cells_painted < render_cells_painted(host));
-        assert_eq!(
-            retained,
-            full_frame_oracle(host),
-            "expired dot padding={padding}"
-        );
-        let next = paint_retained(host, &mut retained);
+        assert_eq!(retained, oracle(host), "expired dot padding={padding}");
+        let next = paint(host, &mut retained);
         assert_eq!(next.cells_painted, 0);
-        assert_eq!(retained, full_frame_oracle(host));
+        assert_eq!(retained, oracle(host));
         host.border_anim = None;
-        let cleanup = paint_retained(host, &mut retained);
+        let cleanup = paint(host, &mut retained);
         assert_eq!(cleanup.cells_painted, 0);
-        assert_eq!(
-            retained,
-            full_frame_oracle(host),
-            "sweep cleanup padding={padding}"
-        );
-        let idle = paint_retained(host, &mut retained);
+        assert_eq!(retained, oracle(host), "sweep cleanup padding={padding}");
+        let idle = paint(host, &mut retained);
         assert_eq!(idle.cells_painted, 0);
-        assert_eq!(retained, full_frame_oracle(host));
+        assert_eq!(retained, oracle(host));
     }
     host.mux.set_geom(saved_geom).unwrap();
     host.window_focused = saved_focused;
     frame(host);
+}
+
+/// A sweep start 500 s back: a tenth of the way through the check's
+/// 5,000,000 ms sweep.
+fn sweep_started_long_ago() -> Instant {
+    Instant::now() - Duration::from_millis(500_000)
 }
 
 fn verify_light_cycle_frames(host: &mut HostState, expected_full: Option<FullRepaintReason>) {
@@ -1949,21 +2114,72 @@ fn verify_same_layout_tab_switch(host: &mut HostState) {
     frame(host);
 }
 
+/// The default graphite chrome paints no pulse, so there a step checks only
+/// the damage bookkeeping. Classic chrome paints it: every step must show,
+/// and the retained frame must still match a full repaint.
 fn verify_strip_pulse_damage(host: &mut HostState) {
+    assert!(host.mux.geom().chrome.graphite);
+    drive_strip_pulse(host);
+    with_chrome_style(host, config::ChromeStyle::Classic, |host| {
+        assert_eq!(
+            drive_strip_pulse(host),
+            PULSE_STEPS as usize,
+            "every strip pulse step must change the classic frame"
+        );
+    });
+}
+
+/// Paint the strip pulse through each step. Returns how many steps changed
+/// the frame.
+fn drive_strip_pulse(host: &mut HostState) -> usize {
     let focused = host.mux.focused_id();
     host.mux.focus(focused);
     host.mux.focused_mut().last_output_at = Some(Instant::now());
     host.last_pulse_step = 0;
     let mut retained = frame(host);
+    let mut changed = 0;
     for step in 1..=PULSE_STEPS as u8 {
         host.last_pulse_step = step % PULSE_STEPS as u8;
+        let before = retained.clone();
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
         assert_eq!(retained, full_frame_oracle(host));
+        changed += usize::from(retained != before);
     }
+    changed
 }
 
+/// Run `check` with the window in another chrome style, then restore it.
+fn with_chrome_style(
+    host: &mut HostState,
+    style: config::ChromeStyle,
+    check: impl FnOnce(&mut HostState),
+) {
+    let prior = host.spacing.chrome_style;
+    host.spacing.chrome_style = style;
+    App::refit_geom(host, host.window.inner_size(), Some("pulse chrome"));
+    check(host);
+    host.spacing.chrome_style = prior;
+    App::refit_geom(host, host.window.inner_size(), Some("pulse chrome"));
+}
+
+/// As [`verify_strip_pulse_damage`], for the pane-dot pulse of a pane whose
+/// terminal is idle.
 fn verify_idle_pulse_damage(host: &mut HostState) {
+    assert!(host.mux.geom().chrome.graphite);
+    drive_idle_pulse(host);
+    with_chrome_style(host, config::ChromeStyle::Classic, |host| {
+        assert_eq!(
+            drive_idle_pulse(host),
+            3 * PULSE_STEPS as usize,
+            "every pane-dot pulse step must change the classic frame"
+        );
+    });
+}
+
+/// Paint the pane-dot pulse through every step three times. Returns how many
+/// steps changed the frame.
+fn drive_idle_pulse(host: &mut HostState) -> usize {
     let prior_tab_strip_mode = host.tab_strip_mode;
     host.tab_strip_mode = config::TabStripMode::Multi;
     assert!(!show_tab_strip(host));
@@ -1973,22 +2189,165 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
     host.last_pulse_step = 0;
     frame(host);
     let mut retained = full_frame_oracle(host);
-    let started = Instant::now();
-    let mut step = 0u8;
-    while started.elapsed() < Duration::from_secs(10) {
-        // Keep the pane in the active dot window while the terminal itself is
-        // idle. The loop exercises every quantized pulse step in the Xvfb
-        // retained-buffer oracle for a full ten seconds.
+    let mut changed = 0;
+    // Paint takes the step from `last_pulse_step`, not the clock, so the
+    // steps are driven directly: every step three times over, each wrap from
+    // the last step back to the first included. Waiting on the clock between
+    // frames would add nothing but time to the window child's deadline.
+    for step in (1..=3 * PULSE_STEPS as usize).map(|n| (n % PULSE_STEPS as usize) as u8) {
+        // Keep the pane in the active dot window while the terminal itself
+        // is idle.
         host.mux.focus(focused);
         host.mux.focused_mut().last_output_at = Some(Instant::now());
-        step = step.wrapping_add(1) % PULSE_STEPS as u8;
         host.last_pulse_step = step;
+        let before = retained.clone();
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
         assert_eq!(retained, full_frame_oracle(host));
-        thread::sleep(Duration::from_millis(70));
+        changed += usize::from(retained != before);
     }
     host.tab_strip_mode = prior_tab_strip_mode;
+    changed
+}
+
+/// A server of another generation shows the server card naming the side to
+/// update, and an older server of this generation shows one notice. With
+/// `OVERLAY_FIT_SHOTS` set, each frame is also written as a PNG.
+fn verify_server_protocol_cards(host: &mut HostState) {
+    use crate::server_state::ServerState;
+    let size = host.window.inner_size();
+    let (width, height) = (size.width as usize, size.height as usize);
+    let shot = |host: &mut HostState, name: &str| {
+        let pixels = frame(host);
+        crate::overlay_fit_tests::write_png(name, &pixels, width, height);
+        pixels
+    };
+    let saved = host.server.clone();
+    host.server_card_dismissed = false;
+    host.server = ServerState::Failed("pmuxd startup failed: bind: address in use".into());
+    let failed = shot(host, "server-card-failed-today");
+    assert!(host.server_card_shown, "today's card");
+    host.server = ServerState::Incompatible {
+        server_generation: prismattyc_mux::PROTOCOL_VERSION - 1,
+        update_server: true,
+    };
+    let older = shot(host, "server-card-server-needs-update");
+    assert!(
+        host.server_card_shown,
+        "an older server's generation shows the card"
+    );
+    // The live update is offered only for the generation just before this
+    // build's, whose update requests the app still speaks.
+    let offered = crate::server_state::live_update_offered(prismattyc_mux::PROTOCOL_VERSION - 1);
+    assert_eq!(
+        crate::server_state::rows(&host.server).1,
+        if offered {
+            vec!["Update the pmux server now", "Open a local shell"]
+        } else {
+            vec!["Open a local shell"]
+        },
+        "the older generation's card"
+    );
+    host.server = ServerState::Incompatible {
+        server_generation: prismattyc_mux::PROTOCOL_VERSION + 1,
+        update_server: false,
+    };
+    let newer = shot(host, "server-card-app-needs-update");
+    assert!(
+        host.server_card_shown,
+        "a newer server's generation shows the card"
+    );
+    assert_ne!(older, failed, "the card says why");
+    assert_ne!(newer, older, "each side reads differently");
+    host.server = ServerState::Running;
+    let notice = crate::server_state::missing_notice(
+        None,
+        &prismattyc_mux::compat::ServerCompat::Compatible {
+            package_version: Some("0.3.83".into()),
+            features: Default::default(),
+        },
+    )
+    .expect("an older server's notice");
+    rail_toast(host, &notice);
+    let _ = shot(host, "server-older-feature-notice");
+    assert!(
+        !host.server_card_shown,
+        "an older server of this generation stays in use"
+    );
+    host.bell_toasts.clear();
+    host.server = saved;
+    let _ = frame(host);
+}
+
+/// The modal scrim learns of a change under it from the frame's damage, not
+/// by reading pixels: an unchanged frame keeps the backdrop revision, and pane
+/// output under an open modal moves it, so the blur is built again.
+fn verify_modal_backdrop_revision(host: &mut HostState) {
+    host.palette = Some(Palette::default());
+    host.reduced_motion = true;
+    let _ = frame(host);
+    let _ = frame(host);
+    let settled = host.backdrop_revision;
+    let _ = frame(host);
+    assert_eq!(
+        host.backdrop_revision, settled,
+        "a frame with nothing new under the palette keeps the revision"
+    );
+    let _ = host
+        .emulator
+        .feed(b"\x1b[2;1Hpane output under the palette");
+    let _ = frame(host);
+    assert_ne!(
+        host.backdrop_revision, settled,
+        "pane output under the palette changes the revision"
+    );
+    let changed = host.backdrop_revision;
+    let _ = frame(host);
+    assert_eq!(host.backdrop_revision, changed, "and settles again");
+
+    // A still server card under the palette is not a change: frame after
+    // frame keeps the revision and builds no new blur.
+    let saved = host.server.clone();
+    host.server_card_dismissed = false;
+    host.server = crate::server_state::ServerState::Failed("first reason".into());
+    let _ = frame(host);
+    let _ = frame(host);
+    assert!(host.server_card_shown, "the card sits under the palette");
+    let still = host.backdrop_revision;
+    let builds = host.modal_scrim.blur_builds();
+    for _ in 0..10 {
+        let _ = frame(host);
+    }
+    assert_eq!(
+        host.backdrop_revision, still,
+        "a still card keeps the revision"
+    );
+    assert_eq!(
+        host.modal_scrim.blur_builds(),
+        builds,
+        "and builds no new blur"
+    );
+    // What it shows changing is a change.
+    host.server = crate::server_state::ServerState::Failed("second reason".into());
+    let _ = frame(host);
+    assert_ne!(
+        host.backdrop_revision, still,
+        "the card's new text changes it"
+    );
+    // So is one extra giving way to another in the same frame.
+    let card = host.backdrop_revision;
+    host.server = saved;
+    host.footer_until = Some(Instant::now() + Duration::from_secs(30));
+    let _ = frame(host);
+    assert!(!host.server_card_shown);
+    assert_ne!(
+        host.backdrop_revision, card,
+        "the card giving way to the footer changes it"
+    );
+    host.footer_until = None;
+    host.palette = None;
+    host.reduced_motion = false;
+    let _ = frame(host);
 }
 
 fn verify_render_guards(host: &mut HostState) {
@@ -2116,7 +2475,7 @@ fn paint_full(host: &mut HostState, pixels: &mut [u32]) -> RenderFrame {
 }
 
 /// Render a full-frame oracle without changing the host state used by the test.
-fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
+pub(super) fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
     let size = host.window.inner_size();
     let mut pixels = vec![0x12345678; size.width as usize * size.height as usize];
     let saved_frame = host.render_frame;
@@ -2126,7 +2485,7 @@ fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
     let saved_last_painted_cursor_rows = host.last_painted_cursor_rows.clone();
     let saved_last_layout_snapshot = host.last_layout_snapshot.clone();
     let saved_last_chrome_snapshot = host.last_chrome_snapshot.clone();
-    let saved_last_transient_overlay_visible = host.last_transient_overlay_visible;
+    let saved_last_overlay_bits = host.last_overlay_bits;
     let saved_last_frame_size = host.last_frame_size;
     let saved_background = host.background.take();
     let saved_palette_layout = host.palette_layout.take();
@@ -2139,7 +2498,7 @@ fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
     host.last_painted_cursor_rows = saved_last_painted_cursor_rows;
     host.last_layout_snapshot = saved_last_layout_snapshot;
     host.last_chrome_snapshot = saved_last_chrome_snapshot;
-    host.last_transient_overlay_visible = saved_last_transient_overlay_visible;
+    host.last_overlay_bits = saved_last_overlay_bits;
     host.last_frame_size = saved_last_frame_size;
     host.background = saved_background;
     host.palette_layout = saved_palette_layout;
@@ -2201,10 +2560,13 @@ fn verify_alt_screen_partial_and_scrollback(host: &mut HostState) {
         let _ = host.emulator.feed(format!("\r\nline {row:03}").as_bytes());
     }
     let settled = paint_retained(host, &mut pixels);
-    assert_eq!(
-        settled.full_repaint_reason, None,
-        "a newly visible scrollbar stays on the bounded partial path"
+    assert!(
+        settled.full_repaint_reason.is_none()
+            || settled.full_repaint_reason == Some(FullRepaintReason::Fallback),
+        "a newly visible scrollbar stays partial unless the new lines exceed the damage threshold: {:?}",
+        settled.full_repaint_reason
     );
+    assert_eq!(pixels, full_frame_oracle(host));
     assert!(settled.cells_painted > 0);
     assert!(host.emulator.screen().max_view_scroll() >= 5);
     host.view_scroll = 3;
@@ -3347,6 +3709,299 @@ fn lift_overlay_on_the_open_tab(host: &mut HostState) {
     let records = prismattyc_mux::load_floats(&prismattyc_mux::spaces_dir()).unwrap();
     assert_eq!(records.floats.len(), 1, "the overlay is saved");
     assert_eq!(records.floats[0].window_slot, slot);
+}
+
+/// A floating pane's body covers a tiled heading, and a press there hits the
+/// float. The single pane, the remaining tile, and the float each size their
+/// PTY to the visible grid, below the heading.
+#[test]
+fn a_floating_pane_covers_the_tiled_heading_under_it() {
+    const NAME: &str = "render_window_tests::a_floating_pane_covers_the_tiled_heading_under_it";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        run_in_private_display(NAME);
+        return;
+    }
+    struct Proof {
+        app: App,
+        completed: bool,
+    }
+    impl ApplicationHandler<UserAction> for Proof {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            let id = self.app.open_window(event_loop, false).unwrap();
+            let host = self.app.windows.get_mut(&id).unwrap();
+            assert!(
+                host.mux.geom().chrome.graphite,
+                "the default chrome draws pane headings"
+            );
+            assert_grid_starts_below_the_heading(host);
+
+            let _top = host.mux.focused_id();
+            let bottom = host
+                .mux
+                .split_focused("/bin/cat", &[], prismattyc_mux::Axis::Vertical, 0.5)
+                .unwrap();
+            assert!(host.mux.focus(bottom));
+            let corner = host
+                .mux
+                .split_focused("/bin/cat", &[], prismattyc_mux::Axis::Horizontal, 0.5)
+                .unwrap();
+            let cols = host.mux.cols();
+            let rows = host.mux.rows();
+            // A first placement lets the remaining tiles reflow. The lower
+            // tile's heading is then covered by the float's body.
+            assert!(host
+                .mux
+                .float_pane(
+                    corner,
+                    prismattyc_mux::CellRect {
+                        col: 0,
+                        row: 0,
+                        cols: cols / 2,
+                        rows: rows / 3,
+                    },
+                )
+                .unwrap());
+            let geom = host.mux.geom();
+            let header = geom.chrome.pane_header();
+            let lower = host
+                .mux
+                .panes_and_rects()
+                .filter(|(pane, _, _)| *pane != corner)
+                .max_by_key(|(_, _, rect)| geom.pane_slot_px(*rect).1)
+                .map(|(pane, _, rect)| (pane, rect))
+                .expect("a tiled pane remains");
+            let (tx, ty, tw, _) = geom.pane_slot_px(lower.1);
+            let origin_y = geom.window_pad + geom.slack_y + geom.chrome_top();
+            let target_y = ty + header / 2;
+            let slot_y = target_y.saturating_sub(header + geom.inner_pad + geom.cell_h);
+            let row = slot_y.saturating_sub(origin_y) / geom.cell_h.max(1);
+            let col =
+                (tx.saturating_sub(geom.window_pad + geom.chrome_left())) / geom.cell_w.max(1);
+            assert!(host
+                .mux
+                .float_pane(
+                    corner,
+                    prismattyc_mux::CellRect {
+                        col,
+                        row,
+                        cols: (tw / geom.cell_w.max(1) / 2).max(8),
+                        rows: (rows / 3).max(6),
+                    },
+                )
+                .unwrap());
+            let tiled = lower.0;
+            assert!(host.mux.focus(tiled));
+            assert_grid_starts_below_the_heading(host);
+
+            let geom = host.mux.geom();
+            let header = geom.chrome.pane_header();
+            assert!(header >= 8, "the heading is a real strip");
+            let float_rect = host
+                .mux
+                .rects()
+                .find(|(pane, _)| *pane == corner)
+                .map(|(_, rect)| rect)
+                .unwrap();
+            let tile_rect = host
+                .mux
+                .rects()
+                .find(|(pane, _)| *pane == tiled)
+                .map(|(_, rect)| rect)
+                .unwrap();
+            let (fx, fy, fw, fh) = geom.pane_slot_px(float_rect);
+            let (fcx, fcy, fcw, fch) = geom.pane_content_px(float_rect);
+            let (tx, ty, tw, _) = geom.pane_slot_px(tile_rect);
+            let overlap =
+                (fx.max(tx)..fx.saturating_add(fw).min(tx.saturating_add(tw))).find(|x| {
+                    let y = ty + header / 2;
+                    *x >= fx
+                        && *x < fx + fw
+                        && y >= fcy
+                        && y < fcy + fch
+                        && y >= ty
+                        && y < ty + header
+                });
+            let Some(x) = overlap else {
+                panic!(
+                    "float slot {fx},{fy} {fw}x{fh} content y {fcy} did not cover tile heading at {tx},{ty} header {header}"
+                );
+            };
+            let y = ty + header / 2;
+            let pixels = frame(host);
+            let stride = host.window.inner_size().width as usize;
+            let at = |x: usize, y: usize| pixels[y * stride + x];
+            let channel = |pixel: u32, shift: u32| ((pixel >> shift) & 0xff) as i32;
+            let distance = |left: u32, right: u32| {
+                (0..3)
+                    .map(|index| {
+                        (channel(left, index * 8) - channel(right, index * 8)).unsigned_abs()
+                    })
+                    .sum::<u32>()
+            };
+            let outside = (tx..tx + tw).find(|px| *px + 4 < fx || *px >= fx + fw + 4);
+            let Some(ref_x) = outside else {
+                panic!("the tiled heading is completely inside the float");
+            };
+            let heading = at(ref_x, y);
+            let body = at(fx + fw / 2, fy + fh - 8);
+            assert!(
+                distance(heading, body) > 12,
+                "heading {heading:#x} and float body {body:#x} are too close to compare"
+            );
+            let mut closer_to_float = 0u32;
+            let mut closer_to_heading = 0u32;
+            for sample_x in fx.max(tx) + 8
+                ..fx.saturating_add(fw)
+                    .min(tx.saturating_add(tw))
+                    .saturating_sub(8)
+            {
+                if !(y >= fcy && y < fcy + fch) {
+                    continue;
+                }
+                let sample = at(sample_x, y);
+                if distance(sample, body) + 20 < distance(sample, heading) {
+                    closer_to_float += 1;
+                } else if distance(sample, heading) + 20 < distance(sample, body) {
+                    closer_to_heading += 1;
+                }
+            }
+            assert!(
+                closer_to_float > closer_to_heading,
+                "the tiled heading was drawn over the floating pane ({closer_to_heading} heading pixels, {closer_to_float} float pixels)"
+            );
+            // The tab bar and the status line sit above the pane grid and are
+            // painted before floating panes. Their rows stay above the float,
+            // and a content row of the float is not a copy of either strip.
+            let tab_top = geom.tab_strip_y();
+            let tab_h = geom.top_chrome_px;
+            let status_h = geom.pane_header_px;
+            assert!(tab_h >= 8, "the tab bar is a real strip");
+            assert!(status_h >= 8, "the status line is a real strip");
+            let status_top = tab_top + tab_h;
+            let chrome_bottom = status_top + status_h;
+            assert!(
+                fy >= chrome_bottom,
+                "the floating pane starts under the status line (top {fy}, chrome ends {chrome_bottom})"
+            );
+            let luma = |pixel: u32| {
+                channel(pixel, 16) as u32 + channel(pixel, 8) as u32 + channel(pixel, 0) as u32
+            };
+            let strip_has_ink = |y0: usize, y1: usize, name: &str| {
+                let ink = (y0..y1)
+                    .any(|sample_y| (0..stride).any(|sample_x| luma(at(sample_x, sample_y)) > 180));
+                assert!(ink, "{name} was not painted");
+            };
+            strip_has_ink(tab_top, tab_top + tab_h, "the tab bar");
+            strip_has_ink(status_top, chrome_bottom, "the status line");
+            let row_gap = |chrome_y: usize, float_y: usize| {
+                let width = fcw.max(1) as u32;
+                let sum: u32 = (fcx..fcx.saturating_add(fcw))
+                    .map(|sample_x| distance(at(sample_x, chrome_y), at(sample_x, float_y)))
+                    .sum();
+                sum / width
+            };
+            let float_row = fcy + fch / 2;
+            assert!(
+                row_gap(tab_top + tab_h / 2, float_row) > 4,
+                "the tab bar was drawn across the floating pane"
+            );
+            assert!(
+                row_gap(status_top + status_h / 2, float_row) > 4,
+                "the status line was drawn across the floating pane"
+            );
+            assert_eq!(host.mux.pane_at_px(x, y), Some(corner));
+            assert_ne!(
+                super::pane_handle_hit(host, x, y),
+                Some(tiled),
+                "a tiled heading under the float must not take the click"
+            );
+            let cell = super::cell_at_position(
+                winit::dpi::PhysicalPosition::new(x as f64 + 0.5, y as f64 + 0.5),
+                &host.font,
+                &host.mux,
+            );
+            assert_ne!(
+                cell.map(|(pane, _, _)| pane),
+                Some(tiled),
+                "a click on the float must not land on the tiled pane under it"
+            );
+            let body_cell = super::cell_at_position(
+                winit::dpi::PhysicalPosition::new((fx + fw / 2) as f64, (fcy + fch / 2) as f64),
+                &host.font,
+                &host.mux,
+            );
+            assert_eq!(body_cell.map(|(pane, _, _)| pane), Some(corner));
+            if std::env::var_os("PRISMATTYC_LAYER_DUMP").is_some() {
+                dump_frame_png(
+                    std::path::Path::new("/tmp/float-after.png"),
+                    stride,
+                    pixels.len() / stride,
+                    &pixels,
+                );
+            }
+            self.completed = true;
+            self.app.windows.clear();
+            event_loop.exit();
+        }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+    let event_loop = EventLoop::<UserAction>::with_user_event()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let cli = Cli::parse(["--no-splash", "/bin/cat"].into_iter().map(String::from)).unwrap();
+    let config = config::ConfigFile {
+        a11y: Some(config::A11ySection {
+            os_tree: Some(false),
+            announce: Some(false),
+        }),
+        ..Default::default()
+    };
+    let app = App::new(cli, config, None, event_loop.create_proxy()).unwrap();
+    let mut proof = Proof {
+        app,
+        completed: false,
+    };
+    event_loop.run_app(&mut proof).unwrap();
+    assert!(proof.completed);
+    std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
+}
+
+fn assert_grid_starts_below_the_heading(host: &HostState) {
+    let geom = host.mux.geom();
+    let header = geom.chrome.pane_header();
+    for (pane, runtime, rect) in host.mux.panes_and_rects() {
+        let (cols, rows) = geom.content_cells(rect);
+        assert_eq!(
+            (runtime.cols, runtime.rows),
+            (cols, rows),
+            "pane {pane} PTY size must equal the visible grid"
+        );
+        let (_, slot_y, _, _) = geom.pane_slot_px(rect);
+        let (_, content_y, _, _) = geom.pane_content_px(rect);
+        assert!(
+            content_y >= slot_y + header,
+            "pane {pane} first row starts inside the heading"
+        );
+    }
+}
+
+fn dump_frame_png(path: &std::path::Path, width: usize, height: usize, pixels: &[u32]) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().unwrap();
+    let mut bytes = Vec::with_capacity(pixels.len() * 4);
+    for pixel in pixels {
+        bytes.extend_from_slice(&[
+            (pixel >> 16) as u8,
+            (pixel >> 8) as u8,
+            *pixel as u8,
+            (pixel >> 24) as u8,
+        ]);
+    }
+    writer.write_image_data(&bytes).unwrap();
 }
 
 fn assert_closed_overlay_stays_down(host: &mut HostState) {

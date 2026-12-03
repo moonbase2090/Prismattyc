@@ -992,21 +992,45 @@ fn restore_worker(paths: &Paths, pending: &Path, stuck: Option<u32>) -> Vec<serd
         .unwrap_or_else(|| PathBuf::from("pmux"));
     let held = prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(true);
     let holder = prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&paths.socket);
-    if let Some(pid) = stuck.filter(|pid| holder == Some(*pid)) {
-        steps.start("Stopping the server that did not finish the hand-over");
-        if let Err(error) = stop_stuck(paths, pid) {
-            results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish and its server (pid {pid}) could not be stopped: {error:#}")}));
+    // Only a stuck old server refuses every request, so one that answers
+    // after a lost hand-over is the new server: it finished late.
+    let answering = stuck.and_then(|_| answering_server_version(paths));
+    match fallback_stop(stuck, held, holder, answering.is_some()) {
+        FallbackStop::KeepLateHandOff => {
+            let _ = std::fs::remove_file(pending);
+            let version = answering.unwrap_or_default();
+            results.push(json!({"component":"daemon","status":"updated_live","version":version,"detail":"the hand-over finished after the wait; the new server keeps the sessions"}));
+            steps.start("Checking the sessions");
+            results.push(kept_sessions(paths, workspace.session_names()));
+            steps.start("Reconciling the official plug-ins");
+            results.push(reconciled_plugins(paths));
             return results;
         }
-    } else if held {
-        steps.start("Stopping the old daemon");
-        // An orderly stop writes every pane's scrollback for the next server.
-        if let Err(error) = stop_daemon(&executable, paths) {
-            results.push(json!({"component":"daemon","status":"deferred","detail":format!("the old server could not be stopped, so its sessions keep running on it: {error:#}")}));
+        FallbackStop::KeepOtherHolder => {
+            let other =
+                holder.map_or_else(|| "another process".to_string(), |pid| format!("pid {pid}"));
+            results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish, and {other} now holds the server lock; it was left running. The saved sessions are in {}", pending.display())}));
             return results;
         }
-    } else {
-        steps.start("The old daemon has stopped");
+        FallbackStop::Stuck(pid) => {
+            steps.start("Stopping the server that did not finish the hand-over");
+            if let Err(error) = stop_stuck(paths, pid) {
+                results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish and its server (pid {pid}) could not be stopped: {error:#}")}));
+                return results;
+            }
+        }
+        FallbackStop::Running => {
+            steps.start("Stopping the old daemon");
+            // The server stops only while it runs exactly the saved sessions
+            // and panes, so nothing made after the save is lost.
+            if let Err(error) = stop_covered(&executable, paths, &workspace) {
+                let _ = std::fs::remove_file(pending);
+                results.push(json!({"component":"daemon","status":"deferred","detail":format!("the old server was not stopped, so its sessions keep running on it: {error:#}")}));
+                results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));
+                return results;
+            }
+        }
+        FallbackStop::Stopped => steps.start("The old daemon has stopped"),
     }
     // Written after the old server exits so its last checkpoint cannot
     // replace it.
@@ -1026,6 +1050,88 @@ fn restore_worker(paths: &Paths, pending: &Path, stuck: Option<u32>) -> Vec<serd
     steps.start("Reconciling the official plug-ins");
     results.push(reconciled_plugins(paths));
     results
+}
+
+/// What the restore worker does with the server before it restores.
+#[derive(Debug, PartialEq, Eq)]
+enum FallbackStop {
+    /// The hand-over finished after the wait: leave the new server running.
+    KeepLateHandOff,
+    /// After a lost hand-over, another process holds the lock: leave it.
+    KeepOtherHolder,
+    /// The server that accepted the hand-over still holds the lock, silent.
+    Stuck(u32),
+    /// The old server refused or skipped the hand-over: stop it in order.
+    Running,
+    /// Nothing holds the lock.
+    Stopped,
+}
+
+/// Decide [`FallbackStop`]. `stuck` is the pid of a server that accepted the
+/// hand-over and did not answer in time; `answering` says whether a server
+/// answers on the socket now.
+fn fallback_stop(
+    stuck: Option<u32>,
+    held: bool,
+    holder: Option<u32>,
+    answering: bool,
+) -> FallbackStop {
+    match stuck {
+        Some(_) if answering => FallbackStop::KeepLateHandOff,
+        Some(pid) if held && holder == Some(pid) => FallbackStop::Stuck(pid),
+        Some(_) if held => FallbackStop::KeepOtherHolder,
+        None if held => FallbackStop::Running,
+        _ => FallbackStop::Stopped,
+    }
+}
+
+/// The package version of the server answering on the socket, if any.
+fn answering_server_version(paths: &Paths) -> Option<String> {
+    match Client::connect(&paths.socket)
+        .ok()?
+        .request(|request_id| ControlRequest::ServerInfo {
+            version: PROTOCOL_VERSION,
+            request_id,
+        }) {
+        Ok(ControlResponseData::ServerInfo {
+            package_version, ..
+        }) => Some(package_version),
+        _ => None,
+    }
+}
+
+/// Stop the server in order, but only while it runs exactly the sessions and
+/// panes in `workspace`; it refuses otherwise and keeps running. Then wait
+/// for it to go, with `pmux stop`'s TERM and KILL if it does not.
+fn stop_covered(
+    executable: &Path,
+    paths: &Paths,
+    workspace: &prismattyc_mux::workspace::Workspace,
+) -> Result<()> {
+    let (session_ids, pane_ids) = workspace.session_and_pane_ids();
+    let mut client = Client::connect(&paths.socket)?;
+    let ControlResponseData::ClientRegistered { client_id } =
+        client.request(|request_id| ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id,
+        })?
+    else {
+        bail!("could not register restart coordinator");
+    };
+    let reply = client.request(|request_id| ControlRequest::ShutdownCovered {
+        version: PROTOCOL_VERSION,
+        request_id,
+        client_id,
+        session_ids,
+        pane_ids,
+    })?;
+    anyhow::ensure!(
+        matches!(reply, ControlResponseData::ShutdownAccepted),
+        "unexpected stop answer {reply:?}"
+    );
+    drop(client);
+    // An orderly stop writes every pane's scrollback for the next server.
+    stop_daemon(executable, paths)
 }
 
 /// Stop the server a failed hand-over left behind: it holds the instance
@@ -1340,6 +1446,47 @@ mod tests {
         assert_eq!(opts.except_pids, vec![7, 9]);
         assert!(parse(&args(&["--host", "--except-pid", "x"])).is_err());
         assert!(parse(&args(&["--host", "--except-pid"])).is_err());
+    }
+
+    #[test]
+    fn a_fallback_never_stops_a_server_that_took_over_or_another_holder() {
+        // The hand-over finished after the wait: on Unix the new server runs
+        // in the old process, so it has the old pid; on Windows a new pid.
+        assert_eq!(
+            fallback_stop(Some(7), true, Some(7), true),
+            FallbackStop::KeepLateHandOff
+        );
+        assert_eq!(
+            fallback_stop(Some(7), true, Some(9), true),
+            FallbackStop::KeepLateHandOff
+        );
+        // Someone else took the lock and does not answer yet: leave it.
+        assert_eq!(
+            fallback_stop(Some(7), true, Some(9), false),
+            FallbackStop::KeepOtherHolder
+        );
+        assert_eq!(
+            fallback_stop(Some(7), true, None, false),
+            FallbackStop::KeepOtherHolder
+        );
+        // Only the silent server that accepted the hand-over is stopped.
+        assert_eq!(
+            fallback_stop(Some(7), true, Some(7), false),
+            FallbackStop::Stuck(7)
+        );
+        assert_eq!(
+            fallback_stop(Some(7), false, None, false),
+            FallbackStop::Stopped
+        );
+        // No hand-over was accepted: the old server runs and stops in order.
+        assert_eq!(
+            fallback_stop(None, true, Some(7), true),
+            FallbackStop::Running
+        );
+        assert_eq!(
+            fallback_stop(None, false, None, false),
+            FallbackStop::Stopped
+        );
     }
 
     #[test]

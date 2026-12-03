@@ -1131,6 +1131,87 @@ def restart_hand_off_timeout(f):
             "sessions": "restored", "result": "PASS"}
 
 
+def saved_workspace(f, *names):
+    """A copy of the server's own checkpoint once it records `names`, as a
+    restart would have saved it before trying the hand-over."""
+    def checkpoint():
+        for path in (f.root / "data/prismattyc/workspaces").glob("*/workspace.json"):
+            saved = json.loads(path.read_text())
+            if set(names) <= {session["name"] for session in saved["sessions"]}:
+                return path.read_text()
+        return None
+    pending = f.root / "pending-workspace.json"
+    pending.write_text(wait_for(checkpoint, f"a checkpoint naming {names}"))
+    return pending
+
+
+def restore_worker(f, pending, *extra):
+    """Run the restart's detached restore step directly and read its receipt."""
+    receipt = f.root / "restore-receipt.json"
+    receipt.unlink(missing_ok=True)
+    f.cli("restart", "--daemon", "--worker", "--restore-from", str(pending), "--receipt", str(receipt), *extra)
+    return json.loads(receipt.read_text())
+
+
+def restart_late_hand_off(f):
+    """A hand-over that finishes after the restart stopped waiting is left running."""
+    f.daemon()
+    pane_id, pid = live_session(f)
+    server_pid = int(wait_for(lambda: f.socket.with_suffix(".pid").read_text(), "pid file"))
+    pending = saved_workspace(f, "live")
+    saved = pending.read_text()
+    answer = request_handoff(f, f.binaries / "pmuxd")
+    assert answer["status"] == "ok", answer
+    def new_server():
+        try:
+            return f.request("server_info")["pid"] == server_pid
+        except (AssertionError, OSError):
+            return False
+    wait_for(new_server, "the new server")
+    # On Unix the new server runs in the old process, so the lock holder has
+    # the pid that accepted the hand-over; on Windows it is another process.
+    for stuck in (server_pid, os.getpid()):
+        pending.write_text(saved)
+        report = restore_worker(f, pending, "--stuck-pid", str(stuck))
+        daemon = component(report, "daemon")
+        assert [c["status"] for c in daemon] == ["updated_live"], (stuck, report)
+        assert "finished after the wait" in daemon[0]["detail"], report
+        sessions = component(report, "sessions")
+        assert len(sessions) == 1 and "live" in sessions[0]["kept"], report
+        pane = pane_of(f, "live")
+        assert pane["id"] == pane_id and pane["child_pid"] == pid, (stuck, pane)
+        os.kill(pid, 0)
+        assert f.request("server_info")["pid"] == server_pid, "the new server must keep running"
+        assert not pending.exists(), "the saved copy is no longer needed"
+    return {"case": "restart-late-hand-off", "same_pid": "kept", "other_pid": "kept", "pids": "kept",
+            "result": "PASS"}
+
+
+def restart_keeps_a_later_session(f):
+    """The fallback stops the server only while it runs exactly the saved sessions."""
+    f.daemon()
+    pane_id, pid = live_session(f)
+    pending = saved_workspace(f, "live")
+    # Another client makes a session after the restart saved the sessions.
+    late_id, late_pid = live_session(f, "late")
+    report = restore_worker(f, pending)
+    daemon = component(report, "daemon")
+    assert [c["status"] for c in daemon] == ["deferred"], report
+    assert "changed after they were saved" in daemon[0]["detail"], report
+    for name, kept in (("live", pid), ("late", late_pid)):
+        assert pane_of(f, name)["child_pid"] == kept, name
+        os.kill(kept, 0)
+    # Saved again with both, the same fallback stops and restores them all.
+    pending = saved_workspace(f, "live", "late")
+    report = restore_worker(f, pending)
+    assert [c["status"] for c in component(report, "daemon")] == ["restarted"], report
+    sessions = component(report, "sessions")
+    assert len(sessions) == 1 and {"live", "late"} <= set(sessions[0]["restored"]), report
+    assert pane_of(f, "late")["child_pid"] != late_pid, "a restore starts the program again"
+    return {"case": "restart-keeps-a-later-session", "changed": "deferred", "unchanged": "restored",
+            "result": "PASS"}
+
+
 def live_update_launch_forms(f):
     """The first pane's program keeps its pid whether it was given after -- or positionally."""
     kept = []
@@ -1159,13 +1240,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-keeps-a-later-session", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-keeps-a-later-session"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -1194,7 +1275,9 @@ def main():
                           "restart-hands-off": lambda: restart_hands_off(fixture),
                           "restart-falls-back": lambda: restart_falls_back(fixture),
                           "restart-hand-off-timeout": lambda: restart_hand_off_timeout(fixture),
-                          "restart-previous": lambda: restart_previous(fixture)}[name]()
+                          "restart-previous": lambda: restart_previous(fixture),
+                          "restart-late-hand-off": lambda: restart_late_hand_off(fixture),
+                          "restart-keeps-a-later-session": lambda: restart_keeps_a_later_session(fixture)}[name]()
                 print(json.dumps(result), flush=True)
             finally:
                 if args.out:

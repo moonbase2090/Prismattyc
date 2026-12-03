@@ -223,3 +223,17 @@ fn an_older_generation_server_is_handed_over_or_left_running() {
     assert_eq!(proof["handed_over"], "kept");
     assert_eq!(proof["refused"], "deferred");
 }
+
+#[test]
+fn a_hand_off_that_finishes_late_keeps_its_sessions_running() {
+    let proof = run("restart-late-hand-off");
+    assert_eq!(proof["same_pid"], "kept");
+    assert_eq!(proof["other_pid"], "kept");
+}
+
+#[test]
+fn a_fallback_never_stops_a_session_made_after_the_save() {
+    let proof = run("restart-keeps-a-later-session");
+    assert_eq!(proof["changed"], "deferred");
+    assert_eq!(proof["unchanged"], "restored");
+}

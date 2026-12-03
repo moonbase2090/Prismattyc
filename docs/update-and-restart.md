@@ -156,8 +156,12 @@ cannot (an older release on either side, or a pane that does not pause in
 time), nothing changes and the restart below runs instead. If the new server
 fails to start after the hand-over, or does not answer within 20 seconds, the
 server it left behind is stopped and the sessions come back from the saved
-workspace as after a restart. Set `live_update = false` in the `[mux]` section
-of the config file to always restart instead.
+workspace as after a restart. A new server that answers after those 20 seconds
+has the sessions: it is left running and the restart reports them as kept.
+The restart stops the old server only while it runs exactly the sessions and
+panes it saved. When one was opened or closed in the meantime, the server keeps
+running and the restart is deferred. Set `live_update = false` in the `[mux]`
+section of the config file to always restart instead.
 
 ### Pane holders on Windows
 

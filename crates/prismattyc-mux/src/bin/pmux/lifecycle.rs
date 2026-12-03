@@ -287,6 +287,20 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                             results.push(json!({"component":"daemon","status":"deferred","live_only":true,"detail":detail}));
                             held_back = true;
                         }
+                        LiveUpdate::Lost(reason)
+                            if opts.live_only
+                                && prismattyc_mux::daemon_lock::DaemonLock::is_held(
+                                    &paths.socket,
+                                )
+                                .unwrap_or(true) =>
+                        {
+                            // The hand-over was accepted and did not finish in
+                            // time. Whatever holds the lock may be the new
+                            // server still taking over the panes: leave it
+                            // running, and let the caller ask before a stop.
+                            results.push(json!({"component":"daemon","status":"deferred","live_only":true,"detail":format!("{reason}; the server still holds the sessions and was left running")}));
+                            held_back = true;
+                        }
                         LiveUpdate::Off | LiveUpdate::Refused(_) | LiveUpdate::Lost(_) => {
                             if let LiveUpdate::Refused(reason) | LiveUpdate::Lost(reason) = &live {
                                 results.push(json!({"component":"daemon","status":"live_update_skipped","detail":reason}));

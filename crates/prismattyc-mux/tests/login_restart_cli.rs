@@ -1542,6 +1542,75 @@ fn first_watched_match(
 /// A restart the user was not asked about may only hand the sessions to
 /// the new server. When that cannot happen it stops nothing and says so,
 /// and the app asks before stopping them another way.
+/// A hand-over the old server accepted and the new one never finishes: the
+/// new server would run in the old process and hold its lock, so a restart
+/// that may only hand the sessions over leaves it running and says so, for
+/// the app to ask before anything stops.
+#[cfg(unix)]
+#[test]
+fn a_live_only_restart_leaves_a_server_whose_hand_over_never_finishes() {
+    let root = temp_root("live-only-lost");
+    // The installed release's server takes the hand-over and then hangs in
+    // place: the same process, holding the lock and the panes, never
+    // answering. Any other use runs the real server.
+    let current = root.join("data/prismattyc/updates/current");
+    std::fs::create_dir_all(&current).unwrap();
+    let hangs = current.join("pmuxd");
+    std::fs::write(
+        &hangs,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" --handoff-fd \"*) exec tail -f /dev/null;; esac\nexec '{}' \"$@\"\n",
+            env!("CARGO_BIN_EXE_pmuxd")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hangs, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let socket = socket_path(&root);
+    let mut server = start_server(&socket, &root);
+    let pmux = |args: &[&str]| pmux(&socket, &root, &[], args);
+    ok(&pmux(&["new", "--no-attach", "kept"]));
+    let file = root.join("configuration.json");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let _ = std::fs::remove_file(&file);
+        ok(&pmux(&["session-config", "save", file.to_str().unwrap()]));
+        if pmux(&["session-config", "check", file.to_str().unwrap()])
+            .status
+            .success()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the sessions never settled");
+    }
+    let restarted = ok(&pmux(&[
+        "restart",
+        "--daemon",
+        "--stop-sessions",
+        "--consented-config",
+        file.to_str().unwrap(),
+        "--live-only",
+        "--worker",
+        "--json",
+    ]));
+    assert!(
+        restarted.contains(r#""live_only":true"#) && restarted.contains(r#""status":"deferred""#),
+        "{restarted}"
+    );
+    assert!(restarted.contains("left running"), "{restarted}");
+    assert!(
+        !restarted.contains(r#""status":"restarted""#),
+        "{restarted}"
+    );
+    // The process that took the hand-over still runs and holds the lock.
+    assert!(
+        server.child.try_wait().unwrap().is_none(),
+        "the server was stopped"
+    );
+    assert!(prismattyc_mux::daemon_lock::DaemonLock::is_held(&socket).unwrap());
+    drop(server);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn a_live_only_restart_stops_nothing_when_the_hand_over_cannot_happen() {
     let root = temp_root("live-only");

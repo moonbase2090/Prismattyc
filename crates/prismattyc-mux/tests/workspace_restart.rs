@@ -212,9 +212,16 @@ fn a_refused_hand_off_restores_the_sessions_without_asking() {
 }
 
 #[test]
-fn a_hand_off_that_never_answers_fails_closed_and_restores() {
+fn a_hand_off_that_never_answers_fails_closed_and_leaves_its_server_running() {
     let proof = run("restart-hand-off-timeout");
-    assert_eq!(proof["sessions"], "restored");
+    assert_eq!(proof["sessions"], "left running");
+}
+
+#[test]
+fn a_silent_server_after_an_accepted_hand_over_is_left_running() {
+    let proof = run("restart-silent-hand-off");
+    assert_eq!(proof["server"], "left running");
+    assert_eq!(proof["pane"], "kept");
 }
 
 #[test]

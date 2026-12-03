@@ -995,7 +995,13 @@ fn restore_worker(paths: &Paths, pending: &Path, stuck: Option<u32>) -> Vec<serd
     // Only a stuck old server refuses every request, so one that answers
     // after a lost hand-over is the new server: it finished late.
     let answering = stuck.and_then(|_| answering_server_version(paths));
-    match fallback_stop(stuck, held, holder, answering.is_some()) {
+    match fallback_stop(
+        stuck,
+        held,
+        holder,
+        answering.is_some(),
+        SUCCESSOR_SHARES_PID,
+    ) {
         FallbackStop::KeepLateHandOff => {
             let _ = std::fs::remove_file(pending);
             let version = answering.unwrap_or_default();
@@ -1012,6 +1018,10 @@ fn restore_worker(paths: &Paths, pending: &Path, stuck: Option<u32>) -> Vec<serd
             results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish, and {other} now holds the server lock; it was left running. The saved sessions are in {}", pending.display())}));
             return results;
         }
+        FallbackStop::KeepIndeterminate(pid) => {
+            results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish in time, and the server (pid {pid}) still holds the server lock without answering. It may still be taking over the sessions, so it was left running. If it never answers, run pmux restart --daemon --stop-sessions. The saved sessions are in {}", pending.display())}));
+            return results;
+        }
         FallbackStop::Stuck(pid) => {
             steps.start("Stopping the server that did not finish the hand-over");
             if let Err(error) = stop_stuck(paths, pid) {
@@ -1023,11 +1033,20 @@ fn restore_worker(paths: &Paths, pending: &Path, stuck: Option<u32>) -> Vec<serd
             steps.start("Stopping the old daemon");
             // The server stops only while it runs exactly the saved sessions
             // and panes, so nothing made after the save is lost.
-            if let Err(error) = stop_covered(&executable, paths, &workspace) {
-                let _ = std::fs::remove_file(pending);
-                results.push(json!({"component":"daemon","status":"deferred","detail":format!("the old server was not stopped, so its sessions keep running on it: {error:#}")}));
-                results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));
-                return results;
+            match stop_covered(paths, &workspace) {
+                Err(error) => {
+                    let _ = std::fs::remove_file(pending);
+                    results.push(json!({"component":"daemon","status":"deferred","detail":format!("the old server was not stopped, so its sessions keep running on it: {error:#}")}));
+                    results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));
+                    return results;
+                }
+                Ok(CoveredStop::OtherHolder(other)) => {
+                    let other = other
+                        .map_or_else(|| "another process".to_string(), |pid| format!("pid {pid}"));
+                    results.push(json!({"component":"daemon","status":"failed","detail":format!("the old server stopped, and {other} now holds the server lock; it was left running. The saved sessions are in {}", pending.display())}));
+                    return results;
+                }
+                Ok(CoveredStop::Stopped) => {}
             }
         }
         FallbackStop::Stopped => steps.start("The old daemon has stopped"),
@@ -1059,7 +1078,12 @@ enum FallbackStop {
     KeepLateHandOff,
     /// After a lost hand-over, another process holds the lock: leave it.
     KeepOtherHolder,
-    /// The server that accepted the hand-over still holds the lock, silent.
+    /// The server that accepted the hand-over still holds the lock, silent,
+    /// and its replacement would have its pid: it may be that replacement,
+    /// still taking over the panes. Leave it running.
+    KeepIndeterminate(u32),
+    /// The server that accepted the hand-over still holds the lock, silent,
+    /// and a replacement would have a pid of its own: it is the old server.
     Stuck(u32),
     /// The old server refused or skipped the hand-over: stop it in order.
     Running,
@@ -1067,17 +1091,26 @@ enum FallbackStop {
     Stopped,
 }
 
+/// On Unix the new server runs in the old server's process (it execs in
+/// place), so it keeps the old pid. On Windows it is a new process.
+const SUCCESSOR_SHARES_PID: bool = cfg!(unix);
+
 /// Decide [`FallbackStop`]. `stuck` is the pid of a server that accepted the
 /// hand-over and did not answer in time; `answering` says whether a server
-/// answers on the socket now.
+/// answers on the socket now; `successor_shares_pid` whether the new server
+/// would run under the accepting server's pid.
 fn fallback_stop(
     stuck: Option<u32>,
     held: bool,
     holder: Option<u32>,
     answering: bool,
+    successor_shares_pid: bool,
 ) -> FallbackStop {
     match stuck {
         Some(_) if answering => FallbackStop::KeepLateHandOff,
+        Some(pid) if held && holder == Some(pid) && successor_shares_pid => {
+            FallbackStop::KeepIndeterminate(pid)
+        }
         Some(pid) if held && holder == Some(pid) => FallbackStop::Stuck(pid),
         Some(_) if held => FallbackStop::KeepOtherHolder,
         None if held => FallbackStop::Running,
@@ -1100,16 +1133,43 @@ fn answering_server_version(paths: &Paths) -> Option<String> {
     }
 }
 
+/// How an orderly, covered stop ended.
+#[derive(Debug, PartialEq, Eq)]
+enum CoveredStop {
+    /// The server that accepted the stop is gone and nothing holds the lock.
+    Stopped,
+    /// It is gone, but another server (pid if recorded) holds the lock now.
+    OtherHolder(Option<u32>),
+}
+
+/// After the server `stopped` let go of the lock: whether another took it.
+fn after_covered_stop(held: bool, holder: Option<u32>, stopped: u32) -> CoveredStop {
+    if held && holder != Some(stopped) {
+        CoveredStop::OtherHolder(holder)
+    } else {
+        CoveredStop::Stopped
+    }
+}
+
 /// Stop the server in order, but only while it runs exactly the sessions and
 /// panes in `workspace`; it refuses otherwise and keeps running. Then wait
-/// for it to go, with `pmux stop`'s TERM and KILL if it does not.
+/// for that server, by its pid, to let go of the lock, with TERM and KILL if
+/// it does not; the socket is not looked up again, so a server that starts
+/// meanwhile is never the one stopped.
 fn stop_covered(
-    executable: &Path,
     paths: &Paths,
     workspace: &prismattyc_mux::workspace::Workspace,
-) -> Result<()> {
+) -> Result<CoveredStop> {
     let (session_ids, pane_ids) = workspace.session_and_pane_ids();
     let mut client = Client::connect(&paths.socket)?;
+    let ControlResponseData::ServerInfo { pid, .. } =
+        client.request(|request_id| ControlRequest::ServerInfo {
+            version: PROTOCOL_VERSION,
+            request_id,
+        })?
+    else {
+        bail!("could not learn which server to stop");
+    };
     let ControlResponseData::ClientRegistered { client_id } =
         client.request(|request_id| ControlRequest::RegisterClient {
             version: PROTOCOL_VERSION,
@@ -1130,14 +1190,27 @@ fn stop_covered(
         "unexpected stop answer {reply:?}"
     );
     drop(client);
-    // An orderly stop writes every pane's scrollback for the next server.
-    stop_daemon(executable, paths)
+    // An orderly stop writes every pane's scrollback for the next server:
+    // give it the grace period before any signal.
+    end_holder(paths, pid, true)?;
+    Ok(after_covered_stop(
+        prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(true),
+        prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&paths.socket),
+        pid,
+    ))
 }
 
 /// Stop the server a failed hand-over left behind: it holds the instance
 /// lock under the old server's process id and answers nothing, so an orderly
 /// stop cannot reach it. TERM, then KILL, each with a grace period.
 fn stop_stuck(paths: &Paths, pid: u32) -> Result<()> {
+    end_holder(paths, pid, false)
+}
+
+/// Wait for server `pid` to let go of the lock, after a grace period first
+/// when it is already `stopping`, then with TERM and KILL. A signal is sent
+/// only while `pid` is still the recorded lock holder.
+fn end_holder(paths: &Paths, pid: u32, stopping: bool) -> Result<()> {
     let released = |grace: Duration| {
         let deadline = Instant::now() + grace;
         loop {
@@ -1152,7 +1225,12 @@ fn stop_stuck(paths: &Paths, pid: u32) -> Result<()> {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    signal(pid, prismattyc_mux::platform::Signal::TERM)?;
+    if stopping && released(STOP_GRACE) {
+        return Ok(());
+    }
+    if prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&paths.socket) == Some(pid) {
+        signal(pid, prismattyc_mux::platform::Signal::TERM)?;
+    }
     if released(STOP_GRACE) {
         return Ok(());
     }
@@ -1453,39 +1531,62 @@ mod tests {
         // The hand-over finished after the wait: on Unix the new server runs
         // in the old process, so it has the old pid; on Windows a new pid.
         assert_eq!(
-            fallback_stop(Some(7), true, Some(7), true),
+            fallback_stop(Some(7), true, Some(7), true, true),
             FallbackStop::KeepLateHandOff
         );
         assert_eq!(
-            fallback_stop(Some(7), true, Some(9), true),
+            fallback_stop(Some(7), true, Some(9), true, true),
             FallbackStop::KeepLateHandOff
         );
         // Someone else took the lock and does not answer yet: leave it.
         assert_eq!(
-            fallback_stop(Some(7), true, Some(9), false),
+            fallback_stop(Some(7), true, Some(9), false, true),
             FallbackStop::KeepOtherHolder
         );
         assert_eq!(
-            fallback_stop(Some(7), true, None, false),
+            fallback_stop(Some(7), true, None, false, true),
             FallbackStop::KeepOtherHolder
         );
-        // Only the silent server that accepted the hand-over is stopped.
+        // The silent server that accepted the hand-over is stopped only where
+        // a replacement would have a pid of its own (Windows). Where the
+        // replacement takes over the old pid (Unix), the silent holder may be
+        // that replacement still taking over the panes: it is left running.
         assert_eq!(
-            fallback_stop(Some(7), true, Some(7), false),
+            fallback_stop(Some(7), true, Some(7), false, false),
             FallbackStop::Stuck(7)
         );
         assert_eq!(
-            fallback_stop(Some(7), false, None, false),
+            fallback_stop(Some(7), true, Some(7), false, true),
+            FallbackStop::KeepIndeterminate(7)
+        );
+        assert_eq!(
+            fallback_stop(Some(7), false, None, false, true),
             FallbackStop::Stopped
         );
         // No hand-over was accepted: the old server runs and stops in order.
         assert_eq!(
-            fallback_stop(None, true, Some(7), true),
+            fallback_stop(None, true, Some(7), true, true),
             FallbackStop::Running
         );
         assert_eq!(
-            fallback_stop(None, false, None, false),
+            fallback_stop(None, false, None, false, true),
             FallbackStop::Stopped
+        );
+    }
+
+    #[test]
+    fn a_covered_stop_never_counts_another_server_as_stopped() {
+        // The server that accepted the stop let go and nothing holds the lock.
+        assert_eq!(after_covered_stop(false, None, 7), CoveredStop::Stopped);
+        assert_eq!(after_covered_stop(false, Some(7), 7), CoveredStop::Stopped);
+        // Another server took the lock meanwhile: it is not the one to stop.
+        assert_eq!(
+            after_covered_stop(true, Some(9), 7),
+            CoveredStop::OtherHolder(Some(9))
+        );
+        assert_eq!(
+            after_covered_stop(true, None, 7),
+            CoveredStop::OtherHolder(None)
         );
     }
 

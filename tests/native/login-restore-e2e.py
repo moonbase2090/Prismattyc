@@ -1105,7 +1105,9 @@ def restart_previous(f):
 
 
 def restart_hand_off_timeout(f):
-    """A hand-over that never answers fails closed within its deadline and restores the sessions."""
+    """A hand-over that never answers fails closed within its deadline: the
+    silent server has the pid a replacement would have, so it may still be
+    taking over the panes, and it is left running with them."""
     f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
     # The exec'd server hangs in place: the same process, named pmuxd with the
     # same arguments, holding the panes and the instance lock, never answering.
@@ -1117,18 +1119,21 @@ def restart_hand_off_timeout(f):
     f.env["PMUX_HANDOFF_WAIT_MS"] = "2000"
     f.daemon()
     pane_id, pid = live_session(f)
+    server_pid = int(wait_for(lambda: f.socket.with_suffix(".pid").read_text(), "pid file"))
     started = time.monotonic()
     receipt = last_json(f.cli("restart", "--json"))
     elapsed = time.monotonic() - started
     assert elapsed < 18, f"the restart took {elapsed:.1f}s"
     daemon = component(receipt, "daemon")
-    assert [c["status"] for c in daemon] == ["live_update_failed", "restarted"], receipt
+    assert [c["status"] for c in daemon] == ["live_update_failed", "failed"], receipt
     assert "did not answer in 2s" in daemon[0]["detail"], receipt
-    sessions = component(receipt, "sessions")
-    assert len(sessions) == 1 and sorted(sessions[0]["restored"]) == ["default", "live"], receipt
-    assert pane_of(f, "live")["child_pid"] != pid
+    assert "left running" in daemon[1]["detail"], receipt
+    assert not component(receipt, "sessions"), "nothing was restored over the running server"
+    # The silent server and the pane's program both still run.
+    os.kill(server_pid, 0)
+    os.kill(pid, 0)
     return {"case": "restart-hand-off-timeout", "failed_closed_within_s": round(elapsed, 1),
-            "sessions": "restored", "result": "PASS"}
+            "sessions": "left running", "result": "PASS"}
 
 
 def saved_workspace(f, *names):
@@ -1187,6 +1192,39 @@ def restart_late_hand_off(f):
             "result": "PASS"}
 
 
+def restart_silent_hand_off(f):
+    """The worker meets a server that holds the lock under the accepting pid
+    and does not answer yet, as a new server still taking over the panes
+    would. It is left running, and keeps its panes once it answers."""
+    f.daemon()
+    pane_id, pid = live_session(f)
+    server_pid = int(wait_for(lambda: f.socket.with_suffix(".pid").read_text(), "pid file"))
+    pending = saved_workspace(f, "live")
+    # Silent from before the worker starts until after it has decided.
+    os.kill(server_pid, signal.SIGSTOP)
+    try:
+        report = restore_worker(f, pending, "--stuck-pid", str(server_pid))
+        os.kill(server_pid, 0)
+    finally:
+        os.kill(server_pid, signal.SIGCONT)
+    daemon = component(report, "daemon")
+    assert [c["status"] for c in daemon] == ["failed"], report
+    assert "left running" in daemon[0]["detail"], report
+    assert not component(report, "sessions"), report
+    assert pending.exists(), "the saved copy stays for a manual restore"
+    def answers():
+        try:
+            return f.request("server_info")["pid"] == server_pid
+        except (AssertionError, OSError):
+            return False
+    wait_for(answers, "the server to answer again")
+    pane = pane_of(f, "live")
+    assert pane["id"] == pane_id and pane["child_pid"] == pid, pane
+    os.kill(pid, 0)
+    return {"case": "restart-silent-hand-off", "server": "left running", "pane": "kept",
+            "result": "PASS"}
+
+
 def restart_keeps_a_later_session(f):
     """The fallback stops the server only while it runs exactly the saved sessions."""
     f.daemon()
@@ -1240,13 +1278,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-keeps-a-later-session", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-silent-hand-off", "restart-keeps-a-later-session", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-keeps-a-later-session"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-silent-hand-off", "restart-keeps-a-later-session"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -1277,6 +1315,7 @@ def main():
                           "restart-hand-off-timeout": lambda: restart_hand_off_timeout(fixture),
                           "restart-previous": lambda: restart_previous(fixture),
                           "restart-late-hand-off": lambda: restart_late_hand_off(fixture),
+                          "restart-silent-hand-off": lambda: restart_silent_hand_off(fixture),
                           "restart-keeps-a-later-session": lambda: restart_keeps_a_later_session(fixture)}[name]()
                 print(json.dumps(result), flush=True)
             finally:

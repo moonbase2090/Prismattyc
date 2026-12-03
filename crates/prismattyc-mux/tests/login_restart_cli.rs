@@ -14,11 +14,20 @@ use support::clear_command_env;
 fn temp_root(kind: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "pmux-{kind}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    // A fresh directory every time: an earlier run with the same process ID
+    // may have left one behind, and its files must not leak into this run.
+    let dir = loop {
+        let dir = std::env::temp_dir().join(format!(
+            "pmux-{kind}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create {}: {error}", dir.display()),
+        }
+    };
     std::fs::create_dir_all(dir.join("home")).unwrap();
     std::fs::create_dir_all(dir.join("config")).unwrap();
     std::fs::create_dir_all(dir.join("data")).unwrap();
@@ -235,7 +244,10 @@ fn host_stub(root: &Path) -> PathBuf {
     if !stub.exists() {
         std::fs::write(
             &stub,
-            "#!/bin/sh\nif [ -p \"$0.fifo\" ]; then echo \"$*\" > \"$0.fifo\"; else echo \"$*\" >> \"$0.calls\"; fi\n",
+            // `1<>` opens the FIFO for reading and writing, which never waits
+            // for a reader: a launch that comes after the test stopped
+            // listening still writes its line and exits.
+            "#!/bin/sh\nif [ -p \"$0.fifo\" ]; then echo \"$*\" 1<> \"$0.fifo\"; else echo \"$*\" >> \"$0.calls\"; fi\n",
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -243,43 +255,128 @@ fn host_stub(root: &Path) -> PathBuf {
     stub
 }
 
-/// The read end of the stand-in app's FIFO, opened before the launch so the
-/// stand-in's write never blocks.
-struct HostLaunches(std::fs::File);
+/// Makes a FIFO at `path`; it must not exist yet.
+fn make_fifo(path: &Path) {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated string.
+    let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(
+        made,
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+/// The stand-in app's FIFO, held open for reading before the launch. It is
+/// opened for writing too, so it never reports a hang-up between launches.
+/// Dropping it removes the FIFO, so later launches go to `host-stub.calls`.
+struct HostLaunches {
+    file: std::fs::File,
+    fifo: PathBuf,
+}
 
 impl HostLaunches {
     fn open(root: &Path) -> Self {
         use std::os::unix::fs::OpenOptionsExt;
         let fifo = host_stub(root).with_extension("fifo");
-        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: `path` is a valid NUL-terminated string.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
+        make_fifo(&fifo);
         let file = std::fs::OpenOptions::new()
             .read(true)
+            .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(&fifo)
             .unwrap();
-        Self(file)
+        Self { file, fifo }
     }
 
     /// The arguments of the next launch, or "" when none comes in `timeout`.
     fn next(&self, timeout: Duration) -> String {
         use std::io::Read;
         use std::os::fd::AsRawFd;
-        let mut ready = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd for the duration of the call.
-        let polled = unsafe { libc::poll(&mut ready, 1, timeout.as_millis() as libc::c_int) };
-        if polled <= 0 {
-            return String::new();
+        let deadline = Instant::now() + timeout;
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let mut ready = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for the duration of the call.
+            let polled = unsafe { libc::poll(&mut ready, 1, left.as_millis() as libc::c_int) };
+            if polled <= 0 {
+                return String::new();
+            }
+            let mut byte = [0u8; 1];
+            match (&self.file).read(&mut byte) {
+                Ok(1) => line.push(byte[0]),
+                Ok(_) => return String::new(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("read {}: {error}", self.fifo.display()),
+            }
         }
-        let mut text = String::new();
-        let _ = (&self.0).read_to_string(&mut text);
-        text
+        String::from_utf8_lossy(&line).into_owned()
     }
+}
+
+impl Drop for HostLaunches {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.fifo);
+    }
+}
+
+/// Runs the stand-in app with `args` and says whether it exited in `timeout`.
+/// A stand-in that never exits is killed, so the test can fail cleanly.
+fn stand_in_exits(root: &Path, args: &[&str], timeout: Duration) -> bool {
+    let mut child = prismattyc_process::spawn(Command::new(host_stub(root)).args(args)).unwrap();
+    let pid = child.id();
+    let (sent, exited) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = sent.send(());
+    });
+    let done = exited.recv_timeout(timeout).is_ok();
+    if !done {
+        // SAFETY: `pid` is our own child, which the waiter has not reaped.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    waiter.join().unwrap();
+    done
+}
+
+/// A launch can come after the test stopped waiting for it: the receiver
+/// timed out, failed its assertion and closed the FIFO. The stand-in must
+/// still exit, or it stays behind with nobody to read its line.
+#[test]
+fn a_late_launch_never_leaves_the_stand_in_app_waiting() {
+    let root = temp_root("late-launch");
+    // The receiver came and went, and left its FIFO in place.
+    let fifo = host_stub(&root).with_extension("fifo");
+    make_fifo(&fifo);
+    assert!(
+        stand_in_exits(&root, &["--attach-title", "late"], Duration::from_secs(10)),
+        "the stand-in app must exit when nobody reads its FIFO"
+    );
+    std::fs::remove_file(&fifo).unwrap();
+
+    // A receiver reads every launch, not only the first.
+    let launches = HostLaunches::open(&root);
+    for title in ["first", "second"] {
+        assert!(stand_in_exits(
+            &root,
+            &["--attach-title", title],
+            Duration::from_secs(10)
+        ));
+        assert_eq!(
+            launches.next(Duration::from_secs(10)),
+            format!("--attach-title {title}\n")
+        );
+    }
+    drop(launches);
+    assert!(!fifo.exists(), "the receiver removes its FIFO");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn apply_isolation(command: &mut Command, root: &Path) {
@@ -1675,7 +1772,9 @@ fn consented_restart_and_restore_keep_every_space_member() {
     assert!(sessions.contains("\"alpha\""), "{sessions}");
     assert!(sessions.contains("\"beta\""), "{sessions}");
     ok(&pmux(&["stop"]));
+    drop(launches);
     drop(server);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// One saved command with a line break must not abort the restore. The seat

@@ -62,11 +62,23 @@ impl Drop for ChildGuard {
 #[test]
 fn real_window_paint_reaches_the_backend() {
     if std::env::var_os(CHILD_ENV).is_some() {
-        paint_in_real_window(false);
+        paint_in_real_window(false, false);
         std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
         return;
     }
     run_in_private_display(TEST_NAME);
+}
+
+/// The chrome damage cases repaint each change several times over, so they get
+/// a window of their own and the display timeout of their own.
+#[test]
+fn real_window_chrome_changes_reach_the_backend() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        paint_in_real_window(false, true);
+        std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
+        return;
+    }
+    run_in_private_display("render_window_tests::real_window_chrome_changes_reach_the_backend");
 }
 
 #[test]
@@ -496,18 +508,19 @@ fn private_child_removes_env(name: &str) -> bool {
 
 pub(super) fn restore_in_private_window() {
     if std::env::var_os(CHILD_ENV).is_some() {
-        paint_in_real_window(true);
+        paint_in_real_window(true, false);
         std::fs::write(std::env::var_os(RESULT_ENV).unwrap(), b"complete").unwrap();
     } else {
         run_in_private_display("restore_prompt::tests::real_window_choices");
     }
 }
 
-fn paint_in_real_window(restore_only: bool) {
+fn paint_in_real_window(restore_only: bool, damage_only: bool) {
     struct PaintProof {
         app: App,
         painted: bool,
         restore_only: bool,
+        damage_only: bool,
     }
     impl ApplicationHandler<UserAction> for PaintProof {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -545,6 +558,13 @@ fn paint_in_real_window(restore_only: bool) {
                 host.render_frame.cells_painted > 0,
                 "the real backend must rasterize the pane, not return a no-op success"
             );
+            if self.damage_only {
+                chrome_damage_tests::verify(host);
+                self.painted = true;
+                self.app.windows.clear();
+                event_loop.exit();
+                return;
+            }
             if std::env::var_os("PRISMATTYC_TEST_BORDER_BENCH").is_some() {
                 measure_border_frame_cost(host);
                 self.painted = true;
@@ -609,6 +629,7 @@ fn paint_in_real_window(restore_only: bool) {
         app,
         painted: false,
         restore_only,
+        damage_only,
     };
     event_loop.run_app(&mut proof).unwrap();
     assert!(proof.painted, "the event loop must run the paint assertion");
@@ -1385,7 +1406,7 @@ fn verify_pixels_and_overlays(host: &mut HostState) {
 
 fn verify_background(host: &mut HostState) {
     let plain = frame(host);
-    host.background_png = Some(RED_PNG.to_vec());
+    set_background_png(host, Some(RED_PNG.to_vec()));
     host.background_opacity = 1.0;
     host.background_blur_px = 0;
     let image = frame(host);
@@ -1423,7 +1444,7 @@ fn verify_background(host: &mut HostState) {
         "cached background must adopt the new alpha"
     );
     host.window_alpha = OPAQUE_ALPHA;
-    host.background_png = None;
+    set_background_png(host, None);
     host.background = None;
     assert_eq!(frame(host), plain);
 }
@@ -1580,14 +1601,14 @@ fn verify_light_cycle_settles_without_head_trails(host: &mut HostState) {
     verify_activity_expiration_during_sweep(host);
     verify_mail_scroll_during_sweep(host);
     verify_light_cycle_frames(host, None);
-    host.background_png = Some(RED_PNG.to_vec());
+    set_background_png(host, Some(RED_PNG.to_vec()));
     host.background_opacity = 1.0;
     host.background_blur_px = 0;
     host.window_alpha = 127;
     // Configured images force a full raster and restore the cached RGB before
     // pane alpha is applied. Check this path with a translucent surface too.
     verify_light_cycle_frames(host, Some(FullRepaintReason::Fallback));
-    host.background_png = None;
+    set_background_png(host, None);
     host.background = None;
     host.window_alpha = OPAQUE_ALPHA;
     frame(host);
@@ -2454,7 +2475,7 @@ fn paint_full(host: &mut HostState, pixels: &mut [u32]) -> RenderFrame {
 }
 
 /// Render a full-frame oracle without changing the host state used by the test.
-fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
+pub(super) fn full_frame_oracle(host: &mut HostState) -> Vec<u32> {
     let size = host.window.inner_size();
     let mut pixels = vec![0x12345678; size.width as usize * size.height as usize];
     let saved_frame = host.render_frame;

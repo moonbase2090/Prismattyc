@@ -1715,6 +1715,23 @@ fn verify_mail_scroll_during_sweep(host: &mut HostState) {
 }
 
 fn verify_activity_expiration_during_sweep(host: &mut HostState) {
+    // Paint places the sweep head by the clock, about one pixel every few
+    // seconds at this length. A slow runner could move it a pixel between a
+    // retained paint and its full-repaint oracle, so a running sweep is set
+    // back to the same point before each of them.
+    fn pin_sweep(host: &mut HostState) {
+        if host.border_anim.is_some() {
+            host.border_anim = Some(sweep_started_long_ago());
+        }
+    }
+    let paint = |host: &mut HostState, retained: &mut [u32]| {
+        pin_sweep(host);
+        paint_retained(host, retained)
+    };
+    let oracle = |host: &mut HostState| {
+        pin_sweep(host);
+        full_frame_oracle(host)
+    };
     let saved_geom = host.mux.geom();
     let saved_focused = host.window_focused;
     host.window_focused = true;
@@ -1731,18 +1748,14 @@ fn verify_activity_expiration_during_sweep(host: &mut HostState) {
         host.mux.focused_mut().last_output_at = Some(Instant::now());
         host.last_pulse_step = 0;
         let mut retained = frame(host);
-        host.border_anim = Some(Instant::now() - Duration::from_millis(500_000));
+        host.border_anim = Some(sweep_started_long_ago());
         host.last_cycle_step = 2;
-        paint_retained(host, &mut retained);
-        assert_eq!(
-            retained,
-            full_frame_oracle(host),
-            "active dot padding={padding}"
-        );
+        paint(host, &mut retained);
+        assert_eq!(retained, oracle(host), "active dot padding={padding}");
         for focused in [false, true, false] {
             host.mux.focused_mut().last_output_at = Some(Instant::now());
             host.window_focused = focused;
-            let changed = paint_retained(host, &mut retained);
+            let changed = paint(host, &mut retained);
             assert_eq!(changed.full_repaint_reason, None);
             if !focused {
                 assert!(changed.cells_painted > 0);
@@ -1750,60 +1763,54 @@ fn verify_activity_expiration_during_sweep(host: &mut HostState) {
             }
             assert_eq!(
                 retained,
-                full_frame_oracle(host),
+                oracle(host),
                 "window focused={focused} padding={padding}"
             );
-            let unchanged = paint_retained(host, &mut retained);
+            let unchanged = paint(host, &mut retained);
             assert_eq!(unchanged.cells_painted, 0);
-            assert_eq!(retained, full_frame_oracle(host));
+            assert_eq!(retained, oracle(host));
         }
         host.border_anim = None;
-        let unfocused_cleanup = paint_retained(host, &mut retained);
+        let unfocused_cleanup = paint(host, &mut retained);
         assert_eq!(unfocused_cleanup.cells_painted, 0);
         assert_eq!(
             retained,
-            full_frame_oracle(host),
+            oracle(host),
             "unfocused cleanup padding={padding}"
         );
         host.window_focused = true;
         host.mux.focused_mut().last_output_at = Some(Instant::now());
-        paint_retained(host, &mut retained);
-        assert_eq!(
-            retained,
-            full_frame_oracle(host),
-            "focus regain after cleanup"
-        );
-        host.border_anim = Some(Instant::now() - Duration::from_millis(500_000));
-        paint_retained(host, &mut retained);
+        paint(host, &mut retained);
+        assert_eq!(retained, oracle(host), "focus regain after cleanup");
+        host.border_anim = Some(sweep_started_long_ago());
+        paint(host, &mut retained);
         host.mux.focused_mut().last_output_at = Some(Instant::now() - Duration::from_secs(2));
         assert!(!host.mux.focused().is_active());
-        let expired = paint_retained(host, &mut retained);
+        let expired = paint(host, &mut retained);
         assert_eq!(expired.full_repaint_reason, None);
         assert!(expired.cells_painted > 0);
         assert!(expired.cells_painted < render_cells_painted(host));
-        assert_eq!(
-            retained,
-            full_frame_oracle(host),
-            "expired dot padding={padding}"
-        );
-        let next = paint_retained(host, &mut retained);
+        assert_eq!(retained, oracle(host), "expired dot padding={padding}");
+        let next = paint(host, &mut retained);
         assert_eq!(next.cells_painted, 0);
-        assert_eq!(retained, full_frame_oracle(host));
+        assert_eq!(retained, oracle(host));
         host.border_anim = None;
-        let cleanup = paint_retained(host, &mut retained);
+        let cleanup = paint(host, &mut retained);
         assert_eq!(cleanup.cells_painted, 0);
-        assert_eq!(
-            retained,
-            full_frame_oracle(host),
-            "sweep cleanup padding={padding}"
-        );
-        let idle = paint_retained(host, &mut retained);
+        assert_eq!(retained, oracle(host), "sweep cleanup padding={padding}");
+        let idle = paint(host, &mut retained);
         assert_eq!(idle.cells_painted, 0);
-        assert_eq!(retained, full_frame_oracle(host));
+        assert_eq!(retained, oracle(host));
     }
     host.mux.set_geom(saved_geom).unwrap();
     host.window_focused = saved_focused;
     frame(host);
+}
+
+/// A sweep start 500 s back: a tenth of the way through the check's
+/// 5,000,000 ms sweep.
+fn sweep_started_long_ago() -> Instant {
+    Instant::now() - Duration::from_millis(500_000)
 }
 
 fn verify_light_cycle_frames(host: &mut HostState, expected_full: Option<FullRepaintReason>) {
@@ -2107,21 +2114,72 @@ fn verify_same_layout_tab_switch(host: &mut HostState) {
     frame(host);
 }
 
+/// The default graphite chrome paints no pulse, so there a step checks only
+/// the damage bookkeeping. Classic chrome paints it: every step must show,
+/// and the retained frame must still match a full repaint.
 fn verify_strip_pulse_damage(host: &mut HostState) {
+    assert!(host.mux.geom().chrome.graphite);
+    drive_strip_pulse(host);
+    with_chrome_style(host, config::ChromeStyle::Classic, |host| {
+        assert_eq!(
+            drive_strip_pulse(host),
+            PULSE_STEPS as usize,
+            "every strip pulse step must change the classic frame"
+        );
+    });
+}
+
+/// Paint the strip pulse through each step. Returns how many steps changed
+/// the frame.
+fn drive_strip_pulse(host: &mut HostState) -> usize {
     let focused = host.mux.focused_id();
     host.mux.focus(focused);
     host.mux.focused_mut().last_output_at = Some(Instant::now());
     host.last_pulse_step = 0;
     let mut retained = frame(host);
+    let mut changed = 0;
     for step in 1..=PULSE_STEPS as u8 {
         host.last_pulse_step = step % PULSE_STEPS as u8;
+        let before = retained.clone();
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
         assert_eq!(retained, full_frame_oracle(host));
+        changed += usize::from(retained != before);
     }
+    changed
 }
 
+/// Run `check` with the window in another chrome style, then restore it.
+fn with_chrome_style(
+    host: &mut HostState,
+    style: config::ChromeStyle,
+    check: impl FnOnce(&mut HostState),
+) {
+    let prior = host.spacing.chrome_style;
+    host.spacing.chrome_style = style;
+    App::refit_geom(host, host.window.inner_size(), Some("pulse chrome"));
+    check(host);
+    host.spacing.chrome_style = prior;
+    App::refit_geom(host, host.window.inner_size(), Some("pulse chrome"));
+}
+
+/// As [`verify_strip_pulse_damage`], for the pane-dot pulse of a pane whose
+/// terminal is idle.
 fn verify_idle_pulse_damage(host: &mut HostState) {
+    assert!(host.mux.geom().chrome.graphite);
+    drive_idle_pulse(host);
+    with_chrome_style(host, config::ChromeStyle::Classic, |host| {
+        assert_eq!(
+            drive_idle_pulse(host),
+            3 * PULSE_STEPS as usize,
+            "every pane-dot pulse step must change the classic frame"
+        );
+    });
+}
+
+/// Paint the pane-dot pulse through every step three times. Returns how many
+/// steps changed the frame.
+fn drive_idle_pulse(host: &mut HostState) -> usize {
     let prior_tab_strip_mode = host.tab_strip_mode;
     host.tab_strip_mode = config::TabStripMode::Multi;
     assert!(!show_tab_strip(host));
@@ -2131,6 +2189,7 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
     host.last_pulse_step = 0;
     frame(host);
     let mut retained = full_frame_oracle(host);
+    let mut changed = 0;
     // Paint takes the step from `last_pulse_step`, not the clock, so the
     // steps are driven directly: every step three times over, each wrap from
     // the last step back to the first included. Waiting on the clock between
@@ -2141,11 +2200,14 @@ fn verify_idle_pulse_damage(host: &mut HostState) {
         host.mux.focus(focused);
         host.mux.focused_mut().last_output_at = Some(Instant::now());
         host.last_pulse_step = step;
+        let before = retained.clone();
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
         assert_eq!(retained, full_frame_oracle(host));
+        changed += usize::from(retained != before);
     }
     host.tab_strip_mode = prior_tab_strip_mode;
+    changed
 }
 
 /// A server of another generation shows the server card naming the side to

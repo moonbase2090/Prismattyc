@@ -589,7 +589,7 @@ fn resolve(
 
 /// A named key pressed in the open picker, through the window's keymap as
 /// [`handle_key`] resolves it (tests that cannot build a key event).
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn press(host: &mut HostState, key: Key, physical: winit::keyboard::PhysicalKey) {
     let action = |context| {
         keybind::overlay_action(

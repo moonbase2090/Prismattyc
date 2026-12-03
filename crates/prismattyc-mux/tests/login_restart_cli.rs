@@ -1534,6 +1534,72 @@ fn first_watched_match(
     found.unwrap_or_else(|| panic!("{session} never showed {prefix}"))
 }
 
+/// A restart the user was not asked about may only hand the sessions to
+/// the new server. When that cannot happen it stops nothing and says so,
+/// and the app asks before stopping them another way.
+#[test]
+fn a_live_only_restart_stops_nothing_when_the_hand_over_cannot_happen() {
+    let root = temp_root("live-only");
+    // Live updates off: the hand-over cannot happen.
+    std::fs::write(
+        root.join("config").join("prismattyc.toml"),
+        "[mux]\nlive_update = false\n",
+    )
+    .unwrap();
+    let socket = socket_path(&root);
+    let mut server = start_server(&socket, &root);
+    let pmux = |args: &[&str]| pmux(&socket, &root, &[], args);
+    ok(&pmux(&["new", "--no-attach", "kept"]));
+    // Save until a check right after the save agrees, as the app does.
+    let file = root.join("configuration.json");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let _ = std::fs::remove_file(&file);
+        ok(&pmux(&["session-config", "save", file.to_str().unwrap()]));
+        if pmux(&["session-config", "check", file.to_str().unwrap()])
+            .status
+            .success()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the sessions never settled");
+    }
+    let restarted = ok(&pmux(&[
+        "restart",
+        "--daemon",
+        "--stop-sessions",
+        "--consented-config",
+        file.to_str().unwrap(),
+        "--live-only",
+        "--worker",
+        "--json",
+    ]));
+    assert!(
+        restarted.contains(r#""live_only":true"#) && restarted.contains(r#""status":"deferred""#),
+        "{restarted}"
+    );
+    assert!(
+        !restarted.contains(r#""status":"restarted""#),
+        "{restarted}"
+    );
+    // The same server still runs the same session.
+    assert!(
+        server.child.try_wait().unwrap().is_none(),
+        "the server was stopped"
+    );
+    let listed = ok(&pmux(&["ls"]));
+    assert!(listed.contains("kept"), "{listed}");
+    // Without --live-only the same restart may stop and restore them.
+    let refused = pmux(&["restart", "--daemon", "--live-only", "--worker", "--json"]);
+    assert!(
+        !refused.status.success(),
+        "--live-only needs a consented file"
+    );
+    ok(&pmux(&["stop"]));
+    drop(server);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn consented_restart_and_restore_keep_every_space_member() {
     let root = temp_root("cfg-space");

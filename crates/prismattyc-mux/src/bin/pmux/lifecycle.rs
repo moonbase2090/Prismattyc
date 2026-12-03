@@ -16,6 +16,8 @@ struct Options {
     worker: bool,
     consent_config: Option<PathBuf>,
     delete_consent_config: bool,
+    /// Hand the consented sessions to the new server, or stop nothing.
+    live_only: bool,
     except_pids: Vec<u32>,
     /// Report each daemon restart step as a progress line on stderr.
     progress: bool,
@@ -40,6 +42,7 @@ fn parse(args: &[String]) -> Result<Options> {
                 ));
             }
             "--delete-consented-config" => opts.delete_consent_config = true,
+            "--live-only" => opts.live_only = true,
             "--except-pid" => {
                 let pid = args.next().context("--except-pid requires a process id")?;
                 opts.except_pids
@@ -66,6 +69,10 @@ fn parse(args: &[String]) -> Result<Options> {
     anyhow::ensure!(
         !opts.delete_consent_config || opts.consent_config.is_some(),
         "--delete-consented-config requires --consented-config"
+    );
+    anyhow::ensure!(
+        !opts.live_only || (opts.consent_config.is_some() && !opts.delete_consent_config),
+        "--live-only requires --consented-config without --delete-consented-config"
     );
     Ok(opts)
 }
@@ -153,7 +160,7 @@ fn running_sessions(paths: &Paths) -> Result<Vec<(u64, String)>> {
 
 pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("pmux restart [--all|--host|--daemon|--mcp] [--except-pid PID]... [--plan] [--json] [--progress]\n\nRestart cooperative components. Default: all safe components.\nHost: restore windows and reconnect mux sessions; defer if blank terminals exist.\n--except-pid PID leaves that host alone; the caller restarts itself last.\nMCP: restart supervised adapters without replaying pending operations.\nDaemon: restart only when no sessions exist. --stop-sessions explicitly permits\nstopping every session; the restart then runs from a detached helper.\n--consented-config FILE limits an update restart to the unchanged saved session list.\n--restore-workspace starts a down daemon from its saved workspace and does not stop a running one.\nUse --plan to inspect the impact before changing anything.\n--progress reports each daemon restart step as a progress line on stderr.");
+        println!("pmux restart [--all|--host|--daemon|--mcp] [--except-pid PID]... [--plan] [--json] [--progress]\n\nRestart cooperative components. Default: all safe components.\nHost: restore windows and reconnect mux sessions; defer if blank terminals exist.\n--except-pid PID leaves that host alone; the caller restarts itself last.\nMCP: restart supervised adapters without replaying pending operations.\nDaemon: restart only when no sessions exist. --stop-sessions explicitly permits\nstopping every session; the restart then runs from a detached helper.\n--consented-config FILE limits an update restart to the unchanged saved session list.\n--live-only with --consented-config hands the sessions to the new server or stops nothing.\n--restore-workspace starts a down daemon from its saved workspace and does not stop a running one.\nUse --plan to inspect the impact before changing anything.\n--progress reports each daemon restart step as a progress line on stderr.");
         return Ok(());
     }
     let opts = parse(&args)?;
@@ -206,6 +213,8 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
             // the new daemon restores them with their layouts and scrollback.
             let mut kept = None;
             let mut live_done = false;
+            // `--live-only` and the hand-over did not happen: nothing stopped.
+            let mut held_back = false;
             let mut steps = Steps::new(&opts, live_update_binary().is_some());
             if let Some(file) = &opts.consent_config {
                 let (mut client, client_id, session_ids) =
@@ -254,6 +263,16 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                             live_done = true;
                             kept = Some(workspace.session_names());
                         }
+                        LiveUpdate::Off | LiveUpdate::Refused(_) if opts.live_only => {
+                            // The caller asks before anything stops. The
+                            // sessions keep running on the old server.
+                            let detail = match &live {
+                                LiveUpdate::Refused(reason) => reason.clone(),
+                                _ => "live updates are turned off".to_string(),
+                            };
+                            results.push(json!({"component":"daemon","status":"deferred","live_only":true,"detail":detail}));
+                            held_back = true;
+                        }
                         LiveUpdate::Off | LiveUpdate::Refused(_) | LiveUpdate::Lost(_) => {
                             if let LiveUpdate::Refused(reason) | LiveUpdate::Lost(reason) = &live {
                                 results.push(json!({"component":"daemon","status":"live_update_skipped","detail":reason}));
@@ -289,7 +308,9 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                 steps.start("Stopping the old daemon");
                 stop_idle(paths)?;
             }
-            if !live_done {
+            if held_back {
+                results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));
+            } else if !live_done {
                 steps.start("Starting the new daemon");
                 let mut up = Command::new(&executable);
                 up.arg("--socket").arg(&paths.socket).arg("up");
@@ -322,8 +343,10 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                 steps.start("Checking the restored sessions");
                 results.push(restored_sessions(paths, names));
             }
-            steps.start("Reconciling the official plug-ins");
-            results.push(reconciled_plugins(paths));
+            if !held_back {
+                steps.start("Reconciling the official plug-ins");
+                results.push(reconciled_plugins(paths));
+            }
         } else {
             results.push(json!({"component":"daemon","status":"deferred","detail":"sessions are running; use --stop-sessions only when ready to end them","sessions":sessions}));
             results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));

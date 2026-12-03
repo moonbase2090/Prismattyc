@@ -45,6 +45,25 @@ pub struct CrashRecord {
     /// Sessions the relaunched daemon restored.
     #[serde(default)]
     pub restored: Option<usize>,
+    /// Pid of the daemon this record is about, when the supervisor knew it.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Unix seconds when this supervisor spawned the daemon.
+    /// Absent for a daemon it only watched, and for records written before
+    /// this field existed. A missing value is a spawn from before the attempt
+    /// that is reading the record.
+    #[serde(default)]
+    pub spawned_at: Option<u64>,
+}
+
+/// Whether `record` is an unrestored crash of a daemon spawned at or after
+/// `started_at`. A crash of an older daemon, or one whose spawn time was
+/// never recorded, is not a failure of the daemon this attempt started.
+pub fn from_this_spawn(record: &CrashRecord, started_at: u64) -> bool {
+    record.restarted_at.is_none()
+        && record
+            .spawned_at
+            .is_some_and(|spawned| spawned >= started_at)
 }
 
 pub fn path(socket: &Path) -> PathBuf {
@@ -568,6 +587,42 @@ mod tests {
         assert!(report
             .starts_with("pmuxd crashed 5 times in a row and was not restarted; last crash at "));
         assert!(report.contains(": too many open files\nlast log lines:\n  a\n  Error: accept"));
+    }
+
+    #[test]
+    fn a_crash_from_before_this_spawn_is_not_this_start() {
+        let older = CrashRecord {
+            at: 1_000,
+            cause: "killed by SIGKILL".into(),
+            crashes: 1,
+            pid: Some(4),
+            spawned_at: Some(10),
+            ..CrashRecord::default()
+        };
+        // The death was recorded in the same second this start began. That
+        // used to look like the new daemon dying, because only `at` was known.
+        assert!(
+            !from_this_spawn(&older, 1_000),
+            "a daemon spawned earlier is not this start"
+        );
+        let unknown = CrashRecord {
+            spawned_at: None,
+            ..older.clone()
+        };
+        assert!(
+            !from_this_spawn(&unknown, 1_000),
+            "a record with no spawn time is from before this start"
+        );
+        let ours = CrashRecord {
+            spawned_at: Some(1_000),
+            ..older
+        };
+        assert!(from_this_spawn(&ours, 1_000));
+        let restored = CrashRecord {
+            restarted_at: Some(1_001),
+            ..ours
+        };
+        assert!(!from_this_spawn(&restored, 1_000));
     }
 
     #[test]

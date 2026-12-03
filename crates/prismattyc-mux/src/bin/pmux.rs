@@ -97,6 +97,13 @@ use prismattyc_mux::{
 };
 
 const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How long `pmux stop` waits after the daemon accepts shutdown, before it
+/// signals. Hanging up many panes takes longer than [`STOP_GRACE`].
+const STOP_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// How long to wait after SIGTERM before SIGKILL.
+const STOP_TERM_GRACE: Duration = Duration::from_secs(15);
+/// How long to wait after SIGKILL.
+const STOP_KILL_GRACE: Duration = Duration::from_secs(2);
 const UP_WAIT: Duration = Duration::from_secs(30);
 
 // `print!` and `println!` in this binary and its modules go through
@@ -1395,13 +1402,12 @@ fn up_supervised(
     let started_at = crash_record::unix_now();
     let mut supervisor = start_supervisor(paths, Start::Fresh { restore }, program)?;
     let mut retry_at = Instant::now() + Duration::from_secs(1);
-    // A new record written after this start means the daemon we are waiting
-    // for has already crashed.
+    // A crash of the daemon this attempt spawned means the start failed.
+    // A record from an older daemon, including one killed while it was
+    // stopping, is not that failure.
     let fresh_crash = || {
         crash_record::load(&paths.socket).filter(|record| {
-            record.restarted_at.is_none()
-                && record.at >= started_at
-                && previous.as_ref() != Some(record)
+            crash_record::from_this_spawn(record, started_at) && previous.as_ref() != Some(record)
         })
     };
     while Instant::now() < deadline {
@@ -4375,7 +4381,12 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
     let mut fresh = false;
     // Started by `pmux up` to adopt a running daemon, until the first look.
     let mut adopting = matches!(supervision, Supervision::Up { adopt: true, .. });
-    let crashed = |backoff: &mut Backoff, ending: Ending, mark: u64, uptime: Duration| {
+    let crashed = |backoff: &mut Backoff,
+                   ending: Ending,
+                   mark: u64,
+                   uptime: Duration,
+                   pid: Option<u32>,
+                   spawned_at: Option<u64>| {
         let tail = crash_record::log_tail(&paths.logfile, mark, 20);
         let cause = crash_record::cause(ending, &tail);
         let next = backoff.crashed(uptime);
@@ -4388,6 +4399,8 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             gave_up: next == Next::GiveUp,
             restarted_at: None,
             restored: None,
+            pid,
+            spawned_at,
         };
         if let Err(error) = crash_record::save(&paths.socket, &record) {
             eprintln!("pmux: could not record the pmuxd crash: {error:#}");
@@ -4424,7 +4437,14 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             // before it, or the one a live update handed the sessions to.
             let mark = crash_record::log_len(&paths.logfile);
             let since = Instant::now();
+            // Its real spawn time is unknown. Leave it unset so a later
+            // start does not treat this daemon's death as its own.
+            let mut watched_pid = None;
             while alive() {
+                if let Some(pid) = read_valid_pid(paths).or_else(|| find_server_pid(&paths.socket))
+                {
+                    watched_pid = Some(pid);
+                }
                 if released()? {
                     return Ok(());
                 }
@@ -4433,7 +4453,14 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             if stopped() || abandoned() {
                 return Ok(());
             }
-            match crashed(&mut backoff, Ending::Vanished, mark, since.elapsed()) {
+            match crashed(
+                &mut backoff,
+                Ending::Vanished,
+                mark,
+                since.elapsed(),
+                watched_pid,
+                None,
+            ) {
                 Next::GiveUp => return Ok(()),
                 Next::RestartAfter(delay) => std::thread::sleep(delay),
             }
@@ -4488,12 +4515,14 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         let started = Instant::now();
+        let spawned_unix = crash_record::unix_now();
         let spawned_at = std::time::SystemTime::now();
         // spawn_detached keeps the caller's console handles private. detach
         // plus spawn still inherits them, and a new pmuxd on each retry looks
         // like a restart loop.
         let mut child =
             prismattyc_mux::platform::spawn_detached(&mut command).context("start login daemon")?;
+        let spawned_pid = child.id();
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -4525,6 +4554,8 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             Ending::from_status(status),
             mark,
             started.elapsed(),
+            Some(spawned_pid),
+            Some(spawned_unix),
         ) {
             Next::GiveUp => return Ok(()),
             Next::RestartAfter(delay) => std::thread::sleep(delay),
@@ -8623,7 +8654,7 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
         return Ok(());
     }
     if try_shutdown_via_verb(&paths.socket) {
-        let deadline = Instant::now() + STOP_GRACE;
+        let deadline = Instant::now() + STOP_SHUTDOWN_GRACE;
         while Instant::now() < deadline {
             let pid_gone = pid.is_none_or(|pid| server_gone(pid, &paths.socket));
             let socket_gone = !matches!(probe_socket_liveness(&paths.socket), SocketLiveness::Live);
@@ -8640,8 +8671,11 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
     }
     let pid =
         pid.context("server is running but its pid could not be determined; stop it manually")?;
+    // The daemon writes this marker only after its panes have closed. A
+    // signal that lands first is recorded as a crash of the next start.
+    mark_intentional_stop(&paths.socket);
     signal(pid, prismattyc_mux::platform::Signal::TERM)?;
-    let deadline = Instant::now() + STOP_GRACE;
+    let deadline = Instant::now() + STOP_TERM_GRACE;
     while Instant::now() < deadline && !server_gone(pid, &paths.socket) {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8649,7 +8683,7 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
     // window, the cmdline no longer matches and KILL must not be sent.
     if pid_alive(pid) && cmdline_matches(pid, &paths.socket) {
         signal(pid, prismattyc_mux::platform::Signal::KILL)?;
-        let deadline = Instant::now() + STOP_GRACE;
+        let deadline = Instant::now() + STOP_KILL_GRACE;
         while Instant::now() < deadline && !server_gone(pid, &paths.socket) {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -8660,6 +8694,17 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
     let _ = std::fs::remove_file(&paths.pidfile);
     println!("stopped pid {pid}");
     Ok(())
+}
+
+/// Record an intentional stop before a signal. The daemon may still write
+/// the same marker if it exits on its own. A stop that finds nothing running
+/// does not call this.
+fn mark_intentional_stop(socket: &Path) {
+    let stopped = socket.with_extension("stopped");
+    if stopped.is_file() {
+        return;
+    }
+    let _ = prismattyc_mux::private_fs::write(&stopped, b"intentional shutdown\n");
 }
 
 /// The server identified by `pid` is no longer running (exited, or the pid

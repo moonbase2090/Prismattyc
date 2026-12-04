@@ -93,7 +93,7 @@ fn process_args(pid: u32) -> Option<Vec<String>> {
     }
 }
 
-fn process_parent(pid: u32) -> Option<u32> {
+pub(crate) fn process_parent(pid: u32) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
         let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;

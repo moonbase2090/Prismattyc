@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 from native_control import control_socket
 
@@ -149,6 +150,14 @@ def build(args, scratch):
         run("build", "-p", "prismattyc-mux", "--bin", "pmux", "--bin", "pmuxd", "--locked",
             PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
         return target / ("release" if args.release else "debug")
+    if args.feature == "production":
+        manifest = tomllib.loads((REPO / "crates/pmux-activity-monitor-plugin/package/plugin.toml").read_text())
+        entries = json.loads((bundle / "pmux-plugins.json").read_bytes())["packages"]
+        if any(entry["id"] == manifest["id"] and entry["version"] == manifest["version"] for entry in entries):
+            run("test", "-p", "prismattyc-mux", "--lib", "--locked", "packaged_monitor_draws",
+                "--", "--ignored", "--nocapture", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
+        else:
+            print(f"Monitor {manifest['version']} is pending publication. Run its fuel test with the candidate bundle.", flush=True)
     run("build", "-p", "prismattyc-mux", "--example", "plugin_frame_probe", "--locked")
     run("build", "-p", "prismattyc-mux", "--bin", "pmux", "--bin", "pmuxd", "--bin", "pmux-attach", "--locked", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
     run("build", "-p", "pmux-mcp", "--locked", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
@@ -389,6 +398,22 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
             seconds = seconds * 60 + float(part)
         return seconds + int(days or 0) * 86400
 
+    def workers():
+        # pmuxd's plug-in workers are copies of pmuxd; panes are other programs.
+        if os.name == "nt":
+            output = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                f"Get-CimInstance Win32_Process -Filter 'ParentProcessId={daemon.pid}' | "
+                "Where-Object { $_.Name -like 'pmuxd*' } | ForEach-Object { $_.ProcessId }"],
+                capture_output=True, text=True, timeout=30, check=True).stdout
+            return [int(line) for line in output.split()]
+        output = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=10, check=True).stdout
+        found = []
+        for line in output.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) == 3 and fields[1] == str(daemon.pid) and Path(fields[2]).name.startswith("pmuxd"):
+                found.append(int(fields[0]))
+        return found
+
     def activity_bench():
         # Repeatable cost of seat metadata: N live seats, then the reads a
         # monitor and pmuxd's own session projection make.
@@ -469,22 +494,6 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
                 return round(int(line.split()[1]) / 1024, 1)
             output = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=10, check=True).stdout
             return round(int(output.strip()) / 1024, 1)
-
-        def workers():
-            # pmuxd's plug-in workers are copies of pmuxd; panes are other programs.
-            if os.name == "nt":
-                output = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                    f"Get-CimInstance Win32_Process -Filter 'ParentProcessId={daemon.pid}' | "
-                    "Where-Object { $_.Name -like 'pmuxd*' } | ForEach-Object { $_.ProcessId }"],
-                    capture_output=True, text=True, timeout=30, check=True).stdout
-                return [int(line) for line in output.split()]
-            output = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=10, check=True).stdout
-            found = []
-            for line in output.splitlines():
-                fields = line.split(None, 2)
-                if len(fields) == 3 and fields[1] == str(daemon.pid) and Path(fields[2]).name.startswith("pmuxd"):
-                    found.append(int(fields[0]))
-            return found
 
         def worker_cpu():
             return sum(cpu_seconds(pid) for pid in workers())
@@ -1122,6 +1131,33 @@ else:
         for item in imported:
             cli("endpoint","remove",item["label"])
 
+    def view_worker_recovery():
+        # Only the newly opened view worker belongs to this drive.
+        assert connection.plugin("startup_reconciliation")["status"] == "ok"
+        before = set(workers())
+        opened = connection.plugin("open_view", id=monitor, contribution="main",
+                                   viewport={"columns": 100, "rows": 24, "pixels": None})
+        handle = opened["response"]["reply"]["handle"]
+
+        def tick():
+            return connection.plugin("view_event", handle=handle,
+                                     event={"Tick": {"wall_ms": 1000, "monotonic_ms": 0}})
+
+        def stop_this_worker():
+            (pid,) = set(workers()) - before
+            os.kill(pid, signal.SIGTERM)
+            return pid
+
+        first = stop_this_worker()
+        assert tick()["response"]["reply"]["result"] == "idle"
+        redrawn = tick()["response"]["reply"]
+        assert redrawn["result"] == "frame" and redrawn["handle"] == handle
+        second = stop_this_worker()
+        assert first != second
+        stopped = tick()
+        assert stopped["status"] == "error" and "worker stopped" in stopped["error"]["message"], stopped
+        assert not (set(workers()) - before)
+
     def monitor_frame_proof(style=None):
         text = cli("run", monitor, "main", "--snapshot", "--cols", "100", "--rows", "24", text=True)
         assert "fixture-seat" in text and "test_failed" in text
@@ -1252,6 +1288,16 @@ else:
                 )
                 assert state["grants"] == expected_grants, state
                 assert state["selected"]["version"] == entry["version"] and state["selected"]["digest"] == entry["sha256"], state
+            # A shortened private archive is restored before the next catalog read.
+            selected = seeded[monitor]["selected"]
+            archive = runtime / "data/prismattyc/plugins/objects" / selected["digest"] / "package.pmux-plugin"
+            with archive.open("r+b") as damaged:
+                damaged.truncate(8)
+            cli("list")
+            assert hashlib.sha256(archive.read_bytes()).hexdigest() == selected["digest"]
+            assert "plug-in package is damaged, reinstalling from the bundled copy" in (scratch / "daemon.log").read_text(errors="replace")
+            if os.name != "nt":
+                view_worker_recovery()
             feed(True)
             for arguments in (["--snapshot"], ["--seats"]):
                 result = subprocess.run([str(launcher), "--socket", str(endpoint), *arguments], env=env, capture_output=True, text=True, encoding="utf-8", timeout=45)

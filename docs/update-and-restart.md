@@ -158,8 +158,9 @@ does not answer within 20 seconds, the restart cannot tell whether it is
 still taking over the panes. On macOS and Linux the new server runs in the old
 server's process, so while that process still holds the server lock it is left
 running with the sessions, and the restart fails with the reason and where the
-saved sessions are. Run `pmux restart --daemon --stop-sessions` if it never
-answers. On Windows the new server is a process of its own: when the old one
+saved sessions are. If it never answers, `pmux stop` ends it and the programs
+in its panes, and `pmux up --restore-workspace` then brings the sessions back
+from their last save. On Windows the new server is a process of its own: when the old one
 still holds the lock and does not answer, it is stopped and the sessions come
 back from the saved workspace as after a restart. A new server that answers
 after those 20 seconds has the sessions: it is left running and the restart

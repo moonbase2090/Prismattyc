@@ -1019,7 +1019,7 @@ fn restore_worker(paths: &Paths, pending: &Path, stuck: Option<u32>) -> Vec<serd
             return results;
         }
         FallbackStop::KeepIndeterminate(pid) => {
-            results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish in time, and the server (pid {pid}) still holds the server lock without answering. It may still be taking over the sessions, so it was left running. If it never answers, run pmux restart --daemon --stop-sessions. The saved sessions are in {}", pending.display())}));
+            results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish in time, and the server (pid {pid}) still holds the server lock without answering. It may still be taking over the sessions, so it was left running. If it never answers, pmux stop ends it and the programs in its panes, and pmux up --restore-workspace then brings the sessions back from their last save. The sessions saved for this restart are in {}", pending.display())}));
             return results;
         }
         FallbackStop::Stuck(pid) => {

@@ -215,6 +215,7 @@ fn a_refused_hand_off_restores_the_sessions_without_asking() {
 fn a_hand_off_that_never_answers_fails_closed_and_leaves_its_server_running() {
     let proof = run("restart-hand-off-timeout");
     assert_eq!(proof["sessions"], "left running");
+    assert_eq!(proof["recovery"], "restored");
 }
 
 #[test]

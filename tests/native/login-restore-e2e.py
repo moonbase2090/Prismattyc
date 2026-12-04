@@ -1117,7 +1117,7 @@ def restart_hand_off_timeout(f):
                      'exec "$REAL" "$@"\n')
     f.env["PMUX_SERVER"] = str(hangs)
     f.env["PMUX_HANDOFF_WAIT_MS"] = "2000"
-    f.daemon()
+    server = f.daemon()
     pane_id, pid = live_session(f)
     server_pid = int(wait_for(lambda: f.socket.with_suffix(".pid").read_text(), "pid file"))
     started = time.monotonic()
@@ -1132,8 +1132,16 @@ def restart_hand_off_timeout(f):
     # The silent server and the pane's program both still run.
     os.kill(server_pid, 0)
     os.kill(pid, 0)
+    # This one never answers: the recovery the message names brings the
+    # sessions back.
+    assert "pmux stop" in daemon[1]["detail"] and "pmux up --restore-workspace" in daemon[1]["detail"], receipt
+    f.cli("stop")
+    wait_for(lambda: server.poll() is not None, "the silent server to stop")
+    f.cli("up", "--restore-workspace")
+    restored = wait_for(lambda: pane_of(f, "live"), "the restored session")
+    assert restored["child_pid"] != pid, restored
     return {"case": "restart-hand-off-timeout", "failed_closed_within_s": round(elapsed, 1),
-            "sessions": "left running", "result": "PASS"}
+            "sessions": "left running", "recovery": "restored", "result": "PASS"}
 
 
 def saved_workspace(f, *names):

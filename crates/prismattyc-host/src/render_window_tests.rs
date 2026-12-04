@@ -2134,19 +2134,29 @@ fn verify_strip_pulse_damage(host: &mut HostState) {
 fn drive_strip_pulse(host: &mut HostState) -> usize {
     let focused = host.mux.focused_id();
     host.mux.focus(focused);
-    host.mux.focused_mut().last_output_at = Some(Instant::now());
+    keep_output_active(host);
     host.last_pulse_step = 0;
     let mut retained = frame(host);
     let mut changed = 0;
     for step in 1..=PULSE_STEPS as u8 {
         host.last_pulse_step = step % PULSE_STEPS as u8;
         let before = retained.clone();
+        keep_output_active(host);
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
+        keep_output_active(host);
         assert_eq!(retained, full_frame_oracle(host));
         changed += usize::from(retained != before);
     }
     changed
+}
+
+/// Mark the focused pane's output as just arrived. Each paint reads the clock
+/// for the pane's activity window (`ACTIVE_WINDOW`), so the retained paint and
+/// the full-frame oracle each need a fresh stamp: on a slow runner the window
+/// could otherwise close between the two, and they would differ.
+fn keep_output_active(host: &mut HostState) {
+    host.mux.focused_mut().last_output_at = Some(Instant::now());
 }
 
 /// Run `check` with the window in another chrome style, then restore it.
@@ -2198,11 +2208,12 @@ fn drive_idle_pulse(host: &mut HostState) -> usize {
         // Keep the pane in the active dot window while the terminal itself
         // is idle.
         host.mux.focus(focused);
-        host.mux.focused_mut().last_output_at = Some(Instant::now());
+        keep_output_active(host);
         host.last_pulse_step = step;
         let before = retained.clone();
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
+        keep_output_active(host);
         assert_eq!(retained, full_frame_oracle(host));
         changed += usize::from(retained != before);
     }

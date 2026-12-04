@@ -205,7 +205,7 @@ pub(crate) fn process_facts(pid: u32) -> Result<Option<ProcessFacts>, ()> {
         let sandboxed = match macos::sandboxed(pid) {
             Some(false) => false,
             // A process that exited since the first query can look confined.
-            _ if macos::running_bsd_info(pid)?.is_none() => return Ok(None),
+            _ if macos::exited_during_sandbox_check(pid)? => return Ok(None),
             result => result.ok_or(())?,
         };
         return Ok(Some(ProcessFacts {
@@ -2325,6 +2325,22 @@ mod macos {
             }
             Err(_) => Err(()),
         }
+    }
+
+    pub(super) fn exited_during_sandbox_check(pid: u32) -> Result<bool, ()> {
+        use std::time::{Duration, Instant};
+
+        const PROC_FLAG_INEXIT: u32 = 4; // sys/proc_info.h
+        let deadline = Instant::now() + Duration::from_millis(10);
+        while let Some(info) = running_bsd_info(pid)? {
+            // The exit flag precedes termination. Wait only for a process
+            // already exiting, and keep the sandbox result unless it dies.
+            if info.pbi_flags & PROC_FLAG_INEXIT == 0 || Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(true)
     }
 
     pub(super) fn identity(pid: u32) -> Option<super::ProcessIdentity> {

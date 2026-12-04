@@ -45,6 +45,10 @@ pub struct CrashRecord {
     /// Sessions the relaunched daemon restored.
     #[serde(default)]
     pub restored: Option<usize>,
+    /// The daemon that went away was one the supervisor adopted, not one it
+    /// started, so the start that `pmux up` waits for has not failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
 }
 
 pub fn path(socket: &Path) -> PathBuf {
@@ -309,6 +313,19 @@ fn utc_minutes_of_day(unix: u64) -> u64 {
     (unix / 60) % (24 * 60)
 }
 
+/// Whether `record` means the start `pmux up` began at `started_at` has
+/// failed. `previous` is the record that was there before that start.
+pub fn ends_the_start(
+    record: &CrashRecord,
+    started_at: u64,
+    previous: Option<&CrashRecord>,
+) -> bool {
+    record.restarted_at.is_none()
+        && record.at >= started_at
+        && previous != Some(record)
+        && (!record.adopted || record.gave_up)
+}
+
 /// The app's one-line notice for a crash the daemon came back from.
 pub fn restart_notice(record: &CrashRecord) -> Option<String> {
     let restored = record.restored?;
@@ -518,6 +535,43 @@ mod tests {
         save(&socket, &crash).unwrap();
         mark_restored(&socket, 4).unwrap();
         assert_eq!(load(&socket).unwrap(), crash);
+    }
+
+    #[test]
+    fn only_a_crash_of_the_started_daemon_ends_the_start() {
+        let started = CrashRecord {
+            at: 100,
+            cause: "too many open files".into(),
+            crashes: 1,
+            ..CrashRecord::default()
+        };
+        assert!(ends_the_start(&started, 100, None));
+        assert!(!ends_the_start(&started, 101, None), "older than the start");
+        assert!(
+            !ends_the_start(&started, 100, Some(&started)),
+            "was already there"
+        );
+        let answered = CrashRecord {
+            restarted_at: Some(101),
+            ..started.clone()
+        };
+        assert!(!ends_the_start(&answered, 100, None), "already restarted");
+        // A daemon adopted on the way out (after a failed live update) went
+        // away; the supervisor starts a new one, so the start goes on.
+        let adopted = CrashRecord {
+            cause: "stopped unexpectedly".into(),
+            adopted: true,
+            ..started.clone()
+        };
+        assert!(!ends_the_start(&adopted, 100, None));
+        let gave_up = CrashRecord {
+            gave_up: true,
+            ..adopted
+        };
+        assert!(
+            ends_the_start(&gave_up, 100, None),
+            "a supervisor that gave up ends it"
+        );
     }
 
     #[test]

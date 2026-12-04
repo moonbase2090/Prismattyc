@@ -312,6 +312,115 @@ fn verify_same_length_background(host: &mut HostState, pixels: &mut Vec<u32>) {
     rasterize_frame(host, pixels, size.width, size.height, false);
 }
 
+/// Centre of a stored sidebar box, as a pointer position.
+fn centre(rect: graphite::Rect) -> (f64, f64) {
+    ((rect.x + rect.w / 2) as f64, (rect.y + rect.h / 2) as f64)
+}
+
+/// Pointer stops down the lower part of the sidebar: three tree rows near the
+/// bottom of the list, then the footer actions. The rows are other Spaces, so
+/// none of them is the selected row, which a hover does not recolour.
+fn sidebar_pointer_path(host: &HostState) -> Vec<graphite::Rect> {
+    let rows: Vec<graphite::Rect> = host.sidebar_rows.iter().map(|(slot, _)| *slot).collect();
+    assert!(rows.len() > 6, "the tree must show several rows");
+    let mut path = rows[rows.len() - 4..rows.len() - 1].to_vec();
+    path.extend_from_slice(&host.sidebar_actions);
+    path
+}
+
+/// Moving the pointer from one sidebar control to the next keeps one hover
+/// box, so the frame stays partial. The sidebar must still repaint on it: the
+/// old row clears and the new row lights, as a full repaint draws them. Tried
+/// on tree rows and the footer actions, with the tree at the top and scrolled.
+fn verify_sidebar_hover_moves(host: &mut HostState, pixels: &mut Vec<u32>) {
+    let size = host.window.inner_size();
+    for scroll in [0, 6] {
+        host.sidebar_scroll = scroll;
+        host.hover_target = None;
+        host.pointer_px = None;
+        host.dirty = true;
+        rasterize_frame(host, pixels, size.width, size.height, false);
+        let path = sidebar_pointer_path(host);
+        host.pointer_px = Some(centre(path[0]));
+        assert!(
+            sync_chrome_hover(host),
+            "the pointer must reach a sidebar row"
+        );
+        for pair in path.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            let name = format!("sidebar hover {from:?} to {to:?}, scroll {scroll}");
+            let damage = repaint_matches_full(host, pixels, &name, |host| {
+                host.pointer_px = Some(centre(to));
+                assert!(
+                    sync_chrome_hover(host),
+                    "the pointer must reach another control"
+                );
+            });
+            assert!(
+                !matches!(damage, FrameDamage::Full),
+                "{name}: a hover move must stay a partial frame"
+            );
+        }
+    }
+    host.sidebar_scroll = 0;
+    host.pointer_px = None;
+    host.hover_target = None;
+    host.dirty = true;
+    rasterize_frame(host, pixels, size.width, size.height, false);
+}
+
+/// The highlight lands on the row under the pointer, read from the pixels: a
+/// long tree at the top and scrolled, and each footer action. The pixels that
+/// change when the pointer arrives must include the pointer's row and stay
+/// within one row of it.
+fn verify_sidebar_highlight_under_pointer(host: &mut HostState, pixels: &mut [u32]) {
+    let size = host.window.inner_size();
+    let width = size.width as usize;
+    for scroll in [0, 6] {
+        host.sidebar_scroll = scroll;
+        host.pointer_px = None;
+        host.hover_target = None;
+        host.dirty = true;
+        rasterize_frame(host, pixels, size.width, size.height, false);
+        let plain = pixels.to_vec();
+        let column_right = host.sidebar_list.right();
+        for stop in sidebar_pointer_path(host) {
+            let (x, y) = centre(stop);
+            host.pointer_px = Some((x, y));
+            assert!(sync_chrome_hover(host));
+            host.dirty = true;
+            rasterize_frame(host, pixels, size.width, size.height, false);
+            let changed: Vec<usize> = (0..plain.len())
+                .filter(|index| index % width < column_right && pixels[*index] != plain[*index])
+                .map(|index| index / width)
+                .collect();
+            let (top, bottom) = (
+                *changed
+                    .iter()
+                    .min()
+                    .unwrap_or_else(|| panic!("scroll {scroll}: hovering {stop:?} must light it")),
+                *changed.iter().max().unwrap(),
+            );
+            let pointer_row = y as usize;
+            assert!(
+                top <= pointer_row && pointer_row <= bottom,
+                "scroll {scroll}: highlight rows {top}..={bottom} miss the pointer at {pointer_row}"
+            );
+            assert!(
+                bottom - top < stop.h + stop.h / 2,
+                "scroll {scroll}: highlight rows {top}..={bottom} span more than the row at {pointer_row}"
+            );
+            host.pointer_px = None;
+            sync_chrome_hover(host);
+            host.dirty = true;
+            rasterize_frame(host, pixels, size.width, size.height, false);
+        }
+    }
+    host.sidebar_scroll = 0;
+    host.dirty = true;
+    rasterize_frame(host, pixels, size.width, size.height, false);
+}
+
 pub(super) fn verify(host: &mut HostState) {
     host.preedit = Preedit::default();
     host.find = FindMode::default();
@@ -340,6 +449,10 @@ pub(super) fn verify(host: &mut HostState) {
     rasterize_frame(host, &mut pixels, size.width, size.height, false);
     run_cases(host, &mut pixels, sidebar_cases());
     run_cases(host, &mut pixels, cases());
+    // The cases above empty the rail on undo; the hover checks want many Spaces.
+    graphite_rail(host, 40);
+    verify_sidebar_hover_moves(host, &mut pixels);
+    verify_sidebar_highlight_under_pointer(host, &mut pixels);
     host.spacing.layout = layout;
     App::refit_geom(host, host.window.inner_size(), Some("test"));
     graphite_rail(host, 0);

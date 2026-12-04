@@ -6,12 +6,17 @@
 
 - `pmux restart`, `pmux update`, the app's **Restart…** and the macOS updater keep running sessions running: they hand them to the new pmux server, with the same programs, screens and scrollback, instead of leaving the server on the old version. When the new server refuses, the sessions are saved, the old server stops in order and they come back with their layouts and scrollback, their programs started again. A new server that does not answer within 20 seconds is left running with the sessions on macOS and Linux, where it may still be taking them over, and the restart says so. The restart is deferred only when both fail, with the reason. `live_update = false` skips the hand-over and restores instead. A server one protocol generation older is only handed over: when it refuses, or live updates are off, its sessions keep running and the restart is deferred. The receipt names the sessions that kept running, the ones restored and any that did not come back.
 
+### Fixed
+
+- The Spaces sidebar hover highlight moves with the pointer between rows and the New tab, New space and Commands buttons. On macOS, and anywhere the frame was repainted in part, the first highlight could stay lit while the pointer moved on, and the row under the pointer stayed dark until the pointer left the sidebar.
+
 ## [0.3.88] - 2026-12-02
 
 ### Fixed
 
 - The Spaces sidebar hover highlight follows the pointer from row to row and clears when the pointer leaves the sidebar. It used to stay on the first row it lit.
 - The launch splash wordmark no longer freezes or stutters halfway through lighting, which could leave only the first letters solid and the rest faded. This showed up intermittently on both macOS and Windows when the first paint was late or overran a frame. The intro now keeps requesting and presenting frames until it has settled. A restore countdown sitting behind the splash no longer drops that wake, and it also does not keep the host waking every millisecond.
+- `pmux up` no longer reports "server exited during start — stopped unexpectedly" when the server it found was still going away, for example right after a failed live update. The supervisor starts a new server, and `pmux up` now waits for it.
 - The chrome repaints when something that shows in it changes. Ctrl+Shift+B changes the chrome color again, and the Spaces tree, its collapse state, the space rail and the bar and tab text show a change right away instead of waiting for the next unrelated repaint. Every field of the window state is now classified as painted or not, so a new one cannot be added without saying how a change to it reaches the screen. The Spaces header's expand-all and collapse-all icon now matches the tree it sits above, where it used to show the state from the frame before.
 
 ## [0.3.87] - 2026-12-02

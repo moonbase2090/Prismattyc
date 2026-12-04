@@ -113,15 +113,19 @@ impl TrustedEntry {
 
 pub(super) struct Catalog(BTreeMap<(String, String), TrustedEntry>);
 
+pub(super) fn bundled_archive(digest: &str) -> Option<&'static [u8]> {
+    BUNDLED_PACKAGES
+        .iter()
+        .find(|(sha, _)| *sha == digest)
+        .map(|(_, bytes)| *bytes)
+}
+
 impl Catalog {
     pub(super) fn bundled() -> Result<Self> {
         let mut catalog = Self(BTreeMap::new());
         for entry in parse(BUNDLED_INDEX)? {
-            let bytes = BUNDLED_PACKAGES
-                .iter()
-                .find(|(sha, _)| *sha == entry.sha256)
-                .context("core package resource is missing")?
-                .1;
+            let bytes =
+                bundled_archive(&entry.sha256).context("core package resource is missing")?;
             entry.verify(bytes)?;
             catalog.insert(TrustedEntry {
                 entry,

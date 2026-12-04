@@ -574,6 +574,7 @@ fn paint_in_real_window(restore_only: bool, damage_only: bool) {
             verify_paint_bookkeeping(host);
             verify_repaint_reasons(host);
             verify_pixels_and_overlays(host);
+            verify_dir_picker_frames(host);
             verify_background(host);
             verify_alt_screen_partial_and_scrollback(host);
             verify_pane_damage_and_chrome(host);
@@ -1289,6 +1290,100 @@ fn verify_repaint_reasons(host: &mut HostState) {
         Some(FullRepaintReason::Scrollback)
     );
     host.view_scroll = 0;
+}
+
+/// Go to directory changes its rows, selection and query with no pane
+/// damage. With partial raster, such a frame presents only damaged regions
+/// (or none), so while it is open every frame must still be drawn and
+/// presented whole: otherwise the picker looks frozen while it still takes
+/// keys. Down goes through the window's keymap and the picker, as a key
+/// press does, and the frame after it must equal a full repaint, with the
+/// highlight gone from the old row and on the new one. Reduced motion keeps
+/// the modal scrim still, so the two paints can be compared.
+fn verify_dir_picker_frames(host: &mut HostState) {
+    use winit::keyboard::{KeyCode, NamedKey, PhysicalKey};
+    let size = host.window.inner_size();
+    let width = size.width as usize;
+    let mut pixels = vec![0; width * size.height as usize];
+    let motion = host.reduced_motion;
+    host.reduced_motion = true;
+    paint_full(host, &mut pixels);
+    paint_retained(host, &mut pixels);
+    host.dir_picker = Some(dir_picker::loaded(
+        "/work",
+        Some("/"),
+        &["app", "docs", "src"],
+    ));
+    let opened = paint_retained(host, &mut pixels);
+    assert!(
+        opened.full_repaint_reason.is_some(),
+        "opening the picker must paint a full frame"
+    );
+    paint_retained(host, &mut pixels);
+    let start = host.dir_picker.as_ref().unwrap().selected;
+    for step in 1..=2 {
+        let before = pixels.clone();
+        dir_picker::press(
+            host,
+            Key::Named(NamedKey::ArrowDown),
+            PhysicalKey::Code(KeyCode::ArrowDown),
+        );
+        let selected = host.dir_picker.as_ref().unwrap().selected;
+        assert_eq!(selected, start + step, "Down moves the selection");
+        let moved = rasterize_frame(host, &mut pixels, size.width, size.height, true);
+        assert_eq!(
+            moved,
+            FrameDamage::Full,
+            "a moved selection must reach the screen"
+        );
+        assert!(
+            pixels == full_frame_oracle(host),
+            "Down {step}: the retained frame must match a full repaint"
+        );
+        let layout = host
+            .palette_layout
+            .as_ref()
+            .expect("the picker was laid out");
+        let band = |row: usize| {
+            let top = layout
+                .rows
+                .iter()
+                .find(|laid| laid.global == row)
+                .unwrap()
+                .y;
+            let bottom = layout
+                .rows
+                .iter()
+                .find(|laid| laid.global == row + 1)
+                .map_or(top + 1, |laid| laid.y);
+            let view = layout.list_viewport;
+            (top..bottom)
+                .flat_map(|y| (view.x..view.x + view.width).map(move |x| y * width + x))
+                .filter(|index| before[*index] != pixels[*index])
+                .count()
+        };
+        assert!(
+            band(selected - 1) > 0,
+            "Down {step}: the highlight must leave row {}",
+            selected - 1
+        );
+        assert!(
+            band(selected) > 0,
+            "Down {step}: the highlight must reach row {selected}"
+        );
+    }
+    dir_picker::press(
+        host,
+        Key::Named(NamedKey::Escape),
+        PhysicalKey::Code(KeyCode::Escape),
+    );
+    assert!(host.dir_picker.is_none(), "Escape closes the picker");
+    let closed = paint_retained(host, &mut pixels);
+    assert!(
+        closed.full_repaint_reason.is_some(),
+        "closing the picker must clear it"
+    );
+    host.reduced_motion = motion;
 }
 
 fn verify_pixels_and_overlays(host: &mut HostState) {
@@ -2134,19 +2229,29 @@ fn verify_strip_pulse_damage(host: &mut HostState) {
 fn drive_strip_pulse(host: &mut HostState) -> usize {
     let focused = host.mux.focused_id();
     host.mux.focus(focused);
-    host.mux.focused_mut().last_output_at = Some(Instant::now());
+    keep_output_active(host);
     host.last_pulse_step = 0;
     let mut retained = frame(host);
     let mut changed = 0;
     for step in 1..=PULSE_STEPS as u8 {
         host.last_pulse_step = step % PULSE_STEPS as u8;
         let before = retained.clone();
+        keep_output_active(host);
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
+        keep_output_active(host);
         assert_eq!(retained, full_frame_oracle(host));
         changed += usize::from(retained != before);
     }
     changed
+}
+
+/// Mark the focused pane's output as just arrived. Each paint reads the clock
+/// for the pane's activity window (`ACTIVE_WINDOW`), so the retained paint and
+/// the full-frame oracle each need a fresh stamp: on a slow runner the window
+/// could otherwise close between the two, and they would differ.
+fn keep_output_active(host: &mut HostState) {
+    host.mux.focused_mut().last_output_at = Some(Instant::now());
 }
 
 /// Run `check` with the window in another chrome style, then restore it.
@@ -2198,11 +2303,12 @@ fn drive_idle_pulse(host: &mut HostState) -> usize {
         // Keep the pane in the active dot window while the terminal itself
         // is idle.
         host.mux.focus(focused);
-        host.mux.focused_mut().last_output_at = Some(Instant::now());
+        keep_output_active(host);
         host.last_pulse_step = step;
         let before = retained.clone();
         let painted = paint_retained(host, &mut retained);
         assert_eq!(painted.full_repaint_reason, None);
+        keep_output_active(host);
         assert_eq!(retained, full_frame_oracle(host));
         changed += usize::from(retained != before);
     }

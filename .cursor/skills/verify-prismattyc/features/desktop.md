@@ -426,3 +426,19 @@ from the drive's own clock before it spawns the app or presses the key. On
 Linux, run it under Xvfb with Openbox as in the drives above; the figures then
 reflect software rendering. On macOS in a VM, pass `--key-relay DIR` with a
 relay that sends the keys over VNC. Never run it in the owner's session.
+
+## Measure keystroke latency
+
+A change that could touch typing (the server, `pmux attach`, the host input
+path) shows keystroke latency unchanged. `tests/native/keystroke-latency.py`
+runs a private pmuxd with `cat` in one pane and `pmux attach` in a
+pseudo-terminal it owns. It types one key at a time and times each echo back
+through the server and the attach, after the previous output goes quiet:
+
+```sh
+python3 tests/native/keystroke-latency.py --bins target/release --keys 300
+```
+
+It prints `median_ms`, `p95_ms` and `max_ms`. Build release binaries for main
+and for the branch, then alternate the two `--bins` for four rounds each on a
+quiet machine; a single run's max is noisy. macOS and Linux only.

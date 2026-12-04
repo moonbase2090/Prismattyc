@@ -85,7 +85,7 @@ pmux --session work stop # destroy one named session; server stays up
 pmux stop work           # same as --session work stop
 pmux session clear [--all] [--keep NAME]
                          # stop sessions except the caller
-pmux restart             # restart safe components; defer active PTY owners
+pmux restart             # restart components; hand running sessions to the new server
 pmux restart --plan      # inspect restart impact
 pmux restart --daemon --progress  # each restart step as a pmux-progress line on stderr
 pmux versions            # installed and running component versions

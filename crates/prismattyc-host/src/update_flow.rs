@@ -174,9 +174,18 @@ impl Restored {
             .as_array()?
             .iter()
             .find(|component| component["component"] == "sessions")?;
-        if !matches!(entry["status"].as_str(), Some("restored" | "partial"))
-            || !entry["restored"].is_array()
-            || !entry["lost"].is_array()
+        // `kept` names the sessions a live update kept running; `failed`
+        // replaces `lost`, which older servers still send alone.
+        let lost_key = if entry["failed"].is_array() {
+            "failed"
+        } else {
+            "lost"
+        };
+        if !matches!(
+            entry["status"].as_str(),
+            Some("kept" | "restored" | "partial")
+        ) || !entry["restored"].is_array()
+            || !entry[lost_key].is_array()
         {
             return None;
         }
@@ -191,9 +200,11 @@ impl Restored {
                 })
                 .unwrap_or_default()
         };
+        let mut restored = names("kept");
+        restored.extend(names("restored"));
         Some(Self {
-            restored: names("restored"),
-            lost: names("lost"),
+            restored,
+            lost: names(lost_key),
             live: updated_live(report),
         })
     }
@@ -2190,6 +2201,27 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
             assert_eq!(hand_off_deferred(report), None, "{report}");
         }
         std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_receipt_that_names_kept_and_failed_sessions_reads_as_a_live_update() {
+        let report = r#"{"components":[{"component":"daemon","status":"updated_live","version":"0.4.0"},{"component":"sessions","status":"partial","kept":["work"],"restored":[],"failed":["gone"],"lost":["gone"]}],"status":"restart_results"}"#;
+        let text = Restored::from_report(report)
+            .expect("sessions entry")
+            .summary();
+        assert!(
+            text.starts_with("1 session kept running through the update: work."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Not running after the update: gone."),
+            "{text}"
+        );
+        let all_kept = r#"{"components":[{"component":"daemon","status":"updated_live","version":"0.4.0"},{"component":"sessions","status":"kept","kept":["work","notes"],"restored":[],"failed":[]}],"status":"restart_results"}"#;
+        assert_eq!(
+            Restored::from_report(all_kept).unwrap().summary(),
+            "2 sessions kept running through the update: work, notes."
+        );
     }
 
     #[test]

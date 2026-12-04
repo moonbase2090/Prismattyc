@@ -14,11 +14,20 @@ use support::clear_command_env;
 fn temp_root(kind: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "pmux-{kind}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    // A fresh directory every time: an earlier run with the same process ID
+    // may have left one behind, and its files must not leak into this run.
+    let dir = loop {
+        let dir = std::env::temp_dir().join(format!(
+            "pmux-{kind}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create {}: {error}", dir.display()),
+        }
+    };
     std::fs::create_dir_all(dir.join("home")).unwrap();
     std::fs::create_dir_all(dir.join("config")).unwrap();
     std::fs::create_dir_all(dir.join("data")).unwrap();
@@ -225,8 +234,308 @@ fn an_existing_socket_is_not_a_daemon_readiness_signal() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A stand-in for the app: it records its arguments next to itself, in the
+/// FIFO `host-stub.fifo` when a test waits on one, else in `host-stub.calls`.
+/// A test must never open a real app window: one left running stays attached
+/// to a test server that is gone, and takes no keys on the user's desktop.
+fn host_stub(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = root.join("host-stub");
+    if !stub.exists() {
+        std::fs::write(
+            &stub,
+            // `1<>` opens the FIFO for reading and writing, which never waits
+            // for a reader: a launch that comes after the test stopped
+            // listening still writes its line and exits.
+            "#!/bin/sh\nif [ -p \"$0.fifo\" ]; then echo \"$*\" 1<> \"$0.fifo\"; else echo \"$*\" >> \"$0.calls\"; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    stub
+}
+
+/// Makes a FIFO at `path`; it must not exist yet.
+fn make_fifo(path: &Path) {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated string.
+    let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(
+        made,
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+/// The stand-in app's FIFO, held open for reading before the launch. It is
+/// opened for writing too, so it never reports a hang-up between launches.
+/// Dropping it removes the FIFO, so later launches go to `host-stub.calls`.
+struct HostLaunches {
+    file: std::fs::File,
+    fifo: PathBuf,
+}
+
+impl HostLaunches {
+    fn open(root: &Path) -> Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        let fifo = host_stub(root).with_extension("fifo");
+        make_fifo(&fifo);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        Self { file, fifo }
+    }
+
+    /// The arguments of the next launch, or "" when none comes in `timeout`.
+    fn next(&self, timeout: Duration) -> String {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let deadline = Instant::now() + timeout;
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let mut ready = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for the duration of the call.
+            let polled = unsafe { libc::poll(&mut ready, 1, left.as_millis() as libc::c_int) };
+            if polled <= 0 {
+                return String::new();
+            }
+            let mut byte = [0u8; 1];
+            match (&self.file).read(&mut byte) {
+                Ok(1) => line.push(byte[0]),
+                Ok(_) => return String::new(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("read {}: {error}", self.fifo.display()),
+            }
+        }
+        String::from_utf8_lossy(&line).into_owned()
+    }
+}
+
+impl Drop for HostLaunches {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.fifo);
+    }
+}
+
+/// Runs the stand-in app with `args` and says whether it exited in `timeout`.
+/// A stand-in that never exits is killed, so the test can fail cleanly.
+fn stand_in_exits(root: &Path, args: &[&str], timeout: Duration) -> bool {
+    exits_within(
+        prismattyc_process::spawn(Command::new(host_stub(root)).args(args)).unwrap(),
+        timeout,
+    )
+}
+
+/// Says whether `child` exits within `timeout`, and leaves it reaped. Only
+/// this thread kills or reaps the child. A helper thread watches for the exit
+/// without reaping it (`WNOWAIT`), so the pid stays this child's until the
+/// reap here, and a kill after the timeout can never reach a process that
+/// reused the pid.
+fn exits_within(mut child: Child, timeout: Duration) -> bool {
+    let pid = child.id() as libc::id_t;
+    let (sent, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(watch_exit(|| {
+            // SAFETY: a zeroed siginfo_t is a valid buffer for waitid to fill.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: waits for our own child to exit and leaves it unreaped.
+            let waited =
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if waited == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }));
+    });
+    // Only a reported exit ends the wait early. A failed watch is not an
+    // exit: the child is still killed and reaped below, then the test fails.
+    let watched = exited.recv_timeout(timeout);
+    // An exit that came after the timeout but before this check still
+    // counts: the child is unreaped either way, so this sees it.
+    let done = child.try_wait().expect("check the child").is_some();
+    if !done {
+        child.kill().expect("kill the child");
+    }
+    child.wait().expect("reap the child");
+    if let Ok(Err(error)) = watched {
+        panic!("watching the child for its exit failed: {error}");
+    }
+    done
+}
+
+/// Runs `wait` until it reports the exit or fails. An interrupted wait is
+/// not an answer, so it is tried again.
+fn watch_exit(mut wait: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    loop {
+        match wait() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            answer => return answer,
+        }
+    }
+}
+
+/// An interrupted wait is tried again; any other error is reported as an
+/// error, never as the child's exit.
+#[test]
+fn an_interrupted_watch_waits_again_and_an_error_is_not_an_exit() {
+    let interrupted = || std::io::Error::from_raw_os_error(libc::EINTR);
+    let mut answers = vec![Ok(()), Err(interrupted()), Err(interrupted())];
+    let mut calls = 0;
+    assert!(watch_exit(|| {
+        calls += 1;
+        answers.pop().unwrap()
+    })
+    .is_ok());
+    assert_eq!(calls, 3, "both interrupted waits were tried again");
+
+    let mut answers = vec![
+        Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+        Err(interrupted()),
+    ];
+    let failed = watch_exit(|| answers.pop().unwrap()).unwrap_err();
+    assert_eq!(failed.raw_os_error(), Some(libc::EINVAL));
+}
+
+/// A test's private directory, removed when the test ends, also when it
+/// fails. Declare it before any server in it: locals drop in reverse order,
+/// so the server is stopped first, and a `pmux up` supervisor left for the
+/// directory exits once the directory is gone.
+struct PrivateDir(PathBuf);
+
+impl std::ops::Deref for PrivateDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A failed assertion still removes the test's directory.
+#[test]
+fn a_failed_test_still_removes_its_private_directory() {
+    let root = PrivateDir(temp_root("unwind"));
+    let path = root.to_path_buf();
+    std::fs::write(path.join("pmux.log"), b"left by the failed test").unwrap();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _root = root;
+        panic!("an assertion failed");
+    }));
+    assert!(unwound.is_err());
+    assert!(!path.exists(), "{} was left behind", path.display());
+}
+
+/// Whether `pid` is still an unreaped child of this process.
+fn unreaped(pid: u32) -> bool {
+    // SAFETY: WNOHANG with WNOWAIT only looks at the child; it neither
+    // blocks nor reaps it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let found = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    found == 0
+}
+
+/// A child that exited before the timeout was checked counts as exited, and
+/// is reaped, not killed.
+#[test]
+fn a_child_that_already_exited_counts_as_exited_and_is_reaped() {
+    let child = prismattyc_process::spawn(&mut Command::new("/usr/bin/true")).unwrap();
+    let pid = child.id();
+    // Wait for the exit without reaping, as a descheduled waiter would.
+    // SAFETY: a zeroed siginfo_t is a valid buffer; WNOWAIT leaves the
+    // child unreaped.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(waited, 0, "the child exits");
+    assert!(unreaped(pid));
+    assert!(
+        exits_within(child, Duration::ZERO),
+        "an exit before the timeout check is an exit"
+    );
+    assert!(!unreaped(pid), "the exited child is reaped");
+}
+
+/// A child that never exits is killed and reaped when the time runs out.
+#[test]
+fn a_child_that_never_exits_is_killed_and_reaped() {
+    // `cat` waits on a pipe this test holds open, so it cannot exit by
+    // itself. The test keeps the write end: `Child::wait` would close it.
+    let mut child =
+        prismattyc_process::spawn(Command::new("/bin/cat").stdin(Stdio::piped())).unwrap();
+    let input = child.stdin.take();
+    let pid = child.id();
+    assert!(
+        !exits_within(child, Duration::from_millis(200)),
+        "a blocked child did not exit"
+    );
+    assert!(!unreaped(pid), "the killed child is reaped");
+    drop(input);
+}
+
+/// A launch can come after the test stopped waiting for it: the receiver
+/// timed out, failed its assertion and closed the FIFO. The stand-in must
+/// still exit, or it stays behind with nobody to read its line.
+#[test]
+fn a_late_launch_never_leaves_the_stand_in_app_waiting() {
+    let root = temp_root("late-launch");
+    // The receiver came and went, and left its FIFO in place.
+    let fifo = host_stub(&root).with_extension("fifo");
+    make_fifo(&fifo);
+    assert!(
+        stand_in_exits(&root, &["--attach-title", "late"], Duration::from_secs(10)),
+        "the stand-in app must exit when nobody reads its FIFO"
+    );
+    std::fs::remove_file(&fifo).unwrap();
+
+    // A receiver reads every launch, not only the first.
+    let launches = HostLaunches::open(&root);
+    for title in ["first", "second"] {
+        assert!(stand_in_exits(
+            &root,
+            &["--attach-title", title],
+            Duration::from_secs(10)
+        ));
+        assert_eq!(
+            launches.next(Duration::from_secs(10)),
+            format!("--attach-title {title}\n")
+        );
+    }
+    drop(launches);
+    assert!(!fifo.exists(), "the receiver removes its FIFO");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn apply_isolation(command: &mut Command, root: &Path) {
     command
+        .env("PRISMATTYC_HOST", host_stub(root))
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"))
@@ -408,7 +717,9 @@ fn an_open_window_that_stopped_renewing_its_registration_is_reported_idle() {
 
 #[test]
 fn restart_plans_and_cooperative_components() {
-    let root = temp_root("restart");
+    // Removed however the test ends: its daemon restart leaves a `pmux up`
+    // supervisor that exits only once this directory is gone.
+    let root = PrivateDir(temp_root("restart"));
     let missing = root.join("missing.sock");
 
     let help = ok(&pmux(&missing, &root, &[], &["restart", "--help"]));
@@ -475,13 +786,15 @@ fn restart_plans_and_cooperative_components() {
 
     let server_socket = socket_path(&root);
     let server = start_server(&server_socket, &root);
-    let deferred = ok(&pmux(
+    // Running sessions are handed to the new server, not left behind.
+    let planned = ok(&pmux(
         &server_socket,
         &root,
         &[],
         &["restart", "--daemon", "--plan"],
     ));
-    assert!(deferred.contains("\"daemon_deferred\":true"), "{deferred}");
+    assert!(planned.contains("\"daemon_deferred\":false"), "{planned}");
+    assert!(planned.contains("\"hands_off_sessions\":true"), "{planned}");
 
     let scheduled = ok(&pmux(
         &server_socket,
@@ -1775,13 +2088,29 @@ fn consented_restart_and_restore_keep_every_space_member() {
         listed.contains("desk  2 sessions"),
         "a restart must not empty the Space: {listed}"
     );
-    let reopened = pmux(&["space", "open", "desk", "--replace", "--no-run"]);
+    // The app starts detached, so wait on the stand-in's FIFO for its record.
+    let launches = HostLaunches::open(&root);
+    // A display, so Linux opens the Space's window too; macOS needs none.
+    let reopened = crate::pmux(
+        &socket,
+        &root,
+        &[("DISPLAY", ":0")],
+        &["space", "open", "desk", "--replace", "--no-run"],
+    );
     assert!(reopened.status.success(), "{}", text(&reopened));
+    // The window it asked for went to the stand-in, never to a real app.
+    let calls = launches.next(Duration::from_secs(10));
+    assert!(
+        calls.contains("--attach-title alpha") && calls.contains("--attach-title beta"),
+        "space open must ask the stand-in app for the Space's window: {calls:?}"
+    );
     let sessions = ok(&pmux(&["restart", "--plan", "--json"]));
     assert!(sessions.contains("\"alpha\""), "{sessions}");
     assert!(sessions.contains("\"beta\""), "{sessions}");
     ok(&pmux(&["stop"]));
+    drop(launches);
     drop(server);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// One saved command with a line break must not abort the restore. The seat

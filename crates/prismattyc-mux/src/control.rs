@@ -5,7 +5,7 @@
 //! one domain-wide sequence so clients can take a snapshot and replay ordered
 //! events, or explicitly resnapshot when the bounded replay window has a gap.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -1074,6 +1074,17 @@ pub enum ControlRequest {
         request_id: u64,
         client_id: u64,
     },
+    /// Atomically stop the daemon only while it runs exactly these sessions
+    /// and panes, then reject later mutations. A restart that saved them
+    /// first cannot stop a session or pane it did not save. Older daemons
+    /// fail closed on the unknown verb.
+    ShutdownCovered {
+        version: u16,
+        request_id: u64,
+        client_id: u64,
+        session_ids: Vec<u64>,
+        pane_ids: Vec<u64>,
+    },
     /// Create a window (tab) with one leaf pane in an existing session.
     CreateWindow {
         version: u16,
@@ -1339,6 +1350,11 @@ impl ControlRequest {
                 request_id,
                 ..
             }
+            | Self::ShutdownCovered {
+                version,
+                request_id,
+                ..
+            }
             | Self::ShutdownServer {
                 version,
                 request_id,
@@ -1522,6 +1538,7 @@ impl ControlRequest {
             | Self::ReadPaneState { client_id, .. }
             | Self::SwitchSession { client_id, .. }
             | Self::ShutdownIdle { client_id, .. }
+            | Self::ShutdownCovered { client_id, .. }
             | Self::ShutdownServer { client_id, .. }
             | Self::HandoffUpgrade { client_id, .. }
             | Self::SwitchWindow { client_id, .. }
@@ -3279,6 +3296,23 @@ impl ControlPlane {
             ));
         }
         Ok(())
+    }
+
+    /// Every running session's id and every pane's id.
+    fn live_session_and_pane_ids(&self) -> (BTreeSet<u64>, BTreeSet<u64>) {
+        let mut sessions = BTreeSet::new();
+        let mut panes = BTreeSet::new();
+        for session in self.domain.sessions() {
+            sessions.insert(session.id.get());
+            for window in session
+                .windows
+                .iter()
+                .filter_map(|id| self.domain.window(*id))
+            {
+                panes.extend(window.layout.panes().into_iter().map(PaneId::get));
+            }
+        }
+        (sessions, panes)
     }
 
     fn require_active_client(&self, raw: u64) -> Result<ClientId, ControlError> {
@@ -5648,6 +5682,25 @@ impl ControlPlane {
                     return Err(ControlError::new(
                         ControlErrorCode::InvalidRequest,
                         "sessions are running; daemon restart deferred",
+                    ));
+                }
+                self.shutdown_pending = true;
+                Ok(ControlResponseData::ShutdownAccepted)
+            }
+            ControlRequest::ShutdownCovered {
+                client_id,
+                session_ids,
+                pane_ids,
+                ..
+            } => {
+                self.require_active_client(client_id)?;
+                let (live_sessions, live_panes) = self.live_session_and_pane_ids();
+                let saved_sessions: BTreeSet<u64> = session_ids.into_iter().collect();
+                let saved_panes: BTreeSet<u64> = pane_ids.into_iter().collect();
+                if live_sessions != saved_sessions || live_panes != saved_panes {
+                    return Err(ControlError::new(
+                        ControlErrorCode::InvalidRequest,
+                        "the sessions changed after they were saved; the server keeps running",
                     ));
                 }
                 self.shutdown_pending = true;
@@ -12404,6 +12457,60 @@ function Read-Exact([int]$Count) {
             ControlErrorCode::InvalidRequest
         );
         assert!(plane.domain.sessions().next().is_none());
+    }
+
+    #[test]
+    fn covered_shutdown_stops_only_the_saved_sessions_and_panes() {
+        let (mut plane, _, _) = fixture(8);
+        let client_id = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        let (sessions, panes) = plane.live_session_and_pane_ids();
+        assert!(!sessions.is_empty() && !panes.is_empty());
+        let covering = |request_id, session_ids: &BTreeSet<u64>, pane_ids: &BTreeSet<u64>| {
+            ControlRequest::ShutdownCovered {
+                version: PROTOCOL_VERSION,
+                request_id,
+                client_id,
+                session_ids: session_ids.iter().copied().collect(),
+                pane_ids: pane_ids.iter().copied().collect(),
+            }
+        };
+        // A session another client made after the save is not covered.
+        let session_id = plane.domain.sessions().next().unwrap().id.get();
+        let mut more_sessions = sessions.clone();
+        more_sessions.insert(session_id + 1000);
+        let mut fewer_sessions = sessions.clone();
+        fewer_sessions.remove(&session_id);
+        let mut fewer_panes = panes.clone();
+        fewer_panes.pop_last();
+        for (request_id, saved_sessions, saved_panes) in [
+            (2, &fewer_sessions, &panes),
+            (3, &more_sessions, &panes),
+            (4, &sessions, &fewer_panes),
+        ] {
+            assert_eq!(
+                error_code(&plane.handle(covering(request_id, saved_sessions, saved_panes))),
+                ControlErrorCode::InvalidRequest,
+                "saved {saved_sessions:?} / {saved_panes:?} against live {sessions:?} / {panes:?}"
+            );
+        }
+        // A refused stop changes nothing: the server keeps taking requests.
+        assert!(matches!(
+            plane.handle(covering(5, &sessions, &panes)).body,
+            ControlResponseBody::Ok {
+                response: ControlResponseData::ShutdownAccepted
+            }
+        ));
+        // Accepted: every later control operation is fenced.
+        assert_eq!(
+            error_code(&plane.handle(ControlRequest::RegisterClient {
+                version: PROTOCOL_VERSION,
+                request_id: 6,
+            })),
+            ControlErrorCode::InvalidRequest
+        );
     }
 
     #[test]

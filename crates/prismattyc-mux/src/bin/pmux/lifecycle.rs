@@ -1,4 +1,6 @@
-//! User-facing restart coordinator. Live PTY owners are deferred by default.
+//! User-facing restart coordinator. A restart with running sessions hands
+//! them to the new pmux server; when it cannot, it saves them, stops the old
+//! server in order and restores them, and defers only when both fail.
 use super::*;
 use prismattyc_mux::component_restart as components;
 use prismattyc_mux::release_update::progress::{self, Progress};
@@ -19,6 +21,13 @@ struct Options {
     except_pids: Vec<u32>,
     /// Report each daemon restart step as a progress line on stderr.
     progress: bool,
+    /// Worker only: the update workspace to restore after an ordered stop.
+    restore_from: Option<PathBuf>,
+    /// Worker only: where to write the components it reports.
+    receipt: Option<PathBuf>,
+    /// Worker only: the server that accepted a hand-over and never finished
+    /// it. It may be stopped by signal while it still holds the instance lock.
+    stuck_pid: Option<u32>,
 }
 fn parse(args: &[String]) -> Result<Options> {
     let mut opts = Options::default();
@@ -45,6 +54,20 @@ fn parse(args: &[String]) -> Result<Options> {
                 opts.except_pids
                     .push(pid.parse().context("--except-pid requires a process id")?);
             }
+            "--restore-from" => {
+                opts.restore_from = Some(PathBuf::from(
+                    args.next().context("--restore-from requires a file")?,
+                ));
+            }
+            "--receipt" => {
+                opts.receipt = Some(PathBuf::from(
+                    args.next().context("--receipt requires a file")?,
+                ));
+            }
+            "--stuck-pid" => {
+                let pid = args.next().context("--stuck-pid requires a process id")?;
+                opts.stuck_pid = Some(pid.parse().context("--stuck-pid requires a process id")?);
+            }
             "--json" => {}
             "--progress" => opts.progress = true,
             other => bail!("unknown restart option {other:?}; use pmux restart --help"),
@@ -66,6 +89,10 @@ fn parse(args: &[String]) -> Result<Options> {
     anyhow::ensure!(
         !opts.delete_consent_config || opts.consent_config.is_some(),
         "--delete-consented-config requires --consented-config"
+    );
+    anyhow::ensure!(
+        opts.restore_from.is_none() || (opts.worker && opts.receipt.is_some()),
+        "--restore-from is for the restart worker"
     );
     Ok(opts)
 }
@@ -159,12 +186,22 @@ fn running_sessions(paths: &Paths, previous: bool) -> Result<Vec<(u64, String)>>
 
 pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("pmux restart [--all|--host|--daemon|--mcp] [--except-pid PID]... [--plan] [--json] [--progress]\n\nRestart cooperative components. Default: all safe components.\nHost: restore windows and reconnect mux sessions; defer if blank terminals exist.\n--except-pid PID leaves that host alone; the caller restarts itself last.\nMCP: restart supervised adapters without replaying pending operations.\nDaemon: restart only when no sessions exist. --stop-sessions explicitly permits\nstopping every session; the restart then runs from a detached helper.\n--consented-config FILE limits an update restart to the unchanged saved session list.\n--restore-workspace starts a down daemon from its saved workspace and does not stop a running one.\nUse --plan to inspect the impact before changing anything.\n--progress reports each daemon restart step as a progress line on stderr.");
+        println!("pmux restart [--all|--host|--daemon|--mcp] [--except-pid PID]... [--plan] [--json] [--progress]\n\nRestart cooperative components. Default: all safe components.\nHost: restore windows and reconnect mux sessions; defer if blank terminals exist.\n--except-pid PID leaves that host alone; the caller restarts itself last.\nMCP: restart supervised adapters without replaying pending operations.\nDaemon: running sessions move to the new server and keep their programs. If\nthat cannot happen, they are saved, the server stops in order and they come\nback with their layouts and scrollback, their programs started again. The\nrestart defers only when both fail. --stop-sessions explicitly permits\nstopping every session; the restart then runs from a detached helper.\n--consented-config FILE limits an update restart to the unchanged saved session list.\n--restore-workspace starts a down daemon from its saved workspace and does not stop a running one.\nUse --plan to inspect the impact before changing anything.\n--progress reports each daemon restart step as a progress line on stderr.");
         return Ok(());
     }
     let opts = parse(&args)?;
     if opts.progress {
         progress::enable();
+    }
+    if let (Some(workspace), Some(receipt)) = (&opts.restore_from, &opts.receipt) {
+        // The foreground coordinator holds the coordinator lock and waits. A
+        // failed hand-over can leave a server that no longer answers, so the
+        // worker does not ask it for its sessions first.
+        let results = restore_worker(paths, workspace, opts.stuck_pid);
+        let report = json!({"status":"restart_results","components":results});
+        prismattyc_mux::private_fs::write(receipt, report.to_string())?;
+        println!("{report}");
+        return Ok(());
     }
     // A server one protocol generation behind is updated with requests in
     // its own generation's shapes (`compat::previous`).
@@ -176,7 +213,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     if opts.plan {
         println!(
             "{}",
-            json!({"status":"planned","host_pids":if opts.host{hosts}else{Vec::new()},"mcp_supervisor_pids":if opts.mcp{adapters}else{Vec::new()},"daemon":opts.daemon,"sessions":sessions,"daemon_deferred":opts.daemon&&!sessions.is_empty()&&!opts.stop_sessions,"stops_sessions":opts.stop_sessions})
+            json!({"status":"planned","host_pids":if opts.host{hosts}else{Vec::new()},"mcp_supervisor_pids":if opts.mcp{adapters}else{Vec::new()},"daemon":opts.daemon,"sessions":sessions,"daemon_deferred":false,"hands_off_sessions":opts.daemon&&!sessions.is_empty()&&!opts.stop_sessions&&live_update_binary().is_ok(),"stops_sessions":opts.stop_sessions})
         );
         return Ok(());
     }
@@ -207,7 +244,13 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     let _lock = components::coordinator_lock(&paths.socket)?;
     let mut results = Vec::new();
     if opts.daemon {
-        if sessions.is_empty() || opts.stop_sessions || opts.restore_workspace {
+        if !sessions.is_empty() && !opts.stop_sessions && !opts.restore_workspace {
+            if previous {
+                hand_off_previous(paths, &sessions, &mut results)?;
+            } else {
+                hand_off_running(paths, &opts, &mut results);
+            }
+        } else {
             // Run lifecycle verbs as children so their progress cannot corrupt JSON.
             let executable = prismattyc_mux::release_update::installed_binary("pmux")
                 .unwrap_or(std::env::current_exe()?);
@@ -215,7 +258,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
             // the new daemon restores them with their layouts and scrollback.
             let mut kept = None;
             let mut live_done = false;
-            let mut steps = Steps::new(&opts, live_update_binary().is_some());
+            let mut steps = Steps::new(&opts, live_update_binary().is_ok());
             if let (Some(file), true) = (&opts.consent_config, previous) {
                 let (done, names) =
                     restart_previous_generation(paths, &opts, file, &mut steps, &mut results)?;
@@ -255,11 +298,11 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                             "could not record the sessions to restore; no sessions were stopped",
                         )?;
                     let live = match live_update_binary() {
-                        Some(binary) => {
+                        Ok(binary) => {
                             steps.start("Handing the sessions to the new pmux server");
                             live_update(paths, &mut client, client_id, &binary)
                         }
-                        None => LiveUpdate::Off,
+                        Err(reason) => LiveUpdate::Off(reason),
                     };
                     drop(client);
                     match live {
@@ -268,7 +311,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                             live_done = true;
                             kept = Some(workspace.session_names());
                         }
-                        LiveUpdate::Off | LiveUpdate::Refused(_) | LiveUpdate::Lost(_) => {
+                        LiveUpdate::Off(_) | LiveUpdate::Refused(_) | LiveUpdate::Lost(_) => {
                             if let LiveUpdate::Refused(reason) | LiveUpdate::Lost(reason) = &live {
                                 results.push(json!({"component":"daemon","status":"live_update_skipped","detail":reason}));
                                 steps.add(2);
@@ -313,42 +356,24 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
             }
             if !live_done {
                 steps.start("Starting the new daemon");
-                let mut up = Command::new(&executable);
-                up.arg("--socket").arg(&paths.socket).arg("up");
                 let saved_workspace = prismattyc_mux::workspace::path(&paths.socket).is_file();
-                if kept.is_some() || (opts.restore_workspace && saved_workspace) {
-                    up.arg("--restore-workspace");
-                }
-                up.stdout(Stdio::null()).stderr(Stdio::piped());
-                if let Some(server) = prismattyc_mux::release_update::installed_binary("pmuxd") {
-                    up.env("PMUX_SERVER", server);
-                }
-                // `up` says why a dead daemon went down and, when the new one
-                // fails, why and with which log lines. Pass that on.
-                let output = prismattyc_process::spawn(&mut up)
-                    .and_then(std::process::Child::wait_with_output)
-                    .context("run pmux up")?;
-                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                if !output.status.success() {
-                    if detail.is_empty() {
-                        anyhow::bail!("daemon up failed ({})", output.status);
-                    }
-                    anyhow::bail!("daemon up failed: {detail}");
-                }
-                if !detail.is_empty() {
-                    eprintln!("{detail}");
-                }
+                start_daemon(
+                    &executable,
+                    paths,
+                    kept.is_some() || (opts.restore_workspace && saved_workspace),
+                )?;
                 results.push(json!({"component":"daemon","status":"restarted"}));
             }
             if let Some(names) = kept {
                 steps.start("Checking the restored sessions");
-                results.push(restored_sessions(paths, names));
+                results.push(if live_done {
+                    kept_sessions(paths, names)
+                } else {
+                    restored_sessions(paths, names)
+                });
             }
             steps.start("Reconciling the official plug-ins");
             results.push(reconciled_plugins(paths));
-        } else {
-            results.push(json!({"component":"daemon","status":"deferred","detail":"sessions are running; use --stop-sessions only when ready to end them","sessions":sessions}));
-            results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));
         }
     }
     restart_cooperative(paths, &opts, hosts, adapters, &mut results)?;
@@ -400,7 +425,7 @@ impl Steps {
 /// How a live update went.
 enum LiveUpdate {
     /// Turned off with `[mux] live_update = false`, or no new pmuxd found.
-    Off,
+    Off(String),
     /// The new server runs the sessions.
     Done { version: String },
     /// The old server said no and still runs the sessions unchanged.
@@ -409,27 +434,40 @@ enum LiveUpdate {
     Lost(String),
 }
 
-/// The pmuxd to hand the sessions to, or `None` when live updates are off.
-fn live_update_binary() -> Option<PathBuf> {
+/// The pmuxd to hand the sessions to, or why there is none: live updates are
+/// off, or no new pmuxd was found. The installed release comes first, then the
+/// server `pmux up` would start (`PMUX_SERVER`), then the one beside `pmux`.
+fn live_update_binary() -> std::result::Result<PathBuf, String> {
     if !cfg!(any(unix, windows)) {
-        return None;
+        return Err("live updates are not supported on this platform".into());
     }
     let enabled = prismattyc_mux::load_mux_section(&prismattyc_mux::prism_config_path())
         .map(|file| file.live_update())
         .unwrap_or(true);
     if !enabled {
-        return None;
+        return Err("live updates are turned off ([mux] live_update = false)".into());
     }
     prismattyc_mux::release_update::installed_binary("pmuxd")
+        .or_else(|| {
+            std::env::var_os("PMUX_SERVER")
+                .map(PathBuf::from)
+                .filter(|path| path.is_file())
+        })
         .or_else(|| prismattyc_mux::executable::sibling(&std::env::current_exe().ok()?, &["pmuxd"]))
+        .ok_or_else(|| "no new pmux server was found to hand the sessions to".into())
 }
 
 /// Ask the running server to hand its sessions to `binary`, then wait for the
 /// new server on the same socket.
 fn live_update(paths: &Paths, client: &mut Client, client_id: u64, binary: &Path) -> LiveUpdate {
+    let refused = |reason: String| {
+        LiveUpdate::Refused(format!(
+            "the new pmux server refused the hand-over: {reason}"
+        ))
+    };
     let expected = match prismattyc_mux::handoff::probe(binary) {
         Ok(reply) => reply.package_version,
-        Err(error) => return LiveUpdate::Refused(error.to_string()),
+        Err(error) => return refused(error.to_string()),
     };
     let accepted = client.request(|request_id| ControlRequest::HandoffUpgrade {
         version: PROTOCOL_VERSION,
@@ -439,8 +477,8 @@ fn live_update(paths: &Paths, client: &mut Client, client_id: u64, binary: &Path
     });
     match accepted {
         Ok(ControlResponseData::ShutdownAccepted) => {}
-        Ok(other) => return LiveUpdate::Refused(format!("unexpected answer {other:?}")),
-        Err(error) => return LiveUpdate::Refused(format!("{error:#}")),
+        Ok(other) => return refused(format!("unexpected answer {other:?}")),
+        Err(error) => return refused(format!("{error:#}")),
     }
     wait_for_new_server(paths, expected)
 }
@@ -448,7 +486,8 @@ fn live_update(paths: &Paths, client: &mut Client, client_id: u64, binary: &Path
 /// After the old server accepted a live update, wait for the new server of
 /// version `expected` on the same socket.
 fn wait_for_new_server(paths: &Paths, expected: String) -> LiveUpdate {
-    let deadline = Instant::now() + LIVE_UPDATE_WAIT;
+    let wait = live_update_wait();
+    let deadline = Instant::now() + wait;
     // On Windows the new server takes the instance lock only after the old
     // one exits, so the lock is briefly free during a good update.
     let mut free_since: Option<Instant> = None;
@@ -476,9 +515,7 @@ fn wait_for_new_server(paths: &Paths, expected: String) -> LiveUpdate {
             return LiveUpdate::Lost("the new pmux server did not start".into());
         }
         if Instant::now() >= deadline {
-            return LiveUpdate::Lost(format!(
-                "the new pmux server did not answer in {LIVE_UPDATE_WAIT:?}"
-            ));
+            return LiveUpdate::Lost(format!("the new pmux server did not answer in {wait:?}"));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -600,7 +637,7 @@ fn restart_previous_generation(
         return Ok((false, None));
     }
     steps.start("Saving the sessions");
-    let binary = live_update_binary().context(
+    let binary = live_update_binary().map_err(anyhow::Error::msg).context(
         "the pmux server speaks an older protocol and live updates are off, so its sessions \
          cannot be kept across this update; nothing was stopped",
     )?;
@@ -614,7 +651,7 @@ fn restart_previous_generation(
             );
             Ok((true, Some(names)))
         }
-        LiveUpdate::Off => unreachable!("a binary was found above"),
+        LiveUpdate::Off(_) => unreachable!("a binary was found above"),
         LiveUpdate::Refused(reason) => bail!(
             "the pmux server speaks an older protocol and did not hand over its sessions: \
              {reason}. Its sessions keep running; nothing was stopped."
@@ -701,6 +738,539 @@ const LOCK_GAP: Duration = Duration::from_secs(3);
 /// How long a live update may take before the restart gives up on it.
 const LIVE_UPDATE_WAIT: Duration = Duration::from_secs(20);
 
+/// [`LIVE_UPDATE_WAIT`], or `PMUX_HANDOFF_WAIT_MS` when set (tests use a
+/// short deadline to prove a hung hand-over fails closed).
+fn live_update_wait() -> Duration {
+    std::env::var("PMUX_HANDOFF_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(LIVE_UPDATE_WAIT, Duration::from_millis)
+}
+
+/// How long the foreground waits for the restore worker's receipt: an
+/// ordered stop (with its TERM and KILL graces), a start and the checks.
+const RESTORE_WAIT: Duration = Duration::from_secs(60);
+
+/// Hand the running sessions to the new pmux server. If that cannot happen,
+/// restore them through an ordered stop in a detached worker. Defer only when
+/// the sessions cannot even be saved, and say why.
+fn hand_off_running(paths: &Paths, opts: &Options, results: &mut Vec<serde_json::Value>) {
+    let deferred = |results: &mut Vec<serde_json::Value>, why: String| {
+        results.push(json!({"component":"daemon","status":"deferred","detail":why}));
+        results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));
+    };
+    let binary = live_update_binary();
+    let mut steps = Steps {
+        index: 0,
+        // Save, hand over, check, plug-ins; or save, then the worker's stop,
+        // start, check and plug-ins.
+        count: if binary.is_ok() { 4 } else { 5 },
+    };
+    steps.start("Saving the sessions");
+    let saved = (|| -> Result<_> {
+        let mut client = Client::connect(&paths.socket)?;
+        let ControlResponseData::ClientRegistered { client_id } =
+            client.request(|request_id| ControlRequest::RegisterClient {
+                version: PROTOCOL_VERSION,
+                request_id,
+            })?
+        else {
+            bail!("could not register restart coordinator");
+        };
+        let snapshot = take_snapshot(&mut client)?;
+        let view = prismattyc_mux::attach_tabs::load(
+            &prismattyc_mux::attach_tabs::layout_path_from_socket(&paths.socket),
+        );
+        let workspace = prismattyc_mux::workspace::Workspace::for_update(snapshot, view)?;
+        let server_pid = match client.request(|request_id| ControlRequest::ServerInfo {
+            version: PROTOCOL_VERSION,
+            request_id,
+        })? {
+            ControlResponseData::ServerInfo { pid, .. } => pid,
+            other => bail!("unexpected server info answer {other:?}"),
+        };
+        // Written before anything changes, so a restore is always possible.
+        workspace.write(&paths.socket)?;
+        let pending = pending_workspace(&paths.socket);
+        prismattyc_mux::private_fs::write(&pending, serde_json::to_vec(&workspace)?)?;
+        Ok((client, client_id, workspace, pending, server_pid))
+    })();
+    let (mut client, client_id, workspace, pending, server_pid) = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            return deferred(
+                results,
+                format!(
+                    "the sessions could not be saved, so the server was left running: {error:#}"
+                ),
+            );
+        }
+    };
+    let live = match &binary {
+        Ok(binary) => {
+            steps.start("Handing the sessions to the new pmux server");
+            live_update(paths, &mut client, client_id, binary)
+        }
+        Err(reason) => LiveUpdate::Off(reason.clone()),
+    };
+    drop(client);
+    // A server that accepted the hand-over and never answered again still
+    // holds the panes and the lock under its old process id.
+    let stuck = matches!(live, LiveUpdate::Lost(_)).then_some(server_pid);
+    let fallback = match live {
+        LiveUpdate::Done { version } => {
+            let _ = std::fs::remove_file(&pending);
+            results.push(json!({"component":"daemon","status":"updated_live","version":version}));
+            steps.start("Checking the sessions");
+            results.push(kept_sessions(paths, workspace.session_names()));
+            steps.start("Reconciling the official plug-ins");
+            results.push(reconciled_plugins(paths));
+            return;
+        }
+        LiveUpdate::Off(reason) | LiveUpdate::Refused(reason) => {
+            json!({"component":"daemon","status":"live_update_skipped","detail":reason})
+        }
+        LiveUpdate::Lost(reason) => {
+            json!({"component":"daemon","status":"live_update_failed","detail":reason})
+        }
+    };
+    results.push(fallback);
+    match restore_detached(paths, opts, &pending, stuck) {
+        Ok(components) => results.extend(components),
+        Err(error) => deferred(
+            results,
+            format!("the sessions could not be handed over or restored: {error:#}"),
+        ),
+    }
+}
+
+/// A plain restart of a server one protocol generation behind. It is handed
+/// over live. That server cannot be asked for a workspace in a shape this
+/// build is sure to read, so when it refuses, or live updates are off, it
+/// keeps running its sessions and nothing is stopped. Only a hand-over that
+/// stopped the old server without a new one answering is restored, from the
+/// workspace the old server wrote before handing over.
+fn hand_off_previous(
+    paths: &Paths,
+    sessions: &[(u64, String)],
+    results: &mut Vec<serde_json::Value>,
+) -> Result<()> {
+    let deferred = |results: &mut Vec<serde_json::Value>, why: String| {
+        results.push(json!({"component":"daemon","status":"deferred","detail":why}));
+        results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));
+    };
+    let binary = match live_update_binary() {
+        Ok(binary) => binary,
+        Err(reason) => {
+            deferred(
+                results,
+                format!("the pmux server speaks an older protocol and {reason}, so its sessions keep running"),
+            );
+            return Ok(());
+        }
+    };
+    let names: Vec<String> = sessions.iter().map(|(_, name)| name.clone()).collect();
+    // Hand over, check, plug-ins.
+    let mut steps = Steps { index: 0, count: 3 };
+    steps.start("Handing the sessions to the new pmux server");
+    match previous_live_update(paths, &binary) {
+        LiveUpdate::Done { version } => {
+            results.push(
+                json!({"component":"daemon","status":"updated_live","version":version,
+                "from_generation":prismattyc_mux::compat::previous::GENERATION}),
+            );
+            steps.start("Checking the sessions");
+            results.push(kept_sessions(paths, names));
+        }
+        LiveUpdate::Off(reason) | LiveUpdate::Refused(reason) => {
+            deferred(
+                results,
+                format!("the pmux server speaks an older protocol and did not hand over its sessions: {reason}. Its sessions keep running; nothing was stopped."),
+            );
+            return Ok(());
+        }
+        LiveUpdate::Lost(reason) => {
+            results
+                .push(json!({"component":"daemon","status":"live_update_failed","detail":reason}));
+            if prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(true) {
+                deferred(
+                    results,
+                    format!("the live update did not finish and the old pmux server still holds its socket: {reason}"),
+                );
+                return Ok(());
+            }
+            steps.add(1);
+            steps.start("Starting the new daemon");
+            let executable = prismattyc_mux::release_update::installed_binary("pmux")
+                .unwrap_or(std::env::current_exe()?);
+            start_daemon(&executable, paths, true)?;
+            results.push(json!({"component":"daemon","status":"restarted"}));
+            steps.start("Checking the restored sessions");
+            results.push(restored_sessions(paths, names));
+        }
+    }
+    steps.start("Reconciling the official plug-ins");
+    results.push(reconciled_plugins(paths));
+    Ok(())
+}
+
+/// The private copy of the update workspace the restore worker reads. The
+/// saved workspace itself is rewritten by the old server's last checkpoint.
+fn pending_workspace(socket: &Path) -> PathBuf {
+    prismattyc_mux::workspace::path(socket).with_file_name("update-workspace.json")
+}
+
+/// Run the ordered stop and restore in a detached worker, so a caller inside
+/// one of the sessions cannot be cut off halfway, and wait for its receipt.
+fn restore_detached(
+    paths: &Paths,
+    opts: &Options,
+    pending: &Path,
+    stuck: Option<u32>,
+) -> Result<Vec<serde_json::Value>> {
+    let executable = prismattyc_mux::release_update::installed_binary("pmux")
+        .unwrap_or(std::env::current_exe()?);
+    let log = paths.logfile.with_extension("restart.log");
+    let receipt = pending.with_file_name(format!("restart-receipt-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&receipt);
+    let output = prismattyc_mux::private_fs::append(&log)?;
+    let mut child = Command::new(executable);
+    child
+        .arg("--socket")
+        .arg(&paths.socket)
+        .args(["restart", "--daemon", "--worker", "--restore-from"])
+        .arg(pending)
+        .arg("--receipt")
+        .arg(&receipt);
+    if opts.progress {
+        child.arg("--progress");
+    }
+    if let Some(pid) = stuck {
+        child.arg("--stuck-pid").arg(pid.to_string());
+    }
+    child
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output);
+    let process = prismattyc_mux::platform::spawn_detached(&mut child)?;
+    let deadline = Instant::now() + RESTORE_WAIT;
+    loop {
+        if let Ok(bytes) = std::fs::read(&receipt) {
+            if let Ok(report) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                let _ = std::fs::remove_file(&receipt);
+                return Ok(report["components"].as_array().cloned().unwrap_or_default());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(vec![
+                json!({"component":"daemon","status":"pending","pid":process.id(),"log":log,"detail":format!("the restore did not finish in {RESTORE_WAIT:?}; it keeps running and writes its result to the log")}),
+            ]);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The detached half of [`hand_off_running`]: stop the old server in order
+/// (or the stuck one a failed hand-over left), write the saved workspace and
+/// start the new server with it.
+fn restore_worker(paths: &Paths, pending: &Path, stuck: Option<u32>) -> Vec<serde_json::Value> {
+    let mut results = Vec::new();
+    let mut steps = Steps { index: 1, count: 5 };
+    let workspace = match prismattyc_mux::workspace::load_from(pending) {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => {
+            results.push(json!({"component":"daemon","status":"failed","detail":"the saved sessions were not found; nothing was stopped"}));
+            return results;
+        }
+        Err(error) => {
+            results.push(json!({"component":"daemon","status":"failed","detail":format!("the saved sessions could not be read; nothing was stopped: {error:#}")}));
+            return results;
+        }
+    };
+    let executable = prismattyc_mux::release_update::installed_binary("pmux")
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("pmux"));
+    let held = prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(true);
+    let holder = prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&paths.socket);
+    // Only a stuck old server refuses every request, so one that answers
+    // after a lost hand-over is the new server: it finished late.
+    let answering = stuck.and_then(|_| answering_server_version(paths));
+    match fallback_stop(
+        stuck,
+        held,
+        holder,
+        answering.is_some(),
+        SUCCESSOR_SHARES_PID,
+    ) {
+        FallbackStop::KeepLateHandOff => {
+            let _ = std::fs::remove_file(pending);
+            let version = answering.unwrap_or_default();
+            results.push(json!({"component":"daemon","status":"updated_live","version":version,"detail":"the hand-over finished after the wait; the new server keeps the sessions"}));
+            steps.start("Checking the sessions");
+            results.push(kept_sessions(paths, workspace.session_names()));
+            steps.start("Reconciling the official plug-ins");
+            results.push(reconciled_plugins(paths));
+            return results;
+        }
+        FallbackStop::KeepOtherHolder => {
+            let other =
+                holder.map_or_else(|| "another process".to_string(), |pid| format!("pid {pid}"));
+            results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish, and {other} now holds the server lock; it was left running. The saved sessions are in {}", pending.display())}));
+            return results;
+        }
+        FallbackStop::KeepIndeterminate(pid) => {
+            results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish in time, and the server (pid {pid}) still holds the server lock without answering. It may still be taking over the sessions, so it was left running. If it never answers, pmux stop ends it and the programs in its panes, and pmux up --restore-workspace then brings the sessions back from their last save. The sessions saved for this restart are in {}", pending.display())}));
+            return results;
+        }
+        FallbackStop::Stuck(pid) => {
+            steps.start("Stopping the server that did not finish the hand-over");
+            if let Err(error) = stop_stuck(paths, pid) {
+                results.push(json!({"component":"daemon","status":"failed","detail":format!("the hand-over did not finish and its server (pid {pid}) could not be stopped: {error:#}")}));
+                return results;
+            }
+        }
+        FallbackStop::Running => {
+            steps.start("Stopping the old daemon");
+            // The server stops only while it runs exactly the saved sessions
+            // and panes, so nothing made after the save is lost.
+            match stop_covered(paths, &workspace) {
+                Err(error) => {
+                    let _ = std::fs::remove_file(pending);
+                    results.push(json!({"component":"daemon","status":"deferred","detail":format!("the old server was not stopped, so its sessions keep running on it: {error:#}")}));
+                    results.push(json!({"component":"plugins","status":"pending","detail":"bundled plug-in migration waits for the daemon restart"}));
+                    return results;
+                }
+                Ok(CoveredStop::OtherHolder(other)) => {
+                    let other = other
+                        .map_or_else(|| "another process".to_string(), |pid| format!("pid {pid}"));
+                    results.push(json!({"component":"daemon","status":"failed","detail":format!("the old server stopped, and {other} now holds the server lock; it was left running. The saved sessions are in {}", pending.display())}));
+                    return results;
+                }
+                Ok(CoveredStop::Stopped) => {}
+            }
+        }
+        FallbackStop::Stopped => steps.start("The old daemon has stopped"),
+    }
+    // Written after the old server exits so its last checkpoint cannot
+    // replace it.
+    if let Err(error) = workspace.write(&paths.socket) {
+        results.push(json!({"component":"daemon","status":"failed","detail":format!("the server stopped, but the sessions to restore could not be written; the saved copy is {}: {error:#}", pending.display())}));
+        return results;
+    }
+    let _ = std::fs::remove_file(pending);
+    steps.start("Starting the new daemon");
+    if let Err(error) = start_daemon(&executable, paths, true) {
+        results.push(json!({"component":"daemon","status":"failed","detail":format!("{error:#}; run pmux up --restore-workspace to bring the sessions back")}));
+        return results;
+    }
+    results.push(json!({"component":"daemon","status":"restarted"}));
+    steps.start("Checking the restored sessions");
+    results.push(restored_sessions(paths, workspace.session_names()));
+    steps.start("Reconciling the official plug-ins");
+    results.push(reconciled_plugins(paths));
+    results
+}
+
+/// What the restore worker does with the server before it restores.
+#[derive(Debug, PartialEq, Eq)]
+enum FallbackStop {
+    /// The hand-over finished after the wait: leave the new server running.
+    KeepLateHandOff,
+    /// After a lost hand-over, another process holds the lock: leave it.
+    KeepOtherHolder,
+    /// The server that accepted the hand-over still holds the lock, silent,
+    /// and its replacement would have its pid: it may be that replacement,
+    /// still taking over the panes. Leave it running.
+    KeepIndeterminate(u32),
+    /// The server that accepted the hand-over still holds the lock, silent,
+    /// and a replacement would have a pid of its own: it is the old server.
+    Stuck(u32),
+    /// The old server refused or skipped the hand-over: stop it in order.
+    Running,
+    /// Nothing holds the lock.
+    Stopped,
+}
+
+/// On Unix the new server runs in the old server's process (it execs in
+/// place), so it keeps the old pid. On Windows it is a new process.
+const SUCCESSOR_SHARES_PID: bool = cfg!(unix);
+
+/// Decide [`FallbackStop`]. `stuck` is the pid of a server that accepted the
+/// hand-over and did not answer in time; `answering` says whether a server
+/// answers on the socket now; `successor_shares_pid` whether the new server
+/// would run under the accepting server's pid.
+fn fallback_stop(
+    stuck: Option<u32>,
+    held: bool,
+    holder: Option<u32>,
+    answering: bool,
+    successor_shares_pid: bool,
+) -> FallbackStop {
+    match stuck {
+        Some(_) if answering => FallbackStop::KeepLateHandOff,
+        Some(pid) if held && holder == Some(pid) && successor_shares_pid => {
+            FallbackStop::KeepIndeterminate(pid)
+        }
+        Some(pid) if held && holder == Some(pid) => FallbackStop::Stuck(pid),
+        Some(_) if held => FallbackStop::KeepOtherHolder,
+        None if held => FallbackStop::Running,
+        _ => FallbackStop::Stopped,
+    }
+}
+
+/// The package version of the server answering on the socket, if any.
+fn answering_server_version(paths: &Paths) -> Option<String> {
+    match Client::connect(&paths.socket)
+        .ok()?
+        .request(|request_id| ControlRequest::ServerInfo {
+            version: PROTOCOL_VERSION,
+            request_id,
+        }) {
+        Ok(ControlResponseData::ServerInfo {
+            package_version, ..
+        }) => Some(package_version),
+        _ => None,
+    }
+}
+
+/// How an orderly, covered stop ended.
+#[derive(Debug, PartialEq, Eq)]
+enum CoveredStop {
+    /// The server that accepted the stop is gone and nothing holds the lock.
+    Stopped,
+    /// It is gone, but another server (pid if recorded) holds the lock now.
+    OtherHolder(Option<u32>),
+}
+
+/// After the server `stopped` let go of the lock: whether another took it.
+fn after_covered_stop(held: bool, holder: Option<u32>, stopped: u32) -> CoveredStop {
+    if held && holder != Some(stopped) {
+        CoveredStop::OtherHolder(holder)
+    } else {
+        CoveredStop::Stopped
+    }
+}
+
+/// Stop the server in order, but only while it runs exactly the sessions and
+/// panes in `workspace`; it refuses otherwise and keeps running. Then wait
+/// for that server, by its pid, to let go of the lock, with TERM and KILL if
+/// it does not; the socket is not looked up again, so a server that starts
+/// meanwhile is never the one stopped.
+fn stop_covered(
+    paths: &Paths,
+    workspace: &prismattyc_mux::workspace::Workspace,
+) -> Result<CoveredStop> {
+    let (session_ids, pane_ids) = workspace.session_and_pane_ids();
+    let mut client = Client::connect(&paths.socket)?;
+    let ControlResponseData::ServerInfo { pid, .. } =
+        client.request(|request_id| ControlRequest::ServerInfo {
+            version: PROTOCOL_VERSION,
+            request_id,
+        })?
+    else {
+        bail!("could not learn which server to stop");
+    };
+    let ControlResponseData::ClientRegistered { client_id } =
+        client.request(|request_id| ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id,
+        })?
+    else {
+        bail!("could not register restart coordinator");
+    };
+    let reply = client.request(|request_id| ControlRequest::ShutdownCovered {
+        version: PROTOCOL_VERSION,
+        request_id,
+        client_id,
+        session_ids,
+        pane_ids,
+    })?;
+    anyhow::ensure!(
+        matches!(reply, ControlResponseData::ShutdownAccepted),
+        "unexpected stop answer {reply:?}"
+    );
+    drop(client);
+    // An orderly stop writes every pane's scrollback for the next server:
+    // give it the grace period before any signal.
+    end_holder(paths, pid, true)?;
+    Ok(after_covered_stop(
+        prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(true),
+        prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&paths.socket),
+        pid,
+    ))
+}
+
+/// Stop the server a failed hand-over left behind: it holds the instance
+/// lock under the old server's process id and answers nothing, so an orderly
+/// stop cannot reach it. TERM, then KILL, each with a grace period.
+fn stop_stuck(paths: &Paths, pid: u32) -> Result<()> {
+    end_holder(paths, pid, false)
+}
+
+/// Wait for server `pid` to let go of the lock, after a grace period first
+/// when it is already `stopping`, then with TERM and KILL. A signal is sent
+/// only while `pid` is still the recorded lock holder.
+fn end_holder(paths: &Paths, pid: u32, stopping: bool) -> Result<()> {
+    let released = |grace: Duration| {
+        let deadline = Instant::now() + grace;
+        loop {
+            let holder =
+                prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&paths.socket);
+            if holder != Some(pid) || !pid_alive(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    if stopping && released(STOP_GRACE) {
+        return Ok(());
+    }
+    if prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&paths.socket) == Some(pid) {
+        signal(pid, prismattyc_mux::platform::Signal::TERM)?;
+    }
+    if released(STOP_GRACE) {
+        return Ok(());
+    }
+    // Checked again so a recycled pid that no longer holds the lock is spared.
+    if prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&paths.socket) == Some(pid) {
+        signal(pid, prismattyc_mux::platform::Signal::KILL)?;
+    }
+    anyhow::ensure!(released(STOP_GRACE), "pid {pid} survived TERM and KILL");
+    Ok(())
+}
+
+/// `pmux up`, with the saved workspace when `restore`, on the installed
+/// release's server when there is one. `up` says why a dead daemon went down
+/// and, when the new one fails, why and with which log lines: pass that on.
+fn start_daemon(executable: &Path, paths: &Paths, restore: bool) -> Result<()> {
+    let mut up = Command::new(executable);
+    up.arg("--socket").arg(&paths.socket).arg("up");
+    if restore {
+        up.arg("--restore-workspace");
+    }
+    up.stdout(Stdio::null()).stderr(Stdio::piped());
+    if let Some(server) = prismattyc_mux::release_update::installed_binary("pmuxd") {
+        up.env("PMUX_SERVER", server);
+    }
+    let output = prismattyc_process::spawn(&mut up)
+        .and_then(std::process::Child::wait_with_output)
+        .context("run pmux up")?;
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        if detail.is_empty() {
+            anyhow::bail!("daemon up failed ({})", output.status);
+        }
+        anyhow::bail!("daemon up failed: {detail}");
+    }
+    if !detail.is_empty() {
+        eprintln!("{detail}");
+    }
+    Ok(())
+}
+
 /// Stop the daemon in order (its sessions end; their scrollback is written).
 fn stop_daemon(executable: &Path, paths: &Paths) -> Result<()> {
     let stopped = prismattyc_process::status(
@@ -739,6 +1309,25 @@ pub(super) fn stop_saving(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+/// Which sessions kept running on the new server after a live update.
+fn kept_sessions(paths: &Paths, saved: Vec<String>) -> serde_json::Value {
+    let running = Client::connect(&paths.socket).and_then(|mut client| take_snapshot(&mut client));
+    match running {
+        Ok(snapshot) => {
+            let live: std::collections::HashSet<_> =
+                snapshot.sessions.iter().map(|s| s.name.as_str()).collect();
+            let (kept, failed): (Vec<_>, Vec<_>) = saved
+                .into_iter()
+                .partition(|name| live.contains(name.as_str()));
+            let status = if failed.is_empty() { "kept" } else { "partial" };
+            json!({"component":"sessions","status":status,"kept":kept,"restored":[],"failed":failed,"lost":failed})
+        }
+        Err(error) => {
+            json!({"component":"sessions","status":"unconfirmed","saved":saved,"detail":format!("{error:#}")})
+        }
+    }
+}
+
 /// Which saved sessions the restarted daemon brought back.
 fn restored_sessions(paths: &Paths, saved: Vec<String>) -> serde_json::Value {
     let running = Client::connect(&paths.socket).and_then(|mut client| take_snapshot(&mut client));
@@ -754,7 +1343,8 @@ fn restored_sessions(paths: &Paths, saved: Vec<String>) -> serde_json::Value {
             } else {
                 "partial"
             };
-            json!({"component":"sessions","status":status,"restored":restored,"lost":lost})
+            // `lost` is kept for one release for readers that predate `failed`.
+            json!({"component":"sessions","status":status,"kept":[],"restored":restored,"failed":lost,"lost":lost})
         }
         Err(error) => {
             json!({"component":"sessions","status":"unconfirmed","saved":saved,"detail":format!("{error:#}")})
@@ -934,6 +1524,92 @@ mod tests {
         assert_eq!(opts.except_pids, vec![7, 9]);
         assert!(parse(&args(&["--host", "--except-pid", "x"])).is_err());
         assert!(parse(&args(&["--host", "--except-pid"])).is_err());
+    }
+
+    #[test]
+    fn a_fallback_never_stops_a_server_that_took_over_or_another_holder() {
+        // The hand-over finished after the wait: on Unix the new server runs
+        // in the old process, so it has the old pid; on Windows a new pid.
+        assert_eq!(
+            fallback_stop(Some(7), true, Some(7), true, true),
+            FallbackStop::KeepLateHandOff
+        );
+        assert_eq!(
+            fallback_stop(Some(7), true, Some(9), true, true),
+            FallbackStop::KeepLateHandOff
+        );
+        // Someone else took the lock and does not answer yet: leave it.
+        assert_eq!(
+            fallback_stop(Some(7), true, Some(9), false, true),
+            FallbackStop::KeepOtherHolder
+        );
+        assert_eq!(
+            fallback_stop(Some(7), true, None, false, true),
+            FallbackStop::KeepOtherHolder
+        );
+        // The silent server that accepted the hand-over is stopped only where
+        // a replacement would have a pid of its own (Windows). Where the
+        // replacement takes over the old pid (Unix), the silent holder may be
+        // that replacement still taking over the panes: it is left running.
+        assert_eq!(
+            fallback_stop(Some(7), true, Some(7), false, false),
+            FallbackStop::Stuck(7)
+        );
+        assert_eq!(
+            fallback_stop(Some(7), true, Some(7), false, true),
+            FallbackStop::KeepIndeterminate(7)
+        );
+        assert_eq!(
+            fallback_stop(Some(7), false, None, false, true),
+            FallbackStop::Stopped
+        );
+        // No hand-over was accepted: the old server runs and stops in order.
+        assert_eq!(
+            fallback_stop(None, true, Some(7), true, true),
+            FallbackStop::Running
+        );
+        assert_eq!(
+            fallback_stop(None, false, None, false, true),
+            FallbackStop::Stopped
+        );
+    }
+
+    #[test]
+    fn a_covered_stop_never_counts_another_server_as_stopped() {
+        // The server that accepted the stop let go and nothing holds the lock.
+        assert_eq!(after_covered_stop(false, None, 7), CoveredStop::Stopped);
+        assert_eq!(after_covered_stop(false, Some(7), 7), CoveredStop::Stopped);
+        // Another server took the lock meanwhile: it is not the one to stop.
+        assert_eq!(
+            after_covered_stop(true, Some(9), 7),
+            CoveredStop::OtherHolder(Some(9))
+        );
+        assert_eq!(
+            after_covered_stop(true, None, 7),
+            CoveredStop::OtherHolder(None)
+        );
+    }
+
+    #[test]
+    fn the_restore_worker_flags_belong_to_the_worker_only() {
+        let args = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(parse(&args(&["--daemon", "--restore-from", "w.json"])).is_err());
+        assert!(parse(&args(&["--daemon", "--worker", "--restore-from", "w.json"])).is_err());
+        let opts = parse(&args(&[
+            "--daemon",
+            "--worker",
+            "--restore-from",
+            "w.json",
+            "--receipt",
+            "r.json",
+            "--stuck-pid",
+            "42",
+        ]))
+        .unwrap();
+        assert_eq!(opts.restore_from.as_deref(), Some(Path::new("w.json")));
+        assert_eq!(opts.receipt.as_deref(), Some(Path::new("r.json")));
+        assert_eq!(opts.stuck_pid, Some(42));
+        assert!(parse(&args(&["--stuck-pid", "x"])).is_err());
     }
 
     #[test]

@@ -67,7 +67,10 @@ mod pane_write;
 pub use pane_write::PaneWriteSubmit;
 
 const MAX_SPAWN_BYTES: usize = 64 * 1024;
-const MAX_CLIENTS: usize = 64;
+/// One thread and two descriptors each. Every agent's mail watcher and every
+/// attached window holds one, so a busy desktop passed 64. pmuxd raises its
+/// open-file limit to 8192 at start, which leaves room for panes.
+const MAX_CLIENTS: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Wire-safe split orientation.
@@ -483,6 +486,8 @@ struct MailInjectLog {
 ///
 /// An unchanged deferred outcome for the same pane and queue revision is
 /// quiet. The next line, when one is due, carries how many were skipped.
+/// A pane with no agent is polled every few seconds for as long as its mail
+/// waits, often for days, so that deferral is logged only when it starts.
 fn next_mail_inject_log(
     previous: Option<MailInjectLog>,
     queue_rev: u64,
@@ -502,8 +507,9 @@ fn next_mail_inject_log(
     if let Some(previous) = previous {
         if deferred && previous.queue_rev == queue_rev && previous.outcome == outcome {
             let suppressed = previous.suppressed.saturating_add(1);
-            let due = suppressed >= MAIL_INJECT_LOG_REPEAT
-                || now.saturating_sub(previous.logged_at_ms) >= MAIL_INJECT_LOG_WINDOW_MS;
+            let due = outcome != MailInjectOutcome::DeferredNoAgent
+                && (suppressed >= MAIL_INJECT_LOG_REPEAT
+                    || now.saturating_sub(previous.logged_at_ms) >= MAIL_INJECT_LOG_WINDOW_MS);
             if due {
                 return (
                     true,
@@ -8309,9 +8315,10 @@ fn spawn_client(
     clients: &Arc<AtomicUsize>,
     plugins: &Arc<crate::plugins::Service>,
 ) {
-    if clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+    let limit = control_client_limit();
+    if clients.fetch_add(1, Ordering::AcqRel) >= limit {
         clients.fetch_sub(1, Ordering::AcqRel);
-        drop(stream);
+        refuse_over_limit(stream, limit);
         return;
     }
     let client_plane = Arc::clone(plane);
@@ -8335,6 +8342,47 @@ fn spawn_client(
     {
         clients.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Bounds the refusal write so a stuck peer cannot hold the accept loop.
+const REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Control connections served at once. `PMUX_MAX_CONTROL_CLIENTS` overrides
+/// [`MAX_CLIENTS`] (1 to 4096), read once per process.
+fn control_client_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_client_limit(std::env::var("PMUX_MAX_CONTROL_CLIENTS").ok().as_deref())
+    })
+}
+
+fn parse_client_limit(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|limit| (1..=4096).contains(limit))
+        .unwrap_or(MAX_CLIENTS)
+}
+
+/// Close a connection over the client limit with a reason. A silent close
+/// looks like end of file to the client, which then reports that the daemon
+/// exited although it is still running. Request ID 0 marks a
+/// connection-level error, as for an oversized frame.
+fn refuse_over_limit(mut stream: UnixStream, limit: usize) {
+    let response = ControlResponse::error(
+        0,
+        ControlError::new(
+            ControlErrorCode::Backpressure,
+            format!(
+                "pmuxd is serving its limit of {limit} control connections; close idle clients such as mail watchers or extra windows, then retry"
+            ),
+        ),
+    );
+    let Ok(mut bytes) = serde_json::to_vec(&response) else {
+        return;
+    };
+    bytes.push(b'\n');
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(REFUSAL_WRITE_TIMEOUT));
+    let _ = stream.write_all(&bytes);
 }
 
 struct ClientCountGuard(Arc<AtomicUsize>);
@@ -10119,6 +10167,36 @@ function Read-Exact([int]$Count) {
         assert_eq!(error_code(&zero), ControlErrorCode::InvalidRequest);
         drop(server);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_connection_over_the_client_limit_is_told_why_it_is_closed() {
+        let (server_end, client_end) = UnixStream::pair().unwrap();
+        refuse_over_limit(server_end, 3);
+        let mut line = String::new();
+        BufReader::new(client_end).read_line(&mut line).unwrap();
+        let response: ControlResponse = serde_json::from_str(&line).unwrap();
+        assert_eq!(response.request_id, 0);
+        let ControlResponseBody::Error { error } = response.body else {
+            panic!("an over-limit connection must get an error, got {line}");
+        };
+        assert_eq!(error.code, ControlErrorCode::Backpressure);
+        assert!(
+            error.message.contains("limit of 3 control connections"),
+            "{}",
+            error.message
+        );
+        assert!(!crate::mail_liveness::is_daemon_exit_report(&error.message));
+    }
+
+    #[test]
+    fn the_client_limit_override_accepts_only_a_sane_count() {
+        assert_eq!(parse_client_limit(None), MAX_CLIENTS);
+        assert_eq!(parse_client_limit(Some("2")), 2);
+        assert_eq!(parse_client_limit(Some(" 300 ")), 300);
+        for bad in ["0", "4097", "many", ""] {
+            assert_eq!(parse_client_limit(Some(bad)), MAX_CLIENTS, "{bad:?}");
+        }
     }
 
     #[test]
@@ -18014,13 +18092,13 @@ function Read-Exact([int]$Count) {
 
     #[test]
     fn an_unchanged_deferred_inject_is_logged_once_until_it_repeats() {
-        let first = next_mail_inject_log(None, 7, MailInjectOutcome::DeferredNoAgent, 1_000);
+        let first = next_mail_inject_log(None, 7, MailInjectOutcome::DeferredTyping, 1_000);
         assert!(first.0, "the first outcome is logged");
         assert_eq!(first.1, 0);
         let quiet = next_mail_inject_log(
             Some(first.2),
             7,
-            MailInjectOutcome::DeferredNoAgent,
+            MailInjectOutcome::DeferredTyping,
             1_000 + 1_000,
         );
         assert!(!quiet.0, "the same deferral is not logged again");
@@ -18028,12 +18106,12 @@ function Read-Exact([int]$Count) {
         let mut state = quiet.2;
         for _ in 0..(MAIL_INJECT_LOG_REPEAT - 2) {
             let next =
-                next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredNoAgent, 2_000);
+                next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredTyping, 2_000);
             assert!(!next.0);
             state = next.2;
         }
         let summary =
-            next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredNoAgent, 2_000);
+            next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredTyping, 2_000);
         assert!(summary.0, "a run of identical deferrals logs a count");
         assert_eq!(summary.1, MAIL_INJECT_LOG_REPEAT);
         let changed =
@@ -18043,6 +18121,38 @@ function Read-Exact([int]$Count) {
         let new_rev =
             next_mail_inject_log(Some(changed.2), 8, MailInjectOutcome::DeferredBusy, 2_000);
         assert!(new_rev.0, "a new queue revision is logged");
+    }
+
+    #[test]
+    fn a_pane_with_no_agent_logs_its_deferral_once_per_revision() {
+        let first = next_mail_inject_log(None, 7, MailInjectOutcome::DeferredNoAgent, 1_000);
+        assert!(first.0, "the deferral is logged when it starts");
+        let mut state = first.2;
+        // Twice the repeat count, spread over far more than the log window.
+        for step in 1..=u64::from(MAIL_INJECT_LOG_REPEAT) * 2 {
+            let next = next_mail_inject_log(
+                Some(state),
+                7,
+                MailInjectOutcome::DeferredNoAgent,
+                1_000 + step * MAIL_INJECT_LOG_WINDOW_MS,
+            );
+            assert!(!next.0, "attempt {step} must stay quiet");
+            state = next.2;
+        }
+        let new_rev = next_mail_inject_log(
+            Some(state),
+            8,
+            MailInjectOutcome::DeferredNoAgent,
+            10 * MAIL_INJECT_LOG_WINDOW_MS,
+        );
+        assert!(new_rev.0, "new mail is logged");
+        let agent_back = next_mail_inject_log(
+            Some(new_rev.2),
+            8,
+            MailInjectOutcome::Wrote,
+            10 * MAIL_INJECT_LOG_WINDOW_MS,
+        );
+        assert!(agent_back.0, "a write is logged");
     }
 
     #[cfg(unix)]

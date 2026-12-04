@@ -4,16 +4,17 @@
 #![cfg(unix)]
 
 use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 mod support;
 use support::{accepts_connections, clear_command_env};
 
 const PANES: usize = 50;
-const HANGUP_MARK: &str = "pmux-stop-many-hangup";
 
 fn temp_root() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -27,7 +28,6 @@ fn temp_root() -> PathBuf {
     std::fs::create_dir_all(dir.join("home")).unwrap();
     std::fs::create_dir_all(dir.join("config")).unwrap();
     std::fs::create_dir_all(dir.join("data")).unwrap();
-    std::fs::create_dir_all(dir.join("ready")).unwrap();
     dir
 }
 
@@ -54,47 +54,36 @@ fn isolate(command: &mut Command, root: &Path) {
         .env_remove("WAYLAND_DISPLAY");
 }
 
-fn pid_alive(pid: u32) -> bool {
-    let mut command = Command::new("/bin/kill");
-    command
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    prismattyc_process::status(&mut command).is_ok_and(|status| status.success())
+/// When `pid` started, as `ps` reports it, or `None` once it has exited.
+/// A pid and its start time name one process; a reused pid has another.
+fn started_at(pid: u32) -> Option<String> {
+    let mut command = prismattyc_process::capture_command("/bin/ps");
+    command.args(["-o", "lstart=", "-p", &pid.to_string()]);
+    let output = prismattyc_process::spawn(&mut command)
+        .and_then(std::process::Child::wait_with_output)
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !text.is_empty()).then_some(text)
 }
 
-fn ready_pids(dir: &Path) -> Vec<u32> {
-    let mut pids = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return pids;
-    };
-    for entry in entries.flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        if let Ok(pid) = text.trim().parse::<u32>() {
-            if pid > 1 {
-                pids.push(pid);
-            }
-        }
+/// A pane program this fixture started.
+struct Pane {
+    pid: u32,
+    started: String,
+}
+
+impl Pane {
+    fn alive(&self) -> bool {
+        started_at(self.pid).as_ref() == Some(&self.started)
     }
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
-
-fn kill_pid(pid: u32) {
-    let mut command = Command::new("/bin/kill");
-    command
-        .args(["-KILL", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let _ = prismattyc_process::status(&mut command);
 }
 
 struct ServerGuard {
     child: Option<Child>,
     root: PathBuf,
+    /// The pane programs this fixture saw start. Teardown signals only these,
+    /// and only while each pid still names the process that reported it.
+    panes: Vec<Pane>,
 }
 
 impl Drop for ServerGuard {
@@ -103,27 +92,52 @@ impl Drop for ServerGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
-        for pid in ready_pids(&self.root.join("ready")) {
-            kill_pid(pid);
+        for pane in &self.panes {
+            if pane.alive() {
+                let mut command = Command::new("/bin/kill");
+                command
+                    .args(["-KILL", &pane.pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = prismattyc_process::status(&mut command);
+            }
         }
-        let mut command = Command::new("/usr/bin/pkill");
-        command
-            .args(["-KILL", "-f", HANGUP_MARK])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = prismattyc_process::status(&mut command);
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
-/// Ignore hangup, record this pid, then become `sleep`. The pid stays the
-/// same across `exec`, and an ignored SIGHUP survives it, so the process is
-/// still there when shutdown signals it.
+/// Ignore hangup, report this pid through `ready`, then become `sleep`. The
+/// pid stays the same across `exec`, and an ignored SIGHUP survives it, so
+/// the process is still there when shutdown signals it.
 fn pane_script(ready: &Path) -> String {
     format!(
-        "trap '' HUP; echo $$ > '{}'; exec sleep 30 # {HANGUP_MARK}",
+        "trap '' HUP; echo $$ > '{}'; exec sleep 30",
         ready.display()
     )
+}
+
+/// The FIFO panes report on, and the pids they report. The read end is
+/// opened read-write, so it never sees end-of-file between two panes.
+fn ready_reports(fifo: &Path) -> mpsc::Receiver<u32> {
+    let made = prismattyc_process::status(Command::new("mkfifo").arg(fifo)).expect("run mkfifo");
+    assert!(made.success(), "mkfifo {} failed", fifo.display());
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .expect("open ready fifo");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(reader).lines() {
+            let Ok(line) = line else { return };
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                if sender.send(pid).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    receiver
 }
 
 fn start_server(root: &Path) -> ServerGuard {
@@ -136,26 +150,44 @@ fn start_server(root: &Path) -> ServerGuard {
         .arg(&socket)
         .args(["--", "/bin/sleep", "999"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::from(err))
         .process_group(0);
-    let child = prismattyc_process::spawn(&mut command).expect("spawn pmuxd");
+    let mut child = prismattyc_process::spawn(&mut command).expect("spawn pmuxd");
+    // pmuxd prints its socket path once it accepts connections.
+    let stdout = child.stdout.take().expect("pmuxd stdout");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            let _ = sender.send(line);
+        }
+    });
     let guard = ServerGuard {
         child: Some(child),
         root: root.to_path_buf(),
+        panes: Vec::new(),
     };
-    let ready = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < ready {
-        if accepts_connections(&socket) {
-            return guard;
+    let expected = socket.display().to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(left) {
+            Ok(line) if line.trim() == expected => break,
+            Ok(_) => {}
+            Err(_) => panic!(
+                "server did not publish {}: {}",
+                socket.display(),
+                std::fs::read_to_string(root.join("daemon.err")).unwrap_or_default()
+            ),
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
-    panic!(
-        "server did not publish {}: {}",
-        socket.display(),
-        std::fs::read_to_string(root.join("daemon.err")).unwrap_or_default()
+    assert!(
+        accepts_connections(&socket),
+        "{} does not accept",
+        socket.display()
     );
+    guard
 }
 
 fn pmux(root: &Path, args: &[&str]) -> Output {
@@ -171,35 +203,34 @@ fn pmux(root: &Path, args: &[&str]) -> Output {
         .expect("run pmux")
 }
 
-fn wait_until_panes_stay_up(root: &Path) -> Vec<u32> {
-    let ready_dir = root.join("ready");
+/// Wait for every pane to report, recording each one on `guard` as it does.
+fn wait_until_panes_report(guard: &mut ServerGuard, reports: &mpsc::Receiver<u32>) {
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut last = Vec::new();
-    while Instant::now() < deadline {
-        last = ready_pids(&ready_dir);
-        if last.len() == PANES && last.iter().copied().all(pid_alive) {
-            std::thread::sleep(Duration::from_millis(200));
-            last = ready_pids(&ready_dir);
-            if last.len() == PANES && last.iter().copied().all(pid_alive) {
-                return last;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    while guard.panes.len() < PANES {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(pid) = reports.recv_timeout(left) else {
+            panic!(
+                "expected {PANES} panes to report, got {}\n{}",
+                guard.panes.len(),
+                std::fs::read_to_string(guard.root.join("daemon.err")).unwrap_or_default()
+            );
+        };
+        let started = started_at(pid).unwrap_or_else(|| panic!("pane pid {pid} exited at once"));
+        guard.panes.push(Pane { pid, started });
     }
-    panic!(
-        "expected {PANES} live panes, found {} ({last:?})\n{}",
-        last.iter().copied().filter(|&pid| pid_alive(pid)).count(),
-        std::fs::read_to_string(root.join("daemon.err")).unwrap_or_default()
-    );
+    let alive = guard.panes.iter().filter(|pane| pane.alive()).count();
+    assert_eq!(alive, PANES, "panes exited before the stop");
 }
 
 #[test]
 fn stop_with_many_panes_exits_cleanly_and_marks_the_shutdown() {
     let root = temp_root();
     let mut guard = start_server(&root);
+    let fifo = root.join("ready.fifo");
+    let reports = ready_reports(&fifo);
     for index in 0..PANES {
         let name = format!("pane-{index}");
-        let script = pane_script(&root.join("ready").join(index.to_string()));
+        let script = pane_script(&fifo);
         let output = pmux(
             &root,
             &["new", "--no-attach", &name, "--", "/bin/sh", "-c", &script],
@@ -210,7 +241,7 @@ fn stop_with_many_panes_exits_cleanly_and_marks_the_shutdown() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let pids = wait_until_panes_stay_up(&root);
+    wait_until_panes_report(&mut guard, &reports);
 
     let started = Instant::now();
     let stop = pmux(&root, &["stop"]);
@@ -224,7 +255,7 @@ fn stop_with_many_panes_exits_cleanly_and_marks_the_shutdown() {
     let marker = std::fs::read_to_string(root.join("pmux.sock").with_extension("stopped"))
         .unwrap_or_default();
     let daemon_err = std::fs::read_to_string(root.join("daemon.err")).unwrap_or_default();
-    let still_alive = pids.iter().copied().filter(|&pid| pid_alive(pid)).count();
+    let still_alive = guard.panes.iter().filter(|pane| pane.alive()).count();
 
     assert!(
         stop.status.success(),

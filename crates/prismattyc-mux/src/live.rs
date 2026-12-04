@@ -3401,16 +3401,20 @@ mod handoff_tests {
     }
 
     fn wait_for(runtime: &mut LiveRuntime, needle: &str) -> String {
+        wait_for_pane(runtime, 1, needle)
+    }
+
+    fn wait_for_pane(runtime: &mut LiveRuntime, id: u64, needle: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let _ = runtime.drain();
-            let text = text(runtime);
+            let text = runtime.content(id).expect("pane").lines.join("\n");
             if text.contains(needle) {
                 return text;
             }
             assert!(
-                await_output(runtime, 1, deadline),
-                "never saw {needle:?} in {text:?}"
+                await_output(runtime, id, deadline),
+                "pane {id} never showed {needle:?} in {text:?}"
             );
         }
     }
@@ -3514,17 +3518,14 @@ mod handoff_tests {
                 rows: 8,
             })
             .collect();
+        // Each program says when it ignores hangup, so the handoff never
+        // races a shell that has not set its trap yet.
         let spawns = (1..=COUNT)
-            .map(|pane_id| (pane_id, sh("trap '' HUP; exec sleep 30")))
+            .map(|pane_id| (pane_id, sh("trap '' HUP; echo hup-ignored; exec sleep 30")))
             .collect();
         let mut old = LiveRuntime::spawn(&geometry, &spawns, None).expect("spawn");
-        let ready = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < ready {
-            let _ = old.drain();
-            if (1..=COUNT).all(|id| old.child_pid(id).is_some()) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
+        for id in 1..=COUNT {
+            wait_for_pane(&mut old, id, "hup-ignored");
         }
         let adopted = hand_over(old);
         let pids: Vec<u32> = (1..=COUNT)

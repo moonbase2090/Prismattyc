@@ -1111,7 +1111,13 @@ def restart_hand_off_timeout(f):
     f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
     # The exec'd server hangs in place: the same process, named pmuxd with the
     # same arguments, holding the panes and the instance lock, never answering.
-    hang = 'import os, sys; os.execv(sys.executable, ["pmuxd", "-c", "import time; time.sleep(600)"] + sys.argv[1:])'
+    # macOS's framework Python relaunches itself as Python.app and drops the
+    # argv[0] it was given, and pmux stop only signals a process named pmuxd,
+    # so exec that interpreter directly to keep the name.
+    hang = ('import os, sys; '
+            'app = os.path.join(sys.base_prefix, "Resources/Python.app/Contents/MacOS/Python"); '
+            'os.execv(app if os.path.exists(app) else sys.executable, '
+            '["pmuxd", "-c", "import time; time.sleep(600)"] + sys.argv[1:])')
     hangs = stand_in(f, "pmuxd-hangs",
                      f'case " $* " in *" --handoff-fd "*) exec python3 -c \'{hang}\' "$@";; esac\n'
                      'exec "$REAL" "$@"\n')

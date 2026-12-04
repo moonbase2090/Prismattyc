@@ -66,11 +66,13 @@ impl Monitor {
     /// Graphite fonts are parsed in a later call, so no one call both opens
     /// the monitor and parses fonts. Fonts are never parsed while pixels are
     /// off or not shown.
-    pub fn load_fonts(&mut self, pixels: bool) {
+    pub fn load_fonts(&mut self, pixels: bool) -> bool {
         if self.opened && self.fonts_pending(pixels) {
             BundledText::shared(GRAPHITE_FONT).load();
             self.fonts_loaded = true;
+            return true;
         }
+        false
     }
 
     /// Whether Graphite waits on fonts that are not parsed yet.

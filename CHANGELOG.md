@@ -9,6 +9,7 @@
 ### Fixed
 
 - The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. For a server one protocol generation behind, a refused hand-over stops nothing, and the note says so. **Restart without saving** says the sessions are stopped without being saved, and a pmux server that is down says it starts from its saved workspace. With `live_update = false` it still says the sessions are stopped.
+- On Linux, a valid `pmux resume set` report could be discarded as the reporting process exited, leaving the pane without its restart command.
 
 ## [0.3.89] - 2026-12-04
 

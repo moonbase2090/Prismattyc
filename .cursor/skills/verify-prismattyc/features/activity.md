@@ -104,6 +104,25 @@ python3 scripts/test-plugin-runtime.py --bundle "$verify_bundle" \
   > "$verify_evidence/contained-activity.log" 2>&1
 ```
 
+With a private daemon serving the candidate, publish a sample seat and inspect
+four ticks. This tall viewport covers 8.8 million pixels. The JSON field
+`title_in_pixels` confirms a tile covers the monitor title. Chart tiles can
+also appear in a cell layout.
+
+```sh
+PCOLS=100 PROWS=110 PPW=20 PPH=40 PTICKS=4 \
+  "$verify_bins/examples/plugin_frame_probe" "$private_socket"
+PCOLS=100 PROWS=110 PNOPIXELS=1 PTICKS=4 \
+  "$verify_bins/examples/plugin_frame_probe" "$private_socket"
+```
+
+Check for the sample seat in both frames and zero tiles in the cell frame.
+On Unix the production driver interrupts a worker and checks its replacement.
+It also feeds the worker's typed guest-deadline response into a quit event. The
+same handle must redraw on the next tick and a second timeout must stop the view.
+The driver checks archive repair on every OS and tests startup fuel when the
+monitor's source version is bundled.
+
 Require exit 0 and its final PASS. The driver verifies exact archive digests,
 empty initial store, fresh-daemon default provisioning of the newest bundled
 packages, and actual monitor cells and RGBA tiles. Require monitor local read

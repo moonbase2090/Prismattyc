@@ -8688,11 +8688,37 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
                 }
                 return Ok(());
             }
+            // The daemon that was asked has gone, and another one answers on
+            // the socket. Signalling cannot stop that one; it is left alone.
+            if pid_gone && pid.is_some() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
     let pid =
         pid.context("server is running but its pid could not be determined; stop it manually")?;
+    signal_stop(paths, pid)
+}
+
+/// Stop the daemon `pmux stop` found as `pid` with TERM, then KILL. The pid
+/// was read before the shutdown wait, so it is checked again right before
+/// the shutdown marker and the first signal: a daemon that has exited is not
+/// signalled, and neither is the process now holding its pid, nor a
+/// replacement daemon serving the socket, whose files stay as they are.
+fn signal_stop(paths: &Paths, pid: u32) -> Result<()> {
+    if server_gone(pid, &paths.socket) {
+        remove_pidfile_naming(paths, pid);
+        if probe_socket_liveness(&paths.socket) == SocketLiveness::Live {
+            println!(
+                "stopped pid {pid}; another pmuxd now serves {} and was left running",
+                paths.socket.display()
+            );
+        } else {
+            println!("stopped pid {pid}");
+        }
+        return Ok(());
+    }
     // The daemon writes this marker only after its panes have closed. A
     // signal that lands first is recorded as a crash of the next start.
     mark_intentional_stop(&paths.socket);
@@ -8716,6 +8742,17 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
     let _ = std::fs::remove_file(&paths.pidfile);
     println!("stopped pid {pid}");
     Ok(())
+}
+
+/// Remove the pidfile only while it still names `pid`: a replacement daemon
+/// may already have written its own.
+fn remove_pidfile_naming(paths: &Paths, pid: u32) {
+    let named = std::fs::read_to_string(&paths.pidfile)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    if named == Some(pid) {
+        let _ = std::fs::remove_file(&paths.pidfile);
+    }
 }
 
 /// Record an intentional stop before a signal. The daemon may still write
@@ -9273,6 +9310,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `pmux stop` reads the daemon's pid before it waits up to 30 seconds
+    /// for an orderly exit. If the daemon exits in that wait and the pid now
+    /// belongs to another process, that process is not signalled, and no
+    /// shutdown marker is written for a replacement daemon to inherit.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_does_not_signal_a_pid_that_is_no_longer_the_daemon() {
+        let directory = std::env::temp_dir().join(format!(
+            "pmux-stop-stale-pid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let paths = Paths {
+            view_path: None,
+            target_is_explicit: false,
+            socket: directory.join("pmux.sock"),
+            pidfile: directory.join("pmux.pid"),
+            logfile: directory.join("pmux.log"),
+        };
+        // The process that holds the old daemon's pid now: not a pmuxd.
+        let mut other = prismattyc_process::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "read _"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null()),
+        )
+        .expect("spawn stand-in");
+        let pid = other.id();
+        std::fs::write(&paths.pidfile, format!("{}\n", pid + 1)).unwrap();
+
+        let result = signal_stop(&paths, pid);
+        let survived = other.try_wait().expect("poll stand-in").is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        let marker = paths.socket.with_extension("stopped").exists();
+        let pidfile = std::fs::read_to_string(&paths.pidfile).ok();
+        let _ = std::fs::remove_dir_all(&directory);
+
+        result.expect("stop of an exited daemon");
+        assert!(
+            survived,
+            "pmux stop signalled pid {pid}, which is not the daemon"
+        );
+        assert!(!marker, "pmux stop marked a shutdown it did not cause");
+        assert_eq!(
+            pidfile.as_deref(),
+            Some(format!("{}\n", pid + 1).as_str()),
+            "a pidfile naming another daemon was removed"
+        );
     }
 
     #[test]

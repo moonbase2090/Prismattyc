@@ -89,7 +89,7 @@ fn a_guest_epoch_timeout_redraws_the_same_view_once() -> Result<()> {
     });
     let control = open()?;
     assert_eq!(
-        manager.view_event("terminal", &control, quit.clone())?,
+        manager.view_event("terminal", &control, quit)?,
         Reply::ViewClosed { handle: control }
     );
     let handle = open()?;
@@ -101,7 +101,7 @@ fn a_guest_epoch_timeout_redraws_the_same_view_once() -> Result<()> {
             worker.cancel.cancel();
             worker.phase = Phase::Running(Arc::new(ActiveWorker::with_epoch_interrupt(directory)?));
         }
-        manager.view_event("terminal", &handle, quit.clone())
+        manager.view_event("terminal", &handle, quit)
     };
     // Replaying quit would close the replacement instead of leaving it ready to draw.
     assert_eq!(interrupt_quit()?, Reply::Idle);

@@ -195,3 +195,53 @@ fn interactive_attach_repaints_and_forwards_input_after_a_live_update() {
     let proof = run("live-update-attach");
     assert_eq!(proof["observed"], format!("after-{}", proof["shell_pid"]));
 }
+
+#[test]
+fn a_plain_restart_hands_running_sessions_to_the_new_server() {
+    let proof = run("restart-hands-off");
+    assert_eq!(proof["daemon"], "updated_live");
+    assert_eq!(proof["pids"], "kept");
+    assert_eq!(proof["scrollback"], "kept");
+}
+
+#[test]
+fn a_refused_hand_off_restores_the_sessions_without_asking() {
+    let proof = run("restart-falls-back");
+    assert_eq!(proof["refused"], "restored");
+    assert_eq!(proof["scrollback"], "kept");
+}
+
+#[test]
+fn a_hand_off_that_never_answers_fails_closed_and_leaves_its_server_running() {
+    let proof = run("restart-hand-off-timeout");
+    assert_eq!(proof["sessions"], "left running");
+    assert_eq!(proof["recovery"], "restored");
+}
+
+#[test]
+fn a_silent_server_after_an_accepted_hand_over_is_left_running() {
+    let proof = run("restart-silent-hand-off");
+    assert_eq!(proof["server"], "left running");
+    assert_eq!(proof["pane"], "kept");
+}
+
+#[test]
+fn an_older_generation_server_is_handed_over_or_left_running() {
+    let proof = run("restart-previous");
+    assert_eq!(proof["handed_over"], "kept");
+    assert_eq!(proof["refused"], "deferred");
+}
+
+#[test]
+fn a_hand_off_that_finishes_late_keeps_its_sessions_running() {
+    let proof = run("restart-late-hand-off");
+    assert_eq!(proof["same_pid"], "kept");
+    assert_eq!(proof["other_pid"], "kept");
+}
+
+#[test]
+fn a_fallback_never_stops_a_session_made_after_the_save() {
+    let proof = run("restart-keeps-a-later-session");
+    assert_eq!(proof["changed"], "deferred");
+    assert_eq!(proof["unchanged"], "restored");
+}

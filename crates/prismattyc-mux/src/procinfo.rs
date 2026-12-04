@@ -93,7 +93,7 @@ fn process_args(pid: u32) -> Option<Vec<String>> {
     }
 }
 
-fn process_parent(pid: u32) -> Option<u32> {
+pub(crate) fn process_parent(pid: u32) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
         let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -190,51 +190,23 @@ pub(crate) struct ProcessFacts {
 pub(crate) fn process_facts(pid: u32) -> Result<Option<ProcessFacts>, ()> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
-        let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
-        let uid = match std::fs::metadata(format!("/proc/{pid}")) {
-            Ok(metadata) => metadata.uid(),
-            Err(error) if gone(&error) => return Ok(None),
-            Err(_) => return Err(()),
+        return match linux_process_facts(pid) {
+            Ok(facts) => Ok(Some(facts)),
+            Err(error) if proc_entry_gone(&error) && linux_process_exited(pid) => Ok(None),
+            Err(_) => Err(()),
         };
-        let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
-            Ok(status) => status,
-            Err(error) if gone(&error) => return Ok(None),
-            Err(_) => return Err(()),
-        };
-        // Seccomp: 0 none, 1 strict, 2 filter. Any filter confines it.
-        let seccomp = status
-            .lines()
-            .find_map(|line| line.strip_prefix("Seccomp:"))
-            .map(str::trim)
-            .ok_or(())?;
-        let link = |name: &str| std::fs::read_link(format!("/proc/{pid}/{name}")).map_err(|_| ());
-        let root_dir = Some(link("root")?);
-        let namespaces = ["ns/user", "ns/mnt", "ns/pid"]
-            .iter()
-            .map(|name| link(name))
-            .collect::<Result<Vec<_>, ()>>()?;
-        return Ok(Some(ProcessFacts {
-            uid,
-            sandboxed: seccomp != "0",
-            root_dir,
-            namespaces,
-        }));
     }
     #[cfg(target_os = "macos")]
     {
-        if !pid_alive(pid) {
+        let Some(info) = macos::running_bsd_info(pid)? else {
             return Ok(None);
-        }
-        let uid = match macos::identity(pid) {
-            Some(identity) => identity.uid,
-            None if !pid_alive(pid) => return Ok(None),
-            None => return Err(()),
         };
+        let uid = info.pbi_uid;
         let sandboxed = match macos::sandboxed(pid) {
-            Some(sandboxed) => sandboxed,
-            None if !pid_alive(pid) => return Ok(None),
-            None => return Err(()),
+            Some(false) => false,
+            // A process that exited since the first query can look confined.
+            _ if macos::exited_during_sandbox_check(pid)? => return Ok(None),
+            result => result.ok_or(())?,
         };
         return Ok(Some(ProcessFacts {
             uid,
@@ -248,6 +220,53 @@ pub(crate) fn process_facts(pid: u32) -> Result<Option<ProcessFacts>, ()> {
         let _ = pid;
         Err(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_entry_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_facts(pid: u32) -> std::io::Result<ProcessFacts> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = PathBuf::from(format!("/proc/{pid}"));
+    let uid = std::fs::metadata(&dir)?.uid();
+    let status = std::fs::read_to_string(dir.join("status"))?;
+    let seccomp = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Seccomp:"))
+        .ok_or_else(|| std::io::Error::other("missing Seccomp field"))?;
+    let root_dir = Some(std::fs::read_link(dir.join("root"))?);
+    let namespaces = ["ns/user", "ns/mnt", "ns/pid"]
+        .iter()
+        .map(|name| std::fs::read_link(dir.join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(ProcessFacts {
+        uid,
+        sandboxed: seccomp.trim() != "0",
+        root_dir,
+        namespaces,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_exited(pid: u32) -> bool {
+    // A missing root or namespace link alone is inconclusive. A zombie
+    // leader can still have live threads, so require a single-thread zombie
+    // (stat fields 3 and 20), or a process that has already been reaped.
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => linux_last_thread_exited(&stat),
+        Err(error) => proc_entry_gone(&error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_last_thread_exited(stat: &str) -> bool {
+    stat.rsplit_once(')').is_some_and(|(_, fields)| {
+        let mut fields = fields.split_whitespace();
+        fields.next() == Some("Z") && fields.nth(16) == Some("1")
+    })
 }
 
 /// `root` and every descendant, or None when the tree cannot be listed in
@@ -278,7 +297,7 @@ pub(crate) fn process_tree_strict(root: u32) -> Option<Vec<u32>> {
                         .ok()?;
                     parents.push((pid, ppid));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if proc_entry_gone(&error) => {}
                 Err(_) => return None,
             }
         }
@@ -2271,38 +2290,70 @@ mod macos {
         Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
     }
 
-    pub(super) fn identity(pid: u32) -> Option<super::ProcessIdentity> {
+    fn bsd_info(pid: u32, include_zombies: bool) -> std::io::Result<libc::proc_bsdinfo> {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // SAFETY: `info` is a zeroed proc_bsdinfo of exactly `size` bytes.
+        // SAFETY: the buffer matches the flavor and size. Argument 1
+        // includes zombies, which the default query reports as ESRCH.
         let n = unsafe {
             libc::proc_pidinfo(
                 pid as libc::pid_t,
                 libc::PROC_PIDTBSDINFO,
-                0,
+                u64::from(include_zombies),
                 (&mut info as *mut libc::proc_bsdinfo).cast(),
                 size,
             )
         };
-        (n >= size).then(|| super::ProcessIdentity {
+        if n == size {
+            Ok(info)
+        } else if n <= 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Err(std::io::Error::other("incomplete process information"))
+        }
+    }
+
+    pub(super) fn running_bsd_info(pid: u32) -> Result<Option<libc::proc_bsdinfo>, ()> {
+        match bsd_info(pid, true) {
+            Ok(info) => Ok((info.pbi_status != libc::SZOMB).then_some(info)),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                let pid = rustix::process::Pid::from_raw(pid as i32).ok_or(())?;
+                match rustix::process::test_kill_process(pid) {
+                    Err(rustix::io::Errno::SRCH) => Ok(None),
+                    _ => Err(()),
+                }
+            }
+            Err(_) => Err(()),
+        }
+    }
+
+    pub(super) fn exited_during_sandbox_check(pid: u32) -> Result<bool, ()> {
+        use std::time::{Duration, Instant};
+
+        const PROC_FLAG_INEXIT: u32 = 4; // sys/proc_info.h
+        let deadline = Instant::now() + Duration::from_millis(10);
+        while let Some(info) = running_bsd_info(pid)? {
+            // The exit flag precedes termination. Wait only for a process
+            // already exiting, and keep the sandbox result unless it dies.
+            if info.pbi_flags & PROC_FLAG_INEXIT == 0 || Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn identity(pid: u32) -> Option<super::ProcessIdentity> {
+        let info = bsd_info(pid, false).ok()?;
+        Some(super::ProcessIdentity {
             uid: info.pbi_uid,
             start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
         })
     }
 
     pub(super) fn parent_pid(pid: u32) -> Option<u32> {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let n = unsafe {
-            libc::proc_pidinfo(
-                pid as libc::pid_t,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                size,
-            )
-        };
-        (n >= size && info.pbi_ppid > 0).then_some(info.pbi_ppid)
+        let parent = bsd_info(pid, false).ok()?.pbi_ppid;
+        (parent > 0).then_some(parent)
     }
 
     pub(super) fn cwd(pid: u32) -> Option<PathBuf> {
@@ -3193,6 +3244,34 @@ mod tests {
             "bare shell must not record a command: {cmd:?}"
         );
         assert_eq!(health, TerminalForeground::Shell);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_zombie_with_no_other_threads_is_known_to_have_exited() {
+        let stat = |state, threads| {
+            format!("42 (demo) {state} 1 99 99 0 0 0 0 0 0 0 0 0 0 0 20 0 {threads} 0")
+        };
+        assert!(linux_last_thread_exited(&stat("Z", 1)));
+        assert!(!linux_last_thread_exited(&stat("Z", 2)));
+        assert!(!linux_last_thread_exited(&stat("S", 1)));
+        assert!(!linux_last_thread_exited("42 (demo) Z"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_exited_child_waiting_to_be_reaped_has_no_process_facts() {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+        let mut child = prismattyc_process::spawn(&mut std::process::Command::new("true")).unwrap();
+        let pid = Pid::from_raw(child.id() as i32).unwrap();
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let facts = process_facts(child.id());
+        child.wait().unwrap();
+        assert_eq!(facts, Ok(None));
     }
 
     #[cfg(target_os = "linux")]

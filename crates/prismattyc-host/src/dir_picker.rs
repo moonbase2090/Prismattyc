@@ -408,6 +408,37 @@ pub(crate) fn display(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// A listing of `names` under `path`, for tests.
+#[cfg(test)]
+pub(crate) fn listing(path: &str, parent: Option<&str>, names: &[&str]) -> DirListing {
+    DirListing {
+        path: PathBuf::from(path),
+        parent: parent.map(PathBuf::from),
+        entries: names
+            .iter()
+            .map(|name| dir_list::DirEntry {
+                name: (*name).into(),
+                hidden: name.starts_with('.'),
+                symlink: false,
+            })
+            .collect(),
+        truncated: false,
+        skipped: 0,
+    }
+}
+
+/// A picker that has already received [`listing`], for tests.
+#[cfg(test)]
+pub(crate) fn loaded(path: &str, parent: Option<&str>, names: &[&str]) -> DirPicker {
+    let mut picker = DirPicker::new();
+    let (generation, sender) = picker.begin(path.into());
+    sender
+        .send((generation, Ok(listing(path, parent, names))))
+        .unwrap();
+    assert!(picker.poll());
+    picker
+}
+
 // ---- the window's side -------------------------------------------------
 
 use super::*;
@@ -537,13 +568,45 @@ pub(super) fn handle_key(host: &mut HostState, event: &winit::event::KeyEvent) -
         event.text.as_deref(),
         host.modifiers,
     );
+    resolve(host, &typed, modifiers, (overlay, text));
+    true
+}
+
+/// Run a key the keymap already resolved through the picker, and act on it.
+fn resolve(
+    host: &mut HostState,
+    key: &Key,
+    modifiers: ModifiersState,
+    actions: (Option<&str>, Option<&str>),
+) {
     let verdict = host
         .dir_picker
         .as_mut()
         .expect("picker is open")
-        .key_resolved(&typed, modifiers, (overlay, text));
+        .key_resolved(key, modifiers, actions);
     apply(host, verdict);
-    true
+}
+
+/// A named key pressed in the open picker, through the window's keymap as
+/// [`handle_key`] resolves it (tests that cannot build a key event).
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn press(host: &mut HostState, key: Key, physical: winit::keyboard::PhysicalKey) {
+    let action = |context| {
+        keybind::overlay_action(
+            &host.keymap,
+            context,
+            &key,
+            physical,
+            host.modifiers,
+            keybind::Facts::default(),
+        )
+    };
+    let actions = (
+        action(keybind::Context::DirPicker),
+        action(keybind::Context::Text),
+    );
+    let modifiers = host.modifiers;
+    resolve(host, &key, modifiers, actions);
 }
 
 /// A click on a row opens that folder in a new tab, as Enter does.
@@ -622,7 +685,6 @@ pub(super) const FOOTER: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prismattyc_mux::dir_list::DirEntry;
 
     #[test]
     fn remapped_dir_picker_keys_act_and_the_old_keys_do_not() {
@@ -653,33 +715,6 @@ mod tests {
             press(&mut picker, enter, ModifiersState::empty()),
             Verdict::Open(_, OpenAs::Tab)
         ));
-    }
-
-    fn listing(path: &str, parent: Option<&str>, names: &[&str]) -> DirListing {
-        DirListing {
-            path: PathBuf::from(path),
-            parent: parent.map(PathBuf::from),
-            entries: names
-                .iter()
-                .map(|name| DirEntry {
-                    name: (*name).into(),
-                    hidden: name.starts_with('.'),
-                    symlink: false,
-                })
-                .collect(),
-            truncated: false,
-            skipped: 0,
-        }
-    }
-
-    fn loaded(path: &str, parent: Option<&str>, names: &[&str]) -> DirPicker {
-        let mut picker = DirPicker::new();
-        let (generation, sender) = picker.begin(path.into());
-        sender
-            .send((generation, Ok(listing(path, parent, names))))
-            .unwrap();
-        assert!(picker.poll());
-        picker
     }
 
     fn key(name: NamedKey) -> Key {

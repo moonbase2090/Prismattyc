@@ -432,6 +432,12 @@ fn main() -> Result<()> {
     // before any of them can open one.
     ensure_default_space(&cli.socket, adopt);
     instance.publish_pid(&cli.socket)?;
+    // The log stays open for the daemon's whole life; keep it bounded.
+    #[cfg(unix)]
+    if let Err(error) = prismattyc_mux::daemon_log::spawn_rotation(cli.socket.with_extension("log"))
+    {
+        eprintln!("pmuxd: log rotation is off: {error}");
+    }
     // Send workspace resume commands only after the control socket is bound and
     // ready for clients such as `pmux-activity-monitor` or agent CLI tools.
     prismattyc_mux::workspace::Workspace::resume_panes(&server.plane(), &deferred_resumes)?;

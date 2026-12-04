@@ -96,25 +96,44 @@ fn restart_daemon(pmux: &std::path::Path) -> String {
         return ensure_daemon(pmux);
     };
     if output.status.success() {
-        if let Ok(report) = serde_json::from_slice::<RestartReport>(&output.stdout) {
-            if let Some(daemon) = report
-                .components
-                .iter()
-                .find(|component| component.component == "daemon")
-            {
-                return match daemon.status.as_str() {
-                    "restarted" => "The pmux daemon restarted on the new version.".into(),
-                    "deferred" => {
-                        "Active pmux sessions are still running, so their daemon was left alone."
-                            .into()
-                    }
-                    _ => format!("The pmux daemon reported status {}.", daemon.status),
-                };
-            }
+        if let Some(message) = daemon_report_message(&output.stdout) {
+            return message;
         }
         return "The pmux daemon restart finished.".into();
     }
     ensure_daemon(pmux)
+}
+
+/// The result line for a `pmux restart --json` report. A hand-over that fell
+/// back reports the skipped hand-over first and the restart last, so the
+/// last daemon entry is the outcome.
+fn daemon_report_message(stdout: &[u8]) -> Option<String> {
+    let report = serde_json::from_slice::<RestartReport>(stdout).ok()?;
+    let daemon = report
+        .components
+        .iter()
+        .rev()
+        .find(|component| component.component == "daemon")?;
+    Some(daemon_message(&daemon.status))
+}
+
+/// The result line for the daemon's final restart status.
+fn daemon_message(status: &str) -> String {
+    match status {
+        "updated_live" => {
+            "The pmux server moved to the new version; running sessions kept running.".into()
+        }
+        "restarted" => "The pmux daemon restarted on the new version.".into(),
+        "deferred" => {
+            "The pmux sessions could not be moved or restored, so their daemon was left running."
+                .into()
+        }
+        "failed" => {
+            "The pmux daemon did not come back. Run pmux up --restore-workspace to bring the saved sessions back."
+                .into()
+        }
+        _ => format!("The pmux daemon reported status {status}."),
+    }
 }
 
 fn ensure_daemon(pmux: &std::path::Path) -> String {
@@ -144,5 +163,28 @@ fn command_error(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     } else {
         stderr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_result_names_the_final_daemon_outcome_after_a_fallback() {
+        let live = br#"{"status":"restart_results","components":[{"component":"daemon","status":"updated_live","version":"0.4.0"},{"component":"sessions","status":"kept","kept":["work"],"restored":[],"failed":[]}]}"#;
+        assert_eq!(
+            daemon_report_message(live).unwrap(),
+            "The pmux server moved to the new version; running sessions kept running."
+        );
+        let fallback = br#"{"status":"restart_results","components":[{"component":"daemon","status":"live_update_skipped","detail":"refused"},{"component":"daemon","status":"restarted"}]}"#;
+        assert_eq!(
+            daemon_report_message(fallback).unwrap(),
+            "The pmux daemon restarted on the new version."
+        );
+        let failed = br#"{"status":"restart_results","components":[{"component":"daemon","status":"live_update_failed","detail":"x"},{"component":"daemon","status":"failed","detail":"y"}]}"#;
+        assert!(daemon_report_message(failed)
+            .unwrap()
+            .contains("pmux up --restore-workspace"));
     }
 }

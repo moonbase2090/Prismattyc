@@ -45,25 +45,15 @@ pub struct CrashRecord {
     /// Sessions the relaunched daemon restored.
     #[serde(default)]
     pub restored: Option<usize>,
-    /// Pid of the daemon this record is about, when the supervisor knew it.
-    #[serde(default)]
-    pub pid: Option<u32>,
-    /// Unix seconds when this supervisor spawned the daemon.
-    /// Absent for a daemon it only watched, and for records written before
-    /// this field existed. A missing value is a spawn from before the attempt
-    /// that is reading the record.
-    #[serde(default)]
-    pub spawned_at: Option<u64>,
-}
-
-/// Whether `record` is an unrestored crash of a daemon spawned at or after
-/// `started_at`. A crash of an older daemon, or one whose spawn time was
-/// never recorded, is not a failure of the daemon this attempt started.
-pub fn from_this_spawn(record: &CrashRecord, started_at: u64) -> bool {
-    record.restarted_at.is_none()
-        && record
-            .spawned_at
-            .is_some_and(|spawned| spawned >= started_at)
+    /// The daemon that went away was one the supervisor adopted, not one it
+    /// started, so the start that `pmux up` waits for has not failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
+    /// The `pmux up` start attempt that was current when the supervisor
+    /// started this daemon or began to watch it. Absent in records written
+    /// before attempts were named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
 }
 
 pub fn path(socket: &Path) -> PathBuf {
@@ -89,14 +79,47 @@ pub fn load(socket: &Path) -> Option<CrashRecord> {
 
 /// Replace the record. A reader sees the old or the new one, never a torn file.
 pub fn save(socket: &Path, record: &CrashRecord) -> Result<()> {
-    let target = path(socket);
+    replace(&path(socket), &serde_json::to_vec_pretty(record)?)
+}
+
+fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
     let temporary = target.with_extension(format!("tmp-{}", std::process::id()));
-    crate::private_fs::write(&temporary, serde_json::to_vec_pretty(record)?)?;
-    if let Err(error) = std::fs::rename(&temporary, &target) {
+    crate::private_fs::write(&temporary, bytes)?;
+    if let Err(error) = std::fs::rename(&temporary, target) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error.into());
     }
     Ok(())
+}
+
+/// Where `pmux up` publishes the name of its start attempt.
+pub fn attempt_path(socket: &Path) -> PathBuf {
+    socket.with_extension("start-attempt")
+}
+
+/// Name a new start attempt and publish it. Every daemon the supervisor
+/// starts, or begins to watch, from now on carries this name in its crash
+/// record. A daemon from before it carries an older name, even when it dies
+/// in the same second.
+pub fn begin_attempt(socket: &Path) -> Result<String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let attempt = format!("{}-{nanos}", std::process::id());
+    if let Some(dir) = socket.parent() {
+        crate::private_fs::create_dir(dir)?;
+    }
+    replace(&attempt_path(socket), attempt.as_bytes())?;
+    Ok(attempt)
+}
+
+/// The start attempt published last, if any.
+pub fn current_attempt(socket: &Path) -> Option<String> {
+    let file = std::fs::File::open(attempt_path(socket)).ok()?;
+    let mut raw = String::new();
+    file.take(256).read_to_string(&mut raw).ok()?;
+    let attempt = raw.trim();
+    (!attempt.is_empty()).then(|| attempt.to_string())
 }
 
 /// Called by a daemon that has just restored the workspace: a crash the
@@ -328,6 +351,19 @@ fn utc_minutes_of_day(unix: u64) -> u64 {
     (unix / 60) % (24 * 60)
 }
 
+/// Whether `record` means the start attempt `attempt` has failed: an
+/// unanswered crash of a daemon the supervisor started, or began to watch,
+/// during that attempt. A record about an older daemon names an older attempt
+/// or none, even when it was written after this attempt began. A daemon
+/// adopted on its way out (one still going away, as after a failed live
+/// update) does not end the start unless the supervisor gave up: it starts a
+/// new one.
+pub fn ends_the_start(record: &CrashRecord, attempt: &str) -> bool {
+    record.restarted_at.is_none()
+        && record.attempt.as_deref() == Some(attempt)
+        && (!record.adopted || record.gave_up)
+}
+
 /// The app's one-line notice for a crash the daemon came back from.
 pub fn restart_notice(record: &CrashRecord) -> Option<String> {
     let restored = record.restored?;
@@ -540,6 +576,82 @@ mod tests {
     }
 
     #[test]
+    fn only_a_crash_of_the_started_daemon_ends_the_start() {
+        let started = CrashRecord {
+            at: 100,
+            cause: "too many open files".into(),
+            crashes: 1,
+            attempt: Some("7-100".into()),
+            ..CrashRecord::default()
+        };
+        assert!(ends_the_start(&started, "7-100"));
+        assert!(!ends_the_start(&started, "8-100"), "another attempt");
+        let unnamed = CrashRecord {
+            attempt: None,
+            ..started.clone()
+        };
+        assert!(!ends_the_start(&unnamed, "7-100"), "from before attempts");
+        let answered = CrashRecord {
+            restarted_at: Some(101),
+            ..started.clone()
+        };
+        assert!(!ends_the_start(&answered, "7-100"), "already restarted");
+        // A daemon adopted on the way out (after a failed live update) went
+        // away; the supervisor starts a new one, so the start goes on.
+        let adopted = CrashRecord {
+            cause: "stopped unexpectedly".into(),
+            adopted: true,
+            ..started.clone()
+        };
+        assert!(!ends_the_start(&adopted, "7-100"));
+        let gave_up = CrashRecord {
+            gave_up: true,
+            ..adopted
+        };
+        assert!(
+            ends_the_start(&gave_up, "7-100"),
+            "a supervisor that gave up ends it"
+        );
+    }
+
+    /// A daemon started just before `pmux up` began, and killed in the same
+    /// second after it, is not the daemon that start is waiting for.
+    #[test]
+    fn a_daemon_from_an_earlier_attempt_does_not_end_this_start() {
+        let dir = scratch("attempt");
+        // `pmux up` names its attempt before anything made the socket's
+        // directory.
+        let socket = dir.join("run").join("pmux.sock");
+        assert_eq!(current_attempt(&socket), None);
+        begin_attempt(&socket).unwrap();
+        // The supervisor starts a daemon for that earlier attempt.
+        let earlier_daemon = current_attempt(&socket);
+        let ours = begin_attempt(&socket).unwrap();
+        assert_eq!(current_attempt(&socket).as_deref(), Some(ours.as_str()));
+        // The earlier daemon dies now, after this start began.
+        let late = CrashRecord {
+            at: unix_now(),
+            cause: "killed by SIGKILL".into(),
+            crashes: 1,
+            attempt: earlier_daemon,
+            ..CrashRecord::default()
+        };
+        save(&socket, &late).unwrap();
+        assert!(
+            !ends_the_start(&load(&socket).unwrap(), &ours),
+            "a record about an earlier daemon ended this start"
+        );
+        // The daemon the supervisor starts now is this start's.
+        let ours_died = CrashRecord {
+            attempt: current_attempt(&socket),
+            ..late
+        };
+        save(&socket, &ours_died).unwrap();
+        assert!(ends_the_start(&load(&socket).unwrap(), &ours));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_notice_names_the_cause_and_the_count() {
         let record = CrashRecord {
             at: 0,
@@ -587,42 +699,6 @@ mod tests {
         assert!(report
             .starts_with("pmuxd crashed 5 times in a row and was not restarted; last crash at "));
         assert!(report.contains(": too many open files\nlast log lines:\n  a\n  Error: accept"));
-    }
-
-    #[test]
-    fn a_crash_from_before_this_spawn_is_not_this_start() {
-        let older = CrashRecord {
-            at: 1_000,
-            cause: "killed by SIGKILL".into(),
-            crashes: 1,
-            pid: Some(4),
-            spawned_at: Some(10),
-            ..CrashRecord::default()
-        };
-        // The death was recorded in the same second this start began. That
-        // used to look like the new daemon dying, because only `at` was known.
-        assert!(
-            !from_this_spawn(&older, 1_000),
-            "a daemon spawned earlier is not this start"
-        );
-        let unknown = CrashRecord {
-            spawned_at: None,
-            ..older.clone()
-        };
-        assert!(
-            !from_this_spawn(&unknown, 1_000),
-            "a record with no spawn time is from before this start"
-        );
-        let ours = CrashRecord {
-            spawned_at: Some(1_000),
-            ..older
-        };
-        assert!(from_this_spawn(&ours, 1_000));
-        let restored = CrashRecord {
-            restarted_at: Some(1_001),
-            ..ours
-        };
-        assert!(!from_this_spawn(&restored, 1_000));
     }
 
     #[test]

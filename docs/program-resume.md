@@ -152,6 +152,57 @@ argument reaches the program unchanged; the shell never parses them. The
 program runs as the shell's foreground job, so suspending or quitting it
 returns to the shell. The ID works once.
 
+## Reporting from a hook or script
+
+A program that cannot write the report itself, such as an agent with a
+start-up hook, runs `pmux resume set`. It builds, signs and writes the same
+report the section above describes, with the pane's `OSC7577_TOKEN`, so the
+rules under "What the pmux server checks" apply unchanged.
+
+```sh
+pmux resume set [--cwd DIR] [--pid PID] -- COMMAND [ARGS...]
+pmux resume set --clear [--pid PID] [-- COMMAND]
+```
+
+- **When to run it.** Run it while the program is running, at start and
+  whenever the command that would resume it changes (for example when an
+  agent learns its conversation id). Run `pmux resume set --clear` when the
+  user quits it on purpose.
+- **Which process owns the record.** The `pmux` command exits at once, so the
+  record is owned by the nearest ancestor of `pmux resume set` whose
+  executable is the program in `COMMAND`. A hook run by the program therefore
+  needs nothing more. When the program is not an ancestor, pass its process id
+  with `--pid`. The command fails when no such process is found.
+- **Name the program as the server will check it.** Use an absolute path
+  (`/usr/local/bin/nvim`), or a bare name that finds that same file on the
+  `PATH` of the shell the pane restarts in. Otherwise the record is kept but
+  not resumed, with the reason in the pane snapshot.
+- **Directory.** The current directory, unless `--cwd` names one.
+- **Clearing.** `--clear` with `COMMAND` or `--pid` removes the record of
+  that process. Plain `--clear` reports for the 8 nearest ancestors of the
+  command (the terminal keeps at most 8 reports that arrive together), because
+  the server removes only the record of the process that owns it. When the
+  program is further up, give `--pid` or its `COMMAND`.
+- **What it refuses.** Before anything is written, the command fails when the
+  program is not a bare name or an absolute path, or when an argument or the
+  directory has a control character such as a newline. The server would refuse
+  such a report, and a refused report also removes that process's earlier
+  record. A relative `--cwd` is made absolute against the current directory.
+- **Where it writes.** To the controlling terminal (`/dev/tty`). A process
+  with no controlling terminal gets an error; pass the report through a
+  program that has one.
+- **Exit status.** Non-zero, with a message on stderr, when the pane has no
+  token (`OSC7577_TOKEN` is not set), the report is over 2048 bytes, or no
+  owner is found. It does not know whether the server accepted the report:
+  a wrong token, an untrusted program or a pane with other-user processes are
+  ignored by the server, as for any report.
+- **Trust.** Only trusted programs are resumed (see Trust below). `pmux
+  resume set` does not widen it.
+- **Windows.** Not available. The command fails with a message.
+
+The command runs once when you call it. It adds no work to typing or
+drawing in a pane.
+
 ## Trust
 
 Only trusted programs are resumed without asking, and trust applies to the

@@ -621,6 +621,19 @@ impl Workspace {
         self.sessions.iter().map(|s| s.name.clone()).collect()
     }
 
+    /// The saved sessions' ids and their panes' ids, as the server knew them.
+    pub fn session_and_pane_ids(&self) -> (Vec<u64>, Vec<u64>) {
+        let sessions = self.sessions.iter().map(|s| s.id).collect();
+        let panes = self
+            .sessions
+            .iter()
+            .flat_map(|s| &s.windows)
+            .flat_map(|w| &w.panes)
+            .map(|p| p.id)
+            .collect();
+        (sessions, panes)
+    }
+
     fn save(&self, socket: &Path) -> Result<()> {
         write_private(
             &path(socket),

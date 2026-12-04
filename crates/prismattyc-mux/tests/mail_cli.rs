@@ -58,8 +58,13 @@ impl Drop for ServerGuard {
 }
 
 fn start_server(socket: &Path, data: &Path) -> ServerGuard {
+    start_server_with(socket, data, &[])
+}
+
+fn start_server_with(socket: &Path, data: &Path, envs: &[(&str, &str)]) -> ServerGuard {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pmuxd"));
     clear_command_env(&mut command);
+    command.envs(envs.iter().copied());
     let guard = ServerGuard {
         child: prismattyc_process::spawn(
             command
@@ -454,6 +459,75 @@ fn mail_watch_reports_when_the_daemon_exits() {
         "{output:?}"
     );
     assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+#[test]
+fn a_full_daemon_says_so_instead_of_claiming_it_exited() {
+    let socket = socket_path();
+    let data = data_dir();
+    let mut server = start_server_with(&socket, &data, &[("PMUX_MAX_CONTROL_CLIENTS", "2")]);
+    // Two answered pings prove both connections hold a server slot. The
+    // readiness probe's own connection can still hold one for a moment, so a
+    // refusal here is retried until that slot is released.
+    let budget = test_time_budget(Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    let mut held: Vec<UnixStream> = Vec::new();
+    while held.len() < 2 {
+        let mut stream = UnixStream::connect(&socket).expect("connect");
+        let response = roundtrip(
+            &mut stream,
+            &ControlRequest::Ping {
+                version: PROTOCOL_VERSION,
+                request_id: 1,
+            },
+        );
+        match response.body {
+            ControlResponseBody::Ok { .. } => held.push(stream),
+            ControlResponseBody::Error { ref error }
+                if response.request_id == 0
+                    && error.message.contains("limit of 2 control connections")
+                    && started.elapsed() < budget =>
+            {
+                std::thread::yield_now();
+            }
+            _ => panic!("{response:?}"),
+        }
+    }
+    let output = pmux(&socket, &["ls"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        stderr.contains("pmuxd is serving its limit of 2 control connections"),
+        "{output:?}"
+    );
+    assert!(!stderr.contains("pmuxd exited"), "{output:?}");
+    assert!(
+        server.child.try_wait().expect("daemon status").is_none(),
+        "the refusal must not stop the daemon"
+    );
+    drop(held);
+}
+
+/// Sends one request and reads one response line. A refused connection may
+/// already be closed when the request is written; its refusal is still waiting
+/// to be read, so a broken pipe on the write is not the answer.
+fn roundtrip(stream: &mut UnixStream, request: &ControlRequest) -> ControlResponse {
+    let mut bytes = serde_json::to_vec(request).expect("encode request");
+    bytes.push(b'\n');
+    if let Err(error) = stream.write_all(&bytes) {
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ),
+            "write request: {error:?}"
+        );
+    }
+    let mut line = String::new();
+    BufReader::new(stream.try_clone().expect("clone stream"))
+        .read_line(&mut line)
+        .expect("read response");
+    serde_json::from_str(&line).expect("decode response")
 }
 
 /// True once `pid` has a connected unix socket for this control path.

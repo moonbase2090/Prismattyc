@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- `pmux resume set -- COMMAND [ARGS...]` records the command that restarts a pane's program after a pmux restart, so a hook or script can register one without writing the OSC 7577 report itself. `--cwd DIR` sets the directory, `--pid PID` names the program's process, and `pmux resume set --clear` removes the record. The report uses the pane's own token, and the server checks it like any other report. `docs/program-resume.md` has a guide for agent and tool authors.
+
+## [0.3.89] - 2026-12-04
+
+### Changed
+
+- `pmux restart`, `pmux update`, the app's **Restart…** and the macOS updater keep running sessions running: they hand them to the new pmux server, with the same programs, screens and scrollback, instead of leaving the server on the old version. When the new server refuses, the sessions are saved, the old server stops in order and they come back with their layouts and scrollback, their programs started again. A new server that does not answer within 20 seconds is left running with the sessions on macOS and Linux, where it may still be taking them over, and the restart says so. The restart is deferred only when both fail, with the reason. `live_update = false` skips the hand-over and restores instead. A server one protocol generation older is only handed over: when it refuses, or live updates are off, its sessions keep running and the restart is deferred. The receipt names the sessions that kept running, the ones restored and any that did not come back.
+- **Review Update**, the Linux and Windows update notice and **Restart now** on the Plug-ins page no longer ask for confirmation when live updates are on: the running sessions move to the new pmux server and keep running, and the dialog shows the progress. If the hand-over cannot happen, nothing is stopped and the dialog asks, with the reason. With `live_update = false` they still ask.
+
+### Fixed
+
+- **Go to directory** (Ctrl+Shift+H, Cmd+Shift+G on macOS) no longer looks frozen after it opens on macOS and on Linux X11. The keys always worked, but moving the selection, typing or opening a folder did not reach the screen, because the window redrew only what the terminal had changed. Every open dialog, picker or modal menu now redraws the whole window, and so does every move of a pane-header drag, so its chip no longer leaves copies behind.
+- `pmux up` no longer reports "server exited during start — stopped unexpectedly" when the server it found was still going away, for example right after a failed live update. The supervisor starts a new server, and `pmux up` now waits for it.
+- Opening a Space, or any `pmux` command, no longer says "pmuxd exited while this client was connected" when the server is still running. The server serves up to 256 control connections at once instead of 64: every agent's mail watcher and every attached window holds one, and a second window that attached every session used to push a busy desktop past the limit, so the next command was cut off. A connection over the limit is now told so ("pmuxd is serving its limit of 256 control connections; close idle clients…"), and a connection that closes while the server is still running names its process and log instead of reporting an exit. `PMUX_MAX_CONTROL_CLIENTS` sets the limit (1 to 4096).
+- The pmux server's log no longer grows without end. Past 32 MiB it moves to `pmux.log.1`, replacing an older copy, both when a new server starts and every minute while one runs. A pane with mail and no agent logs that once per new letter instead of once a minute while the letter waits.
+- The Spaces sidebar hover highlight moves with the pointer between rows and the New tab, New space and Commands buttons. On macOS, and anywhere the frame was repainted in part, the first highlight could stay lit while the pointer moved on, and the row under the pointer stayed dark until the pointer left the sidebar.
+
 ## [0.3.88] - 2026-12-02
 
 ### Fixed

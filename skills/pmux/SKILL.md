@@ -96,6 +96,11 @@ session's pane. It is a notification, not a pane write or mail message.
 `pmux status-set --clear [--pane ID]` clears it. With no `--pane`, status-set
 uses the current pane when run inside pmux.
 
+`pmux resume set [--cwd DIR] [--pid PID] -- COMMAND [ARGS...]` records the
+command that restarts the program running in this pane after a pmux restart.
+`pmux resume set --clear` removes it. Run it from the program's hook or
+wrapper while the program is running; see docs/program-resume.md.
+
 ## Common mistakes
 
 - Do not run `pmux stop`. It stops the mux or a session and can destroy other

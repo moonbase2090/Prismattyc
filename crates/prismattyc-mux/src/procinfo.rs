@@ -252,21 +252,45 @@ fn linux_process_facts(pid: u32) -> std::io::Result<ProcessFacts> {
 
 #[cfg(target_os = "linux")]
 fn linux_process_exited(pid: u32) -> bool {
-    // A missing root or namespace link alone is inconclusive. A zombie
-    // leader can still have live threads, so require a single-thread zombie
-    // (stat fields 3 and 20), or a process that has already been reaped.
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => linux_last_thread_exited(&stat),
-        Err(error) => proc_entry_gone(&error),
-    }
+    let path = format!("/proc/{pid}/stat");
+    linux_last_thread_exited(|| std::fs::read_to_string(&path))
 }
 
 #[cfg(target_os = "linux")]
-fn linux_last_thread_exited(stat: &str) -> bool {
-    stat.rsplit_once(')').is_some_and(|(_, fields)| {
+fn linux_last_thread_exited(mut read_stat: impl FnMut() -> std::io::Result<String>) -> bool {
+    use std::time::{Duration, Instant};
+
+    const PF_EXITING: u32 = 0x4; // linux/sched.h
+    let mut deadline = None;
+    loop {
+        let stat = match read_stat() {
+            Ok(stat) => stat,
+            Err(error) => return proc_entry_gone(&error),
+        };
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            return false;
+        };
         let mut fields = fields.split_whitespace();
-        fields.next() == Some("Z") && fields.nth(16) == Some("1")
-    })
+        let state = fields.next(); // field 3
+        let flags = fields.nth(5).and_then(|value| value.parse::<u32>().ok()); // field 9
+        if fields.nth(10) != Some("1") {
+            // field 20: the leader may have live siblings.
+            return false;
+        }
+        if state == Some("Z") {
+            return true;
+        }
+        // The last thread can lose its root link before it becomes a zombie.
+        // Only wait for a thread already exiting; require a zombie or disappearance.
+        if flags.unwrap_or(0) & PF_EXITING == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= *deadline.get_or_insert_with(|| now + Duration::from_millis(10)) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// `root` and every descendant, or None when the tree cannot be listed in
@@ -3248,14 +3272,46 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn only_a_zombie_with_no_other_threads_is_known_to_have_exited() {
+    fn a_stat_sample_alone_confirms_only_a_single_thread_zombie() {
         let stat = |state, threads| {
-            format!("42 (demo) {state} 1 99 99 0 0 0 0 0 0 0 0 0 0 0 20 0 {threads} 0")
+            Ok(format!(
+                "42 (demo) {state} 1 99 99 0 0 0 0 0 0 0 0 0 0 0 20 0 {threads} 0"
+            ))
         };
-        assert!(linux_last_thread_exited(&stat("Z", 1)));
-        assert!(!linux_last_thread_exited(&stat("Z", 2)));
-        assert!(!linux_last_thread_exited(&stat("S", 1)));
-        assert!(!linux_last_thread_exited("42 (demo) Z"));
+        assert!(linux_last_thread_exited(|| stat("Z", 1)));
+        assert!(!linux_last_thread_exited(|| stat("Z", 2)));
+        assert!(!linux_last_thread_exited(|| stat("S", 1)));
+        assert!(!linux_last_thread_exited(|| Ok("42 (demo) Z".into())));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exiting_stat_sample_requires_confirmation_of_process_exit() {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+
+        // Reproduce the observed ordering: the first sample after the root
+        // link vanished still showed R, PF_EXITING and a single thread.
+        let sample = "42 (pmux) R 1 42 1 0 42 4194316 0 0 0 0 0 0 0 0 20 0 1 0";
+        let confirmed_exit = |pid| {
+            let mut first = Some(sample);
+            linux_last_thread_exited(|| match first.take() {
+                Some(stat) => Ok(stat.to_owned()),
+                None => std::fs::read_to_string(format!("/proc/{pid}/stat")),
+            })
+        };
+        assert!(!confirmed_exit(std::process::id()));
+        assert!(!linux_last_thread_exited(|| Ok(sample.to_owned())));
+
+        let mut child = prismattyc_process::spawn(&mut std::process::Command::new("true")).unwrap();
+        let pid = Pid::from_raw(child.id() as i32).unwrap();
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let confirmed = confirmed_exit(child.id());
+        child.wait().unwrap();
+        assert!(confirmed);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

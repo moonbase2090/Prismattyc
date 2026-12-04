@@ -81,6 +81,8 @@ pub(super) enum Event {
         down: Vec<DownServer>,
         live_only: bool,
     },
+    /// The update learned what the restart does with the running sessions.
+    Sessions(Sessions),
     /// A restart that skipped the dialog could not hand the sessions to the
     /// new pmux server, so it stopped nothing. Says why.
     HandOffDeferred(String),
@@ -366,13 +368,36 @@ fn hands_off_expected() -> bool {
 }
 
 /// What the progress note says the restart does with the running sessions.
-fn meter_sessions(live_only: bool, hands_off: bool) -> Sessions {
-    if live_only {
-        Sessions::HandOverOnly
-    } else if hands_off {
-        Sessions::HandOver
-    } else {
-        Sessions::Stop
+/// It takes the choices that build the `pmux restart` command
+/// ([`restart_daemon_args`]), plus what the saved file turned out to be
+/// (`saved`, `None` when nothing was saved) and whether live updates are on.
+fn restart_sessions(
+    saved: Option<&SavedFile>,
+    delete_consent: bool,
+    restore_saved: bool,
+    live_only: bool,
+    hands_off: bool,
+) -> Sessions {
+    let Some(saved) = saved else {
+        // No snapshot: a down server starts from its saved workspace.
+        return if restore_saved {
+            Sessions::FromWorkspace
+        } else {
+            Sessions::Stop
+        };
+    };
+    if delete_consent {
+        // Restart without saving: the consented sessions are ended.
+        return Sessions::Discard;
+    }
+    // A server one protocol generation behind keeps its sessions only by a
+    // live update; when it refuses, nothing is stopped.
+    let only_hand_over = live_only || *saved == SavedFile::ConsentOnly;
+    match (hands_off, only_hand_over) {
+        (true, true) => Sessions::HandOverOnly,
+        (true, false) => Sessions::HandOver,
+        (false, true) => Sessions::Kept,
+        (false, false) => Sessions::Stop,
     }
 }
 
@@ -652,6 +677,7 @@ pub(super) fn event(app: &mut App, event: Event) {
             true
         }),
         Event::Tick => refresh_meter(app, Meter::tick),
+        Event::Sessions(sessions) => refresh_meter(app, |meter| meter.set_sessions(sessions)),
         Event::SessionServersDown {
             plan,
             save,
@@ -932,8 +958,15 @@ fn begin_install(
     after_preflight: bool,
     live_only: bool,
 ) {
-    let meter = Meter::new(plan.update_available)
-        .with_sessions(meter_sessions(live_only, hands_off_expected()));
+    // Until the install checks the server, expect this generation's server
+    // to be saved; `install` corrects the note when it is down or older.
+    let meter = Meter::new(plan.update_available).with_sessions(restart_sessions(
+        Some(&SavedFile::Restorable),
+        !save,
+        false,
+        live_only,
+        hands_off_expected(),
+    ));
     let stop = Arc::new(AtomicBool::new(false));
     // The dialog turns into the update's progress.
     restart_modal::show_progress(app, &meter);
@@ -1036,6 +1069,13 @@ fn install(
     let saved = file.as_deref().map(SavedFile::read);
     let consent_only = matches!(saved, Some(SavedFile::ConsentOnly));
     let backup = restorable_backup(file.clone(), save, restore_saved, saved.as_ref());
+    report(Event::Sessions(restart_sessions(
+        saved.as_ref(),
+        delete_consent,
+        restore_saved,
+        live_only,
+        hands_off_expected(),
+    )));
     let result = complete_install(
         &plan,
         &pmux,
@@ -2176,15 +2216,89 @@ echo note >&2"#,
     }
 
     #[test]
-    fn the_progress_note_follows_how_the_restart_treats_the_sessions() {
-        // The dialog-less restart runs `--live-only`: nothing is stopped if
-        // the hand-over fails.
-        assert_eq!(meter_sessions(true, true), Sessions::HandOverOnly);
-        // A reviewed restart with live updates on hands over, and restores
-        // if the new server refuses.
-        assert_eq!(meter_sessions(false, true), Sessions::HandOver);
-        // With `live_update = false` the sessions are stopped and restored.
-        assert_eq!(meter_sessions(false, false), Sessions::Stop);
+    fn the_progress_note_follows_the_restart_command() {
+        let file = PathBuf::from("/tmp/prismattyc-consent.json");
+        let restorable = SavedFile::Restorable;
+        let older = SavedFile::ConsentOnly;
+        // (case, saved, delete_consent, restore_saved, live_only, live
+        // updates on, an argument the command carries, the note's mode)
+        #[rustfmt::skip]
+        let cases = [
+            // Restart without saving ends the sessions even with live
+            // updates on: nothing is handed over or saved.
+            ("without saving", Some(&restorable), true, false, false, true, "--delete-consented-config", Sessions::Discard),
+            ("without saving, older server", Some(&older), true, false, false, true, "--delete-consented-config", Sessions::Discard),
+            // A server still down after the preflight starts from its saved
+            // workspace; there is nothing running to hand over.
+            ("down server", None, true, true, false, true, "--restore-workspace", Sessions::FromWorkspace),
+            ("down server, one step", None, true, true, true, true, "--restore-workspace", Sessions::FromWorkspace),
+            // Save and restart: handed over, or saved and restored.
+            ("save", Some(&restorable), false, false, false, true, "--consented-config", Sessions::HandOver),
+            ("save, live updates off", Some(&restorable), false, false, false, false, "--consented-config", Sessions::Stop),
+            // A reviewed Save and restart of a server one protocol generation
+            // behind: its consent file is no backup, and a refused hand-over
+            // leaves the old sessions running.
+            ("save, older server", Some(&older), false, false, false, true, "--consented-config", Sessions::HandOverOnly),
+            ("save, older server, live updates off", Some(&older), false, false, false, false, "--consented-config", Sessions::Kept),
+            // The dialog-less restart runs `--live-only`.
+            ("one step", Some(&restorable), false, false, true, true, "--live-only", Sessions::HandOverOnly),
+        ];
+        for (case, saved, delete_consent, restore_saved, live_only, hands_off, arg, sessions) in
+            cases
+        {
+            let consent = saved.map(|_| file.as_path());
+            let args = restart_daemon_args(consent, delete_consent, restore_saved, live_only);
+            assert!(args.iter().any(|a| a == arg), "{case}: {args:?}");
+            assert_eq!(
+                restart_sessions(saved, delete_consent, restore_saved, live_only, hands_off),
+                sessions,
+                "{case}"
+            );
+        }
+    }
+
+    /// The meter starts from the dialog's choice and changes when the
+    /// install finds the server down or one generation behind.
+    #[test]
+    fn the_install_corrects_the_note_once_it_checks_the_server() {
+        let restart = |meter: &mut Meter| {
+            meter.apply(&restart_progress("Saving the sessions", 1, 3));
+            meter.note()
+        };
+        let mut meter = Meter::new(true).with_sessions(restart_sessions(
+            Some(&SavedFile::Restorable),
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(meter.set_sessions(restart_sessions(None, true, true, false, true)));
+        assert!(
+            restart(&mut meter).starts_with("Starting the pmux server from its saved workspace"),
+            "{}",
+            meter.note()
+        );
+
+        let mut meter = Meter::new(true).with_sessions(restart_sessions(
+            Some(&SavedFile::Restorable),
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(meter.set_sessions(restart_sessions(
+            Some(&SavedFile::ConsentOnly),
+            false,
+            false,
+            false,
+            true
+        )));
+        let note = restart(&mut meter);
+        assert!(
+            note.ends_with("If it cannot take them, nothing is stopped."),
+            "{note}"
+        );
+        assert!(!note.contains("saved and come back"), "{note}");
     }
 
     /// The one-step restart runs `--live-only`. When the new server does not

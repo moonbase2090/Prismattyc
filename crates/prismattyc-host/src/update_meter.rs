@@ -71,8 +71,18 @@ pub(super) enum Sessions {
     /// them, they are saved and restored.
     HandOver,
     /// They move to the new pmux server and keep running. If it cannot take
-    /// them, nothing is stopped (`--live-only`).
+    /// them, nothing is stopped (`--live-only`, or a server one protocol
+    /// generation behind).
     HandOverOnly,
+    /// They are stopped and not saved (**Restart without saving**).
+    Discard,
+    /// The pmux server is down: it starts from its saved workspace
+    /// (`--restore-workspace`). Nothing runs to hand over or stop.
+    FromWorkspace,
+    /// The restart cannot hand them over and may not stop them, so it stops
+    /// nothing (live updates off for a `--live-only` restart or a server one
+    /// protocol generation behind).
+    Kept,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,16 +250,40 @@ impl Meter {
         self
     }
 
+    /// Change what the restart step does with the running sessions, once the
+    /// update knows. Returns whether it changed.
+    pub(super) fn set_sessions(&mut self, sessions: Sessions) -> bool {
+        std::mem::replace(&mut self.sessions, sessions) != sessions
+    }
+
     /// What happens to the user's sessions at this point.
     pub(super) fn note(&self) -> &'static str {
         let restarting = self.current() == Step::Restart;
         match (self.sessions, restarting) {
-            (Sessions::Stop, false) => "Your sessions keep running until the restart step.",
+            (Sessions::Stop | Sessions::Discard, false) => {
+                "Your sessions keep running until the restart step."
+            }
             (Sessions::Stop, true) => {
                 "Stopping the running sessions and restarting each component."
             }
+            (Sessions::Discard, true) => {
+                "Stopping the running sessions without saving them, then restarting each \
+                 component."
+            }
             (Sessions::HandOver | Sessions::HandOverOnly, false) => {
                 "Your sessions keep running through the update."
+            }
+            (Sessions::FromWorkspace, false) => {
+                "The pmux server is not running. It starts from its saved workspace at the \
+                 restart step."
+            }
+            (Sessions::FromWorkspace, true) => {
+                "Starting the pmux server from its saved workspace and restarting each \
+                 component."
+            }
+            (Sessions::Kept, _) => {
+                "This restart cannot hand the sessions over, so it stops nothing and they keep \
+                 running."
             }
             (Sessions::HandOver, true) => {
                 "Moving the running sessions to the new pmux server, where they keep running. \
@@ -536,6 +570,54 @@ mod tests {
         assert_eq!(
             meter.note(),
             "Stopping the running sessions and restarting each component."
+        );
+    }
+
+    #[test]
+    fn the_note_never_promises_to_keep_sessions_a_restart_ends_or_cannot_reach() {
+        let mut discard = Meter::new(true).with_sessions(Sessions::Discard);
+        discard.apply(&restart(1, 3, "Stopping the sessions"));
+        assert_eq!(
+            discard.note(),
+            "Stopping the running sessions without saving them, then restarting each component."
+        );
+
+        let mut down = Meter::new(true).with_sessions(Sessions::FromWorkspace);
+        assert!(down.note().starts_with("The pmux server is not running."));
+        down.apply(&restart(1, 3, "Starting the saved workspace"));
+        assert_eq!(
+            down.note(),
+            "Starting the pmux server from its saved workspace and restarting each component."
+        );
+
+        let mut kept = Meter::new(true).with_sessions(Sessions::Kept);
+        kept.apply(&restart(1, 3, "Saving the sessions"));
+        assert!(kept.note().contains("stops nothing"), "{}", kept.note());
+
+        for meter in [&discard, &down, &kept] {
+            assert!(
+                !meter.note().contains("saved and come back"),
+                "{}",
+                meter.note()
+            );
+            assert!(
+                !meter.note().contains("Moving the running sessions"),
+                "{}",
+                meter.note()
+            );
+        }
+    }
+
+    #[test]
+    fn the_note_changes_when_the_update_learns_how_it_restarts() {
+        let mut meter = Meter::new(true).with_sessions(Sessions::HandOver);
+        assert!(meter.set_sessions(Sessions::HandOverOnly));
+        assert!(!meter.set_sessions(Sessions::HandOverOnly), "no change");
+        meter.apply(&restart(1, 3, "Handing the sessions to the new server"));
+        assert!(
+            meter.note().ends_with("nothing is stopped."),
+            "{}",
+            meter.note()
         );
     }
 

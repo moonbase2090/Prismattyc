@@ -5,6 +5,7 @@
 ### Changed
 
 - `pmux restart`, `pmux update`, the app's **Restart…** and the macOS updater keep running sessions running: they hand them to the new pmux server, with the same programs, screens and scrollback, instead of leaving the server on the old version. When the new server refuses, the sessions are saved, the old server stops in order and they come back with their layouts and scrollback, their programs started again. A new server that does not answer within 20 seconds is left running with the sessions on macOS and Linux, where it may still be taking them over, and the restart says so. The restart is deferred only when both fail, with the reason. `live_update = false` skips the hand-over and restores instead. A server one protocol generation older is only handed over: when it refuses, or live updates are off, its sessions keep running and the restart is deferred. The receipt names the sessions that kept running, the ones restored and any that did not come back.
+- **Review Update**, the Linux and Windows update notice and **Restart now** on the Plug-ins page no longer ask for confirmation when live updates are on: the running sessions move to the new pmux server and keep running, and the dialog shows the progress. If the hand-over cannot happen, nothing is stopped and the dialog asks, with the reason. With `live_update = false` they still ask.
 
 ### Fixed
 
@@ -26,7 +27,6 @@
 ### Changed
 
 - The sessions come back after a crash even when start at login is off. A daemon its supervisor started (the default since the server is supervised) now saves its workspace and starts from it, as a daemon with start at login on always has; start at login only decides whether the server starts when you log in. After a plain stop, the next `pmux up` brings the sessions back too. If the supervisor adopted a daemon that never kept the workspace current and it crashes, an older Save and stop is moved to `workspace-set-aside-<time>.json` instead of being restored.
-- **Review Update**, the Linux and Windows update notice and **Restart now** on the Plug-ins page no longer ask for confirmation when live updates are on: the running sessions move to the new pmux server and keep running, and the dialog shows the progress. If the hand-over cannot happen, nothing is stopped and the dialog asks, with the reason. With `live_update = false` they still ask.
 
 ### Added
 

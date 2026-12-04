@@ -1542,29 +1542,29 @@ fn first_watched_match(
 /// A restart the user was not asked about may only hand the sessions to
 /// the new server. When that cannot happen it stops nothing and says so,
 /// and the app asks before stopping them another way.
-/// A hand-over the old server accepted and the new one never finishes: the
-/// new server would run in the old process and hold its lock, so a restart
-/// that may only hand the sessions over leaves it running and says so, for
-/// the app to ask before anything stops.
+/// A live-only restart against a server whose installed release takes the
+/// hand-over and then runs `then` in place of the new server. Returns the
+/// restart's report and whether the process that took the hand-over still
+/// runs and holds the lock.
 #[cfg(unix)]
-#[test]
-fn a_live_only_restart_leaves_a_server_whose_hand_over_never_finishes() {
-    let root = temp_root("live-only-lost");
-    // The installed release's server takes the hand-over and then hangs in
-    // place: the same process, holding the lock and the panes, never
-    // answering. Any other use runs the real server.
+fn live_only_after_a_lost_hand_over(kind: &str, then: &str) -> (String, bool) {
+    let root = temp_root(kind);
     let current = root.join("data/prismattyc/updates/current");
     std::fs::create_dir_all(&current).unwrap();
-    let hangs = current.join("pmuxd");
+    let stand_in = current.join("pmuxd");
     std::fs::write(
-        &hangs,
+        &stand_in,
         format!(
-            "#!/bin/sh\ncase \" $* \" in *\" --handoff-fd \"*) exec tail -f /dev/null;; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *\" --handoff-fd \"*) {then};; esac\nexec '{}' \"$@\"\n",
             env!("CARGO_BIN_EXE_pmuxd")
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&hangs, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(
+        &stand_in,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     let socket = socket_path(&root);
     let mut server = start_server(&socket, &root);
     let pmux = |args: &[&str]| pmux(&socket, &root, &[], args);
@@ -1592,6 +1592,23 @@ fn a_live_only_restart_leaves_a_server_whose_hand_over_never_finishes() {
         "--worker",
         "--json",
     ]));
+    let holding = server.child.try_wait().unwrap().is_none()
+        && prismattyc_mux::daemon_lock::DaemonLock::is_held(&socket).unwrap();
+    drop(server);
+    std::fs::remove_dir_all(root).unwrap();
+    (restarted, holding)
+}
+
+/// A hand-over the old server accepted and the new one never finishes: the
+/// new server would run in the old process and hold its lock, so a restart
+/// that may only hand the sessions over leaves it running and says so, for
+/// the app to ask before anything stops.
+#[cfg(unix)]
+#[test]
+fn a_live_only_restart_leaves_a_server_whose_hand_over_never_finishes() {
+    // Hangs in place: the same process, holding the lock and the panes.
+    let (restarted, holding) =
+        live_only_after_a_lost_hand_over("live-only-lost", "exec tail -f /dev/null");
     assert!(
         restarted.contains(r#""live_only":true"#) && restarted.contains(r#""status":"deferred""#),
         "{restarted}"
@@ -1601,14 +1618,29 @@ fn a_live_only_restart_leaves_a_server_whose_hand_over_never_finishes() {
         !restarted.contains(r#""status":"restarted""#),
         "{restarted}"
     );
-    // The process that took the hand-over still runs and holds the lock.
     assert!(
-        server.child.try_wait().unwrap().is_none(),
-        "the server was stopped"
+        holding,
+        "the process that took the hand-over must keep running"
     );
-    assert!(prismattyc_mux::daemon_lock::DaemonLock::is_held(&socket).unwrap());
-    drop(server);
-    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Whoever holds the lock after a lost hand-over, a live-only restart stops
+/// and starts nothing: here the process that took the hand-over is gone and
+/// the lock is free when the restart looks.
+#[cfg(unix)]
+#[test]
+fn a_live_only_restart_stops_and_starts_nothing_after_any_lost_hand_over() {
+    let (restarted, holding) = live_only_after_a_lost_hand_over("live-only-gone", "exit 1");
+    assert!(!holding, "the stand-in exited");
+    assert!(
+        restarted.contains(r#""live_only":true"#) && restarted.contains(r#""status":"deferred""#),
+        "{restarted}"
+    );
+    assert!(
+        !restarted.contains(r#""status":"restarted""#)
+            && !restarted.contains("Stopping the old daemon"),
+        "{restarted}"
+    );
 }
 
 #[test]

@@ -1568,7 +1568,10 @@ fn live_only_after_a_lost_hand_over(kind: &str, then: &str) -> (String, bool) {
     let socket = socket_path(&root);
     let mut server = start_server(&socket, &root);
     let pmux = |args: &[&str]| pmux(&socket, &root, &[], args);
-    ok(&pmux(&["new", "--no-attach", "kept"]));
+    // A program that never changes the session's configuration, so the
+    // consent check right before the restart sees what was saved. A login
+    // shell can still change it after the check below has passed.
+    ok(&pmux(&["new", "--no-attach", "kept", "--", "/bin/cat"]));
     let file = root.join("configuration.json");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -1655,7 +1658,10 @@ fn a_live_only_restart_stops_nothing_when_the_hand_over_cannot_happen() {
     let socket = socket_path(&root);
     let mut server = start_server(&socket, &root);
     let pmux = |args: &[&str]| pmux(&socket, &root, &[], args);
-    ok(&pmux(&["new", "--no-attach", "kept"]));
+    // A program that never changes the session's configuration, so the
+    // consent check right before the restart sees what was saved. A login
+    // shell can still change it after the check below has passed.
+    ok(&pmux(&["new", "--no-attach", "kept", "--", "/bin/cat"]));
     // Save until a check right after the save agrees, as the app does.
     let file = root.join("configuration.json");
     let deadline = Instant::now() + Duration::from_secs(20);

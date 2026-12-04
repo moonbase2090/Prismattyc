@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. With `live_update = false` it still says the sessions are stopped.
+
 ## [0.3.89] - 2026-12-04
 
 ### Changed
@@ -16,7 +20,6 @@
 - Opening a Space, or any `pmux` command, no longer says "pmuxd exited while this client was connected" when the server is still running. The server serves up to 256 control connections at once instead of 64: every agent's mail watcher and every attached window holds one, and a second window that attached every session used to push a busy desktop past the limit, so the next command was cut off. A connection over the limit is now told so ("pmuxd is serving its limit of 256 control connections; close idle clients…"), and a connection that closes while the server is still running names its process and log instead of reporting an exit. `PMUX_MAX_CONTROL_CLIENTS` sets the limit (1 to 4096).
 - The pmux server's log no longer grows without end. Past 32 MiB it moves to `pmux.log.1`, replacing an older copy, both when a new server starts and every minute while one runs. A pane with mail and no agent logs that once per new letter instead of once a minute while the letter waits.
 - The Spaces sidebar hover highlight moves with the pointer between rows and the New tab, New space and Commands buttons. On macOS, and anywhere the frame was repainted in part, the first highlight could stay lit while the pointer moved on, and the row under the pointer stayed dark until the pointer left the sidebar.
-- The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. With `live_update = false` it still says the sessions are stopped.
 
 ## [0.3.88] - 2026-12-02
 

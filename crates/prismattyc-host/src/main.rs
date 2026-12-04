@@ -6634,6 +6634,15 @@ struct TransientOverlayState {
     palette: bool,
     theme_picker: bool,
     space_picker: bool,
+    /// Go to directory. Its rows, selection and query change with no pane
+    /// damage, so it forces full frames like the other pickers.
+    dir_picker: bool,
+    /// Any dialog, picker or modal menu [`open_modal`] names. A modal added
+    /// later without its own field above still forces full frames.
+    modal: bool,
+    /// The Graphite pane-header drag draws a ghost over the panes that moves
+    /// with the pointer, with or without the drag toast.
+    header_drag: bool,
     context_menu: bool,
     find_active: bool,
     tab_rename: bool,
@@ -6772,6 +6781,9 @@ fn overlay_bits(state: TransientOverlayState) -> u32 {
         state.palette,
         state.theme_picker,
         state.space_picker,
+        state.dir_picker,
+        state.modal,
+        state.header_drag,
         state.context_menu,
         state.find_active,
         state.tab_rename,
@@ -7609,6 +7621,12 @@ fn rasterize_frame(
         palette: host.palette.is_some(),
         theme_picker: host.theme_picker.is_some(),
         space_picker: host.space_picker.is_some(),
+        dir_picker: host.dir_picker.is_some(),
+        modal: open_modal(host).is_some(),
+        header_drag: host
+            .strip_drag
+            .as_ref()
+            .is_some_and(|drag| drag.active && matches!(drag.kind, StripDragKind::Pane { .. })),
         context_menu: host.context_menu.is_some(),
         find_active: host.find.active,
         tab_rename: host.tab_rename.is_some(),
@@ -7648,7 +7666,10 @@ fn rasterize_frame(
         background: host.background_png.is_some(),
         bell_flash: host.bell_flash.is_some(),
         layout_transition: layout_changed,
-        transient_overlay: overlay_requires_full,
+        // The header-drag chip follows the pointer with no damage of its own,
+        // and its overlay bit stays the same while it moves: repaint every
+        // frame of the drag in full.
+        transient_overlay: overlay_requires_full || overlay_state.header_drag,
         unsupported_pane_content: unsupported_pane_content(*guards),
     };
     guards.set(Guard::Backend, blockers.partial_disallowed);
@@ -26291,6 +26312,27 @@ mod tests {
                 "space-picker",
                 TransientOverlayState {
                     space_picker: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "dir-picker",
+                TransientOverlayState {
+                    dir_picker: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "modal",
+                TransientOverlayState {
+                    modal: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "header-drag",
+                TransientOverlayState {
+                    header_drag: true,
                     ..Default::default()
                 },
             ),

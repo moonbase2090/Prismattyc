@@ -457,4 +457,54 @@ pub(super) fn verify(host: &mut HostState) {
     App::refit_geom(host, host.window.inner_size(), Some("test"));
     graphite_rail(host, 0);
     rasterize_frame(host, &mut pixels, size.width, size.height, false);
+    verify_header_drag_moves(host, &mut pixels);
+}
+
+/// A Graphite pane-header drag paints a chip at the pointer over the panes.
+/// Each move must clear the chip from where it was and draw it where the
+/// pointer is, also with the drag toast off, when nothing else on screen
+/// changes with it.
+fn verify_header_drag_moves(host: &mut HostState, pixels: &mut Vec<u32>) {
+    let toaster = host.drag_toaster;
+    host.drag_toaster = false;
+    // With two panes the light cycle sweeps the rings over time; keep them
+    // still so a retained frame can be compared with a full one.
+    let motion = host.reduced_motion;
+    host.reduced_motion = true;
+    if host.mux.pane_count() < 2 {
+        host.mux
+            .split_focused("/bin/cat", &[], prismattyc_mux::Axis::Horizontal, 0.5)
+            .unwrap();
+    }
+    let pane = host.mux.focused_id();
+    host.pointer_px = Some((200.0, 180.0));
+    host.strip_drag = Some(StripDrag {
+        kind: StripDragKind::Pane { tab: 0, pane },
+        start_x: 200.0,
+        start_y: 180.0,
+        active: true,
+    });
+    // There and back: the second move also clears the first move's chip.
+    for (x, y) in [(400.0, 280.0), (200.0, 180.0)] {
+        let damage = repaint_matches_full(
+            host,
+            pixels,
+            &format!("header drag to ({x}, {y})"),
+            |host| {
+                host.pointer_px = Some((x, y));
+            },
+        );
+        assert_eq!(
+            damage,
+            FrameDamage::Full,
+            "a moving header drag repaints the whole frame"
+        );
+    }
+    host.strip_drag = None;
+    host.pointer_px = None;
+    host.drag_toaster = toaster;
+    host.reduced_motion = motion;
+    host.dirty = true;
+    let size = host.window.inner_size();
+    rasterize_frame(host, pixels, size.width, size.height, false);
 }

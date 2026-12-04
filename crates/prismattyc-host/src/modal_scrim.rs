@@ -768,7 +768,9 @@ mod tests {
         let frozen = left(&first);
         assert_eq!(frozen, 0, "the dark half stays dark");
 
-        let burst = Instant::now();
+        // Every blur is built in one place, which counts it, so the count
+        // shows that keystroke paints reuse the current blur. Wall-clock
+        // time against fresh blurs raced on slow runners.
         for step in 1..13 {
             let mut frame = picture(true);
             let again = scrim.paint_at(
@@ -789,32 +791,7 @@ mod tests {
                 "the keystroke paint keeps the current blur"
             );
         }
-        let typing = burst.elapsed();
         assert_eq!(scrim.blur_builds, 1, "typing does not build a new blur");
-
-        let mut cold = Scrim::default();
-        cold.level(true, t0, true);
-        let rebuilds = Instant::now();
-        for _ in 0..12 {
-            let mut frame = picture(true);
-            cold.paint_at(
-                &mut frame,
-                w,
-                h,
-                look,
-                1.0,
-                Backdrop {
-                    revision: 1,
-                    now: t0,
-                },
-            );
-            cold.cached = None;
-        }
-        let rebuilding = rebuilds.elapsed();
-        assert!(
-            typing < rebuilding,
-            "twelve typing paints took {typing:?}; twelve fresh blurs took {rebuilding:?}"
-        );
 
         let mut live = picture(true);
         assert!(!scrim.paint_at(

@@ -10,6 +10,7 @@
 ### Fixed
 
 - The Spaces sidebar hover highlight moves with the pointer between rows and the New tab, New space and Commands buttons. On macOS, and anywhere the frame was repainted in part, the first highlight could stay lit while the pointer moved on, and the row under the pointer stayed dark until the pointer left the sidebar.
+- The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. With `live_update = false` it still says the sessions are stopped.
 
 ## [0.3.88] - 2026-12-02
 

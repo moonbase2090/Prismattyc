@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use update_meter::Meter;
+use update_meter::{Meter, Sessions};
 
 /// How often a step without a fraction moves its bar.
 const TICK: std::time::Duration = std::time::Duration::from_millis(150);
@@ -363,6 +363,17 @@ fn hands_off_expected() -> bool {
         && prismattyc_mux::load_mux_section(&prismattyc_mux::prism_config_path())
             .map(|section| section.live_update())
             .unwrap_or(true)
+}
+
+/// What the progress note says the restart does with the running sessions.
+fn meter_sessions(live_only: bool, hands_off: bool) -> Sessions {
+    if live_only {
+        Sessions::HandOverOnly
+    } else if hands_off {
+        Sessions::HandOver
+    } else {
+        Sessions::Stop
+    }
 }
 
 /// What the dialog says after a restart that skipped it could not hand the
@@ -921,7 +932,8 @@ fn begin_install(
     after_preflight: bool,
     live_only: bool,
 ) {
-    let meter = Meter::new(plan.update_available);
+    let meter = Meter::new(plan.update_available)
+        .with_sessions(meter_sessions(live_only, hands_off_expected()));
     let stop = Arc::new(AtomicBool::new(false));
     // The dialog turns into the update's progress.
     restart_modal::show_progress(app, &meter);
@@ -2161,6 +2173,18 @@ echo note >&2"#,
         // The command palette keeps its full review either way.
         assert!(confirm_needed(ConfirmStyle::Review, true, false));
         assert!(confirm_needed(ConfirmStyle::Review, false, false));
+    }
+
+    #[test]
+    fn the_progress_note_follows_how_the_restart_treats_the_sessions() {
+        // The dialog-less restart runs `--live-only`: nothing is stopped if
+        // the hand-over fails.
+        assert_eq!(meter_sessions(true, true), Sessions::HandOverOnly);
+        // A reviewed restart with live updates on hands over, and restores
+        // if the new server refuses.
+        assert_eq!(meter_sessions(false, true), Sessions::HandOver);
+        // With `live_update = false` the sessions are stopped and restored.
+        assert_eq!(meter_sessions(false, false), Sessions::Stop);
     }
 
     /// The one-step restart runs `--live-only`. When the new server does not

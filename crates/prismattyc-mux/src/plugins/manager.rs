@@ -2114,7 +2114,7 @@ mod monitor_tests;
 mod tests {
     use super::*;
 
-    fn socket() -> PathBuf {
+    pub(super) fn socket() -> PathBuf {
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()

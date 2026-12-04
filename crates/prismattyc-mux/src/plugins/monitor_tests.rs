@@ -40,6 +40,99 @@ fn a_pixel_budget_failure_switches_to_cells_once() {
     assert!(!recovery.after(Interruption::OutOfFuel, &mut viewport));
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the matching daemon with a bundled monitor"]
+fn a_guest_epoch_timeout_redraws_the_same_view_once() -> Result<()> {
+    let socket = super::tests::socket();
+    let directory = socket.parent().unwrap();
+    let plane = Arc::new(Mutex::new(ControlPlane::new(
+        crate::Domain::new(),
+        [],
+        None,
+    )?));
+    let mut manager = Manager::new(&socket, &directory.join("state"), Arc::downgrade(&plane))?;
+    manager.store = Store::new(directory.join("store"))?;
+    manager.executable = std::env::current_exe()?
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("pmuxd");
+    let manager = Arc::new(manager);
+    let id = DEFAULT_PLUGINS[0];
+    ensure!(
+        manager.seed_one(&Catalog::bundled()?, id)?,
+        "missing bundled monitor"
+    );
+    let viewport = frame::Viewport {
+        columns: 100,
+        rows: 24,
+        pixels: None,
+    };
+    let open = || -> Result<String> {
+        match manager.open_view(
+            "terminal",
+            id,
+            "main".into(),
+            viewport,
+            Default::default(),
+            None,
+        )? {
+            Reply::ViewOpened { handle } => Ok(handle),
+            _ => bail!("expected a view handle"),
+        }
+    };
+    let quit = frame::Event::Key(frame::Key {
+        code: frame::KeyCode::Character('q'),
+        modifiers: 0,
+    });
+    let control = open()?;
+    assert_eq!(
+        manager.view_event("terminal", &control, quit.clone())?,
+        Reply::ViewClosed { handle: control }
+    );
+    let handle = open()?;
+    let interrupt_quit = || -> Result<Reply> {
+        {
+            let mut state = manager.state.lock().unwrap();
+            let worker = state.views[&handle].worker.clone();
+            let worker = state.workers.get_mut(&worker).unwrap();
+            worker.cancel.cancel();
+            worker.phase = Phase::Running(Arc::new(ActiveWorker::with_epoch_interrupt(directory)?));
+        }
+        manager.view_event("terminal", &handle, quit.clone())
+    };
+    // Replaying quit would close the replacement instead of leaving it ready to draw.
+    assert_eq!(interrupt_quit()?, Reply::Idle);
+    let tick = frame::Event::Tick(frame::Clock {
+        wall_ms: 1000,
+        monotonic_ms: 0,
+    });
+    let Reply::Frame {
+        handle: redrawn,
+        content,
+        ..
+    } = manager.view_event("terminal", &handle, tick)?
+    else {
+        bail!("expected the replacement monitor to draw");
+    };
+    assert_eq!(redrawn, handle);
+    assert!(super::super::decode_frame(&content, &viewport)?
+        .text()
+        .contains("view has restarted"));
+    let second = interrupt_quit().unwrap_err();
+    assert_eq!(
+        second.downcast_ref::<Interruption>(),
+        Some(&Interruption::Stopped)
+    );
+    assert!(second.to_string().contains("worker stopped"));
+    assert!(!manager.state.lock().unwrap().views.contains_key(&handle));
+    drop(manager);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
 struct Fleet(u64);
 
 impl ActivityProvider for Fleet {

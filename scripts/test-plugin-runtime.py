@@ -160,6 +160,11 @@ def build(args, scratch):
             print(f"Monitor {manifest['version']} is pending publication. Run its fuel test with the candidate bundle.", flush=True)
     run("build", "-p", "prismattyc-mux", "--example", "plugin_frame_probe", "--locked")
     run("build", "-p", "prismattyc-mux", "--bin", "pmux", "--bin", "pmuxd", "--bin", "pmux-attach", "--locked", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
+    if args.feature == "production" and os.name != "nt":
+        run("test", "-p", "prismattyc-mux", "--lib", "--locked", "a_guest_epoch_timeout",
+            "--", "--ignored", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle),
+            XDG_DATA_HOME=str(scratch / "epoch-test-data"),
+            PRISMATTYC_CONFIG=str(scratch / "epoch-test.toml"))
     run("build", "-p", "pmux-mcp", "--locked", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
     run("build", "--manifest-path", "tools/activity-monitor/Cargo.toml", "--locked", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
     return target / ("release" if args.release else "debug")

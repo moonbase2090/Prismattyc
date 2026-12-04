@@ -3,4 +3,5 @@
 
 mod component;
 
-pub use component::{out_of_fuel, ActiveComponent, ActivityProvider, PreparedComponent, Runtime};
+pub use component::{ActiveComponent, ActivityProvider, PreparedComponent, Runtime};
+pub use wasmtime::Trap;

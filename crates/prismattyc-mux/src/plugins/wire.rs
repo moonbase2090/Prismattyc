@@ -109,6 +109,7 @@ pub(super) enum Response {
         view: u64,
     },
     OutOfFuel,
+    DeadlineExceeded,
 }
 
 pub(super) fn write<T: Serialize>(output: &mut impl Write, value: &T) -> Result<()> {

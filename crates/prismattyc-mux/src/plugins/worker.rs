@@ -178,6 +178,7 @@ impl Process {
                         Request::KeyBindings(provider.key_bindings(view))
                     }
                     Response::OutOfFuel => return Err(Interruption::OutOfFuel.into()),
+                    Response::DeadlineExceeded => return Err(Interruption::Stopped.into()),
                     Response::Failed(message) => bail!("plug-in worker failed: {message}"),
                     response => return Ok(response),
                 };
@@ -290,6 +291,23 @@ impl PendingWorker {
 }
 
 impl ActiveWorker {
+    #[cfg(all(test, unix))]
+    pub(super) fn with_epoch_interrupt(directory: &Path) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        // Deliver the same framed error as the child, without relying on scheduler timing.
+        let trap =
+            anyhow::Error::new(pmux_plugin_runtime::Trap::Interrupt).context("component call");
+        let mut reply = std::fs::File::create(directory.join("reply"))?;
+        wire::write(&mut reply, &failure_response(&trap))?;
+        let script = directory.join("interrupted-worker");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n/bin/dd bs=1 count=4 of=/dev/null 2>/dev/null\nexec /bin/cat reply\n",
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        Ok(Self(Process::spawn(&script)?))
+    }
+
     pub(super) fn failed(&self) -> bool {
         self.0.child.cancelled.load(Ordering::Acquire)
     }
@@ -492,21 +510,27 @@ pub(super) fn run() -> Result<()> {
     let receiver = Arc::new(Mutex::new(receiver));
     let result = run_requests(receiver);
     if let Err(error) = &result {
-        let root = error.root_cause().to_string();
-        let context = error.to_string();
-        let message = if root == context {
-            root
-        } else {
-            format!("{root}: {context}")
-        };
-        let response = if pmux_plugin_runtime::out_of_fuel(error) {
-            Response::OutOfFuel
-        } else {
-            Response::Failed(wire::error_message(&message))
-        };
+        let response = failure_response(error);
         let _ = wire::write(&mut std::io::stdout().lock(), &response);
     }
     result
+}
+
+fn failure_response(error: &anyhow::Error) -> Response {
+    use pmux_plugin_runtime::Trap;
+    match error.downcast_ref::<Trap>() {
+        Some(Trap::OutOfFuel) => return Response::OutOfFuel,
+        Some(Trap::Interrupt) => return Response::DeadlineExceeded,
+        _ => {}
+    }
+    let root = error.root_cause().to_string();
+    let context = error.to_string();
+    let message = if root == context {
+        root
+    } else {
+        format!("{root}: {context}")
+    };
+    Response::Failed(wire::error_message(&message))
 }
 
 fn run_requests(receiver: Arc<Mutex<mpsc::Receiver<Request>>>) -> Result<()> {

@@ -28,13 +28,6 @@ const MAX_RESULT_BYTES: u32 = 1024 * 1024;
 const CALL_FUEL: u64 = 200_000_000;
 const CALL_EPOCHS: u64 = 100;
 
-pub fn out_of_fuel(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<wasmtime::Trap>(),
-        Some(wasmtime::Trap::OutOfFuel)
-    )
-}
-
 /// Host-owned endpoint policy. Check current grants/generation on every call,
 /// and independently bound and cancel external I/O.
 pub trait ActivityProvider: Send {

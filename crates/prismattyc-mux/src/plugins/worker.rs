@@ -47,6 +47,23 @@ impl Drop for OwnedChild {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Interruption {
+    OutOfFuel,
+    Stopped,
+}
+
+impl std::fmt::Display for Interruption {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::OutOfFuel => "the plug-in ran out of its compute budget",
+            Self::Stopped => "the plug-in worker stopped (timed out or closed unexpectedly)",
+        })
+    }
+}
+
+impl std::error::Error for Interruption {}
+
 struct Pipes {
     input: BufReader<ChildStdout>,
     output: BufWriter<ChildStdin>,
@@ -124,7 +141,7 @@ impl Process {
             loop {
                 ensure!(
                     Instant::now() < deadline && !self.child.cancelled.load(Ordering::Acquire),
-                    "plug-in worker deadline exceeded or revoked"
+                    Interruption::Stopped
                 );
                 let response = wire::read(&mut pipes.input)?;
                 if matches!(
@@ -160,26 +177,45 @@ impl Process {
                     Response::KeyBindings { view } => {
                         Request::KeyBindings(provider.key_bindings(view))
                     }
+                    Response::OutOfFuel => return Err(Interruption::OutOfFuel.into()),
                     Response::Failed(message) => bail!("plug-in worker failed: {message}"),
                     response => return Ok(response),
                 };
                 ensure!(
                     Instant::now() < deadline && !self.child.cancelled.load(Ordering::Acquire),
-                    "plug-in worker deadline exceeded or revoked"
+                    Interruption::Stopped
                 );
                 wire::write(&mut pipes.output, &request)?;
             }
         })();
         drop(watchdog);
-        if result.is_err()
-            || Instant::now() >= deadline
-            || self.child.cancelled.load(Ordering::Acquire)
-        {
+        if Instant::now() >= deadline {
             self.child.cancel();
-            return result.and_then(|_| bail!("plug-in worker deadline exceeded or revoked"));
+            return Err(Interruption::Stopped.into());
+        }
+        if self.child.cancelled.load(Ordering::Acquire) || result.is_err() {
+            self.child.cancel();
+            return match result {
+                Err(error) if pipe_closed(&error) => Err(Interruption::Stopped.into()),
+                Ok(_) => Err(Interruption::Stopped.into()),
+                other => other,
+            };
         }
         result
     }
+}
+
+fn pipe_closed(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::NotConnected
+        )
+    })
 }
 
 pub(super) fn validate(
@@ -463,10 +499,12 @@ pub(super) fn run() -> Result<()> {
         } else {
             format!("{root}: {context}")
         };
-        let _ = wire::write(
-            &mut std::io::stdout().lock(),
-            &Response::Failed(wire::error_message(&message)),
-        );
+        let response = if pmux_plugin_runtime::out_of_fuel(error) {
+            Response::OutOfFuel
+        } else {
+            Response::Failed(wire::error_message(&message))
+        };
+        let _ = wire::write(&mut std::io::stdout().lock(), &response);
     }
     result
 }
@@ -549,6 +587,36 @@ fn run_requests(receiver: Arc<Mutex<mpsc::Receiver<Request>>>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_exiting_halfway_through_a_reply_reports_an_interruption() -> Result<()> {
+        let script = std::env::temp_dir().join(format!(
+            "pmux-short-reply-{}",
+            getrandom::u64().map_err(|error| anyhow::anyhow!("{error}"))?
+        ));
+        // Consume the one-byte activation request and leave a partial reply header.
+        let mut options = std::fs::OpenOptions::new();
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = options
+            .create_new(true)
+            .write(true)
+            .mode(0o700)
+            .open(&script)?;
+        use std::io::Write;
+        file.write_all(b"#!/bin/sh\n/bin/dd bs=1 count=5 of=/dev/null 2>/dev/null\nprintf 'xx'\n")?;
+        drop(file);
+        let process = Process::spawn(&script)?;
+        let result = process.exchange(Request::Activate, INVOKE_TIMEOUT, &mut Denied);
+        std::fs::remove_file(script)?;
+        let error = result.err().context("accepted a partial worker reply")?;
+        assert_eq!(
+            error.downcast_ref::<Interruption>(),
+            Some(&Interruption::Stopped)
+        );
+        assert!(error.to_string().contains("worker stopped"));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "subprocess target for watchdog_terminates_a_blocked_native_child"]

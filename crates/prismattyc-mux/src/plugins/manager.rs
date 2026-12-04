@@ -28,7 +28,7 @@ use super::package::{
 };
 use super::protocol::{AdminAction, Observed, Reply, Request, Status, ToolExport};
 use super::remote::Remote;
-use super::worker::{ActiveWorker, Cancellation, PendingWorker};
+use super::worker::{ActiveWorker, Cancellation, Interruption, PendingWorker};
 use super::{Contribution, Installed, Manifest};
 use crate::ControlPlane;
 
@@ -279,6 +279,35 @@ struct View {
     connection: String,
     worker: String,
     reference: lifecycle::ViewReference,
+    plugin: String,
+    generation: String,
+    endpoints: Option<Vec<super::ViewEndpoint>>,
+    recovery: ViewRecovery,
+}
+
+#[derive(Clone, Default)]
+struct ViewRecovery {
+    restarted: bool,
+    cells_only: bool,
+    notice: Option<&'static str>,
+}
+
+impl ViewRecovery {
+    fn after(&mut self, interruption: Interruption, viewport: &mut frame::Viewport) -> bool {
+        self.notice = Some(match interruption {
+            Interruption::OutOfFuel if viewport.pixels.is_some() && !self.cells_only => {
+                viewport.pixels = None;
+                self.cells_only = true;
+                "Pixel drawing exceeded the compute budget. Showing cells."
+            }
+            Interruption::Stopped if !self.restarted => {
+                self.restarted = true;
+                "The plug-in worker stopped. The view has restarted."
+            }
+            _ => return false,
+        });
+        true
+    }
 }
 
 struct Export {
@@ -1290,6 +1319,7 @@ impl Manager {
             (capability.name == super::KEYS_CAPABILITY || capability.name == "pmux:keys/bindings")
                 && capability.available
         });
+        let requested_endpoints = requested.clone();
         let requested = requested.map(|endpoints| -> Result<BTreeMap<String, (usize, String)>> {
             ensure!(!endpoints.is_empty() && endpoints.len() <= 32, "views require 1 to 32 endpoints");
             let mut labels = BTreeSet::new();
@@ -1432,6 +1462,10 @@ impl Manager {
                         connection: connection.clone(),
                         worker: identity.clone(),
                         reference: reference.clone(),
+                        plugin: id.clone(),
+                        generation: selection.generation.clone(),
+                        endpoints: requested_endpoints,
+                        recovery: ViewRecovery::default(),
                     },
                 );
             } else {
@@ -1503,6 +1537,7 @@ impl Manager {
         let mut provider = Provider {
             manager: self.clone(),
             worker: identity.into(),
+            view: matches!(event, lifecycle::Message::View(_)),
             epochs: BTreeSet::new(),
             remote_epochs: BTreeMap::new(),
             connection: connection.into(),
@@ -1556,12 +1591,32 @@ impl Manager {
                 json: response.json,
                 is_error: response.is_error,
             }),
-            lifecycle::Reply::Frame(frame) => {
+            lifecycle::Reply::Frame(mut frame) => {
                 let (handle, view) = state
                     .views
-                    .iter()
+                    .iter_mut()
                     .find(|(_, view)| view.worker == identity && view.reference.id == frame.id)
                     .context("view was revoked")?;
+                if let Some(notice) = view.recovery.notice.take() {
+                    frame.content = ValidatedFrame::new(frame.content, &view.reference.viewport)?
+                        .into_content();
+                    // Paint one host-owned row until the next ordinary frame.
+                    let columns = usize::from(frame.content.columns);
+                    for (cell, ch) in frame
+                        .content
+                        .cells
+                        .iter_mut()
+                        .take(columns)
+                        .zip(notice.chars().chain(std::iter::repeat(' ')))
+                    {
+                        cell.text = ch.to_string();
+                        cell.width = 1;
+                        cell.attributes.hidden = false;
+                        cell.foreground = frame::Color::Default;
+                        cell.background = frame::Color::Default;
+                    }
+                    frame.content.tiles.retain(|tile| tile.y != 0);
+                }
                 let content = ValidatedFrame::new(frame.content, &view.reference.viewport)?;
                 let bytes = postcard::to_allocvec(content.content())?;
                 ensure!(
@@ -1633,7 +1688,7 @@ impl Manager {
         self: &Arc<Self>,
         connection: &str,
         handle: &str,
-        event: frame::Event,
+        mut event: frame::Event,
     ) -> Result<Reply> {
         if matches!(event, frame::Event::Close) {
             self.close_view(connection, handle)?;
@@ -1642,19 +1697,22 @@ impl Manager {
         if let frame::Event::Resize(viewport) = &event {
             validate_viewport(viewport)?;
         }
-        let view = {
+        let mut view = {
             let mut state = self.state.lock().unwrap();
             let view = state
                 .views
                 .get_mut(handle)
                 .filter(|view| view.connection == connection)
                 .context("unknown view handle for this connection")?;
-            if let frame::Event::Resize(viewport) = &event {
+            if let frame::Event::Resize(viewport) = &mut event {
+                if view.recovery.cells_only {
+                    viewport.pixels = None;
+                }
                 view.reference.viewport = *viewport;
             }
             view.clone()
         };
-        self.invoke(
+        let result = self.invoke(
             connection,
             super::protocol::default_read_interval(),
             &view.worker,
@@ -1662,7 +1720,38 @@ impl Manager {
                 id: view.reference.id,
                 event,
             }),
-        )
+        );
+        let Err(error) = result else {
+            return result;
+        };
+        let Some(&reason) = error.downcast_ref::<Interruption>() else {
+            return Err(error);
+        };
+        if !view.recovery.after(reason, &mut view.reference.viewport) {
+            return Err(error);
+        }
+        let selection = self.selection(&view.plugin)?;
+        ensure!(
+            selection.generation == view.generation,
+            "plug-in selection changed"
+        );
+        let worker = self
+            .start(
+                selection,
+                lifecycle::Role::View(view.reference),
+                Some((connection.into(), handle.into())),
+                view.endpoints,
+            )
+            .context("could not restart the interrupted plug-in view")?;
+        let mut state = self.state.lock().unwrap();
+        let new_view = state
+            .views
+            .get_mut(handle)
+            .filter(|v| v.worker == worker)
+            .context("plug-in view was revoked while restarting")?;
+        new_view.recovery = view.recovery;
+        // The next tick redraws. Replaying a key could repeat an action that already ran.
+        Ok(Reply::Idle)
     }
 
     fn close_view(&self, connection: &str, handle: &str) -> Result<()> {
@@ -1824,6 +1913,7 @@ fn view_theme(theme: crate::host_theme::ThemeColors) -> colors::Theme {
 struct Provider {
     manager: Arc<Manager>,
     worker: String,
+    view: bool,
     epochs: BTreeSet<String>,
     remote_epochs: BTreeMap<u64, (Arc<Remote>, String)>,
     connection: String,
@@ -1991,14 +2081,34 @@ impl ActivityProvider for Provider {
             return Ok(page);
         }
         let plane = self.manager.plane.upgrade().ok_or(read::Error::Revoked)?;
-        let page = plane
-            .lock()
-            .map_err(|_| read::Error::Revoked)?
-            .plugin_activity_page(after, limit)?;
+        let page = local_activity_page(&plane, self.view, after, limit)?;
         self.epochs.insert(page.epoch.clone());
         Ok(page)
     }
 }
+
+fn local_activity_page(
+    plane: &Mutex<ControlPlane>,
+    view: bool,
+    after: Option<ActivityCursor>,
+    limit: u16,
+) -> Result<ActivityPage, read::Error> {
+    // A busy control plane can take longer than the worker watchdog. Views
+    // poll again on their next tick; tool queries keep their blocking semantics.
+    let plane = if view {
+        plane.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => read::Error::RateLimited,
+            std::sync::TryLockError::Poisoned(_) => read::Error::Revoked,
+        })?
+    } else {
+        plane.lock().map_err(|_| read::Error::Revoked)?
+    };
+    plane.plugin_activity_page(after, limit)
+}
+
+#[cfg(test)]
+#[path = "monitor_tests.rs"]
+mod monitor_tests;
 
 #[cfg(test)]
 mod tests {

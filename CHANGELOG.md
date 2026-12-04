@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `pmux resume set -- COMMAND [ARGS...]` records the command that restarts a pane's program after a pmux restart, so a hook or script can register one without writing the OSC 7577 report itself. `--cwd DIR` sets the directory, `--pid PID` names the program's process, and `pmux resume set --clear` removes the record. The report uses the pane's own token, and the server checks it like any other report. `docs/program-resume.md` has a guide for agent and tool authors.
+
 ## [0.3.89] - 2026-12-04
 
 ### Changed

@@ -8,11 +8,13 @@
 
 ### Added
 
+- `pmux resume set -- COMMAND [ARGS...]` records the command that restarts a pane's program after a pmux restart, so a hook or script can register one without writing the OSC 7577 report itself. `--cwd DIR` sets the directory, `--pid PID` names the program's process, and `pmux resume set --clear` removes the record. The report uses the pane's own token, and the server checks it like any other report. `docs/program-resume.md` has a guide for agent and tool authors.
 - The pmux server now runs under a supervisor by default, on macOS, Linux and Windows. `pmux up` and the app start it through the login service when one is registered, otherwise through `pmux login supervise`, and a server started some other way is adopted. After a crash the server comes back within seconds with the saved workspace, and the app shows a notice that does not take focus, such as "Server restarted after a crash at 6:06 (too many open files); 126 sessions restored". Restarts back off from 1 to 30 seconds and stop after 5 quick crashes in a row. `pmux up` and `pmux restart` then print the cause and the server's last log lines, and the app's server card shows the cause. See [Crash supervision](docs/login-restore.md#crash-supervision).
 - The activity monitor's footer, keys panel, command picker and removal prompt show the keys you bound: moving `quit` to `z` makes the footer read `z quit`. Keys you did not rebind keep their usual labels. Plug-in views get this from the new `pmux:keys/bindings` interface. The activity monitor package is now 1.6.0 and needs a core that offers that interface.
 
 ### Fixed
 
+- The activity monitor's removal prompt says which key answers it when its usual keys are unbound: `q cancel` when Esc and `n` are unbound, or that no key answers when quit is unbound too. Its line used to be empty. The activity monitor package is now 1.6.1, and the bundled plug-in catalog is pmux-plugins-v1.7.0.
 - A floating pane, including its title, border, and Dock button, stays above every tiled pane. Clicks on the area it covers reach the floating pane.
 - The space and session line in a terminal attach sits on its own row above the grid. The pane is one row shorter, so that line no longer covers the first row or the cursor.
 - A floating pane can be resized from any edge or corner, or with the resize keys while it is focused. The size stays inside the window, is saved with the workspace, and comes back on the next launch.

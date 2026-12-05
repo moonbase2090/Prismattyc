@@ -1,0 +1,260 @@
+//! `pmux resume set` against a private server: a program that cannot speak
+//! OSC 7577 itself reports its resume command, and a restart brings it back.
+
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+mod support;
+use support::clear_command_env;
+
+fn temp_root(kind: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "pmux-{kind}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    for sub in ["home", "config", "data", "state"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    dir
+}
+
+fn isolate(command: &mut Command, root: &Path) {
+    clear_command_env(command);
+    command
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env(
+            "PRISMATTYC_CONFIG",
+            root.join("config").join("prismattyc.toml"),
+        )
+        .env("PRISMATTYC_NO_LOGIN_SERVICE", "1")
+        .env_remove("OSC7577_TOKEN");
+}
+
+fn pmux(socket: &Path, root: &Path, args: &[&str]) -> Output {
+    let mut command = prismattyc_process::capture_command(env!("CARGO_BIN_EXE_pmux"));
+    isolate(&mut command, root);
+    command
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .stdin(Stdio::null());
+    prismattyc_process::spawn(&mut command)
+        .and_then(Child::wait_with_output)
+        .expect("run pmux")
+}
+
+fn ok(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "pmux failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+struct Server {
+    child: Child,
+    socket: PathBuf,
+    root: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self.socket.exists() {
+            let _ = pmux(&self.socket, &self.root, &["stop"]);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_server(root: &Path) -> Server {
+    use std::io::{BufRead as _, BufReader};
+    let socket = root.join("pmux.sock");
+    std::fs::write(
+        root.join("config").join("prismattyc.toml"),
+        "start_at_login = true\n[mux]\nlive_update = false\nspace_open_runs_commands = \"all\"\nresume_trusted = [\"bash\"]\nshell = \"/bin/bash\"\n",
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pmuxd"));
+    isolate(&mut command, root);
+    let mut child = prismattyc_process::spawn(
+        command
+            .arg("--socket")
+            .arg(&socket)
+            .args(["--", "/bin/sh", "-c", "exec sleep 999"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .expect("spawn pmuxd");
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .expect("pmuxd announces readiness");
+    assert_eq!(ready.trim(), socket.display().to_string());
+    Server {
+        child,
+        socket,
+        root: root.to_path_buf(),
+    }
+}
+
+fn write_executable(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A named pipe the test reads to learn that something happened.
+fn signal(root: &Path, name: &str) -> PathBuf {
+    let path = root.join("state").join(name);
+    let status = prismattyc_process::status(Command::new("mkfifo").arg(&path)).unwrap();
+    assert!(status.success(), "mkfifo {} failed", path.display());
+    path
+}
+
+/// Block until something writes a line to `fifo`, and return it.
+fn wait_signal(fifo: &Path) -> String {
+    use std::io::{BufRead as _, BufReader};
+    let path = fifo.to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if let Ok(file) = std::fs::File::open(&path) {
+            let _ = BufReader::new(file).read_line(&mut line);
+        }
+        let _ = sender.send(line);
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("{} never signalled", fifo.display()))
+}
+
+fn restart(socket: &Path, root: &Path) {
+    let output = ok(&pmux(
+        socket,
+        root,
+        &[
+            "restart",
+            "--daemon",
+            "--stop-sessions",
+            "--worker",
+            "--json",
+        ],
+    ));
+    assert!(
+        output.contains("\"status\":\"restarted\"")
+            || output.contains("\"status\":\"updated_live\""),
+        "{output}"
+    );
+}
+
+/// A script the pane reports as its resume command. When it runs it writes
+/// its name to `fifo`, so the test sees which one ran.
+fn marker_script(root: &Path, name: &str, fifo: &Path) -> PathBuf {
+    let path = root.join("state").join(format!("{name}.sh"));
+    write_executable(
+        &path,
+        &format!(
+            "#!/bin/bash\necho {name} > '{}'\nexec sleep 60\n",
+            fifo.display()
+        ),
+    );
+    path
+}
+
+/// A pane running an interactive bash that runs `commands` in order, then
+/// signals through `ready`. The pane's shell is the program that reports.
+fn start_pane(server: &Server, root: &Path, commands: &[String]) {
+    let ready = signal(root, "ready");
+    let line = format!(
+        "{}; echo ready > '{}'",
+        commands.join("; "),
+        ready.display()
+    );
+    ok(&pmux(&server.socket, root, &["new", "--no-attach", "work"]));
+    ok(&pmux(
+        &server.socket,
+        root,
+        &["send", "2", &line, "--enter", "--force"],
+    ));
+    assert_eq!(wait_signal(&ready).trim(), "ready");
+}
+
+#[test]
+fn a_reported_resume_command_runs_again_after_a_restart() {
+    let root = temp_root("resume-set");
+    let server = start_server(&root);
+    let ran = signal(&root, "wanted");
+    let wanted = marker_script(&root, "wanted", &ran);
+    let pmux_bin = env!("CARGO_BIN_EXE_pmux");
+    start_pane(
+        &server,
+        &root,
+        &[format!(
+            "'{pmux_bin}' resume set --cwd '{}' -- /bin/bash '{}'",
+            root.join("state").display(),
+            wanted.display()
+        )],
+    );
+
+    restart(&server.socket, &root);
+
+    assert_eq!(wait_signal(&ran).trim(), "wanted");
+    drop(server);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_report_signed_without_the_pane_token_does_not_replace_the_record() {
+    let root = temp_root("resume-forged");
+    let server = start_server(&root);
+    let ran = signal(&root, "ran");
+    let wanted = marker_script(&root, "wanted", &ran);
+    let forged = marker_script(&root, "forged", &ran);
+    let pmux_bin = env!("CARGO_BIN_EXE_pmux");
+    start_pane(
+        &server,
+        &root,
+        &[
+            format!(
+                "'{pmux_bin}' resume set -- /bin/bash '{}'",
+                wanted.display()
+            ),
+            format!(
+                "OSC7577_TOKEN=not-the-pane-token '{pmux_bin}' resume set -- /bin/bash '{}'",
+                forged.display()
+            ),
+        ],
+    );
+
+    restart(&server.socket, &root);
+
+    assert_eq!(
+        wait_signal(&ran).trim(),
+        "wanted",
+        "the forged report must not replace the pane's record"
+    );
+    drop(server);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn without_a_pane_token_the_verb_says_so_and_reports_nothing() {
+    let root = temp_root("resume-no-token");
+    let socket = root.join("pmux.sock");
+    let output = pmux(&socket, &root, &["resume", "set", "--", "sh", "-c", "true"]);
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("OSC7577_TOKEN is not set"), "{message}");
+    std::fs::remove_dir_all(root).unwrap();
+}

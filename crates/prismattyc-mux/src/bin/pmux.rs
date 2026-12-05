@@ -13,6 +13,7 @@
 //! pmux whoami                   this pane's session name, id, pane, agent
 //! pmux status-set TEXT          set this pane's attach status line
 //! pmux status-set --clear       clear this pane's attach status line
+//! pmux resume set -- CMD...     record how to resume this pane's program
 //! pmux send PANE TEXT           write keys; --force to take a busy pane
 //! pmux save-buffer PANE FILE    write the pane screen text to FILE (`-` = stdout)
 //! pmux pipe-pane PANE|SESSION (FILE | --exec CMD)  stream Output from current seq (`--exec` is sh -c)
@@ -211,6 +212,9 @@ session
                                   (default: needs your attention)
     status-set TEXT [--pane ID]   set this pane's attach chrome status
     status-set --clear [--pane ID]
+    resume set [--cwd DIR] [--pid PID] -- COMMAND [ARGS...]
+    resume set --clear [--pid PID] [-- COMMAND]
+                                  tell the server how to restart this pane's program
     send PANE TEXT [--enter] [--literal] [--force]
                                   write keys; refuses a busy pane unless --force
     pane-write PANE --text TEXT [--submit auto|enter|none] [--json]
@@ -350,6 +354,7 @@ enum Verb {
     Whoami,
     StatusSet,
     ResumeRun,
+    Resume,
     ActivityEmit,
     Activity,
     Plugin,
@@ -415,6 +420,7 @@ const VERBS: &[(&str, Verb)] = &[
     ("whoami", Verb::Whoami),
     ("status-set", Verb::StatusSet),
     ("resume-run", Verb::ResumeRun),
+    ("resume", Verb::Resume),
     ("activity-emit", Verb::ActivityEmit),
     ("activity", Verb::Activity),
     ("plugin", Verb::Plugin),
@@ -644,6 +650,16 @@ fn main() -> Result<()> {
             reject_session_flag(cli_session.as_deref(), "resume-run")?;
             cmd_resume_run(&paths, rest)
         }
+        Verb::Resume => {
+            reject_session_flag(cli_session.as_deref(), "resume")?;
+            match rest.split_first() {
+                Some((word, tail)) if word == "set" => prismattyc_mux::resume_report::run(tail),
+                _ => bail!(
+                    "usage: pmux resume set ...; {}",
+                    prismattyc_mux::resume_report::USAGE
+                ),
+            }
+        }
         Verb::ActivityEmit => {
             reject_session_flag(cli_session.as_deref(), "activity-emit")?;
             activity_emit::run(&paths.socket, rest)
@@ -844,7 +860,7 @@ _prismattyc_mux() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
-  local cmds="up start attach ls list whoami status-set activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login"
+  local cmds="up start attach ls list whoami status-set resume activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login"
   case "$prev" in
     --instance) return ;;
     --session) return ;;
@@ -898,6 +914,7 @@ _prismattyc_mux() {
       ;;
     sync) COMPREPLY=( $(compgen -W "on off status" -- "$cur") ); return ;;
     status-set) COMPREPLY=( $(compgen -W "--clear --pane" -- "$cur") ); return ;;
+    resume) COMPREPLY=( $(compgen -W "set --clear --cwd --pid" -- "$cur") ); return ;;
     send) COMPREPLY=( $(compgen -W "--enter --literal --force" -- "$cur") ); return ;;
     save-buffer) COMPREPLY=( $(compgen -W "--history" -- "$cur") ); return ;;
     pipe-pane) COMPREPLY=( $(compgen -W "--exec" -- "$cur") ); return ;;
@@ -924,7 +941,7 @@ _arguments -C \
   '--session[Session name or id for stop]:name:' \
   '--socket[Absolute socket path]:path:_files' \
   '(-h --help)'{-h,--help}'[Help]' \
-  '1:command:(up start attach ls list whoami status-set activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login)' \
+  '1:command:(up start attach ls list whoami status-set resume activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login)' \
   '*::arg:->args'
 case $state in
   args)
@@ -971,6 +988,7 @@ case $state in
         ;;
       sync) _values 'verb' on off status ;;
       status-set) _arguments '--clear' '--pane[Pane id]:id:' ;;
+      resume) _arguments 'set' '--clear' '--cwd[Directory]:dir:_files -/' '--pid[Process id]:pid:' ;;
       send) _arguments '--enter' '--literal' '--force' '1:pane:' '*:text:' ;;
       save-buffer) _arguments '--history' '1:pane or session:' '2:file:_files' ;;
       pipe-pane) _arguments '--exec[Command whose stdin receives Output bytes]:cmd:' '1:pane or session:' '2:file:_files' ;;
@@ -1000,6 +1018,7 @@ complete -c pmux -n '__fish_use_subcommand' -a 'ls' -d 'List sessions'
 complete -c pmux -n '__fish_use_subcommand' -a 'list' -d 'List sessions'
 complete -c pmux -n '__fish_use_subcommand' -a 'whoami' -d 'This pane session id'
 complete -c pmux -n '__fish_use_subcommand' -a 'status-set' -d 'Set this pane attach status'
+complete -c pmux -n '__fish_use_subcommand' -a 'resume' -d 'Record how to resume this pane program'
 complete -c pmux -n '__fish_use_subcommand' -a 'send' -d 'Write keys to a pane id'
 complete -c pmux -n '__fish_use_subcommand' -a 'save-buffer' -d 'Write pane screen text to a file'
 complete -c pmux -n '__fish_use_subcommand' -a 'pipe-pane' -d 'Stream pane Output bytes to a file or command'
@@ -1050,6 +1069,9 @@ complete -c pmux -n '__fish_seen_subcommand_from attach' -l fit
 complete -c pmux -n '__fish_seen_subcommand_from whoami' -l json
 complete -c pmux -n '__fish_seen_subcommand_from status-set' -l clear
 complete -c pmux -n '__fish_seen_subcommand_from status-set' -l pane -r
+complete -c pmux -n '__fish_seen_subcommand_from resume' -l clear
+complete -c pmux -n '__fish_seen_subcommand_from resume' -l cwd -r
+complete -c pmux -n '__fish_seen_subcommand_from resume' -l pid -r
 complete -c pmux -n '__fish_seen_subcommand_from send' -l enter
 complete -c pmux -n '__fish_seen_subcommand_from send' -l literal
 complete -c pmux -n '__fish_seen_subcommand_from send' -l force

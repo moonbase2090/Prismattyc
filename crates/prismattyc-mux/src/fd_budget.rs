@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const WANTED_NOFILE: u64 = 8192;
 
-static DAEMON_NOTE: FdNote = FdNote::new();
+// Keep the ordering of published snapshots identical to their sampling order.
+static DAEMON_NOTE: std::sync::Mutex<FdNote> = std::sync::Mutex::new(FdNote::new());
 
 /// Once-only warning latch. Tests use their own instance.
 pub struct FdNote {
@@ -82,7 +83,10 @@ pub fn format_status(contents: &str) -> Option<String> {
 
 /// Count, publish, and maybe warn. Write errors are ignored so pane creation still succeeds.
 pub fn note(socket: &Path) {
-    note_with(socket, &DAEMON_NOTE);
+    let budget = DAEMON_NOTE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    note_with(socket, &budget);
 }
 
 fn note_with(socket: &Path, budget: &FdNote) {
@@ -101,7 +105,14 @@ fn note_with(socket: &Path, budget: &FdNote) {
         #[cfg(unix)]
         SoftLimit::Unknown => return,
     };
-    let _ = crate::private_fs::write(budget_path(socket), body.as_bytes());
+    let path = budget_path(socket);
+    let staged = path.with_extension("fd-budget.tmp");
+    if crate::private_fs::write(&staged, body.as_bytes())
+        .and_then(|()| std::fs::rename(&staged, &path))
+        .is_err()
+    {
+        let _ = std::fs::remove_file(staged);
+    }
 }
 
 enum SoftLimit {
@@ -241,7 +252,16 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("pmux.sock");
-        note_with(&socket, &FdNote::new());
+        // Keep the previous snapshot open across publication, as a status reader can.
+        use std::io::Read;
+        let path = budget_path(&socket);
+        std::fs::write(&path, "7 42\n").unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        note(&socket);
+        let mut previous = String::new();
+        reader.read_to_string(&mut previous).unwrap();
+        assert_eq!(previous, "7 42\n");
+        drop(reader);
         let text = std::fs::read_to_string(budget_path(&socket));
         let _ = std::fs::remove_dir_all(&dir);
         let text = text.unwrap();

@@ -3414,7 +3414,7 @@ mod tests {
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
         let mut command = CommandBuilder::new("/bin/sh");
         command.arg("-c");
-        command.arg("(/bin/sleep 10 & echo $!); exec /bin/sleep 10");
+        command.arg(r#"orphan=$(/bin/sleep 10 >/dev/null 2>&1 & echo $!); echo "$orphan"; exec /bin/sleep 10"#);
         let mut child = pair.slave.spawn_command(command).unwrap();
         let root = child.process_id().unwrap();
         let mut line = String::new();
@@ -3422,10 +3422,6 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         let orphan = line.trim().parse::<u32>().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while is_process_descendant(root, orphan) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
         let descendant = is_process_descendant(root, orphan);
         let members = pane_processes(root);
         child.kill().unwrap();

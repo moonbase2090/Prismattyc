@@ -842,7 +842,7 @@ impl LivePane {
 
     /// The pane as a live-update record, reached through `transport`.
     #[cfg(any(unix, windows))]
-    fn to_handoff(
+    fn export_pane_handoff(
         &mut self,
         pane_id: u64,
         transport: crate::handoff::PaneTransport,
@@ -1727,7 +1727,7 @@ impl LiveRuntime {
                 .session
                 .dup_master()
                 .with_context(|| format!("keep the PTY of pane {id}"))?;
-            out.push((pane.to_handoff(*id, master.as_raw_fd()), master));
+            out.push((pane.export_pane_handoff(*id, master.as_raw_fd()), master));
         }
         for id in ids {
             if let Some(mut pane) = self.panes.remove(&id) {
@@ -1756,7 +1756,7 @@ impl LiveRuntime {
                 Some(holder) => holder.endpoint(),
                 None => anyhow::bail!("pane {id} runs without a pane holder"),
             };
-            out.push(pane.to_handoff(*id, endpoint));
+            out.push(pane.export_pane_handoff(*id, endpoint));
         }
         for id in ids {
             if let Some(mut pane) = self.panes.remove(&id) {
@@ -2731,7 +2731,7 @@ mod tests {
             token: "00".repeat(crate::pty_holder_frame::TOKEN_LEN),
             holder_pid: 0,
         };
-        let record = pane.to_handoff(1, gone);
+        let record = pane.export_pane_handoff(1, gone);
         assert!(record.exited);
 
         let (adopted, failed) = LiveRuntime::adopt_handoff(vec![record], None, PaneLogWatch::new());

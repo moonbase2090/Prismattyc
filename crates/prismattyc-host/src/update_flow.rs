@@ -1656,20 +1656,22 @@ fn probe(pmux: &Path, args: &[&str], limit: Duration) -> Result<String> {
 
 fn run_limited(pmux: &Path, args: &[&str], limit: Option<Duration>) -> Result<String> {
     let capture = Capture::new()?;
-    let mut child = prismattyc_process::spawn(
-        command(pmux)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(capture.create("stdout")?)
-            .stderr(capture.create("stderr")?),
-    )
-    .context("run update command")?;
+    let mut command = command(pmux);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(capture.create("stdout")?)
+        .stderr(capture.create("stderr")?);
     let status = match limit {
+        // A probe runs with its whole process tree under the deadline, so a
+        // transfer it started cannot outlive it.
         Some(limit) => {
             let what = format!("pmux {}", args.join(" "));
-            prismattyc_mux::child_deadline::wait(&mut child, limit, &what)
+            let mut running = prismattyc_mux::child_deadline::spawn(&mut command)
+                .context("run update command")?;
+            prismattyc_mux::child_deadline::wait(&mut running, limit, &what)
         }
-        None => child.wait(),
+        None => prismattyc_process::status(&mut command),
     }
     .context("run update command")?;
     let stdout = capture.read("stdout")?;
@@ -2267,14 +2269,37 @@ echo note >&2"#,
     #[test]
     fn a_hung_update_probe_is_stopped_at_its_deadline() {
         let _run = run_lock();
-        let pmux = fake_pmux("hung-probe", "sleep 30");
+        // The probe starts a transfer of its own, as the update check does,
+        // then hangs. The transfer holds a FIFO open for writing, so the
+        // reader sees its end only once the transfer has stopped.
+        let pmux = fake_pmux(
+            "hung-probe",
+            r#"sleep 30 > "$(dirname "$0")/transfer.fifo" &
+sleep 30"#,
+        );
+        let fifo = pmux.parent().unwrap().join("transfer.fifo");
+        let path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid C path and mode.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         let started = std::time::Instant::now();
+        let transfer = std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            std::fs::File::open(&fifo)
+                .and_then(|mut file| file.read_to_end(&mut rest))
+                .map(|_| std::time::Instant::now())
+        });
         let error = format!("{:#}", sessions(&pmux).unwrap_err());
         let elapsed = started.elapsed();
         assert!(error.contains("did not finish"), "{error}");
         assert!(
             elapsed < std::time::Duration::from_secs(15),
             "the probe waited for the hung command: {elapsed:?}"
+        );
+        let ended = transfer.join().unwrap().unwrap();
+        assert!(
+            ended.duration_since(started) < std::time::Duration::from_secs(15),
+            "the probe's child outlived the deadline: {:?}",
+            ended.duration_since(started)
         );
         std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
     }

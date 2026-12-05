@@ -49,6 +49,11 @@ pub struct CrashRecord {
     /// started, so the start that `pmux up` waits for has not failed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
+    /// The `pmux up` start attempts waiting when the supervisor started this
+    /// daemon or began to watch it. Callers that overlap join the same start.
+    /// Empty in records written before attempts were named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<String>,
 }
 
 pub fn path(socket: &Path) -> PathBuf {
@@ -74,14 +79,156 @@ pub fn load(socket: &Path) -> Option<CrashRecord> {
 
 /// Replace the record. A reader sees the old or the new one, never a torn file.
 pub fn save(socket: &Path, record: &CrashRecord) -> Result<()> {
-    let target = path(socket);
+    replace(&path(socket), &serde_json::to_vec_pretty(record)?)
+}
+
+fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
     let temporary = target.with_extension(format!("tmp-{}", std::process::id()));
-    crate::private_fs::write(&temporary, serde_json::to_vec_pretty(record)?)?;
-    if let Err(error) = std::fs::rename(&temporary, &target) {
+    crate::private_fs::write(&temporary, bytes)?;
+    if let Err(error) = std::fs::rename(&temporary, target) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error.into());
     }
     Ok(())
+}
+
+/// Where each waiting `pmux up` publishes the name of its start attempt.
+pub fn attempt_path(socket: &Path) -> PathBuf {
+    socket.with_extension("start-attempt")
+}
+
+/// The most start attempts that may wait at once. A caller past it is
+/// refused rather than dropping one that still waits.
+const ATTEMPTS_KEPT: usize = 32;
+
+/// A `pmux up` start attempt, published while it waits. Every daemon the
+/// supervisor starts, or begins to watch, while it is published carries its
+/// name in the crash record, together with any other attempt waiting then.
+/// A daemon from before it does not, even when it dies in the same second.
+/// Dropping it withdraws the name.
+pub struct Attempt {
+    socket: PathBuf,
+    id: String,
+}
+
+impl Attempt {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Withdraw this attempt after it read `record`, and say whether it was
+    /// the last attempt the record names that still waits. Overlapping
+    /// callers withdraw one at a time, so exactly one of them is last, and
+    /// that one retires the record.
+    pub fn withdraw_seen(&self, record: &CrashRecord) -> bool {
+        edit_attempts(&self.socket, |attempts| {
+            attempts.retain(|attempt| *attempt != self.id);
+            Ok(!attempts
+                .iter()
+                .any(|waiting| record.attempts.contains(waiting)))
+        })
+        // Without the file no other attempt can be shown to wait.
+        .unwrap_or(true)
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        let _ = edit_attempts(&self.socket, |attempts| {
+            attempts.retain(|attempt| *attempt != self.id);
+            Ok(())
+        });
+    }
+}
+
+/// Name a new start attempt and publish it next to the attempts still
+/// waiting. Refused while [`ATTEMPTS_KEPT`] others wait.
+pub fn begin_attempt(socket: &Path) -> Result<Attempt> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("{}-{nanos}-{sequence}", std::process::id());
+    if let Some(dir) = socket.parent() {
+        crate::private_fs::create_dir(dir)?;
+    }
+    edit_attempts(socket, |attempts| {
+        anyhow::ensure!(
+            attempts.len() < ATTEMPTS_KEPT,
+            "{} other pmux up calls already wait for this server to start; try again when they finish",
+            attempts.len()
+        );
+        attempts.push(id.clone());
+        Ok(())
+    })?;
+    Ok(Attempt {
+        socket: socket.to_path_buf(),
+        id,
+    })
+}
+
+/// The start attempts waiting now.
+pub fn current_attempts(socket: &Path) -> Vec<String> {
+    let Ok(mut file) = std::fs::File::open(attempt_path(socket)) else {
+        return Vec::new();
+    };
+    if file.lock_shared().is_err() {
+        return Vec::new();
+    }
+    read_attempts(&mut file)
+}
+
+/// Change the published attempts under an exclusive lock, so overlapping
+/// callers each keep theirs. Nothing is written when `change` fails.
+fn edit_attempts<T>(
+    socket: &Path,
+    change: impl FnOnce(&mut Vec<String>) -> Result<T>,
+) -> Result<T> {
+    use std::io::Write;
+    let mut file = crate::private_fs::open(
+        &attempt_path(socket),
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true),
+    )?;
+    file.lock()?;
+    let mut attempts = read_attempts(&mut file);
+    let result = change(&mut attempts)?;
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut text = attempts.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    file.write_all(text.as_bytes())?;
+    Ok(result)
+}
+
+/// The attempts in the file whose `pmux up` still runs: one that was killed
+/// while it waited never withdrew its name.
+fn read_attempts(file: &mut std::fs::File) -> Vec<String> {
+    let mut raw = String::new();
+    if file.seek(SeekFrom::Start(0)).is_err()
+        || (&*file)
+            .take(64 * ATTEMPTS_KEPT as u64 * 2)
+            .read_to_string(&mut raw)
+            .is_err()
+    {
+        return Vec::new();
+    }
+    raw.lines()
+        .map(str::trim)
+        .filter(|attempt| {
+            attempt
+                .split('-')
+                .next()
+                .and_then(|pid| pid.parse::<u32>().ok())
+                .is_some_and(|pid| pid == std::process::id() || crate::procinfo::pid_alive(pid))
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Called by a daemon that has just restored the workspace: a crash the
@@ -313,16 +460,16 @@ fn utc_minutes_of_day(unix: u64) -> u64 {
     (unix / 60) % (24 * 60)
 }
 
-/// Whether `record` means the start `pmux up` began at `started_at` has
-/// failed. `previous` is the record that was there before that start.
-pub fn ends_the_start(
-    record: &CrashRecord,
-    started_at: u64,
-    previous: Option<&CrashRecord>,
-) -> bool {
+/// Whether `record` means the start attempt `attempt` has failed: an
+/// unanswered crash of a daemon the supervisor started, or began to watch,
+/// during that attempt. A record about an older daemon names an older attempt
+/// or none, even when it was written after this attempt began. A daemon
+/// adopted on its way out (one still going away, as after a failed live
+/// update) does not end the start unless the supervisor gave up: it starts a
+/// new one.
+pub fn ends_the_start(record: &CrashRecord, attempt: &str) -> bool {
     record.restarted_at.is_none()
-        && record.at >= started_at
-        && previous != Some(record)
+        && record.attempts.iter().any(|named| named == attempt)
         && (!record.adopted || record.gave_up)
 }
 
@@ -543,19 +690,21 @@ mod tests {
             at: 100,
             cause: "too many open files".into(),
             crashes: 1,
+            attempts: vec!["7-100-0".into()],
             ..CrashRecord::default()
         };
-        assert!(ends_the_start(&started, 100, None));
-        assert!(!ends_the_start(&started, 101, None), "older than the start");
-        assert!(
-            !ends_the_start(&started, 100, Some(&started)),
-            "was already there"
-        );
+        assert!(ends_the_start(&started, "7-100-0"));
+        assert!(!ends_the_start(&started, "8-100-0"), "another attempt");
+        let unnamed = CrashRecord {
+            attempts: Vec::new(),
+            ..started.clone()
+        };
+        assert!(!ends_the_start(&unnamed, "7-100-0"), "from before attempts");
         let answered = CrashRecord {
             restarted_at: Some(101),
             ..started.clone()
         };
-        assert!(!ends_the_start(&answered, 100, None), "already restarted");
+        assert!(!ends_the_start(&answered, "7-100-0"), "already restarted");
         // A daemon adopted on the way out (after a failed live update) went
         // away; the supervisor starts a new one, so the start goes on.
         let adopted = CrashRecord {
@@ -563,15 +712,132 @@ mod tests {
             adopted: true,
             ..started.clone()
         };
-        assert!(!ends_the_start(&adopted, 100, None));
+        assert!(!ends_the_start(&adopted, "7-100-0"));
         let gave_up = CrashRecord {
             gave_up: true,
             ..adopted
         };
         assert!(
-            ends_the_start(&gave_up, 100, None),
+            ends_the_start(&gave_up, "7-100-0"),
             "a supervisor that gave up ends it"
         );
+    }
+
+    /// A daemon started just before `pmux up` began, and killed in the same
+    /// second after it, is not the daemon that start is waiting for.
+    #[test]
+    fn a_daemon_from_an_earlier_attempt_does_not_end_this_start() {
+        let dir = scratch("attempt");
+        // `pmux up` names its attempt before anything made the socket's
+        // directory.
+        let socket = dir.join("run").join("pmux.sock");
+        assert!(current_attempts(&socket).is_empty());
+        let earlier = begin_attempt(&socket).unwrap();
+        // The supervisor starts a daemon for that earlier attempt.
+        let earlier_daemon = current_attempts(&socket);
+        let ours = begin_attempt(&socket).unwrap();
+        // The earlier daemon dies now, after this start began.
+        let late = CrashRecord {
+            at: unix_now(),
+            cause: "killed by SIGKILL".into(),
+            crashes: 1,
+            attempts: earlier_daemon,
+            ..CrashRecord::default()
+        };
+        save(&socket, &late).unwrap();
+        assert!(
+            !ends_the_start(&load(&socket).unwrap(), ours.id()),
+            "a record about an earlier daemon ended this start"
+        );
+        // The daemon the supervisor starts now is this start's.
+        let ours_died = CrashRecord {
+            attempts: current_attempts(&socket),
+            ..late
+        };
+        save(&socket, &ours_died).unwrap();
+        assert!(ends_the_start(&load(&socket).unwrap(), ours.id()));
+        drop((earlier, ours));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two `pmux up` calls that both begin before the supervisor starts a
+    /// daemon wait for that one daemon: its crash ends both starts, the first
+    /// to report it leaves it for the other, and the last one retires it.
+    #[test]
+    fn overlapping_starts_both_see_the_crash_of_the_daemon_they_wait_for() {
+        let dir = scratch("overlap");
+        let socket = dir.join("pmux.sock");
+        // A `pmux up` killed while it waited never withdrew its name.
+        std::fs::write(attempt_path(&socket), "2000000000-1-0\n").unwrap();
+        let first = begin_attempt(&socket).unwrap();
+        let second = begin_attempt(&socket).unwrap();
+        // The supervisor reads the attempts before it starts the daemon.
+        let waiting = current_attempts(&socket);
+        assert_eq!(waiting, [first.id(), second.id()]);
+        let later = begin_attempt(&socket).unwrap();
+        let crash = CrashRecord {
+            at: unix_now(),
+            cause: "too many open files".into(),
+            crashes: 1,
+            attempts: waiting,
+            ..CrashRecord::default()
+        };
+        save(&socket, &crash).unwrap();
+        let record = load(&socket).unwrap();
+        assert!(ends_the_start(&record, first.id()), "the first caller");
+        assert!(ends_the_start(&record, second.id()), "the second caller");
+        assert!(
+            !ends_the_start(&record, later.id()),
+            "began after the spawn"
+        );
+        // `later` still waits, but for a daemon the record is not about.
+        assert!(
+            !first.withdraw_seen(&record),
+            "the second caller still waits"
+        );
+        assert_eq!(current_attempts(&socket), [second.id(), later.id()]);
+        assert!(second.withdraw_seen(&record), "the last caller to read it");
+        assert_eq!(current_attempts(&socket), [later.id()]);
+        // A caller that returns withdraws its name.
+        drop((first, second));
+        assert_eq!(current_attempts(&socket), [later.id()]);
+        drop(later);
+        assert!(current_attempts(&socket).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Past the limit a new caller is refused, and every caller already
+    /// waiting, the oldest included, still sees the crash it waits for.
+    #[test]
+    fn a_caller_past_the_limit_is_refused_and_every_waiting_caller_keeps_its_place() {
+        let dir = scratch("limit");
+        let socket = dir.join("pmux.sock");
+        let waiting: Vec<Attempt> = (0..ATTEMPTS_KEPT)
+            .map(|_| begin_attempt(&socket).unwrap())
+            .collect();
+        let error = begin_attempt(&socket).err().expect("one caller too many");
+        assert!(
+            error
+                .to_string()
+                .contains("32 other pmux up calls already wait"),
+            "{error:#}"
+        );
+        let crash = CrashRecord {
+            at: unix_now(),
+            cause: "too many open files".into(),
+            crashes: 1,
+            attempts: current_attempts(&socket),
+            ..CrashRecord::default()
+        };
+        for attempt in &waiting {
+            assert!(ends_the_start(&crash, attempt.id()), "{}", attempt.id());
+        }
+        // A place frees up when a caller returns.
+        drop(waiting);
+        let next = begin_attempt(&socket).unwrap();
+        assert_eq!(current_attempts(&socket), [next.id()]);
+        drop(next);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

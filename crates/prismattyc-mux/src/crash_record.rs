@@ -82,13 +82,15 @@ pub fn load(socket: &Path) -> Option<CrashRecord> {
 /// record it read never removes a newer one written meanwhile.
 pub fn save(socket: &Path, record: &CrashRecord) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(record)?;
-    with_attempts(socket, |_| replace(&path(socket), &bytes))
+    with_attempts(socket, || replace(&path(socket), &bytes))
 }
 
 fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
     let temporary = target.with_extension(format!("tmp-{}", std::process::id()));
-    crate::private_fs::write(&temporary, bytes)?;
-    if let Err(error) = std::fs::rename(&temporary, target) {
+    // A write that fails part way leaves the target as it was.
+    let published = crate::private_fs::write(&temporary, bytes)
+        .and_then(|()| std::fs::rename(&temporary, target));
+    if let Err(error) = published {
         let _ = std::fs::remove_file(&temporary);
         return Err(error.into());
     }
@@ -98,6 +100,13 @@ fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
 /// Where each waiting `pmux up` publishes the name of its start attempt.
 pub fn attempt_path(socket: &Path) -> PathBuf {
     socket.with_extension("start-attempt")
+}
+
+/// The lock held while the start attempts or the crash record change. It is
+/// a file of its own: the attempts are replaced whole, so a lock on them
+/// would go with the old file.
+fn attempts_lock_path(socket: &Path) -> PathBuf {
+    socket.with_extension("start-attempt.lock")
 }
 
 /// The most start attempts that may wait at once. A caller past it is
@@ -127,8 +136,8 @@ impl Attempt {
     /// cannot be read or written, the record stays: another caller may still
     /// need it.
     pub fn withdraw_reported(&self, record: &CrashRecord) {
-        let _ = with_attempts(&self.socket, |file| {
-            let mut attempts = read_attempts(file)?;
+        let _ = with_attempts(&self.socket, || {
+            let mut attempts = read_attempts(&self.socket)?;
             // Without this attempt's own name the file was lost or replaced,
             // so it cannot tell who else still waits.
             anyhow::ensure!(
@@ -139,8 +148,8 @@ impl Attempt {
             let another_waits = attempts
                 .iter()
                 .any(|waiting| record.attempts.contains(waiting));
-            // Withdraw first: the record goes only once that is written.
-            rewrite_attempts(file, &attempts)?;
+            // Withdraw first: the record goes only once that is published.
+            publish_attempts(&self.socket, &attempts)?;
             if !another_waits && load(&self.socket).as_ref() == Some(record) {
                 std::fs::remove_file(path(&self.socket))?;
             }
@@ -187,29 +196,21 @@ pub fn begin_attempt(socket: &Path) -> Result<Attempt> {
 
 /// The start attempts waiting now.
 pub fn current_attempts(socket: &Path) -> Vec<String> {
-    let Ok(mut file) = std::fs::File::open(attempt_path(socket)) else {
-        return Vec::new();
-    };
-    if file.lock_shared().is_err() {
-        return Vec::new();
-    }
-    read_attempts(&mut file).unwrap_or_default()
+    // They are replaced whole, so a reader sees the old list or the new one.
+    read_attempts(socket).unwrap_or_default()
 }
 
-/// Run `work` holding the start attempts' exclusive lock, with their file.
-fn with_attempts<T>(
-    socket: &Path,
-    work: impl FnOnce(&mut std::fs::File) -> Result<T>,
-) -> Result<T> {
-    let mut file = crate::private_fs::open(
-        &attempt_path(socket),
+/// Run `work` holding the start attempts' exclusive lock.
+fn with_attempts<T>(socket: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let lock = crate::private_fs::open(
+        &attempts_lock_path(socket),
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true),
     )?;
-    file.lock()?;
-    work(&mut file)
+    lock.lock()?;
+    work()
 }
 
 /// Change the published attempts under an exclusive lock, so overlapping
@@ -220,34 +221,36 @@ fn edit_attempts<T>(
     socket: &Path,
     change: impl FnOnce(&mut Vec<String>) -> Result<T>,
 ) -> Result<T> {
-    with_attempts(socket, |file| {
-        let mut attempts = read_attempts(file).unwrap_or_default();
+    with_attempts(socket, || {
+        let mut attempts = read_attempts(socket).unwrap_or_default();
         let result = change(&mut attempts)?;
-        rewrite_attempts(file, &attempts)?;
+        publish_attempts(socket, &attempts)?;
         Ok(result)
     })
 }
 
-fn rewrite_attempts(file: &mut std::fs::File, attempts: &[String]) -> Result<()> {
-    use std::io::Write;
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
+/// Replace the published attempts whole. A write that fails part way leaves
+/// the previous list as it was.
+fn publish_attempts(socket: &Path, attempts: &[String]) -> Result<()> {
     let mut text = attempts.join("\n");
     if !text.is_empty() {
         text.push('\n');
     }
-    file.write_all(text.as_bytes())?;
-    Ok(())
+    replace(&attempt_path(socket), text.as_bytes())
 }
 
 /// The attempts in the file whose `pmux up` still runs: one that was killed
-/// while it waited never withdrew its name. A file that cannot be read whole
-/// as text is an error.
-fn read_attempts(file: &mut std::fs::File) -> Result<Vec<String>> {
+/// while it waited never withdrew its name. No file names none; a file that
+/// cannot be read whole as text is an error.
+fn read_attempts(socket: &Path) -> Result<Vec<String>> {
     const LIMIT: u64 = 64 * ATTEMPTS_KEPT as u64 * 2;
+    let file = match std::fs::File::open(attempt_path(socket)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
     let mut raw = String::new();
-    file.seek(SeekFrom::Start(0))?;
-    (&*file).take(LIMIT + 1).read_to_string(&mut raw)?;
+    file.take(LIMIT + 1).read_to_string(&mut raw)?;
     anyhow::ensure!(
         raw.len() as u64 <= LIMIT,
         "the start attempts file is too large"
@@ -875,6 +878,81 @@ mod tests {
         assert!(ends_the_start(&newer, next.id()));
         drop((first, second, next));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A withdrawal whose list fails to write part way leaves the previous
+    /// list whole, so the next caller still sees the third one waiting. The
+    /// failing write runs in a child test process, since a file size limit
+    /// applies to the whole process.
+    #[cfg(unix)]
+    #[test]
+    fn a_withdrawal_that_fails_part_way_keeps_the_whole_list() {
+        let dir = scratch("partial");
+        let socket = dir.join("pmux.sock");
+        let second = begin_attempt(&socket).unwrap();
+        let third = begin_attempt(&socket).unwrap();
+        let status = prismattyc_process::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "crash_record::tests::withdraw_under_a_file_size_limit",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("PMUX_TEST_WITHDRAW_SOCKET", &socket)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .unwrap();
+        assert!(status.success(), "{status}");
+        let record = load(&socket).expect("the failed withdrawal kept the record");
+        assert_eq!(record.attempts.len(), 3, "{record:?}");
+        second.withdraw_reported(&record);
+        assert_eq!(
+            load(&socket),
+            Some(record.clone()),
+            "the third caller still waits"
+        );
+        third.withdraw_reported(&record);
+        assert_eq!(load(&socket), None, "the last caller retires it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Run by [`a_withdrawal_that_fails_part_way_keeps_the_whole_list`]: join
+    /// its two attempts, record their crash, and withdraw with room left in
+    /// a file for one name only.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by a_withdrawal_that_fails_part_way_keeps_the_whole_list"]
+    fn withdraw_under_a_file_size_limit() {
+        let Some(socket) = std::env::var_os("PMUX_TEST_WITHDRAW_SOCKET") else {
+            return;
+        };
+        let socket = PathBuf::from(socket);
+        let first = begin_attempt(&socket).unwrap();
+        let record = CrashRecord {
+            at: unix_now(),
+            cause: "too many open files".into(),
+            crashes: 1,
+            attempts: current_attempts(&socket),
+            ..CrashRecord::default()
+        };
+        assert_eq!(record.attempts.len(), 3, "{record:?}");
+        save(&socket, &record).unwrap();
+        let one_name = record.attempts.iter().map(String::len).max().unwrap() + 1;
+        let limit = libc::rlimit {
+            rlim_cur: one_name as libc::rlim_t,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: plain libc calls on this process; a write past the limit
+        // then fails with EFBIG instead of raising SIGXFSZ.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        first.withdraw_reported(&record);
+        assert_eq!(load(&socket), Some(record), "another caller still waits");
     }
 
     /// When the waiting attempts cannot be read or written, a caller cannot

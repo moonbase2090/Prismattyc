@@ -389,6 +389,15 @@ fn hands_off_expected() -> bool {
 /// It takes the choices that build the `pmux restart` command
 /// ([`restart_daemon_args`]), plus what the saved file turned out to be
 /// (`saved`, `None` when nothing was saved) and whether live updates are on.
+/// Whether the update after the preflight dialog may only hand a running
+/// server over. Skip never stops the server: a server that came back while
+/// the dialog was open is handed over or, if it refuses, left running and
+/// the update deferred. Restart without saving (`save` false) already
+/// consents to ending the sessions, so it keeps its choice.
+fn preflight_live_only(action: Action, save: bool, live_only: bool) -> bool {
+    live_only || (matches!(action, Action::SkipAndContinue) && save)
+}
+
 fn restart_sessions(
     saved: Option<&SavedFile>,
     delete_consent: bool,
@@ -567,6 +576,7 @@ pub(super) fn action(app: &mut App, action: Action) {
             else {
                 return;
             };
+            let live_only = preflight_live_only(action, save, live_only);
             begin_install(app, plan, save, views, true, live_only);
         }
         Action::Restore => {
@@ -3040,6 +3050,44 @@ echo '{"status":"restart_results"}'"#,
         let plain = restart_daemon_args(None, false, false, false);
         assert!(!plain.iter().any(|arg| arg == "--stop-sessions"));
         assert!(!plain.iter().any(|arg| arg == "--restore-workspace"));
+    }
+
+    #[test]
+    fn skip_after_the_preflight_never_stops_a_running_server() {
+        let saved = PathBuf::from("/tmp/prismattyc-consent.json");
+        // The server came back while the preflight dialog was open, so the
+        // update saves it and restarts it as prepare_restart does
+        // (delete_consent is !save).
+        let restart = |action, save: bool, live_only: bool| {
+            let live_only = preflight_live_only(action, save, live_only);
+            restart_daemon_args(Some(&saved), !save, false, live_only)
+        };
+        // Skip and continue after Save and restart: hand over only; a refused
+        // hand-over defers and stops nothing.
+        let skipped = restart(Action::SkipAndContinue, true, false);
+        assert!(
+            skipped.iter().any(|arg| arg == "--live-only"),
+            "Skip must never stop the server: {skipped:?}"
+        );
+        // Skip after Restart without saving keeps that explicit choice.
+        let discard = restart(Action::SkipAndContinue, false, false);
+        assert!(discard.iter().any(|arg| arg == "--delete-consented-config"));
+        assert!(
+            !discard.iter().any(|arg| arg == "--live-only"),
+            "{discard:?}"
+        );
+        // Start and retry keeps the confirmed update as chosen.
+        let retried = restart(Action::StartAndRetry, true, false);
+        assert!(
+            !retried.iter().any(|arg| arg == "--live-only"),
+            "{retried:?}"
+        );
+        // An update that was already hand-over-only stays so.
+        let one_step = restart(Action::StartAndRetry, true, true);
+        assert!(
+            one_step.iter().any(|arg| arg == "--live-only"),
+            "{one_step:?}"
+        );
     }
 
     #[test]

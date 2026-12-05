@@ -5,7 +5,7 @@
 //! one domain-wide sequence so clients can take a snapshot and replay ordered
 //! events, or explicitly resnapshot when the bounded replay window has a gap.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -67,7 +67,10 @@ mod pane_write;
 pub use pane_write::PaneWriteSubmit;
 
 const MAX_SPAWN_BYTES: usize = 64 * 1024;
-const MAX_CLIENTS: usize = 64;
+/// One thread and two descriptors each. Every agent's mail watcher and every
+/// attached window holds one, so a busy desktop passed 64. pmuxd raises its
+/// open-file limit to 8192 at start, which leaves room for panes.
+const MAX_CLIENTS: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Wire-safe split orientation.
@@ -483,6 +486,8 @@ struct MailInjectLog {
 ///
 /// An unchanged deferred outcome for the same pane and queue revision is
 /// quiet. The next line, when one is due, carries how many were skipped.
+/// A pane with no agent is polled every few seconds for as long as its mail
+/// waits, often for days, so that deferral is logged only when it starts.
 fn next_mail_inject_log(
     previous: Option<MailInjectLog>,
     queue_rev: u64,
@@ -502,8 +507,9 @@ fn next_mail_inject_log(
     if let Some(previous) = previous {
         if deferred && previous.queue_rev == queue_rev && previous.outcome == outcome {
             let suppressed = previous.suppressed.saturating_add(1);
-            let due = suppressed >= MAIL_INJECT_LOG_REPEAT
-                || now.saturating_sub(previous.logged_at_ms) >= MAIL_INJECT_LOG_WINDOW_MS;
+            let due = outcome != MailInjectOutcome::DeferredNoAgent
+                && (suppressed >= MAIL_INJECT_LOG_REPEAT
+                    || now.saturating_sub(previous.logged_at_ms) >= MAIL_INJECT_LOG_WINDOW_MS);
             if due {
                 return (
                     true,
@@ -1074,6 +1080,17 @@ pub enum ControlRequest {
         request_id: u64,
         client_id: u64,
     },
+    /// Atomically stop the daemon only while it runs exactly these sessions
+    /// and panes, then reject later mutations. A restart that saved them
+    /// first cannot stop a session or pane it did not save. Older daemons
+    /// fail closed on the unknown verb.
+    ShutdownCovered {
+        version: u16,
+        request_id: u64,
+        client_id: u64,
+        session_ids: Vec<u64>,
+        pane_ids: Vec<u64>,
+    },
     /// Create a window (tab) with one leaf pane in an existing session.
     CreateWindow {
         version: u16,
@@ -1339,6 +1356,11 @@ impl ControlRequest {
                 request_id,
                 ..
             }
+            | Self::ShutdownCovered {
+                version,
+                request_id,
+                ..
+            }
             | Self::ShutdownServer {
                 version,
                 request_id,
@@ -1522,6 +1544,7 @@ impl ControlRequest {
             | Self::ReadPaneState { client_id, .. }
             | Self::SwitchSession { client_id, .. }
             | Self::ShutdownIdle { client_id, .. }
+            | Self::ShutdownCovered { client_id, .. }
             | Self::ShutdownServer { client_id, .. }
             | Self::HandoffUpgrade { client_id, .. }
             | Self::SwitchWindow { client_id, .. }
@@ -3279,6 +3302,23 @@ impl ControlPlane {
             ));
         }
         Ok(())
+    }
+
+    /// Every running session's id and every pane's id.
+    fn live_session_and_pane_ids(&self) -> (BTreeSet<u64>, BTreeSet<u64>) {
+        let mut sessions = BTreeSet::new();
+        let mut panes = BTreeSet::new();
+        for session in self.domain.sessions() {
+            sessions.insert(session.id.get());
+            for window in session
+                .windows
+                .iter()
+                .filter_map(|id| self.domain.window(*id))
+            {
+                panes.extend(window.layout.panes().into_iter().map(PaneId::get));
+            }
+        }
+        (sessions, panes)
     }
 
     fn require_active_client(&self, raw: u64) -> Result<ClientId, ControlError> {
@@ -5648,6 +5688,25 @@ impl ControlPlane {
                     return Err(ControlError::new(
                         ControlErrorCode::InvalidRequest,
                         "sessions are running; daemon restart deferred",
+                    ));
+                }
+                self.shutdown_pending = true;
+                Ok(ControlResponseData::ShutdownAccepted)
+            }
+            ControlRequest::ShutdownCovered {
+                client_id,
+                session_ids,
+                pane_ids,
+                ..
+            } => {
+                self.require_active_client(client_id)?;
+                let (live_sessions, live_panes) = self.live_session_and_pane_ids();
+                let saved_sessions: BTreeSet<u64> = session_ids.into_iter().collect();
+                let saved_panes: BTreeSet<u64> = pane_ids.into_iter().collect();
+                if live_sessions != saved_sessions || live_panes != saved_panes {
+                    return Err(ControlError::new(
+                        ControlErrorCode::InvalidRequest,
+                        "the sessions changed after they were saved; the server keeps running",
                     ));
                 }
                 self.shutdown_pending = true;
@@ -8256,9 +8315,10 @@ fn spawn_client(
     clients: &Arc<AtomicUsize>,
     plugins: &Arc<crate::plugins::Service>,
 ) {
-    if clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+    let limit = control_client_limit();
+    if clients.fetch_add(1, Ordering::AcqRel) >= limit {
         clients.fetch_sub(1, Ordering::AcqRel);
-        drop(stream);
+        refuse_over_limit(stream, limit);
         return;
     }
     let client_plane = Arc::clone(plane);
@@ -8282,6 +8342,47 @@ fn spawn_client(
     {
         clients.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Bounds the refusal write so a stuck peer cannot hold the accept loop.
+const REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Control connections served at once. `PMUX_MAX_CONTROL_CLIENTS` overrides
+/// [`MAX_CLIENTS`] (1 to 4096), read once per process.
+fn control_client_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_client_limit(std::env::var("PMUX_MAX_CONTROL_CLIENTS").ok().as_deref())
+    })
+}
+
+fn parse_client_limit(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|limit| (1..=4096).contains(limit))
+        .unwrap_or(MAX_CLIENTS)
+}
+
+/// Close a connection over the client limit with a reason. A silent close
+/// looks like end of file to the client, which then reports that the daemon
+/// exited although it is still running. Request ID 0 marks a
+/// connection-level error, as for an oversized frame.
+fn refuse_over_limit(mut stream: UnixStream, limit: usize) {
+    let response = ControlResponse::error(
+        0,
+        ControlError::new(
+            ControlErrorCode::Backpressure,
+            format!(
+                "pmuxd is serving its limit of {limit} control connections; close idle clients such as mail watchers or extra windows, then retry"
+            ),
+        ),
+    );
+    let Ok(mut bytes) = serde_json::to_vec(&response) else {
+        return;
+    };
+    bytes.push(b'\n');
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(REFUSAL_WRITE_TIMEOUT));
+    let _ = stream.write_all(&bytes);
 }
 
 struct ClientCountGuard(Arc<AtomicUsize>);
@@ -10066,6 +10167,36 @@ function Read-Exact([int]$Count) {
         assert_eq!(error_code(&zero), ControlErrorCode::InvalidRequest);
         drop(server);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_connection_over_the_client_limit_is_told_why_it_is_closed() {
+        let (server_end, client_end) = UnixStream::pair().unwrap();
+        refuse_over_limit(server_end, 3);
+        let mut line = String::new();
+        BufReader::new(client_end).read_line(&mut line).unwrap();
+        let response: ControlResponse = serde_json::from_str(&line).unwrap();
+        assert_eq!(response.request_id, 0);
+        let ControlResponseBody::Error { error } = response.body else {
+            panic!("an over-limit connection must get an error, got {line}");
+        };
+        assert_eq!(error.code, ControlErrorCode::Backpressure);
+        assert!(
+            error.message.contains("limit of 3 control connections"),
+            "{}",
+            error.message
+        );
+        assert!(!crate::mail_liveness::is_daemon_exit_report(&error.message));
+    }
+
+    #[test]
+    fn the_client_limit_override_accepts_only_a_sane_count() {
+        assert_eq!(parse_client_limit(None), MAX_CLIENTS);
+        assert_eq!(parse_client_limit(Some("2")), 2);
+        assert_eq!(parse_client_limit(Some(" 300 ")), 300);
+        for bad in ["0", "4097", "many", ""] {
+            assert_eq!(parse_client_limit(Some(bad)), MAX_CLIENTS, "{bad:?}");
+        }
     }
 
     #[test]
@@ -12404,6 +12535,60 @@ function Read-Exact([int]$Count) {
             ControlErrorCode::InvalidRequest
         );
         assert!(plane.domain.sessions().next().is_none());
+    }
+
+    #[test]
+    fn covered_shutdown_stops_only_the_saved_sessions_and_panes() {
+        let (mut plane, _, _) = fixture(8);
+        let client_id = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        let (sessions, panes) = plane.live_session_and_pane_ids();
+        assert!(!sessions.is_empty() && !panes.is_empty());
+        let covering = |request_id, session_ids: &BTreeSet<u64>, pane_ids: &BTreeSet<u64>| {
+            ControlRequest::ShutdownCovered {
+                version: PROTOCOL_VERSION,
+                request_id,
+                client_id,
+                session_ids: session_ids.iter().copied().collect(),
+                pane_ids: pane_ids.iter().copied().collect(),
+            }
+        };
+        // A session another client made after the save is not covered.
+        let session_id = plane.domain.sessions().next().unwrap().id.get();
+        let mut more_sessions = sessions.clone();
+        more_sessions.insert(session_id + 1000);
+        let mut fewer_sessions = sessions.clone();
+        fewer_sessions.remove(&session_id);
+        let mut fewer_panes = panes.clone();
+        fewer_panes.pop_last();
+        for (request_id, saved_sessions, saved_panes) in [
+            (2, &fewer_sessions, &panes),
+            (3, &more_sessions, &panes),
+            (4, &sessions, &fewer_panes),
+        ] {
+            assert_eq!(
+                error_code(&plane.handle(covering(request_id, saved_sessions, saved_panes))),
+                ControlErrorCode::InvalidRequest,
+                "saved {saved_sessions:?} / {saved_panes:?} against live {sessions:?} / {panes:?}"
+            );
+        }
+        // A refused stop changes nothing: the server keeps taking requests.
+        assert!(matches!(
+            plane.handle(covering(5, &sessions, &panes)).body,
+            ControlResponseBody::Ok {
+                response: ControlResponseData::ShutdownAccepted
+            }
+        ));
+        // Accepted: every later control operation is fenced.
+        assert_eq!(
+            error_code(&plane.handle(ControlRequest::RegisterClient {
+                version: PROTOCOL_VERSION,
+                request_id: 6,
+            })),
+            ControlErrorCode::InvalidRequest
+        );
     }
 
     #[test]
@@ -17907,13 +18092,13 @@ function Read-Exact([int]$Count) {
 
     #[test]
     fn an_unchanged_deferred_inject_is_logged_once_until_it_repeats() {
-        let first = next_mail_inject_log(None, 7, MailInjectOutcome::DeferredNoAgent, 1_000);
+        let first = next_mail_inject_log(None, 7, MailInjectOutcome::DeferredTyping, 1_000);
         assert!(first.0, "the first outcome is logged");
         assert_eq!(first.1, 0);
         let quiet = next_mail_inject_log(
             Some(first.2),
             7,
-            MailInjectOutcome::DeferredNoAgent,
+            MailInjectOutcome::DeferredTyping,
             1_000 + 1_000,
         );
         assert!(!quiet.0, "the same deferral is not logged again");
@@ -17921,12 +18106,12 @@ function Read-Exact([int]$Count) {
         let mut state = quiet.2;
         for _ in 0..(MAIL_INJECT_LOG_REPEAT - 2) {
             let next =
-                next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredNoAgent, 2_000);
+                next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredTyping, 2_000);
             assert!(!next.0);
             state = next.2;
         }
         let summary =
-            next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredNoAgent, 2_000);
+            next_mail_inject_log(Some(state), 7, MailInjectOutcome::DeferredTyping, 2_000);
         assert!(summary.0, "a run of identical deferrals logs a count");
         assert_eq!(summary.1, MAIL_INJECT_LOG_REPEAT);
         let changed =
@@ -17936,6 +18121,38 @@ function Read-Exact([int]$Count) {
         let new_rev =
             next_mail_inject_log(Some(changed.2), 8, MailInjectOutcome::DeferredBusy, 2_000);
         assert!(new_rev.0, "a new queue revision is logged");
+    }
+
+    #[test]
+    fn a_pane_with_no_agent_logs_its_deferral_once_per_revision() {
+        let first = next_mail_inject_log(None, 7, MailInjectOutcome::DeferredNoAgent, 1_000);
+        assert!(first.0, "the deferral is logged when it starts");
+        let mut state = first.2;
+        // Twice the repeat count, spread over far more than the log window.
+        for step in 1..=u64::from(MAIL_INJECT_LOG_REPEAT) * 2 {
+            let next = next_mail_inject_log(
+                Some(state),
+                7,
+                MailInjectOutcome::DeferredNoAgent,
+                1_000 + step * MAIL_INJECT_LOG_WINDOW_MS,
+            );
+            assert!(!next.0, "attempt {step} must stay quiet");
+            state = next.2;
+        }
+        let new_rev = next_mail_inject_log(
+            Some(state),
+            8,
+            MailInjectOutcome::DeferredNoAgent,
+            10 * MAIL_INJECT_LOG_WINDOW_MS,
+        );
+        assert!(new_rev.0, "new mail is logged");
+        let agent_back = next_mail_inject_log(
+            Some(new_rev.2),
+            8,
+            MailInjectOutcome::Wrote,
+            10 * MAIL_INJECT_LOG_WINDOW_MS,
+        );
+        assert!(agent_back.0, "a write is logged");
     }
 
     #[cfg(unix)]

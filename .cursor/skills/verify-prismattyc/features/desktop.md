@@ -427,7 +427,6 @@ Linux, run it under Xvfb with Openbox as in the drives above; the figures then
 reflect software rendering. On macOS in a VM, pass `--key-relay DIR` with a
 relay that sends the keys over VNC. Never run it in the owner's session.
 
-
 ## Terminal GPU renderer
 
 Use an opaque window. Build the host and mux binaries with the default Cargo
@@ -463,3 +462,19 @@ For pixel evidence, set `PRISMATTYC_GPU_PROOF_DIR` to a fresh directory and run
 The generated image pairs compare offscreen composited GPU pixels to the CPU
 rasterizer. The host's CPU framebuffer dump contains the chrome layer when GPU
 panes are active.
+
+## Measure keystroke latency
+
+A change that could touch typing (the server, `pmux attach`, the host input
+path) shows keystroke latency unchanged. `tests/native/keystroke-latency.py`
+runs a private pmuxd with `cat` in one pane and `pmux attach` in a
+pseudo-terminal it owns. It types one key at a time and times each echo back
+through the server and the attach, after the previous output goes quiet:
+
+```sh
+python3 tests/native/keystroke-latency.py --bins target/release --keys 300
+```
+
+It prints `median_ms`, `p95_ms` and `max_ms`. Build release binaries for main
+and for the branch, then alternate the two `--bins` for four rounds each on a
+quiet machine; a single run's max is noisy. macOS and Linux only.

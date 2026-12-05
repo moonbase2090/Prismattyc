@@ -85,7 +85,7 @@ pmux --session work stop # destroy one named session; server stays up
 pmux stop work           # same as --session work stop
 pmux session clear [--all] [--keep NAME]
                          # stop sessions except the caller
-pmux restart             # restart safe components; defer active PTY owners
+pmux restart             # restart components; hand running sessions to the new server
 pmux restart --plan      # inspect restart impact
 pmux restart --daemon --progress  # each restart step as a pmux-progress line on stderr
 pmux versions            # installed and running component versions
@@ -122,6 +122,8 @@ pmux sync off [SESSION]  # stop fanning input
 pmux sync status [SESSION]
 pmux status-set TEXT     # set this pane's attach chrome status
 pmux status-set --clear  # clear it
+pmux resume set -- CMD [ARGS...]  # tell the server how to restart this pane's program
+pmux resume set --clear  # remove that record
 pmux send PANE TEXT [--enter] [--literal] [--force]  # write keys; no 750 ms lease
 pmux save-buffer PANE|SESSION FILE [--history]  # write screen text (`-` = stdout)
 pmux pipe-pane PANE|SESSION (FILE | --exec CMD)  # stream Output bytes until Ctrl-C or pane exit

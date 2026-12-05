@@ -259,8 +259,18 @@ impl Store {
         );
         receipt.entry.validate()?;
         receipt.provenance.validate()?;
-        let bytes = read_private(&object.join("package.pmux-plugin"), MAX_PACKAGE_BYTES)?;
-        receipt.entry.verify(&bytes)?;
+        let archive = object.join("package.pmux-plugin");
+        let bytes = read_private(&archive, MAX_PACKAGE_BYTES)?;
+        let bytes = match receipt.entry.verify(&bytes) {
+            Ok(()) => bytes,
+            Err(error) => {
+                let Some(copy) = super::catalog::bundled_archive(&selected.digest) else {
+                    return Err(error.context("installed plug-in package is damaged; reinstall it"));
+                };
+                restore_archive(&archive, &receipt.entry, copy)?;
+                copy.to_vec()
+            }
+        };
         let package = Package::parse(&bytes)?;
         ensure!(
             package.manifest.id == selected.id && package.manifest.version == selected.version,
@@ -328,6 +338,28 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn restore_archive(path: &Path, entry: &CatalogEntry, copy: &[u8]) -> Result<()> {
+    use std::io::Write;
+    entry
+        .verify(copy)
+        .context("bundled copy does not match the installed package")?;
+    eprintln!("plug-in package is damaged, reinstalling from the bundled copy");
+    let staging = path.with_file_name(format!(".restore-{}", nonce()?));
+    let mut file =
+        crate::private_fs::open(&staging, OpenOptions::new().write(true).create_new(true))?;
+    let result = (|| -> Result<()> {
+        file.write_all(copy)?;
+        file.sync_all()?;
+        drop(file);
+        crate::platform::replace_file(&staging, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    result.context("restore damaged plug-in archive")
 }
 
 pub(super) fn valid_digest(value: &str) -> bool {

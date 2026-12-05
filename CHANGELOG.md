@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The release text check scans archives of up to 2 GiB in total instead of 512 MiB. The macOS app archive had grown past the old limit, so the check reported the artifact as unreadable and stopped the release from publishing.
+
 ## [0.3.90] - 2026-12-04
 
 ### Added

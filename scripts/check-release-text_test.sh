@@ -393,6 +393,33 @@ if ! grep -F -q "artifact could not be read" "$err"; then
 fi
 rm -f "$out" "$err"
 
+# An archive whose members add up to more than the old 512 MiB total budget, with each
+# member under the per-member limit, must still scan (the macOS app archive grew past it).
+python3 - "$work/large.zip" <<'PY'
+import pathlib
+import sys
+import zipfile
+
+path = pathlib.Path(sys.argv[1])
+chunk = b"\0" * (1024 * 1024)
+with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    for index in range(3):
+        with archive.open(f"App.app/Contents/MacOS/bin{index}", "w", force_zip64=True) as member:
+            for _ in range(180):
+                member.write(chunk)
+PY
+clean_tree "$work/large"
+out="$(mktemp)"
+err="$(mktemp)"
+code=0
+"${checker[@]}" --root "$work/large" --artifact "$work/large.zip" >"$out" 2>"$err" || code=$?
+if [[ "$code" -ne 0 || -s "$out" || -s "$err" ]]; then
+  echo "a 540 MiB archive of small members must scan clean" >&2
+  cat "$out" "$err" >&2
+  exit 1
+fi
+rm -f "$out" "$err" "$work/large.zip"
+
 # Nesting beyond the depth limit must fail closed (no silent skip).
 python3 - "$work/deep.zip" <<'PY'
 import io

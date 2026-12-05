@@ -287,7 +287,7 @@ import zipfile
 src = pathlib.Path(sys.argv[1])
 out = pathlib.Path(sys.argv[2])
 MAX_DEPTH = 8
-MAX_BYTES = int(os.environ.get("RELEASE_TEXT_MAX_BYTES", 512 * 1024 * 1024))
+MAX_BYTES = int(os.environ.get("RELEASE_TEXT_MAX_BYTES", 2048 * 1024 * 1024))
 MAX_MEMBER = int(os.environ.get("RELEASE_TEXT_MAX_MEMBER", 256 * 1024 * 1024))
 PRINTABLE = set(range(0x20, 0x7F)) | {0x09, 0x0A, 0x0D}
 chunks: list[str] = []

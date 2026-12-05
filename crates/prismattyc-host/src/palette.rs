@@ -165,6 +165,9 @@ pub struct PaletteRow {
     /// Actions are focusable. Detail and status lines are information only:
     /// they are painted but never selected, hovered or chosen.
     pub kind: RowKind,
+    /// Optional color swatches (1 for a single color, 2 for a fg/bg pair)
+    /// painted at the start of the middle value column.
+    pub swatches: [Option<[u8; 3]>; 2],
 }
 
 /// What a palette row is. Only [`RowKind::Action`] takes focus.
@@ -206,6 +209,7 @@ impl PaletteRow {
             chord_label: entry.chord_label(keymap),
             full_width: false,
             kind: RowKind::Action,
+            swatches: [None, None],
         }
     }
 
@@ -219,7 +223,15 @@ impl PaletteRow {
             chord_label,
             full_width: false,
             kind: RowKind::Action,
+            swatches: [None, None],
         }
+    }
+
+    /// Attach one or two RGB swatches painted ahead of the value column.
+    #[must_use]
+    pub fn with_swatches(mut self, swatches: [Option<[u8; 3]>; 2]) -> Self {
+        self.swatches = swatches;
+        self
     }
 
     /// A non-focusable detail line: `label` muted, `value` beside it.
@@ -249,6 +261,9 @@ pub struct PaletteDetail {
     pub text: String,
     pub chords: String,
     pub config_key: String,
+    /// When set, painted directly as the metadata line in the detail card
+    /// instead of formatting `chords` and `config_key` as a keybinding line.
+    pub meta_line: Option<String>,
 }
 
 /// What the palette shows for the current query, chip, and recents.
@@ -290,6 +305,7 @@ impl PaletteView {
             text: row.entry.detail_text(),
             chords: row.chord_label.clone(),
             config_key: row.entry.config_key(),
+            meta_line: None,
         })
     }
 }

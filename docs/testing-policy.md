@@ -28,7 +28,7 @@ not `/tmp`, otherwise
 Do not use `/tmp/prismattyc-la`. Docker creates that bind as
 `root:root` mode 755, and the runner uid cannot write `owner`.
 Acquire creates the lock dir mode 1777 when it can. If the dir is
-not writable, acquire fails with a PT-305 message. It does not raise
+not writable, acquire fails with a message that names the lock. It does not raise
 a raw `PermissionError`.
 Only the process that received the owner token may release the lock.
 A second process in the same job, or another job on the same host,
@@ -216,17 +216,17 @@ A failed or timed-out baseline must fail the gate. Choose a suite timeout from
 an observed baseline; the duration of the focused window test does not measure
 the full host suite.
 
-## Present backends (PT-290)
+## Present backends
 
 The owner runs KDE Wayland (KWin). The native test container has two e2e jobs on one
 image:
 
 | Job | Present path | What it proves | What it does not prove |
 | --- | --- | --- | --- |
-| `spaces-e2e` | X11 softbuffer via Xvfb + Openbox | X11 layout, xdotool steps, PT-243 partial raster | Native `wl_shm` |
-| `walkthrough-caption-e2e` | X11 softbuffer via Xvfb + Openbox | Double-click `[show me]` advances the caption by one step and does not skip (PT-295 / PT-297) | Native `wl_shm` |
+| `spaces-e2e` | X11 softbuffer via Xvfb + Openbox | X11 layout, xdotool steps, partial raster | Native `wl_shm` |
+| `walkthrough-caption-e2e` | X11 softbuffer via Xvfb + Openbox | Double-click `[show me]` advances the caption by one step and does not skip | Native `wl_shm` |
 | `spaces-e2e-wayland` run 1 | weston headless `--socket=pt290-wayland`, `window_opacity = 0.95`, host `wl_shm` ARGB8888 | `wl_shm`, buffer rotation, and our damage handling against a conforming compositor | KWin buffer-release timing |
-| `spaces-e2e-wayland` run 2 | same weston socket, `window_opacity = 1.0`, `window_blur = false`, host softbuffer | Opaque native Wayland does not take `wl_shm`; splash pixels are gone across two presents after dismiss and type (PT-294) | KWin buffer-release timing |
+| `spaces-e2e-wayland` run 2 | same weston socket, `window_opacity = 1.0`, `window_blur = false`, host softbuffer | Opaque native Wayland does not take `wl_shm`; splash pixels are gone across two presents after dismiss and type | KWin buffer-release timing |
 
 Do not treat the Wayland job as owner-KWin equivalence. Buffer-release
 timing and how long a compositor holds a buffer are what buffer-age
@@ -234,7 +234,7 @@ code depends on. A KWin-specific difference is the class that job
 cannot catch. The owner machine is the final check for that class.
 
 The job uses weston headless `--socket=pt290-wayland`. That is the
-socket this job creates. No `--privileged` (PT-278).
+socket this job creates. No `--privileged`.
 
 ### Env contracts
 
@@ -279,7 +279,7 @@ present1 and present2 are distinct presents. Splash signature pixels are SPECTRU
 so the job sets `PRISMATTYC_E2E_DISMISS_SPLASH_MS` (off by default).
 After N ms the host feeds one Enter through `dispatch_splash_key`,
 the same function `WindowEvent::KeyboardInput` uses, which calls
-`splash::key_action`. Typed text goes through `pmux send` (PT-126)
+`splash::key_action`. Typed text goes through `pmux send`
 into the real session PTY. X11 `spaces-e2e` still uses xdotool. Do
 not wait on grim or weston-screenshooter. Do not skip.
 

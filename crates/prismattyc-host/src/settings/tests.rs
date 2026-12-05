@@ -604,6 +604,7 @@ fn enter_cycles_every_finite_choice_and_persists_immediately() {
         ("bar_color", &["graphite", "harbor", "moss", "plum"]),
         ("layout", &["bars", "sidebar"]),
         ("render_timer", &["off", "osd", "log", "both"]),
+        ("renderer", &["gpu", "cpu"]),
         ("focus_border_animation", &["none", "light-cycle"]),
         ("space_rail", &["bottom", "left", "top", "right", "off"]),
         ("session_naming", &["ask", "auto", "blank"]),

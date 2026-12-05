@@ -287,7 +287,7 @@ import zipfile
 src = pathlib.Path(sys.argv[1])
 out = pathlib.Path(sys.argv[2])
 MAX_DEPTH = 8
-MAX_BYTES = int(os.environ.get("RELEASE_TEXT_MAX_BYTES", 512 * 1024 * 1024))
+MAX_BYTES = int(os.environ.get("RELEASE_TEXT_MAX_BYTES", 2048 * 1024 * 1024))
 MAX_MEMBER = int(os.environ.get("RELEASE_TEXT_MAX_MEMBER", 256 * 1024 * 1024))
 PRINTABLE = set(range(0x20, 0x7F)) | {0x09, 0x0A, 0x0D}
 chunks: list[str] = []
@@ -299,30 +299,40 @@ class ArtifactError(Exception):
     """An archive member could not be inspected."""
 
 
+def total_budget_error() -> ArtifactError:
+    return ArtifactError(f"total scan budget of {MAX_BYTES} bytes exhausted (RELEASE_TEXT_MAX_BYTES)")
+
+
+def member_limit_error() -> ArtifactError:
+    return ArtifactError(f"member larger than the {MAX_MEMBER}-byte member limit (RELEASE_TEXT_MAX_MEMBER)")
+
+
 def add_text(text: str) -> None:
     global emitted
     if not text:
         return
     encoded = text.encode("utf-8", "replace")
     if emitted + len(encoded) > MAX_BYTES:
-        raise ArtifactError("scan budget exhausted")
+        raise total_budget_error()
     emitted += len(encoded)
     chunks.append(encoded.decode("utf-8", "replace"))
 
 
 def account_read(n: int) -> None:
     global bytes_read
-    if n < 0:
-        raise ArtifactError("scan budget exhausted")
-    if bytes_read + n > MAX_BYTES:
-        raise ArtifactError("scan budget exhausted")
+    if n < 0 or bytes_read + n > MAX_BYTES:
+        raise total_budget_error()
     bytes_read += n
 
 
-def read_limited(stream, limit: int) -> bytes:
-    """Read a complete stream, failing if it exceeds ``limit`` bytes."""
+def read_limited(stream, limit: int, member_cap: bool = False) -> bytes:
+    """Read a complete stream, failing if it exceeds ``limit`` bytes.
+
+    ``member_cap`` says the limit is the per-member cap rather than what is left
+    of the total budget, so the failure names the limit that was hit.
+    """
     if limit <= 0:
-        raise ArtifactError("scan budget exhausted")
+        raise total_budget_error()
     parts: list[bytes] = []
     remaining = limit
     while remaining > 0:
@@ -334,7 +344,7 @@ def read_limited(stream, limit: int) -> bytes:
         parts.append(block)
         remaining -= len(block)
     if stream.read(1):
-        raise ArtifactError("payload exceeds scan budget")
+        raise member_limit_error() if member_cap else total_budget_error()
     data = b"".join(parts)
     account_read(len(data))
     return data
@@ -417,11 +427,11 @@ def scan_bytes(name: str, data: bytes, depth: int) -> None:
             scan_tar_bytes(data, name, depth + 1, required=tar_required(name))
 
 
-def member_budget() -> int:
+def read_member(stream) -> bytes:
     remain = MAX_BYTES - bytes_read
     if remain <= 0:
-        raise ArtifactError("scan budget exhausted")
-    return min(MAX_MEMBER, remain)
+        raise total_budget_error()
+    return read_limited(stream, min(MAX_MEMBER, remain), member_cap=MAX_MEMBER < remain)
 
 
 def scan_zip_file(archive: zipfile.ZipFile, depth: int) -> None:
@@ -439,7 +449,7 @@ def scan_zip_file(archive: zipfile.ZipFile, depth: int) -> None:
             raise ArtifactError("zip member path rejected")
         try:
             with archive.open(info) as handle:
-                payload = read_limited(handle, member_budget())
+                payload = read_member(handle)
         except ArtifactError:
             raise
         except Exception as exc:
@@ -475,7 +485,7 @@ def scan_tar_file(archive: tarfile.TarFile, depth: int) -> None:
         if extracted is None:
             raise ArtifactError("tar member could not be read")
         try:
-            payload = read_limited(extracted, member_budget())
+            payload = read_member(extracted)
         except ArtifactError:
             raise
         except Exception as exc:
@@ -525,9 +535,13 @@ try:
         with src.open("rb") as handle:
             raw = read_limited(handle, MAX_BYTES)
         scan_bytes(src.name, raw, 0)
-except (ArtifactError, OSError):
-    # The caller reports the unreadable artifact once.
-    sys.exit(2)
+except ArtifactError as exc:
+    # Name the reason: the caller cannot tell a budget from a broken archive.
+    print(f"check-release-text: artifact could not be read: {src}: {exc}", file=sys.stderr)
+    sys.exit(3)
+except OSError:
+    print(f"check-release-text: artifact could not be read: {src}: file could not be read", file=sys.stderr)
+    sys.exit(3)
 out.write_text("\n".join(chunks) + ("\n" if chunks else ""), encoding="utf-8")
 PY
 }
@@ -541,8 +555,13 @@ scan_artifact() {
     fail=1
     return 0
   fi
-  if ! expand_artifact_text "$file" "$strings_file"; then
-    echo "check-release-text: artifact could not be read" >&2
+  local expanded=0
+  expand_artifact_text "$file" "$strings_file" || expanded=$?
+  if [[ "$expanded" -ne 0 ]]; then
+    # 3: the extractor already named the reason. Anything else is unexpected.
+    if [[ "$expanded" -ne 3 ]]; then
+      echo "check-release-text: artifact could not be read: $file" >&2
+    fi
     fail=1
     rm -f "$strings_file"
     return 0

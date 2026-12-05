@@ -84,6 +84,8 @@ settings_panel = false
 # theme = "prismattyc-dark"
 # Render timings and counters. off|osd|log|both.
 render_timer = "off"
+# Terminal pane renderer. cpu uses the platform presenter (default). gpu draws opaque windows with a glyph atlas. Startup only. gpu|cpu.
+renderer = "cpu"
 # macOS present backend; startup only, ignored on other platforms, unknown values warn and use tiles. tiles|iosurface.
 macos_present = "tiles"
 # Log every render frame when render_timer includes log; use for benches only. true|false.
@@ -1249,7 +1251,7 @@ sidebar_collapse = "ctrl+alt+shift+s"
 [a11y]
 # Expose host chrome through AccessKit (VoiceOver / Orca). true|false.
 os_tree = true
-# Speak mail, attention, pane-title notices, and cursor-line changes (PT-175). true|false.
+# Speak mail, attention, pane-title notices, and cursor-line changes. true|false.
 announce = true
 
 # -- spaces --
@@ -1331,7 +1333,7 @@ context menus, space picker, save-space prompt, and theme picker. It accepts
 in-frame blur still follows `background_blur_px` and `window_blur`. The key
 hot-reloads with the rest of the config.
 
-`tab_active_bg` is a theme key (PT-95). The active tab chip fills with it.
+`tab_active_bg` is a theme key. The active tab chip fills with it.
 Inactive chips keep `chrome_bg`. The default is `chrome_bg` blended toward
 `chrome_fg` (8% on dark themes, 6% on light). A theme file may set
 `tab_active_bg = "#RRGGBB"` to override it. It hot-reloads with the theme.
@@ -1360,7 +1362,7 @@ opens a fixed 760×460 dialog that writes these keys. The list scrolls inside
 the dialog. The right side is a live preview of the ground, the bars, and the
 panes. Classic chrome does not list or open that dialog. Text, the cursor,
 status dots, badges, the active tab chip, the command field, and the focus
-ring stay opaque. X11 without a compositor and `--gpu` stay opaque. Lowering
+ring stay opaque. X11 without a compositor stays opaque. Lowering
 `window_opacity` from `1.0` on X11 or Wayland needs a restart.
 
 When several windows attach to the same session, a pane is sized to the
@@ -1374,12 +1376,12 @@ size if the look bothers you.
 
 | Session | Present path | `window_opacity` | `window_blur` |
 | --- | --- | --- | --- |
-| Native Wayland (KWin, Hyprland, wlroots) | own `wl_shm` `ARGB8888` present (PT-118) | works | KWin 6.7+: works via `ext-background-effect-v1`. Hyprland: use a `windowrulev2 = blur` instead; see [docs/hyprland.md](hyprland.md) |
+| Native Wayland (KWin, Hyprland, wlroots) | own `wl_shm` `ARGB8888` present | works | KWin 6.7+: works via `ext-background-effect-v1`. Hyprland: use a `windowrulev2 = blur` instead; see [docs/hyprland.md](hyprland.md) |
 | X11 with a compositor | softbuffer, depth-32 ARGB visual | works | ignored, with a startup notice |
 | XWayland (`unset WAYLAND_DISPLAY`) | softbuffer, depth-32 ARGB visual | works | ignored, with a startup notice |
 | macOS | alpha-capable Core Animation present | works for the window ground; text and explicit backgrounds stay opaque | works through an AppKit backdrop; hot-reloads without recreating the window |
 | Windows | softbuffer | untested, treated as unsupported | ignored, with a startup notice |
-| `--gpu` (`--features gpu`) | wgpu | ignored; the composite-alpha mode is not wired yet | ignored, with a startup notice |
+| `--gpu` | wgpu for opaque windows | transparency selects the platform CPU presenter | blur selects the platform CPU presenter |
 
 On native Wayland the host bypasses softbuffer and presents its own
 `wl_shm` `ARGB8888` buffers on the winit surface. ARGB8888 is one of the two
@@ -2043,7 +2045,7 @@ the file applies changes on the next poll tick:
   `bottom` / 0 (28-cell cap).
 - `pane_titles` — hot-reloaded. `focused` (default) shows the focused pane
   OSC title in the title row of a selected multi-pane tab. `hover` keeps
-  the PT-148 handle-hover preview only. An unfocused pane whose title
+  the preview shown while hovering a pane handle only. An unfocused pane whose title
   changes still lingers in the title row for `bell_toaster_ms` and tints
   its handle. Deleting the key restores `focused`.
 - `link_click` — hot-reloaded, default `plain`. This applies to OSC 8 links
@@ -2115,7 +2117,7 @@ custom theme, save `config.toml` again to load the new palette.
 ### Theme overrides
 
 `[theme_overrides]` recolours keys of the named theme without copying a
-theme file (PT-207). The template lists every key commented at the
+theme file. The template lists every key commented at the
 prismattyc-default value; uncomment one to change it. Values are `#RRGGBB`.
 `ansi` must list 16 colours. `cursor_fg`/`cursor_bg` and
 `selection_fg`/`selection_bg` come in pairs. Overrides apply on top of any

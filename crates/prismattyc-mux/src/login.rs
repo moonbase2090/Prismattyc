@@ -168,7 +168,9 @@ pub fn render_launch_agent(socket: &Path, executable: &Path) -> Result<String> {
         .map(|(key, value)| format!("<key>{}</key><string>{}</string>", xml(&key), xml(&value)))
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>EnvironmentVariables</key><dict>{environment}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>10</integer>\n<key>AbandonProcessGroup</key><true/>\n<key>AssociatedBundleIdentifiers</key><string>dev.prismattyc.host</string>\n</dict></plist>\n", xml(&label(socket))))
+    let nofile = crate::fd_budget::service_nofile_limit();
+    let limits = format!("<key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>{nofile}</integer></dict><key>HardResourceLimits</key><dict><key>NumberOfFiles</key><integer>{nofile}</integer></dict>");
+    Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>EnvironmentVariables</key><dict>{environment}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>10</integer>\n<key>AbandonProcessGroup</key><true/>\n<key>AssociatedBundleIdentifiers</key><string>dev.prismattyc.host</string>\n{limits}</dict></plist>\n", xml(&label(socket))))
 }
 
 pub fn render_systemd_unit(socket: &Path, executable: &Path) -> Result<String> {
@@ -181,7 +183,8 @@ pub fn render_systemd_unit(socket: &Path, executable: &Path) -> Result<String> {
         .into_iter()
         .map(|(key, value)| format!("Environment={}\n", unit_quote(&format!("{key}={value}"))))
         .collect::<String>();
-    Ok(format!("[Unit]\nDescription=Prismattyc workspace restore\nStartLimitIntervalSec=0\n\n[Service]\nType=simple\nExecStart={} --socket {} login run\nRestart=on-failure\nRestartSec=10\nKillMode=process\nUMask=0077\n{environment}\n[Install]\nWantedBy=default.target\n", unit_quote(&executable.to_string_lossy().replace('$', "$$")), unit_quote(&socket.to_string_lossy().replace('$', "$$"))))
+    let nofile = crate::fd_budget::service_nofile_limit();
+    Ok(format!("[Unit]\nDescription=Prismattyc workspace restore\nStartLimitIntervalSec=0\n\n[Service]\nType=simple\nExecStart={} --socket {} login run\nRestart=on-failure\nRestartSec=10\nKillMode=process\nUMask=0077\nLimitNOFILE={nofile}\n{environment}\n[Install]\nWantedBy=default.target\n", unit_quote(&executable.to_string_lossy().replace('$', "$$")), unit_quote(&socket.to_string_lossy().replace('$', "$$"))))
 }
 
 fn service_environment() -> Result<Vec<(String, String)>> {
@@ -501,6 +504,47 @@ mod tests {
         );
         assert!(unit.contains("Restart=on-failure\nRestartSec=10\nKillMode=process\n"));
         assert!(render_systemd_unit(Path::new("/run/a\nb.sock"), Path::new("/bin/pmux")).is_err());
+    }
+
+    /// 8192, or the process hard limit when that is lower. Computed here so a
+    /// wrong renderer constant fails this test.
+    fn expected_service_nofile() -> u64 {
+        const WANTED: u64 = 8192;
+        #[cfg(unix)]
+        {
+            let mut limits = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) };
+            assert_eq!(rc, 0);
+            if limits.rlim_max != libc::RLIM_INFINITY {
+                let hard = limits.rlim_max;
+                if hard < WANTED {
+                    return hard;
+                }
+            }
+        }
+        WANTED
+    }
+
+    #[test]
+    fn launch_agent_sets_the_open_file_limit() {
+        let plist =
+            render_launch_agent(Path::new("/tmp/pmux.sock"), Path::new("/usr/bin/pmux")).unwrap();
+        let limit = expected_service_nofile();
+        let needle = format!("<key>NumberOfFiles</key><integer>{limit}</integer>");
+        assert_eq!(plist.matches(&needle).count(), 2, "{plist}");
+        assert!(plist.contains("<key>SoftResourceLimits</key><dict><key>NumberOfFiles</key>"));
+        assert!(plist.contains("<key>HardResourceLimits</key><dict><key>NumberOfFiles</key>"));
+    }
+
+    #[test]
+    fn systemd_unit_sets_the_open_file_limit() {
+        let unit =
+            render_systemd_unit(Path::new("/run/pmux.sock"), Path::new("/usr/bin/pmux")).unwrap();
+        let limit = expected_service_nofile();
+        assert!(unit.contains(&format!("LimitNOFILE={limit}\n")), "{unit}");
     }
 
     #[test]

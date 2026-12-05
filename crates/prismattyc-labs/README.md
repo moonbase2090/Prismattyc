@@ -1,11 +1,11 @@
 # prismattyc-labs
 
-Browser labs POC (PT-106): in-memory agent mail + splash `art_frame` for
+Browser labs proof of concept: in-memory agent mail + splash `art_frame` for
 wasm32. No PTYs, sockets, or pmuxd in this crate.
 
 The mailbox is a **teaching mirror** of the real pmux mailbox. Keep it true
 to `prismattyc-mux/src/mailbox/store.rs` and the `Mail*` handlers in
-`prismattyc-mux/src/control.rs` (PT-117):
+`prismattyc-mux/src/control.rs`:
 
 - identity is bound to the `Lab`, never a call parameter — the daemon
   derives `from` from the connection, so `mailSend` cannot forge a sender;

@@ -4959,7 +4959,13 @@ impl ControlPlane {
                 pid: std::process::id(),
             }),
             ControlRequest::Hello { .. } => Ok(crate::compat::hello()),
-            ControlRequest::Ping { .. } => Ok(ControlResponseData::Pong),
+            ControlRequest::Ping { .. } => {
+                // Status asks with a ping. Sampling here is not on the input path.
+                if let Some(socket) = &self.mux_socket {
+                    crate::fd_budget::note(socket);
+                }
+                Ok(ControlResponseData::Pong)
+            }
             ControlRequest::PaneDirectory { pane_id, .. } => {
                 let directory = self
                     .live
@@ -7997,6 +8003,7 @@ impl ControlServer {
         let thread_plane = Arc::clone(&plane);
         let thread_shutdown = Arc::clone(&shutdown);
         let clients = Arc::new(AtomicUsize::new(0));
+        let accept_socket = path.clone();
         #[cfg(unix)]
         let (accept_wake_read, accept_wake_write) = match UnixStream::pair() {
             Ok(pair) => pair,
@@ -8010,13 +8017,20 @@ impl ControlServer {
             .spawn(move || {
                 accept_loop(
                     listener,
-                    thread_plane,
-                    thread_stop,
-                    thread_shutdown,
-                    clients,
-                    thread_plugins,
+                    &thread_stop,
                     #[cfg(unix)]
                     accept_wake_read,
+                    |stream| {
+                        spawn_client(
+                            stream,
+                            &thread_plane,
+                            &thread_stop,
+                            &thread_shutdown,
+                            &clients,
+                            &thread_plugins,
+                            &accept_socket,
+                        )
+                    },
                 )
             }) {
             Ok(thread) => thread,
@@ -8254,12 +8268,9 @@ fn remove_owned_socket(path: &Path) {
 
 fn accept_loop(
     listener: UnixListener,
-    plane: Arc<Mutex<ControlPlane>>,
-    stop: Arc<AtomicBool>,
-    shutdown: Arc<ShutdownGate>,
-    clients: Arc<AtomicUsize>,
-    plugins: Arc<crate::plugins::Service>,
+    stop: &AtomicBool,
     #[cfg(unix)] wake: UnixStream,
+    accept: impl Fn(UnixStream),
 ) {
     #[cfg(unix)]
     {
@@ -8283,9 +8294,7 @@ fn accept_loop(
             }
             loop {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        spawn_client(stream, &plane, &stop, &shutdown, &clients, &plugins)
-                    }
+                    Ok((stream, _)) => accept(stream),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => return,
@@ -8302,7 +8311,7 @@ fn accept_loop(
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    spawn_client(stream, &plane, &stop, &shutdown, &clients, &plugins);
+                    accept(stream);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
@@ -8318,6 +8327,7 @@ fn spawn_client(
     shutdown: &Arc<ShutdownGate>,
     clients: &Arc<AtomicUsize>,
     plugins: &Arc<crate::plugins::Service>,
+    socket: &Path,
 ) {
     let limit = control_client_limit();
     if clients.fetch_add(1, Ordering::AcqRel) >= limit {
@@ -8330,10 +8340,12 @@ fn spawn_client(
     let client_shutdown = Arc::clone(shutdown);
     let client_count = Arc::clone(clients);
     let client_plugins = plugins.clone();
+    let socket = socket.to_owned();
     if thread::Builder::new()
         .name("prism-control-client".into())
         .spawn(move || {
             let _guard = ClientCountGuard(client_count);
+            crate::fd_budget::note(&socket);
             let _ = handle_client(
                 stream,
                 client_plane,
@@ -8341,6 +8353,7 @@ fn spawn_client(
                 client_shutdown,
                 client_plugins,
             );
+            crate::fd_budget::note(&socket);
         })
         .is_err()
     {
@@ -10085,6 +10098,55 @@ function Read-Exact([int]$Count) {
                $stdout.Flush()\n\
              }\n",
         )
+    }
+
+    fn published_fd_used(path: &Path) -> u64 {
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{error} reading {}", path.display()));
+        text.split_whitespace()
+            .next()
+            .unwrap_or_else(|| panic!("empty open-file count {text:?}"))
+            .parse()
+            .unwrap_or_else(|error| panic!("{error} in {text:?}"))
+    }
+
+    #[test]
+    fn fd_budget_client_refreshes_the_count_without_a_new_pane() {
+        let (plane, _, _) = fixture(8);
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let budget = crate::fd_budget::budget_path(server.path());
+        let ping = ControlRequest::Ping {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        };
+
+        let mut first = UnixStream::connect(server.path()).unwrap();
+        let first_pong = request(&mut first, &ping);
+        assert!(matches!(
+            first_pong.body,
+            ControlResponseBody::Ok {
+                response: ControlResponseData::Pong
+            }
+        ));
+        let one_client = published_fd_used(&budget);
+
+        let mut second = UnixStream::connect(server.path()).unwrap();
+        let second_pong = request(&mut second, &ping);
+        assert!(matches!(
+            second_pong.body,
+            ControlResponseBody::Ok {
+                response: ControlResponseData::Pong
+            }
+        ));
+        let two_clients = published_fd_used(&budget);
+        assert!(
+            two_clients > one_client,
+            "one client published {one_client}, two published {two_clients}"
+        );
+        drop(second);
+        drop(first);
+        drop(server);
     }
 
     #[test]

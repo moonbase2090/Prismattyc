@@ -4,12 +4,14 @@
 
 ### Fixed
 
+- The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. For a server one protocol generation behind, a refused hand-over stops nothing, and the note says so. **Restart without saving** says the sessions are stopped without being saved, and a pmux server that is down says it starts from its saved workspace. If the app cannot read the saved session list back, the note says the restart reads it again before anything stops, and stops nothing only if that read fails too. With `live_update = false` it still says the sessions are stopped.
 - A progress report (`OSC 9;4;state;percent`, as sent by ConEmu and Windows Terminal style tools) no longer raises an attention notice such as "4;1;50" for the pane. Other `OSC 9` messages, including ones that start with 4 such as "4 files changed", still raise attention.
 
 ## [0.3.90] - 2026-12-04
 
 ### Added
 
+- Login services on macOS and Linux set the open-file limit to 8192, or to the hard limit when that is lower. The daemon warns once when open files reach 80 percent of its soft limit. It samples when it starts, when a client connects or leaves, when a pane is created or removed, and when `pmux status` asks, and that command prints the files in use against the limit while the daemon is running. On Windows the same 8192 budget is the warning and status comparison. The installer does not change the Windows handle limit.
 - `pmux resume set -- COMMAND [ARGS...]` records the command that restarts a pane's program after a pmux restart, so a hook or script can register one without writing the OSC 7577 report itself. `--cwd DIR` sets the directory, `--pid PID` names the program's process, and `pmux resume set --clear` removes the record. The report uses the pane's own token, and the server checks it like any other report. `docs/program-resume.md` has a guide for agent and tool authors.
 
 ### Fixed

@@ -9,6 +9,7 @@
 ### Changed
 
 - `space_settings` now opens Full Settings directly on the `Spaces` section, and `Legacy autosave override` (`space_autosave`) now lives under `Advanced` so the `Spaces` section stays focused on primary Space controls.
+- Full Settings rows now show each setting's resolved effective value (such as `bars (default)`, active default keybinding chords, and RGB swatches with `#hex` values for theme colors) instead of repeating boilerplate timing and interaction hints in the middle column. Reload timing, interaction hints, config key, and the full untruncated description now appear in a shared detail card at the bottom of the panel.
 
 ### Fixed
 

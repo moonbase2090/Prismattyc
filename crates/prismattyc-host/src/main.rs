@@ -66,6 +66,8 @@ mod native_platform_tests;
 mod notify;
 mod palette;
 mod pane_bell;
+#[cfg(feature = "gpu")]
+mod pane_gpu;
 mod panic_log;
 mod paste_job;
 mod pixel_alpha;
@@ -415,6 +417,9 @@ struct RenderFrame {
     pump: pump_timing::PumpSummary,
     present: Option<present_timing::PresentTiming>,
     cells_painted: u64,
+    gpu_rows_uploaded: u32,
+    cpu_rows_painted: usize,
+    gpu_chrome_reused: bool,
     rows_scrolled_as_blit: u64,
     full_repaint_reason: Option<FullRepaintReason>,
     guards: render_diagnostics::GuardMask,
@@ -537,7 +542,7 @@ struct Cli {
     /// or `PRISMATTYC_ALT_SCREEN_SCROLLBACK=1`; config
     /// `alt_screen_scrollback = true`; default off).
     alt_screen_scrollback: bool,
-    /// Opt-in GPU present. Softbuffer stays the default.
+    /// Opt-in GPU present for opaque windows.
     gpu: bool,
     /// Mux sessions to attach (`prismattyc-mux attach --all`).
     /// `session` is the opaque id passed to `prismattyc-mux attach --session-id`.
@@ -927,6 +932,17 @@ fn seed_attach_focus(
     let _ = mux.seed_tab_and_focus(tab, pane);
 }
 
+fn want_gpu_panes(cli_gpu: bool, config: &config::ConfigFile, env: Option<&str>) -> bool {
+    if wants_alpha_visual(config) {
+        return false;
+    }
+    match env.map(str::trim) {
+        Some("cpu") => false,
+        Some("gpu") => true,
+        _ => cli_gpu || matches!(config.renderer, Some(config::RendererMode::Gpu)),
+    }
+}
+
 fn env_flag_enabled(name: &str) -> bool {
     match std::env::var(name) {
         Ok(value) => matches!(
@@ -1008,7 +1024,8 @@ Native sessions: --experimental-native or PRISMATTYC_EXPERIMENTAL_NATIVE=1
 Alt scrollback:  --alt-screen-scrollback or PRISMATTYC_ALT_SCREEN_SCROLLBACK=1
                  (or config alt_screen_scrollback = true). Default off:
                  full-screen TUIs keep the classic live-only view.
-GPU present:     --gpu or PRISMATTYC_GPU=1 (needs --features gpu; else errors)
+GPU panes:       opt in with --gpu on opaque windows, or set renderer = \"gpu\".
+                 PRISMATTYC_RENDERER=cpu or gpu overrides that choice for one launch.
 Launch splash:   shown on the first window, including when sessions are
                  already running; --no-splash, PRISMATTYC_NO_SPLASH=1, or
                  config splash = false opts out. An explicit PROGRAM skips
@@ -1161,6 +1178,8 @@ struct HostState {
     #[cfg(target_os = "macos")]
     _clipboard_responder: Option<objc2::rc::Retained<objc2_app_kit::NSResponder>>,
     present: Option<PresentBackend>,
+    #[cfg(feature = "gpu")]
+    cpu_use_iosurface: bool,
     font: FontMetrics,
     font_loader: Option<font_load::Handle>,
     pending_font_load: Option<PendingFontLoad>,
@@ -1181,6 +1200,14 @@ struct HostState {
     pending_full_repaint: Option<FullRepaintReason>,
     /// Damage taken from panes for the current raster pass (PT-243).
     pane_damage: HashMap<PaneId, GridDamage>,
+    /// When set, classic pane cells are recorded for the GPU atlas instead of
+    /// painted by the CPU rasterizer. Chrome still lands in the framebuffer.
+    #[cfg(feature = "gpu")]
+    capture_gpu_panes: bool,
+    #[cfg(feature = "gpu")]
+    gpu_chrome_retained: bool,
+    #[cfg(feature = "gpu")]
+    gpu_panes: Vec<prismattyc_gpu::PanePaint>,
     /// Last alternate-screen and scrollback state observed for each pane.
     /// Transitions require a full repaint; steady views can use partial raster.
     last_pane_views: HashMap<PaneId, (bool, usize)>,
@@ -2059,8 +2086,7 @@ fn rail_oriented_space_menu(host: &HostState) -> bool {
 /// Core Animation layer. Other platforms default to softbuffer;
 /// on native Wayland with transparency configured, our own `wl_shm`
 /// ARGB8888 path (PT-118) takes over because softbuffer presents XRGB
-/// there; wgpu is opt-in (`--features gpu` + `--gpu`) and falls back to
-/// softbuffer on init failure.
+/// there. Opaque windows can opt into the glyph atlas and fall back here.
 enum PresentBackend {
     #[cfg(target_os = "macos")]
     Mac(Box<mac_present::MacPresent>),
@@ -2070,6 +2096,9 @@ enum PresentBackend {
         surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
         /// True when softbuffer presents through native Wayland.
         wayland: bool,
+        /// Last presented frame. Wayland's back buffer stays age 0, so a
+        /// partial paint copies this in before drawing dirty rows.
+        retained: Vec<u32>,
         // Inject one error through App::paint without replacing its backend.
         #[cfg(test)]
         fail_paint: bool,
@@ -2099,11 +2128,14 @@ fn backend_supports_partial_raster(backend: PartialRasterBackend) -> bool {
     match backend {
         #[cfg(target_os = "macos")]
         PartialRasterBackend::Mac => true,
-        PartialRasterBackend::Softbuffer { wayland } => !wayland,
+        // Wayland softbuffer keeps two buffers and reports age 0 on the one
+        // being drawn. The paint path copies the retained frame into that
+        // buffer, so partial raster is valid there too.
+        PartialRasterBackend::Softbuffer { wayland: _ } => true,
         #[cfg(target_os = "linux")]
         PartialRasterBackend::WaylandShm => true,
         #[cfg(feature = "gpu")]
-        PartialRasterBackend::Gpu => false,
+        PartialRasterBackend::Gpu => true,
     }
 }
 
@@ -2112,11 +2144,6 @@ fn partial_raster_allowed(
     render_timer: config::RenderTimer,
 ) -> bool {
     backend_supports_partial_raster(backend) && !render_timer.shows_osd()
-}
-
-#[cfg(target_os = "linux")]
-fn use_wayland_shm(want_alpha: bool, wayland: bool) -> bool {
-    want_alpha && wayland
 }
 
 /// The dump path for frame `seq`: `{seq}` in the path becomes the frame's
@@ -2403,6 +2430,16 @@ fn maybe_e2e_dismiss_splash(host: &mut HostState) {
     host.e2e_second_dump_at = Some(Instant::now() + Duration::from_millis(400));
 }
 
+/// Wayland softbuffer reports age 0 for the buffer being drawn. A retained
+/// copy of the previous frame makes that buffer match age 1.
+fn restored_buffer_age(reported: u8, retained_matches: bool) -> u8 {
+    if retained_matches && reported != 1 {
+        1
+    } else {
+        reported
+    }
+}
+
 fn softbuffer_partial_raster_allowed(backend_allowed: bool, age: u8, alpha_visual: bool) -> bool {
     // Translucent X11 buffers already contain premultiplied pixels. Repaint
     // them before conversion so retained pixels do not darken each frame.
@@ -2419,6 +2456,7 @@ impl PresentBackend {
             _context: context,
             surface,
             wayland,
+            retained: Vec::new(),
             #[cfg(test)]
             fail_paint: false,
         })
@@ -2426,6 +2464,9 @@ impl PresentBackend {
 
     fn paint(&mut self, host: &mut HostState, width: u32, height: u32) -> Result<()> {
         host.render_frame.present = None;
+        host.render_frame.gpu_rows_uploaded = 0;
+        host.render_frame.cpu_rows_painted = 0;
+        host.render_frame.gpu_chrome_reused = false;
         // The OSD rewrites a moving host-drawn rectangle after terminal
         // rasterization. Keep it on the conservative full-frame path until
         // its exact rectangle is part of FrameDamage.
@@ -2510,6 +2551,8 @@ impl PresentBackend {
             Self::Probe => unreachable!("probe backend cannot paint"),
             Self::Softbuffer {
                 surface,
+                wayland,
+                retained,
                 #[cfg(test)]
                 fail_paint,
                 ..
@@ -2531,12 +2574,20 @@ impl PresentBackend {
                 // Only age 1 contains the immediately preceding frame. Core
                 // Graphics returns a new zeroed buffer (age 0) every time;
                 // older buffers also need a full repaint without damage history.
-                let partial_allowed = softbuffer_partial_raster_allowed(
-                    partial_allowed,
-                    buffer.age(),
-                    host.alpha_visual,
-                );
+                // Wayland softbuffer's drawn buffer stays age 0, so restore
+                // the retained frame and treat it as age 1.
+                let reported = buffer.age();
+                let age = restored_buffer_age(reported, *wayland && retained.len() == buffer.len());
+                if age != reported {
+                    buffer[..].copy_from_slice(retained);
+                }
+                let partial_allowed =
+                    softbuffer_partial_raster_allowed(partial_allowed, age, host.alpha_visual);
                 let damage = rasterize_frame(host, &mut buffer, width, height, partial_allowed);
+                if *wayland {
+                    retained.clear();
+                    retained.extend_from_slice(&buffer);
+                }
                 if host.render_timer.shows_osd() {
                     rasterize_render_timer(
                         &mut buffer,
@@ -2568,6 +2619,10 @@ impl PresentBackend {
                     premultiply_damage(&mut buffer, width as usize, &damage);
                 }
                 present_softbuffer(buffer, &damage, width, height)?;
+                host.render_frame.present = Some(present_timing::PresentTiming {
+                    backend: "softbuffer",
+                    ..Default::default()
+                });
                 host.render_frame.timing.present_us = present_started.elapsed().as_micros() as u64;
             }
             #[cfg(target_os = "linux")]
@@ -2597,14 +2652,28 @@ impl PresentBackend {
                 );
                 let present_started = Instant::now();
                 shm.present(damage)?;
+                host.render_frame.present = Some(present_timing::PresentTiming {
+                    backend: "wayland-shm",
+                    ..Default::default()
+                });
                 host.render_frame.timing.present_us = present_started.elapsed().as_micros() as u64;
             }
             #[cfg(feature = "gpu")]
             Self::Gpu(gpu) => {
                 gpu.resize(width, height)?;
                 let raster_started = Instant::now();
-                let _damage =
+                host.gpu_panes.clear();
+                // A modal scrim blurs this buffer. Punched-out pane cells would
+                // dim to a flat black layer instead of blurring the glyphs.
+                host.capture_gpu_panes =
+                    capture_gpu_cells(host.background.is_none(), open_modal(host).is_some());
+                let damage =
                     rasterize_frame(host, gpu.pixels_mut(), width, height, partial_allowed);
+                host.capture_gpu_panes = false;
+                gpu.set_panes(
+                    std::mem::take(&mut host.gpu_panes),
+                    matches!(damage, frame_damage::FrameDamage::Full),
+                );
                 if host.render_timer.shows_osd() {
                     rasterize_render_timer(
                         gpu.pixels_mut(),
@@ -2625,7 +2694,13 @@ impl PresentBackend {
                     host.render_frame.full_repaint_reason,
                 );
                 let present_started = Instant::now();
-                gpu.present()?;
+                let (rows, bytes) = gpu.present(&damage)?;
+                host.render_frame.gpu_rows_uploaded = rows;
+                host.render_frame.present = Some(present_timing::PresentTiming {
+                    backend: "gpu",
+                    write_bytes: bytes,
+                    ..Default::default()
+                });
                 host.render_frame.timing.present_us = present_started.elapsed().as_micros() as u64;
             }
         }
@@ -3813,8 +3888,7 @@ impl App {
             // capable tile presenter. Restore its background for opaque configs.
             #[cfg(target_os = "macos")]
             if wants_alpha_visual(&self.file_config) != wants_alpha_visual(&prior) {
-                host.window
-                    .set_transparent(wants_alpha_visual(&self.file_config));
+                set_macos_transparency(host, wants_alpha_visual(&self.file_config));
             }
             // The alpha visual is chosen once, at window creation. Reloading a
             // lower window_opacity into an opaque window would paint the
@@ -4869,7 +4943,11 @@ impl App {
         let use_iosurface = false;
         let present = open_present_backend(
             window.clone(),
-            self.cli.gpu,
+            want_gpu_panes(
+                self.cli.gpu,
+                &self.file_config,
+                std::env::var("PRISMATTYC_RENDERER").ok().as_deref(),
+            ),
             want_alpha,
             self.file_config.window_blur(),
             use_iosurface,
@@ -4974,6 +5052,8 @@ impl App {
                 #[cfg(target_os = "macos")]
                 _clipboard_responder: clipboard_responder,
                 present: Some(present),
+                #[cfg(feature = "gpu")]
+                cpu_use_iosurface: use_iosurface,
                 font,
                 font_loader,
                 pending_font_load: None,
@@ -4991,6 +5071,12 @@ impl App {
                 render_osd: RenderWindowSummary::default(),
                 pending_full_repaint: None,
                 pane_damage: HashMap::new(),
+                #[cfg(feature = "gpu")]
+                capture_gpu_panes: false,
+                #[cfg(feature = "gpu")]
+                gpu_chrome_retained: false,
+                #[cfg(feature = "gpu")]
+                gpu_panes: Vec::new(),
                 last_pane_views: HashMap::new(),
                 last_painted_cursor_rows: HashMap::new(),
                 last_painted_selection: HashMap::new(),
@@ -5314,7 +5400,7 @@ impl App {
                 .and_then(|present| present.changed_tiles)
                 .map_or_else(|| "-".to_string(), |count| count.to_string());
             eprintln!(
-                "prismattyc-host: render parse={}us damage={}us raster={}us present={}us pump={}us slowest={}:{}us present_backend={} present_write={}us present_commit={}us dirty_tiles={} changed_tiles={} write_bytes={} busy_surface_stalls={} cells_painted={} rows_scrolled_as_blit={} full_repaint_reason={} full_repaint_guards={}",
+                "prismattyc-host: render parse={}us damage={}us raster={}us present={}us pump={}us slowest={}:{}us present_backend={} present_write={}us present_commit={}us dirty_tiles={} changed_tiles={} write_bytes={} busy_surface_stalls={} gpu_rows={} cpu_rows={} gpu_chrome_reused={} cells_painted={} rows_scrolled_as_blit={} full_repaint_reason={} full_repaint_guards={}",
                 parse_us,
                 frame.timing.damage_us,
                 frame.timing.raster_us,
@@ -5329,6 +5415,9 @@ impl App {
                 changed_tiles,
                 present.write_bytes,
                 present.busy_surface_stalls,
+                frame.gpu_rows_uploaded,
+                frame.cpu_rows_painted,
+                frame.gpu_chrome_reused,
                 frame.cells_painted,
                 frame.rows_scrolled_as_blit,
                 frame.full_repaint_reason.map_or("-", FullRepaintReason::as_str),
@@ -5353,6 +5442,28 @@ impl App {
             gpu_timing_enabled(),
             |present, width, height| present.paint(host, width, height),
         );
+        #[cfg(feature = "gpu")]
+        if let Err(error) = &result {
+            if matches!(present, PresentBackend::Gpu(_)) {
+                // The renderer may exhaust device resources after startup.
+                // Rasterize onto a fresh platform surface on the next paint.
+                if let Ok(cpu) = open_present_backend(
+                    host.window.clone(),
+                    false,
+                    host.alpha_visual,
+                    false,
+                    host.cpu_use_iosurface,
+                ) {
+                    eprintln!("prismattyc-host: GPU present failed ({error:#}); switching to CPU");
+                    #[cfg(target_os = "macos")]
+                    {
+                        host.alpha_visual = cpu.carries_alpha(&host.window);
+                    }
+                    present = cpu;
+                    host.window.request_redraw();
+                }
+            }
+        }
         host.present = Some(present);
         if let Err(error) = result {
             // Raster consumes damage and advances view latches. A failed
@@ -5746,6 +5857,10 @@ fn prepare_config_reload<'a>(
     for panel in panels {
         panel.refresh();
     }
+    if newest.renderer != running.renderer {
+        eprintln!("prismattyc-host: renderer changes take effect after restart");
+        newest.renderer = running.renderer;
+    }
     if newest.async_file_writes() != running.async_file_writes() {
         eprintln!("prismattyc-host: async_file_writes changes take effect after restart");
         newest.async_file_writes = running.async_file_writes;
@@ -6070,7 +6185,7 @@ fn open_present_backend(
 ) -> Result<PresentBackend> {
     #[cfg(target_os = "linux")]
     let wayland = wayland_shm::is_wayland(&window);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let wayland = false;
 
     if want_gpu {
@@ -6080,19 +6195,16 @@ fn open_present_backend(
                 Ok(gpu) => return Ok(PresentBackend::Gpu(Box::new(gpu))),
                 Err(error) => {
                     eprintln!(
-                        "prismattyc-host: GPU init failed ({error:#}); falling back to softbuffer"
+                        "prismattyc-host: GPU init failed ({error:#}); using the platform presenter"
                     );
                 }
             }
         }
-        return PresentBackend::softbuffer(window, wayland);
+        // Continue through the platform presenter selection.
     }
-    // PT-118: on native Wayland softbuffer presents XRGB and drops alpha, so
-    // a transparency config needs our own ARGB8888 wl_shm present. On init
-    // failure fall back to softbuffer; the startup notice then tells the
-    // user why window_opacity is ignored.
+    // The retained Wayland framebuffer supports bounded updates and per-pixel alpha.
     #[cfg(target_os = "linux")]
-    if use_wayland_shm(want_alpha, wayland) {
+    if wayland {
         match wayland_shm::WaylandShmPresent::try_init(&window, want_blur) {
             Ok(shm) => {
                 let blur = if shm.blur_active() { " + blur" } else { "" };
@@ -6110,7 +6222,15 @@ fn open_present_backend(
     let _ = (want_alpha, want_blur, use_iosurface);
     #[cfg(target_os = "macos")]
     {
-        let mac = mac_present::MacPresent::new(window, use_iosurface)?;
+        let mac = match mac_present::MacPresent::new(window.clone(), use_iosurface) {
+            Ok(present) => present,
+            Err(error) => {
+                eprintln!(
+                    "prismattyc-host: Core Animation unavailable ({error:#}); using softbuffer"
+                );
+                return PresentBackend::softbuffer(window, false);
+            }
+        };
         eprintln!(
             "prismattyc-host: Core Animation present ({})",
             mac.backend()
@@ -7571,6 +7691,31 @@ fn damage_floating_pane(host: &HostState, frame_damage: &mut FrameDamage) {
     ));
 }
 
+/// Record pane cells for the GPU atlas only when nothing has to blur them.
+///
+/// The atlas is drawn under the window texture, through pixels whose alpha
+/// is 0. The modal scrim blurs that texture. A transparent cell becomes a
+/// flat dim, so an open modal keeps the cells in the buffer it blurs.
+fn capture_gpu_cells(requested: bool, modal_open: bool) -> bool {
+    requested && !modal_open
+}
+
+#[cfg(test)]
+mod capture_gpu_cell_tests {
+    use super::capture_gpu_cells;
+
+    #[test]
+    fn an_open_modal_keeps_pane_cells_for_the_scrim() {
+        assert!(
+            !capture_gpu_cells(true, true),
+            "an open modal paints the cells the scrim blurs"
+        );
+        assert!(capture_gpu_cells(true, false));
+        assert!(!capture_gpu_cells(false, false));
+        assert!(!capture_gpu_cells(false, true));
+    }
+}
+
 fn rasterize_frame(
     host: &mut HostState,
     buffer: &mut [u32],
@@ -7698,6 +7843,41 @@ fn rasterize_frame(
     let mut full = reason.is_some();
     host.render_frame.cells_painted = if full { render_cells_painted(host) } else { 0 };
     host.render_frame.rows_scrolled_as_blit = 0;
+    // The GPU pane texture is independent of the retained CPU chrome. Keep
+    // the latter untouched when only terminal cells or their cursor changed.
+    #[cfg(feature = "gpu")]
+    let reusable_chrome = {
+        let static_layers = host.capture_gpu_panes
+            && overlay_now == 0
+            && !osd_visible
+            && host.settings.is_none()
+            && host.dir_picker.is_none()
+            && host.space_reorder_drag.is_none()
+            && host.strip_drag.is_none()
+            && host.pane_bells.is_empty()
+            && host.bell_flash.is_none()
+            && host.border_anim.is_none()
+            && host.mux.panes_and_rects().all(|(_, pane, _)| {
+                let content = pane.content();
+                !content.is_native()
+                    && content.scroll() == 0
+                    && prismattyc_mux::remote_size_chip(
+                        pane.size_owner,
+                        None,
+                        (
+                            pane.emulator.screen().columns() as u32,
+                            pane.emulator.screen().rows() as u32,
+                        ),
+                    )
+                    .is_none()
+            });
+        let retained = std::mem::replace(&mut host.gpu_chrome_retained, static_layers);
+        retained
+            && static_layers
+            && host.last_chrome_snapshot.as_ref() == Some(&damage_snapshot.chrome)
+    };
+    #[cfg(not(feature = "gpu"))]
+    let reusable_chrome = false;
     let (mut frame_damage, composed_paint_rows) =
         compose_host_frame_damage(host, damage_snapshot, full);
     if composer_promotes_to_full(full, &frame_damage) {
@@ -7706,6 +7886,8 @@ fn rasterize_frame(
         host.render_frame.full_repaint_reason = reason;
         host.render_frame.cells_painted = render_cells_painted(host);
     }
+    let reuse_chrome = reusable_chrome && !full;
+    host.render_frame.gpu_chrome_reused = reuse_chrome;
     if !full {
         // Header and rail rects are not chrome boxes. A box would be counted
         // twice against the damage budget on every pulse, and removing it
@@ -7741,12 +7923,14 @@ fn rasterize_frame(
     // slot so a partial tile update cannot leave a heading or border on top
     // of it, and so its ring is restored before that layer is painted again.
     damage_floating_pane(host, &mut frame_damage);
-    if host.selective_border_rings {
-        host.border_underlay
-            .restore_changed(buffer, width as usize, &mut frame_damage);
-    } else {
-        host.border_underlay
-            .restore(buffer, width as usize, &mut frame_damage);
+    if !reuse_chrome {
+        if host.selective_border_rings {
+            host.border_underlay
+                .restore_changed(buffer, width as usize, &mut frame_damage);
+        } else {
+            host.border_underlay
+                .restore(buffer, width as usize, &mut frame_damage);
+        }
     }
     let overlay_surface = host_overlay_surface(host);
     if host.find.active
@@ -8015,7 +8199,7 @@ fn rasterize_frame(
             );
         }
     }
-    if !sidebar_mode {
+    if !sidebar_mode && !reuse_chrome {
         paint_pane_header(host, buffer, width as usize, geom);
     }
     // Tiles, then floating panes. Each layer finishes its content and its
@@ -8055,7 +8239,8 @@ fn rasterize_frame(
             }
             // Whole-slot damage must restore the surface as well as terminal rows.
             // Otherwise old light-cycle heads remain inside the border padding.
-            if pane_full {
+            // Reused chrome already holds this surface.
+            if pane_full && !reuse_chrome {
                 if host.background.is_none() && geom.chrome.graphite {
                     graphite::paint_pane_surface(
                         buffer,
@@ -8172,7 +8357,7 @@ fn rasterize_frame(
                                     },
                                 )
                             });
-                    if let Some(rect) = blit_rect {
+                    if let Some(rect) = blit_rect.filter(|_| !reuse_chrome) {
                         if let Some(copied_rows) = apply_framebuffer_scroll_blits(
                             buffer,
                             width as usize,
@@ -8254,7 +8439,7 @@ fn rasterize_frame(
             } else {
                 damage
             };
-            if !pane_full {
+            if !pane_full && !reuse_chrome {
                 if cell_spans.is_empty() {
                     for row in &paint_rows {
                         let y = guest_y.saturating_add(row.saturating_mul(host.font.cell_h));
@@ -8323,53 +8508,139 @@ fn rasterize_frame(
                     frame_damage.push_rect(PixelRect::new(content_x, guest_y, content_w, guest_h));
                 }
                 content::Content::Classic { screen, .. } => {
-                    rasterize_screen_at_with_theme_options_filtered(
-                        &host.theme,
-                        screen,
-                        &host.font,
-                        matches!(overlay.input, InputOverlay::Cursor),
-                        pane.emulator.cursor_shape(),
-                        scroll,
-                        pane.selection.range(),
-                        buffer,
-                        width as usize,
-                        content_x,
-                        guest_y,
-                        content_w,
-                        guest_h,
-                        host.font_ligatures,
-                        &host.font_features,
-                        pane_screen_paint(host, pane_id, focused, zoomed),
-                        pane.emulator.images(),
-                        pane.emulator.screen().scrolled_lines(),
-                        (!pane_full).then_some(paint_rows.as_slice()),
-                        paint_cells,
+                    let capture_gpu = capture_gpu_cells(
+                        {
+                            #[cfg(feature = "gpu")]
+                            {
+                                host.capture_gpu_panes
+                            }
+                            #[cfg(not(feature = "gpu"))]
+                            {
+                                false
+                            }
+                        },
+                        open_modal(host).is_some(),
                     );
-                    // Unicode placeholders replace the U+10EEEE glyph (Ghostty skip + tile).
-                    blit_kitty_placeholders(
-                        &pane.emulator,
-                        &host.font,
-                        scroll,
-                        buffer,
-                        width as usize,
-                        content_x,
-                        guest_y,
-                        content_w,
-                        guest_h,
-                    );
-                    // Inline Kitty-graphics images for this pane (any mode).
-                    blit_direct_kitty_images(
-                        pane.emulator.images(),
-                        pane.emulator.screen().scrolled_lines(),
-                        scroll,
-                        &host.font,
-                        buffer,
-                        width as usize,
-                        content_x,
-                        guest_y,
-                        content_w,
-                        guest_h,
-                    );
+                    if capture_gpu {
+                        #[cfg(feature = "gpu")]
+                        {
+                            let scrolled =
+                                damage.is_some_and(|damage| !damage.scroll_events().is_empty());
+                            let full_pane = pane_full || blit_applied || scrolled;
+                            host.gpu_panes
+                                .push(pane_gpu::record_pane(pane_gpu::PaneSource {
+                                    screen,
+                                    font: &host.font,
+                                    theme: &host.theme,
+                                    paint: pane_screen_paint(host, pane_id, focused, zoomed),
+                                    cursor_visible: matches!(overlay.input, InputOverlay::Cursor),
+                                    cursor_shape: pane.emulator.cursor_shape(),
+                                    scroll,
+                                    selection: pane.selection.range(),
+                                    images: pane.emulator.images(),
+                                    scrolled_lines: pane.emulator.screen().scrolled_lines(),
+                                    ligatures: host.font_ligatures,
+                                    features: &host.font_features,
+                                    origin_x: content_x as i32,
+                                    origin_y: guest_y as i32,
+                                    clip_w: content_w as i32,
+                                    clip_h: guest_h as i32,
+                                    dirty_rows: &paint_rows,
+                                    full: full_pane,
+                                    id: pane_id.get(),
+                                }));
+                            if !reuse_chrome {
+                                let grid_w = screen
+                                    .columns()
+                                    .saturating_mul(host.font.cell_w)
+                                    .min(content_w);
+                                let grid_h =
+                                    screen.rows().saturating_mul(host.font.cell_h).min(guest_h);
+                                if full_pane {
+                                    set_rect_alpha(
+                                        buffer,
+                                        width as usize,
+                                        content_x,
+                                        guest_y,
+                                        grid_w,
+                                        grid_h,
+                                        0,
+                                    );
+                                } else {
+                                    for row in &paint_rows {
+                                        let y = guest_y
+                                            .saturating_add(row.saturating_mul(host.font.cell_h));
+                                        let row_h = host
+                                            .font
+                                            .cell_h
+                                            .min(guest_y.saturating_add(grid_h).saturating_sub(y));
+                                        set_rect_alpha(
+                                            buffer,
+                                            width as usize,
+                                            content_x,
+                                            y,
+                                            grid_w,
+                                            row_h,
+                                            0,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        host.render_frame.cpu_rows_painted += if pane_full {
+                            screen.rows()
+                        } else {
+                            paint_rows.len()
+                        };
+                        rasterize_screen_at_with_theme_options_filtered(
+                            &host.theme,
+                            screen,
+                            &host.font,
+                            matches!(overlay.input, InputOverlay::Cursor),
+                            pane.emulator.cursor_shape(),
+                            scroll,
+                            pane.selection.range(),
+                            buffer,
+                            width as usize,
+                            content_x,
+                            guest_y,
+                            content_w,
+                            guest_h,
+                            host.font_ligatures,
+                            &host.font_features,
+                            pane_screen_paint(host, pane_id, focused, zoomed),
+                            pane.emulator.images(),
+                            pane.emulator.screen().scrolled_lines(),
+                            (!pane_full).then_some(paint_rows.as_slice()),
+                            paint_cells,
+                        );
+                        // Unicode placeholders replace the U+10EEEE glyph (Ghostty skip + tile).
+                        blit_kitty_placeholders(
+                            &pane.emulator,
+                            &host.font,
+                            scroll,
+                            buffer,
+                            width as usize,
+                            content_x,
+                            guest_y,
+                            content_w,
+                            guest_h,
+                        );
+                        // Inline Kitty-graphics images for this pane (any mode).
+                        blit_direct_kitty_images(
+                            pane.emulator.images(),
+                            pane.emulator.screen().scrolled_lines(),
+                            scroll,
+                            &host.font,
+                            buffer,
+                            width as usize,
+                            content_x,
+                            guest_y,
+                            content_w,
+                            guest_h,
+                        );
+                    }
                 }
             }
             let cursor_row_painted =
@@ -8409,6 +8680,9 @@ fn rasterize_frame(
                         PhysicalSize::new(area.2 as u32, area.3 as u32),
                     );
                 }
+            }
+            if reuse_chrome {
+                continue;
             }
             let pane_box = ClipRect {
                 x: content_x,
@@ -8641,19 +8915,21 @@ fn rasterize_frame(
                 );
             }
         }
-        paint_retained_graphite_panes(
-            host,
-            buffer,
-            width as usize,
-            geom,
-            GraphitePaneFrame {
-                frame_now,
-                cycle_progress,
-                focused,
-                floating_layer,
-            },
-            &mut chrome_pass,
-        );
+        if !reuse_chrome {
+            paint_retained_graphite_panes(
+                host,
+                buffer,
+                width as usize,
+                geom,
+                GraphitePaneFrame {
+                    frame_now,
+                    cycle_progress,
+                    focused,
+                    floating_layer,
+                },
+                &mut chrome_pass,
+            );
+        }
     }
     // These paints sit under the modal scrim. Each notes what it shows, so a
     // change in that, not its mere presence, changes the backdrop.
@@ -18514,6 +18790,29 @@ fn persist_transparency(writes: &[transparency::Write]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn set_macos_transparency(host: &mut HostState, wants: bool) {
+    #[cfg(feature = "gpu")]
+    if wants && matches!(host.present, Some(PresentBackend::Gpu(_))) {
+        match open_present_backend(
+            host.window.clone(),
+            false,
+            true,
+            false,
+            host.cpu_use_iosurface,
+        ) {
+            Ok(cpu) => {
+                host.alpha_visual = cpu.carries_alpha(&host.window);
+                host.present = Some(cpu);
+                host.pending_full_repaint = Some(FullRepaintReason::Fallback);
+                host.dirty = true;
+            }
+            Err(error) => eprintln!("prismattyc-host: could not enable window alpha: {error:#}"),
+        }
+    }
+    host.window.set_transparent(wants);
+}
+
 fn apply_transparency_live(
     host: &mut HostState,
     values: &transparency::Values,
@@ -18565,7 +18864,7 @@ fn apply_transparency_live(
     if window_changed || chrome_changed || blur_changed {
         let wants =
             values.window_blur || values.window_opacity < 1.0 || values.chrome_opacity < 1.0;
-        host.window.set_transparent(wants);
+        set_macos_transparency(host, wants);
     }
     if host.alpha_visual && (window_changed || chrome_changed) {
         let chrome = if values.chrome_follows {
@@ -24506,7 +24805,11 @@ fn main() -> Result<()> {
             file_config.font.clone(),
             file_config.font_fallback.clone().unwrap_or_default(),
         ),
-        cli.gpu,
+        want_gpu_panes(
+            cli.gpu,
+            &file_config,
+            std::env::var("PRISMATTYC_RENDERER").ok().as_deref(),
+        ),
         pmux_bin(),
         host_mux_socket(),
     );
@@ -24581,6 +24884,28 @@ mod tests {
             .iter()
             .find(|theme| theme.id == id)
             .unwrap()
+    }
+
+    #[test]
+    fn renderer_selection_honors_alpha_and_explicit_preferences() {
+        let opaque = config::ConfigFile::default();
+        assert!(!want_gpu_panes(false, &opaque, None));
+        assert!(want_gpu_panes(true, &opaque, None));
+        for setting in [
+            "window_opacity = 0.8",
+            "chrome_opacity = 0.7",
+            "window_blur = true",
+        ] {
+            let config: config::ConfigFile = toml::from_str(setting).unwrap();
+            assert!(!want_gpu_panes(true, &config, Some("gpu")));
+        }
+        let gpu = toml::from_str("renderer = 'gpu'").unwrap();
+        assert!(want_gpu_panes(false, &gpu, None));
+        assert!(!want_gpu_panes(true, &gpu, Some("cpu")));
+        let cpu = toml::from_str("renderer = 'cpu'").unwrap();
+        assert!(want_gpu_panes(true, &cpu, None));
+        assert!(!want_gpu_panes(false, &cpu, None));
+        assert!(want_gpu_panes(false, &cpu, Some("gpu")));
     }
 
     #[test]
@@ -24661,6 +24986,24 @@ mod tests {
             reorder_space_before(&names, "beta", Some("beta")).unwrap(),
             names
         );
+    }
+
+    #[test]
+    fn wayland_retained_frame_counts_as_the_previous_frame() {
+        assert_eq!(restored_buffer_age(0, true), 1);
+        assert_eq!(restored_buffer_age(2, true), 1);
+        assert_eq!(restored_buffer_age(1, true), 1);
+        assert_eq!(restored_buffer_age(0, false), 0);
+        assert!(softbuffer_partial_raster_allowed(
+            true,
+            restored_buffer_age(0, true),
+            false
+        ));
+        assert!(!softbuffer_partial_raster_allowed(
+            true,
+            restored_buffer_age(0, false),
+            false
+        ));
     }
 
     #[test]
@@ -25471,13 +25814,13 @@ mod tests {
                 false,
             ),
             (
-                "unsupported without OSD",
+                "wayland without OSD",
                 PartialRasterBackend::Softbuffer { wayland: true },
                 config::RenderTimer::Off,
-                false,
+                true,
             ),
             (
-                "unsupported with OSD",
+                "wayland with OSD",
                 PartialRasterBackend::Softbuffer { wayland: true },
                 config::RenderTimer::Osd,
                 false,
@@ -26704,7 +27047,7 @@ mod tests {
         assert!(backend_supports_partial_raster(
             PartialRasterBackend::Softbuffer { wayland: false }
         ));
-        assert!(!backend_supports_partial_raster(
+        assert!(backend_supports_partial_raster(
             PartialRasterBackend::Softbuffer { wayland: true }
         ));
         #[cfg(target_os = "linux")]
@@ -26712,16 +27055,7 @@ mod tests {
             PartialRasterBackend::WaylandShm
         ));
         #[cfg(feature = "gpu")]
-        assert!(!backend_supports_partial_raster(PartialRasterBackend::Gpu));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn wayland_shm_requires_alpha_and_native_wayland() {
-        assert!(!use_wayland_shm(false, false));
-        assert!(!use_wayland_shm(false, true));
-        assert!(!use_wayland_shm(true, false));
-        assert!(use_wayland_shm(true, true));
+        assert!(backend_supports_partial_raster(PartialRasterBackend::Gpu));
     }
 
     #[test]

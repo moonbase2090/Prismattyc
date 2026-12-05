@@ -78,7 +78,7 @@ pmux render-status --json # live host render guards, frame age, and pane state
 pmux kick work           # SIGTERM nested attach, else viewers; session stays
 pmux clients [work] [--json]  # attach clients: pid, viewer/nested, session, pane
 pmux detach --other [work]    # SIGTERM every attach but your own; sessions stay
-pmux status              # socket liveness + server pid + log path
+pmux status              # socket liveness + server pid + log path + open files
 pmux stop                # ShutdownServer over the socket; TERM/KILL fallback
 pmux stop --save         # save every session, stop the server; `pmux up --restore-workspace` brings them back
 pmux --session work stop # destroy one named session; server stays up
@@ -879,6 +879,10 @@ fails with "not inside a pmux pane" when that variable is unset and
 
 The text is at most 64 bytes and must not contain control characters.
 `pmux status` is the daemon liveness verb. It does not set pane status.
+While the daemon is running it also prints open files in use against the
+soft limit (`fds: USED/LIMIT`). The daemon samples when a client connects
+or leaves, when a pane is created or removed, and again when this command
+asks. A daemon that has not published a count prints `fds: unavailable`.
 
 ## Pane titles
 

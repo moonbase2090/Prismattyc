@@ -42,7 +42,7 @@
 //! pmux layout ls                list saved layouts and spaces
 //! pmux sync on|off [SESSION]    fan typed input to every pane in the session
 //! pmux sync status [SESSION]    print per-window sync state
-//! pmux status                   socket liveness + server pid
+//! pmux status                   socket liveness + server pid + open files
 //! pmux stop                     ShutdownServer, then TERM/KILL fallback
 //! pmux --session NAME stop      destroy one session; server stays up
 //! pmux restart [--host|--daemon|--mcp|--all]  cooperative component restart
@@ -259,7 +259,7 @@ session
                                   KIND: main-vertical|main-horizontal|
                                   even-h|even-v|grid
     sync on|off|status [SESSION]  fan typed input across panes
-    status                        socket liveness + server pid + log path
+    status                        socket liveness + server pid + log path + open files
     stop [SESSION]                stop the mux, or one named session
     session clear [--all] [--keep NAME]
                                   stop every session except the caller
@@ -8478,6 +8478,21 @@ when the session has one pane.
     writer.finish()
 }
 
+/// Ask the daemon to sample, then read the published count before this
+/// connection closes. A key delivered to a pane does not come through here.
+fn sampled_fd_line(socket: &Path) -> Option<String> {
+    let mut client = Client::connect(socket).ok()?;
+    match client.request(|request_id| ControlRequest::Ping {
+        version: PROTOCOL_VERSION,
+        request_id,
+    }) {
+        Ok(prismattyc_mux::ControlResponseData::Pong) => {}
+        _ => return None,
+    }
+    let text = std::fs::read_to_string(prismattyc_mux::fd_budget::budget_path(socket)).ok()?;
+    prismattyc_mux::fd_budget::format_status(&text)
+}
+
 fn cmd_status(paths: &Paths) -> Result<()> {
     let liveness = probe_socket_liveness(&paths.socket);
     println!("socket: {}", paths.socket.display());
@@ -8489,6 +8504,9 @@ fn cmd_status(paths: &Paths) -> Result<()> {
                 None => println!("pid:    unknown (no valid pidfile; server still answers)"),
             }
             println!("log:    {}", paths.logfile.display());
+            let fds =
+                sampled_fd_line(&paths.socket).unwrap_or_else(|| "fds:    unavailable".to_string());
+            println!("{fds}");
         }
         SocketLiveness::Missing => {
             println!("status: not running (no socket)");

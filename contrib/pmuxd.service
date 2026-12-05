@@ -19,6 +19,9 @@ ExecStart=%h/.local/bin/pmuxd
 Restart=on-failure
 RestartSec=2
 UMask=0077
+# Open-file budget. `pmux login sync` writes the installed unit and may use a
+# lower number when the hard limit is lower.
+LimitNOFILE=8192
 # systemd --user sets XDG_RUNTIME_DIR=/run/user/%U.
 # Pin data home so linger-at-boot does not depend on a login shell profile.
 Environment=XDG_DATA_HOME=%h/.local/share

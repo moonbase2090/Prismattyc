@@ -102,6 +102,15 @@ pub(crate) fn socket_key(socket: &Path) -> String {
     )
 }
 
+/// The saved-workspace version this build writes.
+pub const WORKSPACE_VERSION: u32 = 1;
+
+/// The versions this build restores. A server of the previous protocol
+/// generation saves the workspace a live update falls back to, so a change
+/// to the file keeps the previous version here, with its reader, until that
+/// generation is left behind.
+pub const READABLE_WORKSPACE_VERSIONS: &[u32] = &[WORKSPACE_VERSION];
+
 pub fn load(socket: &Path) -> Result<Option<Workspace>> {
     load_from(&path(socket))
 }
@@ -115,7 +124,7 @@ pub fn load_from(path: &Path) -> Result<Option<Workspace>> {
     };
     let saved: Workspace = serde_json::from_slice(&bytes).context("parse saved workspace")?;
     ensure!(
-        saved.version == 1,
+        READABLE_WORKSPACE_VERSIONS.contains(&saved.version),
         "unsupported workspace version {}",
         saved.version
     );
@@ -164,7 +173,7 @@ impl Workspace {
             .space_open_runs_commands
             .unwrap_or_default();
         let mut saved = Self {
-            version: 1,
+            version: WORKSPACE_VERSION,
             next_ids: NextIds {
                 session: 1,
                 window: 1,
@@ -427,7 +436,7 @@ impl Workspace {
             });
         }
         Ok(Self {
-            version: 1,
+            version: WORKSPACE_VERSION,
             next_ids,
             sessions,
             view: None,
@@ -441,6 +450,11 @@ impl Workspace {
             plane.resume_workspace_command(pane_id, &command)?;
         }
         Ok(plane)
+    }
+
+    /// Sessions this workspace restores.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
     }
 
     pub fn restore_plane(&self, socket: &Path) -> Result<(ControlPlane, Vec<(u64, String)>)> {
@@ -607,6 +621,19 @@ impl Workspace {
         self.sessions.iter().map(|s| s.name.clone()).collect()
     }
 
+    /// The saved sessions' ids and their panes' ids, as the server knew them.
+    pub fn session_and_pane_ids(&self) -> (Vec<u64>, Vec<u64>) {
+        let sessions = self.sessions.iter().map(|s| s.id).collect();
+        let panes = self
+            .sessions
+            .iter()
+            .flat_map(|s| &s.windows)
+            .flat_map(|w| &w.panes)
+            .map(|p| p.id)
+            .collect();
+        (sessions, panes)
+    }
+
     fn save(&self, socket: &Path) -> Result<()> {
         write_private(
             &path(socket),
@@ -642,6 +669,20 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+/// Write the running plane's workspace now, as a checkpoint would, whatever
+/// the checkpoint setting. Used when the system ends the daemon. Returns the
+/// number of sessions saved.
+pub fn save_now(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
+    let mut saved = plane
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .saved_workspace()?;
+    saved.refresh_process_metadata()?;
+    saved.view = crate::attach_tabs::load(&crate::attach_tabs::layout_path_from_socket(socket));
+    saved.save(socket)?;
+    Ok(saved.sessions.len())
+}
+
 /// The worker copies metadata under the plane lock, then serializes and writes
 /// outside it. No filesystem work is added to the render or PTY drain paths.
 pub struct Checkpointer {
@@ -649,20 +690,119 @@ pub struct Checkpointer {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Whether the saved workspace was written at or after `since`.
+pub fn written_since(socket: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::metadata(path(socket))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| modified >= since)
+}
+
+/// Move the saved workspace out of the way so the next start does not
+/// restore it, and keep it beside the checkpoint for the user. Returns where
+/// it went, or `None` when there was none.
+pub fn set_aside(socket: &Path) -> Result<Option<PathBuf>> {
+    let current = path(socket);
+    if !current.is_file() {
+        return Ok(None);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let kept = current.with_file_name(format!("workspace-set-aside-{stamp}.json"));
+    std::fs::rename(&current, &kept)?;
+    Ok(Some(kept))
+}
+
+/// Set by the supervisor on the daemon it starts. The daemon takes it out of
+/// its own environment at once, so pane programs and servers started from a
+/// pane never inherit it, and puts it back only for a live update's successor.
+pub const SUPERVISED_ENV: &str = "PRISMATTYC_SUPERVISED";
+/// [`SUPERVISED_ENV`] for a daemon that keeps and restores its workspace.
+pub const SUPERVISED: &str = "1";
+/// [`SUPERVISED_ENV`] for a daemon that must start without the saved
+/// workspace: the one before it never kept that workspace current.
+pub const SUPERVISED_FRESH: &str = "fresh";
+
+/// How the supervisor started this daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supervised {
+    /// Not by a supervisor.
+    No,
+    /// Checkpoints whatever start at login says and restores at start.
+    Yes,
+    /// Checkpoints, but starts fresh: the saved workspace is out of date.
+    Fresh,
+}
+
+impl Supervised {
+    pub fn checkpoints(self) -> bool {
+        self != Self::No
+    }
+
+    /// Whether this daemon restores the saved workspace at start, given what
+    /// it was asked for. A fresh start never restores, whatever else says so.
+    pub fn restores(self, asked: bool, login_enabled: bool) -> bool {
+        match self {
+            Self::Fresh => false,
+            Self::Yes => true,
+            Self::No => asked || login_enabled,
+        }
+    }
+
+    fn parse(value: Option<&std::ffi::OsStr>) -> Self {
+        match value.and_then(std::ffi::OsStr::to_str) {
+            Some(SUPERVISED) => Self::Yes,
+            Some(SUPERVISED_FRESH) => Self::Fresh,
+            _ => Self::No,
+        }
+    }
+}
+
+/// How the supervisor started this daemon. Clears the mark from the
+/// environment; call once, before anything is spawned.
+pub fn take_supervised_mark() -> Supervised {
+    let mark = Supervised::parse(std::env::var_os(SUPERVISED_ENV).as_deref());
+    std::env::remove_var(SUPERVISED_ENV);
+    mark
+}
+
+/// Hand the mark to a live update's successor, which inherits this
+/// process's environment. The successor takes over running panes and does not
+/// restore, so it only needs to keep checkpointing.
+pub fn restore_supervised_mark(mark: Supervised) {
+    if mark.checkpoints() {
+        std::env::set_var(SUPERVISED_ENV, SUPERVISED);
+    }
+}
+
 impl Checkpointer {
-    pub fn start(plane: Arc<Mutex<ControlPlane>>, socket: PathBuf) -> Result<Self> {
+    /// Checkpoint once a second, and once right away. A daemon its supervisor
+    /// started always checkpoints, so a crash restart can bring its sessions
+    /// back; otherwise only while start at login and restore workspace is on.
+    pub fn start(
+        plane: Arc<Mutex<ControlPlane>>,
+        socket: PathBuf,
+        supervised: Supervised,
+    ) -> Result<Self> {
         let (stop, receiver) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("pmux-workspace".into())
             .spawn(move || {
                 let mut previous = String::new();
+                // The first pass runs at once: a crash in the first second
+                // must not leave an older saved workspace to be restored.
+                let mut first = true;
                 loop {
-                    let done = !matches!(
-                        receiver.recv_timeout(Duration::from_secs(1)),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                    );
+                    let done = if std::mem::take(&mut first) {
+                        false
+                    } else {
+                        !matches!(
+                            receiver.recv_timeout(Duration::from_secs(1)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        )
+                    };
                     let result = (|| -> Result<()> {
-                        if !crate::login::enabled(&socket)? {
+                        if !supervised.checkpoints() && !crate::login::enabled(&socket)? {
                             return Ok(());
                         }
                         let mut saved = plane
@@ -677,6 +817,15 @@ impl Checkpointer {
                         if previous != bytes {
                             saved.save(&socket)?;
                             previous = bytes;
+                            // A rolling copy at most every 15 minutes, on
+                            // this thread, so layouts from earlier stay.
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |since| since.as_secs());
+                            if let Err(error) = crate::workspace_snapshots::maybe_take(&socket, now)
+                            {
+                                eprintln!("pmuxd: workspace snapshot failed: {error:#}");
+                            }
                         }
                         Ok(())
                     })();
@@ -707,6 +856,25 @@ impl Drop for Checkpointer {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_start_never_restores_and_still_checkpoints() {
+        use std::ffi::OsStr;
+        assert_eq!(Supervised::parse(Some(OsStr::new("1"))), Supervised::Yes);
+        assert_eq!(
+            Supervised::parse(Some(OsStr::new("fresh"))),
+            Supervised::Fresh
+        );
+        assert_eq!(Supervised::parse(Some(OsStr::new("yes"))), Supervised::No);
+        assert_eq!(Supervised::parse(None), Supervised::No);
+        for (asked, login) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(!Supervised::Fresh.restores(asked, login), "{asked} {login}");
+            assert!(Supervised::Yes.restores(asked, login));
+            assert_eq!(Supervised::No.restores(asked, login), asked || login);
+        }
+        assert!(Supervised::Fresh.checkpoints() && Supervised::Yes.checkpoints());
+        assert!(!Supervised::No.checkpoints());
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

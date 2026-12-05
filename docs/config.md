@@ -481,6 +481,14 @@ layout_9 = ["ctrl+shift+f9", "ctrl+shift+alt+f9", "super+shift+f9", "ctrl+alt+9"
 zoom_pane = "ctrl+shift+z"
 # float the focused pane over its tile; again docks it back.
 float_pane = "ctrl+alt+shift+f"
+# widen the focused floating pane by one cell.
+resize_float_wider = "ctrl+alt+shift+right"
+# narrow the focused floating pane by one cell.
+resize_float_narrower = "ctrl+alt+shift+left"
+# make the focused floating pane one cell taller.
+resize_float_taller = "ctrl+alt+shift+down"
+# make the focused floating pane one cell shorter.
+resize_float_shorter = "ctrl+alt+shift+up"
 # open a new OS window.
 new_window = "super+n"
 # quit Prismattyc.
@@ -2161,6 +2169,19 @@ its tabs, split layout, and focus.
 To move a blank terminal, right-click its pane and select **Move pane to space**.
 Select the destination Space. The terminal leaves the current view and
 appears in the destination. Its process, directory, and scrollback stay intact.
+
+### Command lookup in login-shell panes
+
+On Unix, a login shell starts with the pane's environment and then reads its
+startup files. On stock macOS, zsh's system login profile can move system
+directories ahead of a directory you prepended to `PATH`. To give your
+directory priority, prepend it in `~/.zprofile`.
+
+In the MoonbaseOS sandbox, the system profile adds `~/.local/bin` and
+`~/bin` to `PATH` when those directories exist and are missing. Your own
+login profile takes effect afterward. If it replaces `PATH`, that value
+wins, even if it drops those directories. Run `command -v <command>` in
+the pane to see which executable the shell will use.
 
 ### Alternate-screen scrollback
 

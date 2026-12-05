@@ -182,6 +182,10 @@ MovePane can change session without respawn.
 }
 
 fn main() -> Result<()> {
+    // launchd on macOS leaves a soft open-file limit of 256. Raise it before
+    // any pane is spawned so one more pane cannot exhaust the process.
+    #[cfg(unix)]
+    prismattyc_mux::raise_nofile_limit();
     // A pane holder: own one pane's pseudoconsole and program (Windows).
     if std::env::args().nth(1).as_deref() == Some("--pty-holder") {
         #[cfg(windows)]
@@ -222,6 +226,8 @@ fn main() -> Result<()> {
         return prismattyc_mux::supervisor::run_internal_send().map_err(anyhow::Error::msg);
     }
     prismattyc_mux::release_update::forward_installed("pmuxd")?;
+    // Before any pane is spawned, so no program inherits the mark.
+    let supervised = prismattyc_mux::workspace::take_supervised_mark();
 
     let cli = Cli::parse(std::env::args().skip(1))?;
     let home = prismattyc_mux::platform::home_dir().map(PathBuf::from);
@@ -320,7 +326,11 @@ fn main() -> Result<()> {
         std::fs::remove_file(&stopped_path)?;
     }
     let login_enabled = prismattyc_mux::login::initialize_default(&cli.socket)?;
-    let restore = (cli.restore_workspace || login_enabled) && adopted.is_none();
+    // A supervised daemon keeps its workspace checkpointed, so it starts from
+    // that workspace too, as a daemon with login restore on always has. A
+    // plain start must never overwrite a saved workspace it did not restore.
+    let restore = supervised.restores(cli.restore_workspace, login_enabled) && adopted.is_none();
+    let handed_off = adopted.is_some();
     let saved = if restore {
         match prismattyc_mux::workspace::load(&cli.socket)? {
             Some(saved) => Some(saved),
@@ -353,6 +363,15 @@ fn main() -> Result<()> {
     };
     if let Some(saved) = &saved {
         saved.checkpoint(&cli.socket)?;
+    }
+    if !handed_off {
+        // A crash the supervisor recorded is answered with what came back.
+        let restored = saved
+            .as_ref()
+            .map_or(0, prismattyc_mux::workspace::Workspace::session_count);
+        if let Err(error) = prismattyc_mux::crash_record::mark_restored(&cli.socket, restored) {
+            eprintln!("pmuxd: could not record the restore after a crash: {error:#}");
+        }
     }
     if let Some(view) = saved.as_ref().and_then(|saved| saved.view.as_ref()) {
         let path = prismattyc_mux::attach_tabs::layout_path_from_socket(&cli.socket);
@@ -413,6 +432,12 @@ fn main() -> Result<()> {
     // before any of them can open one.
     ensure_default_space(&cli.socket, adopt);
     instance.publish_pid(&cli.socket)?;
+    // The log stays open for the daemon's whole life; keep it bounded.
+    #[cfg(unix)]
+    if let Err(error) = prismattyc_mux::daemon_log::spawn_rotation(cli.socket.with_extension("log"))
+    {
+        eprintln!("pmuxd: log rotation is off: {error}");
+    }
     // Send workspace resume commands only after the control socket is bound and
     // ready for clients such as `pmux-activity-monitor` or agent CLI tools.
     prismattyc_mux::workspace::Workspace::resume_panes(&server.plane(), &deferred_resumes)?;
@@ -420,8 +445,11 @@ fn main() -> Result<()> {
     server.seed_default_plugins();
     // Includes fds opened while resuming panes. Not on the key path.
     prismattyc_mux::fd_budget::note(&cli.socket);
-    let checkpoint =
-        prismattyc_mux::workspace::Checkpointer::start(server.plane(), cli.socket.clone())?;
+    let checkpoint = prismattyc_mux::workspace::Checkpointer::start(
+        server.plane(),
+        cli.socket.clone(),
+        supervised,
+    )?;
     let space_autosave =
         prismattyc_mux::space_autosave::Worker::start(server.plane(), cli.socket.clone())?;
     // [mux] experimental_activity applies live: no restart, sessions untouched.
@@ -440,10 +468,58 @@ fn main() -> Result<()> {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{}", server.path().display());
     }
+    // The system's way of ending the daemon (logout, power-off, a service
+    // stop, a plain kill) is an orderly stop that saves first.
+    let ended_by = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
+    let on_notice: std::sync::Arc<dyn Fn(&'static str) + Send + Sync> = {
+        let ended_by = std::sync::Arc::clone(&ended_by);
+        let trigger = server.shutdown_trigger();
+        std::sync::Arc::new(move |why: &'static str| {
+            if let Ok(mut slot) = ended_by.lock() {
+                slot.get_or_insert(why);
+            }
+            trigger.request();
+        })
+    };
+    #[cfg(unix)]
+    {
+        let on_notice = std::sync::Arc::clone(&on_notice);
+        if let Err(error) = prismattyc_mux::shutdown_signals::install(move |why| on_notice(why)) {
+            eprintln!("pmuxd: SIGTERM and SIGHUP will not save first: {error}");
+        }
+    }
+    // Held until the save below is written, then released at once.
+    #[cfg(all(target_os = "linux", feature = "logind"))]
+    let shutdown_inhibitor = {
+        let on_notice = std::sync::Arc::clone(&on_notice);
+        match prismattyc_mux::logind_inhibit::start(move || on_notice("the system shutdown")) {
+            Ok(inhibitor) => Some(inhibitor),
+            Err(reason) => {
+                eprintln!("pmuxd: no shutdown inhibitor ({reason}); SIGTERM still saves");
+                None
+            }
+        }
+    };
+    #[cfg(windows)]
+    {
+        let on_notice = std::sync::Arc::clone(&on_notice);
+        if let Err(error) = prismattyc_mux::session_end::start(move || on_notice("the session end"))
+        {
+            eprintln!("pmuxd: the session end will not save first: {error}");
+        }
+    }
+    drop(on_notice);
     server.wait_shutdown();
     drop(activity_webhook);
     let handing_over = server.handoff_pending();
     if !handing_over {
+        let why = ended_by.lock().ok().and_then(|slot| *slot);
+        if let Some(why) = why {
+            match prismattyc_mux::workspace::save_now(&server.plane(), &cli.socket) {
+                Ok(count) => eprintln!("pmuxd: {why}: saved {count} sessions before stopping"),
+                Err(error) => eprintln!("pmuxd: {why}: could not save the sessions: {error:#}"),
+            }
+        }
         prismattyc_mux::private_fs::write(&stopped_path, b"intentional shutdown\n")?;
     }
     drop(activity_config);
@@ -452,6 +528,7 @@ fn main() -> Result<()> {
     #[cfg(unix)]
     if handing_over {
         if let Some((prepared, listener)) = server.finish_for_handoff() {
+            prismattyc_mux::workspace::restore_supervised_mark(supervised);
             let error = prismattyc_mux::handoff::exec(
                 prepared,
                 listener,
@@ -469,6 +546,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if handing_over {
         if let Some(prepared) = server.finish_for_handoff() {
+            prismattyc_mux::workspace::restore_supervised_mark(supervised);
             if let Err(error) = prismattyc_mux::handoff::start_successor(
                 prepared,
                 &cli.socket,
@@ -484,6 +562,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
     drop(server);
+    // Only now is everything written: the layout saved above and every pane's
+    // scrollback, which the server flushes as it is dropped. The system may go
+    // on with its shutdown or logoff.
+    #[cfg(all(target_os = "linux", feature = "logind"))]
+    drop(shutdown_inhibitor);
+    #[cfg(windows)]
+    prismattyc_mux::session_end::saved();
     Ok(())
 }
 

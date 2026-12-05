@@ -374,6 +374,9 @@ pub(crate) struct PaneLogWatch {
     state: Mutex<()>,
     cond: Condvar,
     pending: AtomicBool,
+    /// Set by a pane reader when bytes are queued, before the log is drained.
+    output_state: Mutex<bool>,
+    output_cond: Condvar,
 }
 
 impl PaneLogWatch {
@@ -397,6 +400,31 @@ impl PaneLogWatch {
     pub(crate) fn ring(&self) {
         let _guard = lock(&self.state);
         self.cond.notify_all();
+    }
+
+    /// A reader queued PTY output. Wakes the runtime drain without taking the
+    /// plane lock. The flag stays set until [`Self::wait_output`] observes it,
+    /// so a notify that lands before the wait is not lost.
+    pub(crate) fn notify_output(&self) {
+        let mut guard = lock(&self.output_state);
+        *guard = true;
+        self.output_cond.notify_one();
+    }
+
+    /// Block until [`Self::notify_output`] or `timeout`. `true` when output
+    /// was queued. Idle callers wait here instead of sleeping on a timer.
+    pub(crate) fn wait_output(&self, timeout: Duration) -> bool {
+        let mut guard = lock(&self.output_state);
+        if !*guard {
+            let (next, _) = self
+                .output_cond
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+        }
+        let ready = *guard;
+        *guard = false;
+        ready
     }
 
     pub(crate) fn wait_until<T, E>(
@@ -430,6 +458,34 @@ impl PaneLogWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
+    use std::time::Instant;
+
+    #[test]
+    fn output_wait_observes_a_notify_that_arrived_first_and_one_that_arrives_later() {
+        let watch = PaneLogWatch::new();
+        watch.notify_output();
+        let started = Instant::now();
+        assert!(watch.wait_output(Duration::from_secs(5)));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "a queued notify must not wait out the timeout"
+        );
+        assert!(
+            !watch.wait_output(Duration::from_millis(0)),
+            "the notify is consumed once"
+        );
+
+        let waiting = Arc::clone(&watch);
+        let started = Instant::now();
+        let thread = thread::spawn(move || waiting.wait_output(Duration::from_secs(5)));
+        watch.notify_output();
+        assert!(thread.join().expect("waiter"));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "a later notify must wake the waiter"
+        );
+    }
 
     #[test]
     fn restored_log_keeps_newest_frames_and_continues_the_saved_sequence() {

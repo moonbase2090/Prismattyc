@@ -258,6 +258,11 @@ fn component_from(value: &Value) -> Component {
             value["sessions"]
                 .as_array()
                 .map(|sessions| format!("{} sessions are running", sessions.len()))
+        })
+        .or_else(|| {
+            (name == "sessions")
+                .then(|| session_detail(value))
+                .flatten()
         });
     let next = next_action(&name, &status);
     Component {
@@ -268,6 +273,35 @@ fn component_from(value: &Value) -> Component {
         component: name,
         failures,
     }
+}
+
+/// The sessions a restart kept running, brought back and lost, by name.
+fn session_detail(value: &Value) -> Option<String> {
+    let names = |key: &str| -> Vec<String> {
+        value[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    // `lost` is the older name for `failed`.
+    let failed = if value["failed"].is_array() {
+        names("failed")
+    } else {
+        names("lost")
+    };
+    let parts: Vec<String> = [
+        ("kept running", names("kept")),
+        ("restored", names("restored")),
+        ("did not come back", failed),
+    ]
+    .into_iter()
+    .filter(|(_, list)| !list.is_empty())
+    .map(|(label, list)| format!("{label}: {}", list.join(", ")))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// Strings from a restart report's `failures` array.
@@ -286,7 +320,9 @@ fn failure_lines(value: &Value) -> Vec<String> {
 /// The next action for a component that did not restart.
 fn next_action(component: &str, status: &str) -> Option<String> {
     let next = match (component, status) {
-        ("daemon", "deferred") => "Sessions keep running on the old daemon. To move them to the new release, choose Update and restart in the app (it saves and restores them), or run pmux restart --daemon --stop-sessions to end them.",
+        ("daemon", "deferred") => "Sessions keep running on the old daemon. Fix what the detail names, then run pmux restart again, or run pmux restart --daemon --stop-sessions to end them.",
+        ("daemon", "failed") => "The sessions were saved. Run pmux up --restore-workspace to bring them back.",
+        ("sessions", "partial") => "Open a session that did not come back from its Space, or start it again.",
         ("plugins", "pending") => "They move to the new release when the daemon restarts.",
         ("plugins", "unconfirmed") => "Run pmux plugin list to check the official plug-ins.",
         ("host", "deferred") => "Fix what the window names, then run pmux restart --host, or close and reopen that window.",
@@ -863,6 +899,63 @@ mod tests {
             {"component":"mcp","status":"not_registered","detail":"no cooperative component found"},
         ]})
         .to_string()
+    }
+
+    #[test]
+    fn a_hand_off_names_the_sessions_it_kept_and_a_fallback_the_ones_it_restored() {
+        let live = json!({"status":"restart_results","components":[
+            {"component":"daemon","status":"updated_live","version":"0.4.0"},
+            {"component":"sessions","status":"kept","kept":["work","notes"],"restored":[],"failed":[],"lost":[]},
+        ]})
+        .to_string();
+        let components = restart_from(&live).unwrap();
+        assert_eq!(
+            components[1].detail.as_deref(),
+            Some("kept running: work, notes")
+        );
+        assert!(components[1].next.is_none());
+
+        let fallback = json!({"status":"restart_results","components":[
+            {"component":"daemon","status":"live_update_skipped","detail":"the new pmux server refused the hand-over: the new pmuxd does not support live updates"},
+            {"component":"daemon","status":"restarted"},
+            {"component":"sessions","status":"partial","kept":[],"restored":["work"],"failed":["notes"],"lost":["notes"]},
+        ]})
+        .to_string();
+        let components = restart_from(&fallback).unwrap();
+        assert!(components[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("refused the hand-over"));
+        assert_eq!(
+            components[2].detail.as_deref(),
+            Some("restored: work; did not come back: notes")
+        );
+        assert!(components[2].next.is_some());
+
+        // A receipt from before `failed` names the lost sessions as `lost`.
+        let older = json!({"status":"restart_results","components":[
+            {"component":"sessions","status":"partial","restored":["work"],"lost":["notes"]},
+        ]})
+        .to_string();
+        assert_eq!(
+            restart_from(&older).unwrap()[0].detail.as_deref(),
+            Some("restored: work; did not come back: notes")
+        );
+    }
+
+    #[test]
+    fn a_failed_restore_says_how_to_bring_the_saved_sessions_back() {
+        let failed = json!({"status":"restart_results","components":[
+            {"component":"daemon","status":"failed","detail":"daemon up failed; run pmux up --restore-workspace to bring the sessions back"},
+        ]})
+        .to_string();
+        let daemon = restart_from(&failed).unwrap().remove(0);
+        assert!(daemon
+            .next
+            .as_deref()
+            .unwrap()
+            .contains("pmux up --restore-workspace"));
     }
 
     #[test]

@@ -6,6 +6,25 @@
 //! Focus and active-tab selection remain **per-client** ([`ClientView`]); the
 //! server runtime owns PTYs/emulators without becoming a second compositor.
 
+// `print!` and `println!` in this crate go through `cli_output`, so `pmux`
+// can stop quietly when the reader of its output goes away. Unit tests keep
+// std's macros, whose output the test harness captures.
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::cli_output::print(format_args!($($arg)*))
+    };
+}
+#[cfg(not(test))]
+macro_rules! println {
+    () => {
+        $crate::cli_output::print(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::cli_output::print(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
 pub mod activity;
 pub mod activity_config;
 pub mod activity_webhook;
@@ -13,10 +32,14 @@ pub mod attach_focus;
 mod attach_scan;
 pub mod attach_tabs;
 mod attention;
+pub mod cli_output;
+pub mod compat;
 pub mod component_restart;
 pub mod config;
 mod control;
+pub mod crash_record;
 pub mod daemon_lock;
+pub mod daemon_log;
 pub mod default_space;
 pub mod dir_list;
 mod domain;
@@ -37,20 +60,30 @@ mod layout;
 mod layout_file;
 mod live;
 pub mod login;
+#[cfg(all(target_os = "linux", feature = "logind"))]
+pub mod logind_inhibit;
 pub mod mail_liveness;
 pub mod mailbox;
 mod pane_log;
 mod pane_log_persist;
+pub mod pane_stream;
 mod process_lock;
 pub mod procinfo;
 pub mod program_resume;
+pub mod resume_report;
+mod rlimit;
+#[cfg(unix)]
+pub use rlimit::raise_nofile_limit;
 pub mod prompt_idle;
 pub mod pty_holder;
 pub mod pty_holder_frame;
 pub mod release_update;
 pub mod remote_catalog;
 mod remote_size;
+#[cfg(windows)]
+pub mod session_end;
 pub mod session_name;
+pub mod shutdown_signals;
 pub mod space_autosave;
 pub mod space_team;
 pub mod space_template;
@@ -60,6 +93,7 @@ pub mod uninstall;
 pub mod update;
 pub mod walkthrough;
 pub mod workspace;
+pub mod workspace_snapshots;
 
 pub use attach_scan::{
     attach_targets_session, classify_attach, parse_attach_client, scan_attach_clients,
@@ -75,7 +109,7 @@ pub use control::{
     MailAttentionState, MailInjectDiagnostic, MailInjectOutcome, MailWake, MutationAck,
     OverlayKind, OverlayRun, PaneContent, PaneEvent, PaneGeometry, PaneInputLedger, PaneLogFrame,
     PaneOverlay, PaneSnapshot, PaneStyled, PaneWriteSubmit, RuntimeDirMiss, SessionSnapshot,
-    Snapshot, SocketLiveness, SpawnSpec, StyleRun, WindowBounds, WindowSnapshot,
+    ShutdownTrigger, Snapshot, SocketLiveness, SpawnSpec, StyleRun, WindowBounds, WindowSnapshot,
     CONTROL_STALE_SKIP_MAX, MAIL_ATTENTION_CELL, MAIL_INJECT_DIRTY_IDLE_MS,
     MAIL_INJECT_INPUT_IDLE_MS, MAIL_INJECT_NUDGE_DELAY_MS, MAIL_INJECT_PAYLOAD,
     MAX_PANE_STATE_BYTES, PMUX_MAIL_NOTIFICATION, PROTOCOL_VERSION,

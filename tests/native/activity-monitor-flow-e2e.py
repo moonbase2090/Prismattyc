@@ -52,6 +52,9 @@ class Failed(AssertionError):
     pass
 
 
+# A Windows pane holder's disconnect grace (pty_holder::DISCONNECT_GRACE_MS).
+PANE_HOLDER_GRACE_S = 3
+
 def monitor_cell_point(status, pane, frame, pixels, column, row):
     """Map a monitor cell to the native client's screen coordinates."""
     attachments = {item["pane_id"]: item["remote_pane_id"] for item in status["current_panes"]}
@@ -680,10 +683,35 @@ class Flow:
         Returns what was still running from this build's binaries after
         both trees were stopped, after killing it too.
         """
+        # The app adopts the daemon with a supervisor when it starts, and a
+        # supervisor restarts a daemon that is killed. Stop the server in
+        # order first, which ends its supervisor too; then kill what is left.
+        record = {}
+        try:
+            done = subprocess.run([str(self.bins / f"pmux{EXE}"), "stop"], env=self.env, capture_output=True,
+                                  text=True, encoding="utf-8", timeout=30)
+            record["stop"] = {"exit": done.returncode, "stdout": done.stdout[-2000:], "stderr": done.stderr[-2000:]}
+        except (OSError, subprocess.TimeoutExpired) as error:
+            record["stop"] = {"error": repr(error)}
+        record["after_stop"] = self.leftovers(detail=True)
         for process in (self.host, self.daemon):
             if process and process.poll() is None:
                 kill_tree(process)
-        time.sleep(1)
+        # On Windows each pane's program lives in a holder (`pmuxd
+        # --pty-holder`). After an orderly stop the server is gone, so the
+        # holders are no longer in its process tree; each ends its program and
+        # exits once its disconnect grace (DISCONNECT_GRACE_MS, 3 s) runs out.
+        # Wait for that, bounded, and record how long it took.
+        started = time.monotonic()
+        deadline = started + PANE_HOLDER_GRACE_S + 5
+        while self.leftovers() and time.monotonic() < deadline:
+            time.sleep(0.25)
+        record["settled_after_s"] = round(time.monotonic() - started, 2)
+        record["after_kill"] = self.leftovers(detail=True)
+        # What is left and where it came from, so a failure names the process.
+        (self.out / "teardown.json").write_text(json.dumps(record, indent=2) + "\n")
+        if record["after_kill"]:
+            print("TEARDOWN " + json.dumps(record), flush=True)
         swept = self.leftovers()
         for pid, command in swept:
             kill_pid(pid)
@@ -691,9 +719,31 @@ class Flow:
             (self.out / "native-input.json").write_text(json.dumps(self.keys.diagnostics, indent=2) + "\n")
         return [command for _, command in swept]
 
-    def leftovers(self):
-        """Processes still running from this build's binaries, as (pid, command)."""
+    def leftovers(self, detail=False):
+        """Processes still running from this build's binaries, as (pid, command).
+
+        With detail, a list of {pid, parent, command line} instead.
+        """
         bins = str(self.bins)
+        if detail:
+            if WINDOWS:
+                script = ("Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and "
+                          f"$_.ExecutablePath.StartsWith('{bins}', 'OrdinalIgnoreCase') }} | "
+                          "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }")
+                out = subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                                     capture_output=True, text=True, timeout=60).stdout
+            else:
+                rows = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="], capture_output=True,
+                                      text=True).stdout.splitlines()
+                out = "\n".join("\t".join(row.split(None, 2)) for row in rows
+                                if len(row.split(None, 2)) == 3 and row.split(None, 2)[2].startswith(bins + os.sep))
+            found = []
+            for line in out.splitlines():
+                pid, _, rest = line.partition("\t")
+                parent, _, command = rest.partition("\t")
+                if pid.strip().isdigit() and int(pid) != os.getpid():
+                    found.append({"pid": int(pid), "parent": parent.strip(), "command": command.strip()})
+            return found
         if WINDOWS:
             script = ("Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and "
                       f"$_.ExecutablePath.StartsWith('{bins}', 'OrdinalIgnoreCase') }} | "

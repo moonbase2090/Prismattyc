@@ -84,6 +84,14 @@ impl DaemonLock {
         .then_some(pid)
     }
 
+    /// The process recorded as holding the instance lock, while it is held.
+    pub fn recorded_holder_pid(socket: &Path) -> Option<u32> {
+        if !Self::is_held(socket).ok()? {
+            return None;
+        }
+        crate::process_lock::recorded_pid(&socket.with_extension("lock"))
+    }
+
     pub fn holder_description(socket: &Path) -> String {
         crate::process_lock::holder(&socket.with_extension("lock"))
     }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Full Settings rows now show each setting's resolved effective value (such as `bars (default)`, active default keybinding chords, and RGB swatches with `#hex` values for theme colors) instead of repeating boilerplate timing and interaction hints in the middle column. Reload timing, interaction hints, config key, and the full untruncated description now appear in a shared detail card at the bottom of the panel.
+
 ### Fixed
 
 - Reconciled Command Palette and Full Settings hints and layout: the Command Palette now shows a single consistent `←/→ filter` hint on the chip bar (removing the conflicting `C-←/→ filter` footer copy) and wraps long Graphite detail-box descriptions across two lines without mid-word clipping; Full Settings detail editors no longer repeat navigation hints in both header and footer and now show context-aware footers for root, detail editor, text input, and key-capture modes; and the Plug-ins section keeps the `←/→ sections` hint on row 0 while moving the raw daemon socket path to a non-focusable secondary detail line inside a plug-in's detail view.

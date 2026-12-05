@@ -9454,6 +9454,7 @@ fn rasterize_frame(
                     _ => "Enter open here · Shift+Enter new Space".into(),
                 },
                 config_key: format!("session {}", entry.session),
+                meta_line: None,
             });
         let detail = attach_detail.or_else(|| {
             host.terminal_targets
@@ -9468,6 +9469,7 @@ fn rasterize_frame(
                     text: entry.detail.clone(),
                     chords: String::new(),
                     config_key: String::new(),
+                    meta_line: None,
                 })
         });
         let frame = PaletteFrame {
@@ -9603,6 +9605,7 @@ fn rasterize_frame(
             } else {
                 PaletteLayoutMode::ContentFit
             };
+            let settings_detail = host.settings.as_ref().and_then(settings::Panel::detail);
             let frame = PaletteFrame {
                 layout_mode,
                 query: None,
@@ -9614,7 +9617,7 @@ fn rasterize_frame(
                     || host.space_panel.as_ref().map_or(0, |panel| panel.scroll),
                     |panel| panel.scroll,
                 ),
-                detail: None,
+                detail: settings_detail.as_ref(),
                 footer: host.settings.as_ref().map_or(
                     "Enter select · Esc close · ↑↓ move",
                     settings::Panel::footer,

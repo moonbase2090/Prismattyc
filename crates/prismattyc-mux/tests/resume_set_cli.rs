@@ -174,7 +174,7 @@ fn diagnostics(root: &Path) -> String {
     out.push_str(&format!("server log:\n{log}\n"));
     out.push_str(&format!(
         "live resume record: {:?}\n",
-        pane_record(&root.join("pmux.sock"))
+        pane_record(&root.join("pmux.sock"), Duration::ZERO)
     ));
     saved(root, &mut out);
     out
@@ -223,6 +223,7 @@ fn start_pane(server: &Server) {
 
 fn pane_record(
     socket: &Path,
+    timeout: Duration,
 ) -> anyhow::Result<Option<prismattyc_mux::program_resume::ResumeRecord>> {
     let mut client = TeamClient::connect(socket)?;
     client.call(|request_id, client_id| ControlRequest::AcquireLease {
@@ -231,15 +232,21 @@ fn pane_record(
         client_id,
         pane_id: 2,
     })?;
-    let pane = client
-        .snapshot()?
-        .sessions
-        .into_iter()
-        .flat_map(|s| s.windows)
-        .flat_map(|w| w.panes)
-        .find(|p| p.id == 2)
-        .ok_or_else(|| anyhow::anyhow!("work pane missing from snapshot"))?;
-    Ok(pane.resume)
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let pane = client
+            .snapshot()?
+            .sessions
+            .into_iter()
+            .flat_map(|s| s.windows)
+            .flat_map(|w| w.panes)
+            .find(|p| p.id == 2)
+            .ok_or_else(|| anyhow::anyhow!("work pane missing from snapshot"))?;
+        if pane.resume.is_some() || std::time::Instant::now() >= deadline {
+            return Ok(pane.resume);
+        }
+        std::thread::yield_now();
+    }
 }
 
 // A terminal status query follows the report on the same PTY stream. Its
@@ -261,7 +268,7 @@ fn send_and_check_record(server: &Server, command: &str, phase: &str, wanted: &P
         "terminal status after {phase}"
     );
     assert_eq!(
-        pane_record(&server.socket)
+        pane_record(&server.socket, Duration::from_secs(5))
             .expect("pane snapshot")
             .map(|record| record.argv),
         Some(vec!["/bin/bash".into(), wanted.to_str().unwrap().into()]),

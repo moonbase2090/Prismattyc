@@ -196,6 +196,7 @@ pub(crate) enum Verdict {
 
 /// Check one report body against `token`. The MAC is checked before anything
 /// else is read. `last_time` gives the last accepted time for a pid.
+#[cfg(test)]
 pub(crate) fn check(
     body: &[u8],
     token: &str,
@@ -205,6 +206,10 @@ pub(crate) fn check(
     let Some(message) = message_with_valid_mac(body, token) else {
         return Verdict::Ignored("missing or wrong mac");
     };
+    check_message(message, now, last_time)
+}
+
+fn check_message(message: &[u8], now: u64, last_time: impl Fn(u32) -> Option<u64>) -> Verdict {
     // A pair without `=` keeps an empty key, so the strict pass rejects it.
     let pairs: Vec<(&[u8], &[u8])> = message
         .split(|byte| *byte == b':')
@@ -399,13 +404,23 @@ impl OwnerLookup for SystemLookup {
     }
 
     fn pane_authority(&self) -> Result<(), &'static str> {
+        self.authority_for(
+            self.root
+                .and_then(crate::procinfo::pane_processes)
+                .as_deref(),
+        )
+    }
+}
+
+impl SystemLookup {
+    fn authority_for(&self, members: Option<&[u32]>) -> Authority {
         let server = crate::procinfo::process_facts(std::process::id())
             .ok()
             .flatten()
             .ok_or(UNCHECKED);
         pane_authority(
             self.root,
-            crate::procinfo::pane_processes,
+            |_| members.map(<[u32]>::to_vec),
             |pid| {
                 crate::procinfo::process_facts(pid).map_err(|()| {
                     match (self.identity(pid), self.server_uid()) {
@@ -543,17 +558,134 @@ impl Distrust {
 
 type Authority = Result<(), &'static str>;
 
-fn sample_authority(root: u32) -> std::sync::mpsc::Receiver<Authority> {
+#[derive(Debug)]
+struct PendingReport {
+    action: Verdict,
+    time: u64,
+}
+
+impl PendingReport {
+    fn pid(&self) -> Option<u32> {
+        match self.action {
+            Verdict::Set { pid, .. } | Verdict::Clear { pid, .. } => Some(pid),
+            Verdict::Rejected { pid, .. } => pid,
+            Verdict::Ignored(_) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OwnerInfo {
+    identity: Option<crate::procinfo::ProcessIdentity>,
+    executable: Option<PathBuf>,
+    in_pane: bool,
+}
+
+#[derive(Debug)]
+struct InspectedOwners {
+    authority: Authority,
+    uid: Option<u32>,
+    owners: BTreeMap<u32, OwnerInfo>,
+}
+
+impl OwnerLookup for InspectedOwners {
+    fn identity(&self, pid: u32) -> Option<crate::procinfo::ProcessIdentity> {
+        self.owners.get(&pid)?.identity
+    }
+    fn executable(&self, pid: u32) -> Option<PathBuf> {
+        self.owners.get(&pid)?.executable.clone()
+    }
+    fn in_pane(&self, pid: u32) -> bool {
+        self.owners.get(&pid).is_some_and(|owner| owner.in_pane)
+    }
+    fn server_uid(&self) -> Option<u32> {
+        self.uid
+    }
+    fn pane_authority(&self) -> Authority {
+        self.authority
+    }
+}
+
+impl InspectedOwners {
+    fn read(
+        system: &dyn OwnerLookup,
+        pids: impl Iterator<Item = u32>,
+        members: impl FnOnce() -> Option<Vec<u32>>,
+        authority: impl FnOnce(Option<&[u32]>) -> Authority,
+    ) -> Self {
+        let members = members();
+        let authority = authority(members.as_deref());
+        let mut owners = BTreeMap::new();
+        for pid in pids {
+            owners.entry(pid).or_insert_with(|| {
+                let in_pane = members.as_ref().is_some_and(|list| list.contains(&pid));
+                let mut identity = system.identity(pid);
+                let mut executable = identity.and_then(|_| system.executable(pid));
+                if executable.is_some() && system.identity(pid) != identity {
+                    identity = None;
+                    executable = None;
+                }
+                OwnerInfo {
+                    identity,
+                    executable,
+                    in_pane,
+                }
+            });
+        }
+        Self {
+            authority,
+            uid: system.server_uid(),
+            owners,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Inspection {
+    owners: InspectedOwners,
+    tracked: Option<ResumeOwner>,
+    reports: Vec<PendingReport>,
+}
+
+struct InspectionJob {
+    root: u32,
+    tracked: Option<ResumeOwner>,
+    reports: Vec<PendingReport>,
+    reply: std::sync::mpsc::Sender<Inspection>,
+}
+
+fn inspect(
+    root: u32,
+    tracked: Option<ResumeOwner>,
+    reports: Vec<PendingReport>,
+) -> std::sync::mpsc::Receiver<Inspection> {
     use std::sync::{mpsc, OnceLock};
-    type Job = (u32, mpsc::Sender<Authority>);
-    static WORKER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+    static WORKER: OnceLock<Option<mpsc::Sender<InspectionJob>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<InspectionJob>();
         std::thread::Builder::new()
             .name("pane-resume-inspection".into())
             .spawn(move || {
-                for (root, reply) in rx {
-                    let _ = reply.send(SystemLookup { root: Some(root) }.pane_authority());
+                for job in rx {
+                    let system = SystemLookup {
+                        root: Some(job.root),
+                    };
+                    let pids = job
+                        .reports
+                        .iter()
+                        .filter_map(PendingReport::pid)
+                        .chain(job.tracked.map(|owner| owner.pid));
+                    let owners = InspectedOwners::read(
+                        &system,
+                        pids,
+                        || crate::procinfo::pane_processes(job.root),
+                        |members| system.authority_for(members),
+                    );
+                    let _ = job.reply.send(Inspection {
+                        owners,
+                        tracked: job.tracked,
+                        reports: job.reports,
+                    });
                 }
             })
             .ok()
@@ -561,7 +693,12 @@ fn sample_authority(root: u32) -> std::sync::mpsc::Receiver<Authority> {
     });
     let (reply, result) = mpsc::channel();
     if let Some(worker) = worker {
-        let _ = worker.send((root, reply));
+        let _ = worker.send(InspectionJob {
+            root,
+            tracked,
+            reports,
+            reply,
+        });
     }
     result
 }
@@ -575,7 +712,9 @@ pub(crate) struct PaneResume {
     /// Whether this pane has already logged that it is not trusted.
     pub(crate) distrust_noted: bool,
     distrust: Option<Distrust>,
-    sample: Option<std::sync::mpsc::Receiver<Authority>>,
+    sample: Option<std::sync::mpsc::Receiver<Inspection>>,
+    pending: Vec<PendingReport>,
+    discard_sample_records: bool,
 }
 
 impl PaneResume {
@@ -592,25 +731,109 @@ impl PaneResume {
         self.token.is_some() && self.distrust.is_none()
     }
 
-    pub(crate) fn start_sample(&mut self, root: Option<u32>) {
-        if self.needs_sample() && self.sample.is_none() {
-            self.sample = root.map(sample_authority);
+    pub(crate) fn queue(&mut self, body: &[u8], now: u64) {
+        const MAX_PENDING: usize = 8;
+        let Some(token) = self.token.as_deref() else {
+            return;
+        };
+        let Some(message) = message_with_valid_mac(body, token) else {
+            return;
+        };
+        let action = check_message(message, now, |pid| self.last_time.get(&pid).copied());
+        let time = match &action {
+            Verdict::Ignored(_) => return,
+            Verdict::Set { time, .. } | Verdict::Clear { time, .. } => *time,
+            Verdict::Rejected { .. } => {
+                // A rejected authenticated report has already passed the clock check.
+                let Some(time) = message
+                    .split(|b| *b == b':')
+                    .find_map(|field| field.strip_prefix(b"time="))
+                    .and_then(decimal)
+                else {
+                    return;
+                };
+                time
+            }
+        };
+        let report = PendingReport { action, time };
+        // Consecutive sets for one owner share an inspection. A clear or a report
+        // from another owner is an ordering boundary.
+        if let Some(previous) = self.pending.last_mut() {
+            if matches!((&previous.action, &report.action), (Verdict::Set {pid: a,..}, Verdict::Set {pid: b,..}) if a == b)
+            {
+                if report.time >= previous.time {
+                    *previous = report;
+                }
+                return;
+            }
+        }
+        if self.pending.len() < MAX_PENDING {
+            self.pending.push(report);
+        }
+    }
+
+    pub(crate) fn start_sample(&mut self, root: Option<u32>, periodic: bool) {
+        if self.sample.is_none()
+            && (!self.pending.is_empty()
+                || periodic && (self.needs_sample() || self.record().is_some()))
+        {
+            if let Some(root) = root {
+                let tracked = self.record.as_ref().and_then(|r| r.owner);
+                self.sample = Some(inspect(root, tracked, std::mem::take(&mut self.pending)));
+            }
         }
     }
 
     pub(crate) fn collect_sample(&mut self, wait: bool) {
         let Some(sample) = &self.sample else { return };
         let result = if wait {
-            sample.recv().unwrap_or(Err(UNCHECKED))
+            sample.recv().ok()
         } else {
             match sample.try_recv() {
-                Ok(result) => result,
+                Ok(result) => Some(result),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                Err(_) => Err(UNCHECKED),
+                Err(_) => None,
             }
         };
         self.sample = None;
-        self.observe(result);
+        let discard = std::mem::take(&mut self.discard_sample_records);
+        if let Some(result) = result {
+            if discard {
+                self.observe(result.owners.authority);
+            } else {
+                self.apply_inspection(result);
+            }
+        }
+    }
+
+    fn discard_pending_reports(&mut self) {
+        self.pending.clear();
+        self.discard_sample_records = self.sample.is_some();
+    }
+
+    fn apply_inspection(&mut self, result: Inspection) {
+        self.observe(result.owners.authority);
+        if result.tracked.is_some() && self.record.as_ref().and_then(|r| r.owner) == result.tracked
+        {
+            self.refresh(unix_now(), &result.owners);
+        }
+        for report in result.reports {
+            if report
+                .pid()
+                .and_then(|pid| self.last_time.get(&pid))
+                .is_some_and(|last| report.time < *last)
+            {
+                continue;
+            }
+            match self.apply(report.action, &result.owners) {
+                Outcome::Rejected(reason)
+                | Outcome::PaneNotTrusted {
+                    reason,
+                    first: true,
+                } => eprintln!("pmuxd: program resume report refused: {reason}"),
+                _ => {}
+            }
+        }
     }
 
     fn observe(&mut self, authority: Authority) {
@@ -657,6 +880,8 @@ impl PaneResume {
             distrust,
             distrust_noted,
             sample: None,
+            pending: Vec::new(),
+            discard_sample_records: false,
         }
     }
 
@@ -680,6 +905,7 @@ impl PaneResume {
     /// Install a record saved before a restart. It has no running owner
     /// until the resumed program starts or reports.
     pub(crate) fn restore(&mut self, mut record: ResumeRecord) {
+        self.discard_pending_reports();
         record.owner = None;
         record.exited_at = None;
         record.started_at = None;
@@ -687,15 +913,20 @@ impl PaneResume {
     }
 
     /// Check a report body and apply it.
+    #[cfg(test)]
     pub(crate) fn receive(&mut self, body: &[u8], now: u64, lookup: &dyn OwnerLookup) -> Outcome {
         let Some(token) = self.token.as_deref() else {
             return Outcome::Ignored("no token for this pane");
         };
         let verdict = check(body, token, now, |pid| self.last_time.get(&pid).copied());
+        self.collect_sample(false);
+        self.apply(verdict, lookup)
+    }
+
+    fn apply(&mut self, verdict: Verdict, lookup: &dyn OwnerLookup) -> Outcome {
         if let Verdict::Ignored(reason) = verdict {
             return Outcome::Ignored(reason);
         }
-        self.collect_sample(false);
         let authority = match self.distrust {
             Some(distrust) => Err(distrust.reason()),
             None => lookup.pane_authority(),
@@ -829,11 +1060,13 @@ impl PaneResume {
         record.attempted = true;
         record.started_at = Some(now);
         record.exited_at = None;
+        self.discard_pending_reports();
         true
     }
 
     /// The resume could not start: drop the record so it is not run again.
     pub(crate) fn resume_failed(&mut self) {
+        self.discard_pending_reports();
         self.record = None;
     }
 
@@ -1199,6 +1432,7 @@ mod tests {
     }
 
     struct FakeLookup {
+        id_reads: std::cell::Cell<usize>,
         processes: RefCell<BTreeMap<u32, ProcessIdentity>>,
         exes: RefCell<BTreeMap<u32, PathBuf>>,
         pane: Vec<u32>,
@@ -1221,6 +1455,7 @@ mod tests {
                 })
                 .collect();
             Self {
+                id_reads: std::cell::Cell::new(0),
                 processes: RefCell::new(processes),
                 exes: RefCell::new(BTreeMap::new()),
                 pane: pane.to_vec(),
@@ -1236,6 +1471,7 @@ mod tests {
 
     impl OwnerLookup for FakeLookup {
         fn identity(&self, pid: u32) -> Option<ProcessIdentity> {
+            self.id_reads.set(self.id_reads.get() + 1);
             self.processes.borrow().get(&pid).copied()
         }
         fn executable(&self, pid: u32) -> Option<PathBuf> {
@@ -1460,7 +1696,16 @@ mod tests {
         let mut pane = PaneResume::new(Some(TOKEN.into()), None);
         let (tx, rx) = std::sync::mpsc::channel();
         pane.sample = Some(rx);
-        tx.send(Err(OTHER_USER)).unwrap();
+        tx.send(Inspection {
+            owners: InspectedOwners {
+                authority: Err(OTHER_USER),
+                uid: None,
+                owners: BTreeMap::new(),
+            },
+            tracked: None,
+            reports: vec![],
+        })
+        .unwrap();
         assert_eq!(
             pane.receive(&report, NOW, &lookup),
             Outcome::PaneNotTrusted {
@@ -1483,6 +1728,161 @@ mod tests {
         let mut fresh = PaneResume::new(Some(TOKEN.into()), None);
         assert_eq!(fresh.receive(&report, NOW, &lookup), Outcome::Recorded);
         assert_eq!(fresh.record().unwrap().argv, ["editor"]);
+    }
+
+    #[test]
+    fn published_resume_examples_have_the_expected_dispositions() {
+        let rows = [
+            ("pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b",
+             Verdict::Set {pid:74877,time:NOW,argv:vec!["nvim".into(),"-S".into(),"/home/user/.local/state/nvim/sessions/8f2c1d.vim".into()],cwd:None}),
+            ("pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93",
+             Verdict::Clear{pid:74877,time:NOW}),
+            ("pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1",
+             Verdict::Set{pid:74877,time:NOW,argv:vec!["lazygit".into()],cwd:Some("/home/user/src/project".into())}),
+        ];
+        for (wire, expected) in rows {
+            assert_eq!(check(wire.as_bytes(), TOKEN, NOW, |_| None), expected);
+        }
+        let invalid = [
+            ("pid=74877:time=T:argv=bnZpbQ==:mac=0000", false),
+            ("pid=74877:time=T:argv=bnZpbQ==", false),
+            ("mac=M:pid=74877:time=T:argv=bnZpbQ==", false),
+            ("pid=74877:time=1000000000:argv=bnZpbQ==:mac=M", false),
+            ("pid=74877:argv=bnZpbQ==:mac=M", false),
+            ("pid=74877:time=T:argv=Li9ydW4uc2g=:mac=M", true),
+            ("pid=74877:time=T:argv=bnZpbQ==:clear=1:mac=M", true),
+            (
+                "pid=74877:time=T:argv=bnZpbQ==:cwd=cHJvamVjdA==:mac=M",
+                true,
+            ),
+            ("pid=74877:time=T:argv=bnZpbQ==:need=later:mac=M", true),
+        ];
+        for (example, rejected) in invalid {
+            let example = example.replace("time=T", &format!("time={NOW}"));
+            let wire = if let Some(message) = example.strip_suffix(":mac=M") {
+                signed(message)
+            } else if let Some(message) = example.strip_prefix("mac=M:") {
+                format!("mac={}:{}", mac_hex(message.as_bytes(), TOKEN), message).into_bytes()
+            } else {
+                example
+                    .replace("mac=0000", &format!("mac={}", "0".repeat(64)))
+                    .into_bytes()
+            };
+            match check(&wire, TOKEN, NOW, |_| None) {
+                Verdict::Rejected {
+                    pid: Some(74877), ..
+                } => assert!(rejected),
+                Verdict::Ignored(_) => assert!(!rejected),
+                other => panic!("unexpected disposition: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_authenticated_clear_then_set_survives_unverified_traffic() {
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let mut em = prismattyc_emulator::Emulator::new(40, 2, 0);
+        let clear = signed(&format!("pid=7:time={NOW}:clear=1"));
+        let set = set_report(7, NOW, "editor");
+        let bad = format!("pid=7:time={NOW}:clear=1:mac={}", "0".repeat(64));
+        let packet = |body: &[u8]| [&b"\x1b]7577;"[..], body, &b"\x07"[..]].concat();
+        let mut wire = packet(bad.as_bytes()).repeat(100);
+        wire.extend(packet(&clear));
+        wire.extend(packet(&set));
+        wire.extend(packet(bad.as_bytes()).repeat(100));
+        em.feed_with_resume_handler(&wire, &mut |body| pane.queue(&body, NOW));
+        let reports = std::mem::take(&mut pane.pending);
+        assert!(matches!(
+            reports.as_slice(),
+            [
+                PendingReport {
+                    action: Verdict::Clear { pid: 7, .. },
+                    ..
+                },
+                PendingReport {
+                    action: Verdict::Set { pid: 7, .. },
+                    ..
+                }
+            ]
+        ));
+        let source = FakeLookup::new(&[7]);
+        source.runs(7, "/bin/editor");
+        let owners = InspectedOwners::read(
+            &source,
+            reports.iter().filter_map(PendingReport::pid),
+            || Some(vec![7]),
+            |_| Ok(()),
+        );
+        pane.apply_inspection(Inspection {
+            owners,
+            tracked: None,
+            reports,
+        });
+        let saved = pane.record().unwrap();
+        assert_eq!(saved.argv, ["editor"]);
+        assert_eq!(saved.owner_exe.as_deref(), Some(Path::new("/bin/editor")));
+    }
+
+    #[test]
+    fn a_failed_resume_drops_queued_and_in_flight_reports() {
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let source = FakeLookup::new(&[7]);
+        pane.queue(&set_report(7, NOW, "first"), NOW);
+        let reports = std::mem::take(&mut pane.pending);
+        let owners = InspectedOwners::read(&source, [7].into_iter(), || Some(vec![7]), |_| Ok(()));
+        let (reply, result) = std::sync::mpsc::channel();
+        pane.sample = Some(result);
+        pane.queue(&set_report(7, NOW, "second"), NOW);
+        pane.resume_failed();
+        reply
+            .send(Inspection {
+                owners,
+                tracked: None,
+                reports,
+            })
+            .unwrap();
+        pane.collect_sample(true);
+        assert!(pane.record().is_none());
+        assert!(pane.pending.is_empty());
+        pane.queue(&set_report(7, NOW, "third"), NOW);
+        let reports = std::mem::take(&mut pane.pending);
+        let owners = InspectedOwners::read(&source, [7].into_iter(), || Some(vec![7]), |_| Ok(()));
+        pane.apply_inspection(Inspection {
+            owners,
+            tracked: None,
+            reports,
+        });
+        assert_eq!(pane.record().unwrap().argv, ["third"]);
+    }
+
+    #[test]
+    fn eight_reports_share_one_membership_scan_and_one_owner_read_per_pid() {
+        use std::cell::Cell;
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        for pid in [7, 8, 7, 8, 7, 8, 7, 8] {
+            pane.queue(&set_report(pid, NOW, "editor"), NOW);
+        }
+        let reports = std::mem::take(&mut pane.pending);
+        assert_eq!(reports.len(), 8);
+        let source = FakeLookup::new(&[7, 8]);
+        let scans = Cell::new(0);
+        let owners = InspectedOwners::read(
+            &source,
+            reports.iter().filter_map(PendingReport::pid),
+            || {
+                scans.set(scans.get() + 1);
+                Some(vec![7, 8])
+            },
+            |_| Ok(()),
+        );
+        pane.apply_inspection(Inspection {
+            owners,
+            tracked: None,
+            reports,
+        });
+        assert_eq!(pane.record().unwrap().owner.unwrap().pid, 8);
+        assert_eq!(scans.get(), 1);
+        assert_eq!(source.id_reads.get(), 2);
     }
 
     fn set_report(pid: u32, time: u64, program: &str) -> Vec<u8> {

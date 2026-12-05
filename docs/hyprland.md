@@ -2,7 +2,7 @@
 
 Prismattyc runs natively on Hyprland (wlroots). This page lists what works,
 what Hyprland does compositor-side, and the window rules worth copying.
-Verified on Hyprland 0.55.4, nested and live sessions (PT-124).
+Verified on Hyprland 0.55.4, nested and live sessions.
 
 ## What works out of the box
 
@@ -24,7 +24,7 @@ Verified on Hyprland 0.55.4, nested and live sessions (PT-124).
 ## Transparency
 
 Set `window_opacity` below `1.0` in `config.toml`. On Wayland the host
-presents its own `wl_shm` `ARGB8888` buffers (PT-118), so the desktop shows
+presents its own `wl_shm` `ARGB8888` buffers, so the desktop shows
 through the window ground, gaps, and padding. Text, cursor, badges, and
 explicit SGR backgrounds stay opaque. Pane outlines and pane-local padding
 follow pane opacity. See the support matrix in
@@ -57,5 +57,5 @@ Blur only shows where the window is translucent. Pair the rule with
   attached window shows the pane at the top left and fills the remaining
   frame with the window ground at `window_opacity`. With an alpha-capable
   present path (always the case on Wayland) that frame is see-through
-  rather than a solid border; this is the intended PT-87 look, not a
+  rather than a solid border; this is the intended translucent-frame look, not a
   sizing bug.

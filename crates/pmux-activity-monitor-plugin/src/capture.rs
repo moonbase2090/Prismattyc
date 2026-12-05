@@ -110,7 +110,6 @@ pub(crate) fn render(
         .min(MAX_FRAME_BYTES)
         .saturating_sub(cell_budget);
     let pixels = viewport.pixels.is_some();
-    monitor.load_fonts(pixels);
     let mut mode = monitor.mode(pixels);
     let capture = loop {
         let mut capture = Capture {
@@ -233,6 +232,12 @@ mod tests {
     /// The fleet the reviewed comps were drawn from: four busy seats on this
     /// machine, and a disconnected second host with one stale seat.
     pub(crate) fn comps_fleet() -> anyhow::Result<Monitor> {
+        let mut monitor = cold_comps_fleet()?;
+        monitor.load_fonts(true);
+        Ok(monitor)
+    }
+
+    fn cold_comps_fleet() -> anyhow::Result<Monitor> {
         use crate::model::tests::record_detail;
         use prismattyc_core::AgentId;
         use serde_json::json;
@@ -355,7 +360,7 @@ mod tests {
         monitor.hosts[1].disconnect(NOW - 12_000);
         monitor.ui.motion = false;
         monitor.ui.selected = Some((0, AgentId::new("reviewer")?));
-        // Already on screen, so the next frame loads the fonts and draws Graphite.
+        // A cell frame is already on screen.
         monitor.opened = true;
         Ok(monitor)
     }
@@ -521,13 +526,14 @@ mod tests {
 
     #[test]
     fn the_monitor_opens_in_cells_and_draws_graphite_from_the_next_frame() -> anyhow::Result<()> {
-        let mut monitor = comps_fleet()?;
+        let mut monitor = cold_comps_fleet()?;
         monitor.opened = false;
         // Only the activity lanes, which need no fonts, are pixels at first.
         let first = wide(&mut monitor, MAX_FRAME_BYTES as u32)?;
         let (column, row) = position(&first, "reviewer");
         assert!(covering(&first, column, row).is_none());
         assert!(monitor.fonts_pending(true));
+        assert!(monitor.load_fonts(true));
         let second = wide(&mut monitor, MAX_FRAME_BYTES as u32)?;
         assert!(!monitor.fonts_pending(true));
         let (column, row) = position(&second, "reviewer");
@@ -538,7 +544,8 @@ mod tests {
 
     #[test]
     fn fonts_are_not_loaded_while_pixels_are_off_or_not_shown() -> anyhow::Result<()> {
-        let mut monitor = comps_fleet()?;
+        let mut monitor = cold_comps_fleet()?;
+        assert!(!monitor.load_fonts(false));
         render(
             &mut monitor,
             &viewport(132, 30, None),
@@ -548,6 +555,7 @@ mod tests {
         .map_err(anyhow::Error::msg)?;
         assert!(!monitor.fonts_pending(false));
         monitor.ui.pixels = false;
+        assert!(!monitor.load_fonts(true));
         let off = wide(&mut monitor, MAX_FRAME_BYTES as u32)?;
         let (column, row) = position(&off, "reviewer");
         assert!(covering(&off, column, row).is_none());
@@ -556,6 +564,7 @@ mod tests {
             monitor.fonts_pending(true),
             "no frame so far loaded the fonts"
         );
+        assert!(monitor.load_fonts(true));
         let on = wide(&mut monitor, MAX_FRAME_BYTES as u32)?;
         assert!(covering(&on, column, row).is_some());
         Ok(())
@@ -607,6 +616,7 @@ mod tests {
     fn actual_monitor_cells_and_rgba_lanes_cross_the_typed_adapter() -> anyhow::Result<()> {
         let mut monitor = Monitor::new(vec!["fixture".into()], Palette::DARK, 1_700_000_000_000);
         monitor.opened = true;
+        monitor.load_fonts(true);
         monitor.hosts[0].apply(
             page_in(
                 "e",

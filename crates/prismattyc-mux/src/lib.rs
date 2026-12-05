@@ -39,6 +39,7 @@ pub mod config;
 mod control;
 pub mod crash_record;
 pub mod daemon_lock;
+pub mod daemon_log;
 pub mod default_space;
 pub mod dir_list;
 mod domain;
@@ -68,6 +69,7 @@ pub mod pane_stream;
 mod process_lock;
 pub mod procinfo;
 pub mod program_resume;
+pub mod resume_report;
 mod rlimit;
 #[cfg(unix)]
 pub use rlimit::raise_nofile_limit;

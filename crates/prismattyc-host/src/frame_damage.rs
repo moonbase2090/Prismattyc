@@ -551,9 +551,13 @@ fn strip_markers_of(snapshot: &ChromeSnapshot) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// True when pulse step or strip markers changed.
+/// True when the pulse step, the strip markers or the hovered sidebar control
+/// changed. A hover only damages its old and new boxes; the sidebar painter
+/// still has to run on that frame, or the old highlight stays on screen.
 pub(crate) fn strip_chrome_changed(prior: &ChromeSnapshot, current: &ChromeSnapshot) -> bool {
-    prior.pulse_step != current.pulse_step || strip_markers_of(prior) != strip_markers_of(current)
+    prior.pulse_step != current.pulse_step
+        || strip_markers_of(prior) != strip_markers_of(current)
+        || prior.hover_boxes != current.hover_boxes
 }
 
 /// Graphite pane-header running bit. Kept out of [`ChromeSnapshot::boxes`] so
@@ -2001,6 +2005,29 @@ mod tests {
             compose_frame_damage(Some(&layout), &layout, Some(&prior), &current, &[], false);
         assert_eq!(damage, FrameDamage::Rects(vec![old_row, new_row]));
         assert!(!empty_partial_skips_paint(false, &damage, true));
+    }
+
+    #[test]
+    fn a_hover_move_repaints_the_sidebar_on_a_partial_frame() {
+        // New tab to New space: one hover box before and after, so nothing
+        // else promotes the frame to full. The sidebar painter must still run.
+        let prior = ChromeSnapshot {
+            hover_boxes: vec![PixelRect::new(0, 1898, 686, 60)],
+            ..ChromeSnapshot::default()
+        };
+        let current = ChromeSnapshot {
+            hover_boxes: vec![PixelRect::new(0, 1958, 686, 60)],
+            ..ChromeSnapshot::default()
+        };
+        assert!(strip_chrome_changed(&prior, &current));
+        assert!(should_paint_tab_strip(
+            true,
+            44,
+            false,
+            strip_chrome_changed(&prior, &current)
+        ));
+        assert!(strip_chrome_changed(&prior, &ChromeSnapshot::default()));
+        assert!(!strip_chrome_changed(&prior, &prior));
     }
 
     #[test]

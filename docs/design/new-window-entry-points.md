@@ -180,6 +180,8 @@ In order. Each is a separate small PR with a test that fails before the fix.
    of the focused window's Space, so New Session there is owned by it, or
    keep it bare and show that it is outside every Space. This is a product
    choice; see the open questions.
+   [Recoverable untitled work for New Window](new-window-untitled-work.md)
+   plans the first of these as a draft Space per window.
 6. **`panes` on later windows** (finding 6). Either apply it to the first
    window only, or change the reload message. Leaf.
 7. **Fix the stale comment** (finding 7) in the same PR as any of the above.

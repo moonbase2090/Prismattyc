@@ -1,4 +1,4 @@
-//! Pure command-palette state and keyboard behavior (PT-92, direction C):
+//! Pure command-palette state and keyboard behavior (design direction C):
 //! a query row, filter chips, a RECENT section, a MATCHES section, and a
 //! detail box for the selected row. No pixels here; `raster.rs` paints the
 //! [`PaletteView`] this module builds.
@@ -715,7 +715,7 @@ pub fn save_recent(path: &Path, recent: &[Action]) -> std::io::Result<()> {
     std::fs::write(path, json)
 }
 
-/// Palette overlay over saved spaces (PT-89).
+/// Palette overlay over saved spaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpacePickerKind {
     Open,
@@ -781,7 +781,7 @@ pub enum SpacePickerVerdict {
     Confirmed(String),
 }
 
-/// Shared keyboard state for the chip and pane context menus (PT-214/PT-215).
+/// Shared keyboard state for the chip and pane context menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuKind {
     SpaceChip,

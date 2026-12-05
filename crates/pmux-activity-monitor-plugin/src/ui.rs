@@ -4105,9 +4105,9 @@ mod tests {
             .unwrap();
         for record in &mut seat.history {
             let (task, tool, file, command, duration_ms, exit_code) = match record.sequence {
-                6 => ("PT-107", None, None, None, None, None),
+                6 => ("ABC-107", None, None, None, None, None),
                 7 => (
-                    "PT-108",
+                    "ABC-108",
                     Some("Edit"),
                     Some("src/lib.rs"),
                     None,
@@ -4115,7 +4115,7 @@ mod tests {
                     Some(0),
                 ),
                 8 => (
-                    "PT-108",
+                    "ABC-108",
                     Some("Bash"),
                     None,
                     Some("cargo test --locked"),
@@ -4150,7 +4150,7 @@ mod tests {
         let (text, ..) = draw(&mut monitor, 140, 24);
         let started = text.find("command_started").unwrap();
         let edit = text.find("edit_finished").unwrap();
-        let rule = text.find("── task PT-107").unwrap();
+        let rule = text.find("── task ABC-107").unwrap();
         let turn = text.find("turn_started").unwrap();
         assert!(started < edit && edit < rule && rule < turn, "{text}");
         assert!(text.contains("cargo test --locked"), "{text}");

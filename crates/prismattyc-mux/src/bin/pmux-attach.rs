@@ -74,7 +74,7 @@ const LEASE_IDLE: Duration = Duration::from_millis(750);
 /// an app overlay). Same linger as the host chord strip. Chip fill is the
 /// host focus-border color (`PRISMATTYC_FOCUS_BORDER` / `focus_border`).
 const ATTACH_TOAST_LINGER: Duration = Duration::from_millis(3000);
-/// How often attach re-reads space file mtimes (PT-205). Not every poll.
+/// How often attach re-reads space file mtimes. Not every poll.
 const SPACE_STAMP_INTERVAL: Duration = Duration::from_secs(1);
 /// Socket read/write budget for one attach control request.
 /// Hang-prevention for the TTY poll loop, not an operation SLA.
@@ -334,7 +334,7 @@ impl Client {
 
     /// Read until `request_id` arrives. Skip lower ids (orphaned replies
     /// after a timed-out `request`). Fail on a higher id. Bound the skips
-    /// so a silent stream cannot spin (PT-286).
+    /// so a silent stream cannot spin.
     fn read_matching(&mut self, request_id: u64) -> Result<ControlResponse> {
         let mut skipped = 0u32;
         loop {
@@ -379,7 +379,7 @@ impl Client {
 #[cfg(test)]
 static REQUEST_ERRS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Log line for a failed attach control request (PT-288).
+/// Log line for a failed attach control request.
 /// `session` is `-` when snapshot has not named the session yet (startup
 /// SwitchSession before `pane_session_name` runs).
 fn request_err_line(
@@ -395,7 +395,7 @@ fn request_err_line(
 }
 
 /// Keep the `Ok` payload. Log `Err` and return `None` so callers do not
-/// treat a timed-out request as success (PT-288).
+/// treat a timed-out request as success.
 fn keep_request_ok<T>(
     op: &str,
     pane_id: u64,
@@ -493,7 +493,7 @@ fn snapshot_request(request_id: u64) -> ControlRequest {
     }
 }
 
-/// PT-286 box probe: orphan two Snapshot replies, then request one more.
+/// Stale-reply probe: orphan two Snapshot replies, then request one more.
 /// Drain must skip the stale ids so this request succeeds. Two behind
 /// matches the live failure (read 225525 while awaiting 225527).
 fn run_drain_probe(client: &mut Client) -> Result<()> {
@@ -856,7 +856,7 @@ fn pane_guest_status(snapshot: &Snapshot, pane_id: u64) -> Option<String> {
             .find(|pane| pane.id == pane_id)
             .and_then(|pane| {
                 // The chrome slot shows the guest status; a pane title
-                // (PT-128) fills it when no status is set.
+                // fills it when no status is set.
                 pane.status
                     .clone()
                     .or_else(|| Some(pane.title.clone()).filter(|title| !title.is_empty()))
@@ -934,7 +934,7 @@ fn space_lists_session(dir: &Path, name: &str, session: &str) -> bool {
         .any(|listed| listed == session)
 }
 
-/// Disk-backed space name for attach chrome (PT-205).
+/// Disk-backed space name for attach chrome.
 ///
 /// `hint` (`--space` / `$PMUX_SPACE`) wins only when that file exists and
 /// lists `session`. Otherwise the first `spaces/*.json` that lists it
@@ -976,7 +976,7 @@ fn spaces_dir_stamp(dir: &Path) -> Option<SystemTime> {
 }
 
 /// Nested under `prismattyc-host` (`PRISMATTYC_HOST=1`). The rail and tab
-/// title already name the space and session (PT-208).
+/// title already name the space and session.
 fn under_host() -> bool {
     matches!(
         std::env::var("PRISMATTYC_HOST").as_deref(),
@@ -985,8 +985,8 @@ fn under_host() -> bool {
 }
 
 /// Identity overlay is space-attach chrome. A plain attach has no row.
-/// A hinted attach whose file is gone may show `session X` (PT-205).
-/// Under the host, the overlay is omitted (PT-208).
+/// A hinted attach whose file is gone may show `session X`.
+/// Under the host, the overlay is omitted.
 fn space_attach_identity(
     hinted: bool,
     under_host: bool,
@@ -2165,7 +2165,7 @@ struct AttachChrome<'a> {
     /// MailAttention letter occupies row 1 col 1; identity starts after it.
     mail_letter: bool,
     /// Nested under `prismattyc-host`. Scroll chrome matches the host
-    /// inverse chip and right-edge bar (PT-306 fallback).
+    /// inverse chip and right-edge bar (fallback).
     host_nested: bool,
 }
 
@@ -2203,7 +2203,7 @@ fn append_live_chrome(out: &mut Vec<u8>, cols: u32, chrome: AttachChrome<'_>) {
         let _ = write!(out, "\x1b[1;1H\x1b[0m{shown}");
     } else if let Some(identity) = chrome.identity.filter(|text| !text.is_empty()) {
         // Row 1 col 1 is the MailAttention letter. Write a space at col 2
-        // so the glyph does not touch the identity text (PT-209).
+        // so the glyph does not touch the identity text.
         let (start_col, gap) = if chrome.mail_letter {
             (MAIL_CELL_COLS as u32 + 1, " ")
         } else {
@@ -2384,7 +2384,7 @@ fn mail_letter_overlay_bytes() -> Vec<u8> {
     out
 }
 
-/// OSC 2 title the host reads per pane (PT-148): the guest status or pane
+/// OSC 2 title the host reads per pane: the guest status or pane
 /// title when one is set, else the `pmux: NAME` base; a mail suffix while
 /// letters wait. The host drops the base form and keeps the label.
 fn mail_title_osc(session_name: Option<&str>, label: Option<&str>, depth: u32) -> Vec<u8> {
@@ -2463,7 +2463,7 @@ fn append_attach_toast(
 /// Nested copy-mode chip text.
 ///
 /// An empty live query omits `0/0`. A typed query with no matches
-/// shows `0/0`. Unit tests cover both match guards (PT-306).
+/// shows `0/0`. Unit tests cover both match guards.
 fn scroll_copy_suffix(scroll: &ScrollState) -> String {
     if !scroll.copy_mode {
         return String::new();
@@ -2501,7 +2501,7 @@ fn host_nested_scroll_chip(offset: u32, max: u32, suffix: &str) -> String {
 /// `offset == 0` is the live tail (thumb at the bottom).
 ///
 /// `||`→`&&` and `/`→`*` mutants are follow-up coverage
-/// (PT-306 mux scrollbar/seat-route), not the log-replica core.
+/// (mux scrollbar and seat route), not the log-replica core.
 #[mutants::skip]
 fn host_nested_scrollbar_thumb(rows: usize, offset: u32, max: u32) -> (usize, usize) {
     let rows = rows.max(1);
@@ -2518,7 +2518,7 @@ fn host_nested_scrollbar_thumb(rows: usize, offset: u32, max: u32) -> (usize, us
 /// Nested fallback scrollbar + inverse chip.
 ///
 /// Thumb-row comparisons (`>=`→`<`, `<`→`<=`) are follow-up coverage
-/// (PT-306 mux scrollbar/seat-route), not the log-replica core.
+/// (mux scrollbar and seat route), not the log-replica core.
 #[allow(clippy::too_many_arguments)]
 #[mutants::skip]
 fn append_host_nested_scroll_chrome(
@@ -2801,7 +2801,7 @@ fn drain_events(
                     } = &envelope.event
                     {
                         // Status-or-title lives in one slot; a fresh
-                        // snapshot resolves which one shows (PT-128).
+                        // snapshot resolves which one shows.
                         if *changed_pane == pane_id {
                             title_changed = true;
                         }
@@ -4563,7 +4563,7 @@ enum AttachKey {
     PrevSession,
     JumpSession(u8),
     EnterScroll,
-    /// C-\ a: cycle named arrangements (PT-132).
+    /// C-\ a: cycle named arrangements.
     Arrange,
     Nav {
         kind: NavKey,
@@ -4902,7 +4902,7 @@ fn write_as_controller(ctx: &mut InputCtx<'_>, data: String) -> Result<()> {
                 // A `pmux send --force` took and released the lease while
                 // this attach was blocked in poll: the local flag is stale
                 // and the write went lease-free into the forced partial
-                // line (PT-140). Re-acquire and retry once so the
+                // line. Re-acquire and retry once so the
                 // overlapping key is not dropped.
                 retried = true;
                 *ctx.controller = false;
@@ -5493,7 +5493,7 @@ fn handle_input(ctx: &mut InputCtx<'_>, bytes: &[u8]) -> Result<bool> {
 }
 
 // --json / --styled-json --watch stay on a 50 ms ReadPane poll. Event-driven
-// SubscribePane paint is the TTY attach path only (PT-113).
+// SubscribePane paint is the TTY attach path only.
 fn dump_json(client: &mut Client, client_id: u64, pane_id: u64, watch: bool) -> Result<()> {
     let mut previous_revision = None;
     loop {
@@ -9399,7 +9399,7 @@ mod tests {
 
     fn space_fixture_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "pt-205-space-{}-{}",
+            "attach-space-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

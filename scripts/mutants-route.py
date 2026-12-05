@@ -521,7 +521,7 @@ class Runner:
         ok, summary = self.gate.check_host_headroom(text, min_free, max_swap)
         print(f"{label}: {summary}", flush=True)
         if not ok:
-            raise ValueError(f"{summary} (PT-305)")
+            raise ValueError(f"{summary}")
 
     def cleanup_scratch(self):
         tmp = os.environ.get("TMPDIR")

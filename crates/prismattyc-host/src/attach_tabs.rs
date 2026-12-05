@@ -23,7 +23,7 @@ pub use prismattyc_mux::attach_tabs::{
 ///
 /// Each pane is a mux session id or `None` for a local-shell pane.
 /// Local-shell panes are skipped. A tab with no remaining sessions is
-/// omitted. A PT-68 placeholder is not a collapse: keep its session.
+/// omitted. A gone-pane placeholder is not a collapse: keep its session.
 pub fn records_from_live_tabs<I>(
     tabs: I,
     selected: usize,
@@ -81,7 +81,7 @@ where
     }
 }
 
-/// Update only selection on an existing cache (child-exit; PT-68).
+/// Update only selection on an existing cache (child-exit).
 pub fn overlay_selection(
     file: &mut AttachTabsFile,
     live_sessions: &[String],

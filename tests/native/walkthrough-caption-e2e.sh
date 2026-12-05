@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PT-295: double-click [show me] must advance the caption by one and
+# Double-click [show me] must advance the caption by one and
 # must not skip. Accept the required session name after the clicks.
 # Host driver: tests/native/docker/run.sh walkthrough-caption-e2e.
 set -euo pipefail

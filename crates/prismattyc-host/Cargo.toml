@@ -59,7 +59,7 @@ arboard = { version = "3.6", default-features = false, features = [
     "image-data",
     "wayland-data-control",
 ] }
-# PT-118: native Wayland alpha present (wl_shm ARGB8888 on the winit
+# Native Wayland alpha present (wl_shm ARGB8888 on the winit
 # surface). Versions must stay in lockstep with winit's Wayland stack so the
 # guest backend wraps the same libwayland connection.
 rustix = { version = "1.1", features = ["event", "fs"] }

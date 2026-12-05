@@ -544,12 +544,12 @@ fn paint_in_real_window(restore_only: bool, damage_only: bool) {
             let probe = PresentBackend::Probe;
             assert!(!probe.carries_alpha(&host.window));
             assert!(host.window.inner_size().width > 0);
-            let _ = host.emulator.feed(b"PT-283 real window");
+            let _ = host.emulator.feed(b"real window");
             assert_eq!(host.render_frame.cells_painted, 0);
             let paint_started = Instant::now();
             App::paint(host).unwrap();
             eprintln!(
-                "PT283 window_create={window_created:?} paint={:?}",
+                "real window window_create={window_created:?} paint={:?}",
                 paint_started.elapsed()
             );
             assert!(host.present.is_some(), "paint must restore its backend");

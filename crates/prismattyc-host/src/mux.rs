@@ -235,7 +235,7 @@ pub(crate) struct HostGeom {
     pub top_chrome_px: usize,
     /// Pane arrangement header below the tab strip.
     pub pane_header_px: usize,
-    /// Right gutter reserved for the host scrollbar (PT-80). Subtracted from
+    /// Right gutter reserved for the host scrollbar. Subtracted from
     /// the content box before PTY cols. Zero when `inner_pad` already fits
     /// `SCROLLBAR_GUTTER_PX` (the bar sits in the right padding).
     pub scrollbar_gutter_px: usize,
@@ -245,7 +245,7 @@ pub(crate) struct HostGeom {
     pub slack_x: usize,
     /// Vertical counterpart of [`Self::slack_x`].
     pub slack_y: usize,
-    /// Spaces rail edge (PT-91). `Off` reserves nothing.
+    /// Spaces rail edge. `Off` reserves nothing.
     pub rail_side: RailSide,
     /// Reserved thickness of the spaces rail: a row height on the bottom or
     /// top edge, `rail_chip_cols` cells on the left or right edge.
@@ -309,7 +309,7 @@ pub(crate) fn scrollbar_gutter_for(inner_pad: usize) -> usize {
     }
 }
 
-/// Palette / `[keys]` retile of the current tab's existing panes (PT-70).
+/// Palette / `[keys]` retile of the current tab's existing panes.
 /// None of these spawn or close a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayoutPreset {
@@ -370,7 +370,7 @@ pub(crate) enum ArrangeOutcome {
     Unchanged,
 }
 
-/// Attach pane after its child exited (PT-68).
+/// Attach pane after its child exited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Placeholder {
     pub reason: String,
@@ -397,30 +397,30 @@ pub(crate) struct TabInfo {
     pub unseen: bool,
     pub active: bool,
     pub attention: bool,
-    /// The client-local zoom (PT-57) hides this tab's other panes.
+    /// The client-local zoom hides this tab's other panes.
     pub zoomed: bool,
     /// Pane handles ([`pane_handle_w`] wide) at the left of the chip when the tab has
-    /// more than one pane (PT-69). Zero means the chip is the only handle.
+    /// more than one pane. Zero means the chip is the only handle.
     pub handles: usize,
     /// Handle index for the focused pane, when this tab has pane handles.
     pub focused_handle: Option<usize>,
-    /// Hover label per handle (PT-148/PT-160): the pane title, else the
+    /// Hover label per handle: the pane title, else the
     /// attach name, else the attach session, else `pane N`. Same length as
     /// `handles`.
     pub handle_titles: Vec<String>,
     /// Per-handle live output (`is_active()`). Same length as `handles`.
     pub handle_active: Vec<bool>,
-    /// Focused pane OSC title when set (PT-148 / PT-190). Single-pane tabs
+    /// Focused pane OSC title when set. Single-pane tabs
     /// always carry it; selected multi-pane tabs carry the focused pane.
     pub pane_title: Option<String>,
     pub git_label: Option<String>,
 }
 
-/// Normalise an OSC 0/2 title into a pane title (PT-148). pmux-attach sends
+/// Normalise an OSC 0/2 title into a pane title. pmux-attach sends
 /// `pmux: NAME` when nothing is set and appends ` — N mail` while letters
 /// wait; both are chrome, not a title.
 /// Whether an OSC title replaces the pane's current title: never while the
-/// user's rename is pinned, else only when it differs (PT-221).
+/// user's rename is pinned, else only when it differs.
 pub(crate) fn accept_osc_title(
     pinned: bool,
     current: &Option<String>,
@@ -461,7 +461,7 @@ pub(crate) fn pane_drop_swap_target(
     }
 }
 
-/// Hit in the tab strip (PT-69).
+/// Hit in the tab strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StripHit {
     /// Tab chip body, or its close glyph.
@@ -482,7 +482,7 @@ pub(crate) enum StripHit {
     Command,
 }
 
-/// One draggable gap between the two halves of a split (PT-133).
+/// One draggable gap between the two halves of a split.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Divider {
     /// Path from the window's root: `false` = first child, `true` = second.
@@ -868,7 +868,7 @@ impl capability::CapabilityHost for NativeFlow<'_> {
     }
 }
 
-/// Marker inherited by nested `pmux-attach` (PT-208). Attach suppresses the
+/// Marker inherited by nested `pmux-attach`. Attach suppresses the
 /// space/session identity overlay when this is set; the host rail and tab
 /// title already show those names.
 fn host_pane_env() -> BTreeMap<String, String> {
@@ -907,7 +907,7 @@ impl AttachPlan {
 }
 
 /// Resolve a `pmux attach --session-id ID` spawn to a pane-log plan, unless
-/// `PRISMATTYC_ATTACH_PTY=1` asks for the pre-PT-111 nested child.
+/// `PRISMATTYC_ATTACH_PTY=1` asks for the older nested child.
 fn attach_plan(
     program: &str,
     child_args: &[String],
@@ -943,7 +943,7 @@ fn attach_plan(
 }
 
 /// Resolve a `pmux attach --session-id ID` spawn to a live pane log, unless
-/// `PRISMATTYC_ATTACH_PTY=1` asks for the pre-PT-111 nested child.
+/// `PRISMATTYC_ATTACH_PTY=1` asks for the older nested child.
 fn log_backed_attach(
     program: &str,
     child_args: &[String],
@@ -1040,7 +1040,7 @@ fn start_connect(
 
 /// One leaf's independent PTY/emulator and client-local view state.
 ///
-/// Two backings (PT-111). A **PTY pane** owns `session` and reads bytes off
+/// Two backings. A **PTY pane** owns `session` and reads bytes off
 /// `from_pty_rx`. A **log-backed pane** owns `log` instead: it subscribes to
 /// a pmuxd pane event log and feeds the same emulator, so an attached mux
 /// session no longer costs a nested `pmux attach` child and a second
@@ -1058,7 +1058,7 @@ pub(crate) struct PaneRuntime {
     pending_log_batch: Option<PendingLogBatch>,
     /// Last ordered state snapshot accepted from the attach reader.
     restore_state_seq: Option<u64>,
-    /// Exit text from a log `Exited` event, for the PT-68 placeholder.
+    /// Exit text from a log `Exited` event, for the gone-pane placeholder.
     log_exit_reason: Option<String>,
     /// Toast after a log-backed writer dies. Pane stays read-only.
     log_write_notice: Option<String>,
@@ -1093,15 +1093,15 @@ pub(crate) struct PaneRuntime {
     /// lets attached-pane cleanup distinguish a successful exit from a
     /// failed one after `try_wait` has consumed the status.
     exit_status: Option<portable_pty::ExitStatus>,
-    /// Pane title from the child's OSC 0/2 (PT-148): a `pmux rename-pane`
+    /// Pane title from the child's OSC 0/2: a `pmux rename-pane`
     /// title or guest status relayed by pmux-attach, or a local shell's own
     /// title. Shown on the strip handle hover.
     pub(crate) title: Option<String>,
-    /// The user renamed this pane (PT-221). While set, OSC 0/2 titles from
+    /// The user renamed this pane. While set, OSC 0/2 titles from
     /// the child are ignored, like tmux `allow-rename off`; an empty rename
     /// clears it and the child's title shows again.
     pub(crate) title_pinned: bool,
-    /// Mux session this pane attached, if any (PT-68). Local shells are None.
+    /// Mux session this pane attached, if any. Local shells are None.
     attach_session: Option<String>,
     attach_name: Option<String>,
     /// Shown after an attach child exits; the layout slot stays.
@@ -1130,7 +1130,7 @@ pub(crate) struct PaneRuntime {
     output_quiet_until: Option<Instant>,
     /// Latest agent-attention message for this pane until it is focused.
     pub(crate) attention: Option<String>,
-    /// Server-reported size owner for the chip (PT-202).
+    /// Server-reported size owner for the chip.
     pub(crate) size_owner: Option<SizeOwner>,
     /// Cell pixel size reported on the PTY (`ws_xpixel`/`ws_ypixel` are the
     /// full window in pixels = cols*cell_w, rows*cell_h). Zero used to make
@@ -1283,7 +1283,7 @@ impl PaneRuntime {
                 );
             }
         }
-        // PT-111: `pmux attach --session-id ID` becomes a log subscription,
+        // `pmux attach --session-id ID` becomes a log subscription,
         // not a PTY child. Any failure here keeps the old nested child.
         if let Some(connection) = log_backed_attach(program, child_args, space_id)? {
             match Self::spawn_log_backed(
@@ -1331,7 +1331,7 @@ impl PaneRuntime {
         )
     }
 
-    /// A nested PTY child, the pre-PT-111 backing and the fallback when a log
+    /// A nested PTY child, the older backing and the fallback when a log
     /// connect fails.
     #[allow(clippy::too_many_arguments)]
     fn spawn_pty(
@@ -1489,7 +1489,7 @@ impl PaneRuntime {
         Ok(runtime)
     }
 
-    /// Attach a pmuxd session by subscribing to its pane event log (PT-111).
+    /// Attach a pmuxd session by subscribing to its pane event log.
     /// No PTY child, one emulator, real scrollback.
     #[allow(clippy::too_many_arguments)]
     fn spawn_log_backed(
@@ -2321,7 +2321,7 @@ impl PaneRuntime {
         (dirty, content_changed, more)
     }
 
-    /// Apply pane-log frames to the replica emulator (PT-111). Same
+    /// Apply pane-log frames to the replica emulator. Same
     /// bookkeeping as [`Self::drain_pty`], different source.
     fn drain_log(&mut self, deadline: Option<Instant>) -> (bool, bool, bool) {
         let before_drain = self.snapshot_chunk();
@@ -2624,7 +2624,7 @@ impl PaneRuntime {
             }
             // Title, Cwd, Status and Attention are all derivable from the
             // Output bytes the replica already applied. Re-applying them
-            // would double-count PT-53 attention.
+            // would double-count attention.
             PaneEvent::Title { .. }
             | PaneEvent::Cwd { .. }
             | PaneEvent::Status { .. }
@@ -2995,12 +2995,12 @@ pub(crate) struct MuxRuntime {
     instance: u64,
     pub(crate) space_id: Option<String>,
     git_info: crate::git_info::Cache,
-    /// Previously focused pane per window, for `focus_last_pane` (PT-127).
+    /// Previously focused pane per window, for `focus_last_pane`.
     last_pane: HashMap<WindowId, PaneId>,
     /// Graphite tabs bar as last painted (#104). Hit-testing reads it so a
     /// click lands on the chip the user saw. `None` in classic.
     graphite_bar: Option<crate::graphite::BarLayout>,
-    /// Previously selected tab, for `select_last_tab` (PT-127).
+    /// Previously selected tab, for `select_last_tab`.
     last_window: Option<WindowId>,
     /// Explicit labels for host tabs, kept out of the shared Domain because
     /// its Window type also represents daemon windows.
@@ -3750,7 +3750,7 @@ impl MuxRuntime {
             return Err(error);
         }
         // Recorded only after the whole split (domain, focus, rects) held, so
-        // a rolled-back split leaves the last-pane history untouched (PT-127).
+        // a rolled-back split leaves the last-pane history untouched.
         self.last_pane.insert(self.active_window(), prior);
         Ok(pane)
     }
@@ -3829,7 +3829,7 @@ impl MuxRuntime {
 
     /// Retile the active tab's existing panes. Never spawns or closes a pane.
     /// Unzooms first, except `Single` with more than one pane (no-op; zoom
-    /// stays PT-57). A retile that cannot satisfy minima leaves the layout
+    /// stays). A retile that cannot satisfy minima leaves the layout
     /// unchanged.
     pub(crate) fn apply_preset(&mut self, preset: LayoutPreset) -> Result<PresetOutcome> {
         let n = self.active_pane_count();
@@ -3963,7 +3963,7 @@ impl MuxRuntime {
         })
     }
 
-    /// Toggle the client-local zoom of the focused pane (PT-57). Zoom is a
+    /// Toggle the client-local zoom of the focused pane. Zoom is a
     /// view projection: the split tree stays as it is, the focused pane
     /// takes the whole tab, and hidden siblings keep their PTY geometry.
     /// Returns `Ok(false)` when the tab has a single pane.
@@ -4945,7 +4945,7 @@ impl MuxRuntime {
             .filter_map(|(pane, rect)| self.panes.get(pane).map(|runtime| (*pane, runtime, *rect)))
     }
 
-    /// Take per-pane emulator damage for the next frame (PT-243).
+    /// Take per-pane emulator damage for the next frame.
     pub(crate) fn take_pane_damage(&mut self) -> HashMap<PaneId, prismattyc_core::GridDamage> {
         self.panes
             .iter_mut()
@@ -5125,7 +5125,7 @@ impl MuxRuntime {
             .collect()
     }
 
-    /// Panes that rang BEL since the previous take (PT-39 visual bell /
+    /// Panes that rang BEL since the previous take (visual bell /
     /// OS notification). Independent of the unseen-output badge.
     pub(crate) fn take_pending_bells(&mut self) -> Vec<PaneId> {
         std::mem::take(&mut self.pending_bells)
@@ -5554,7 +5554,7 @@ impl MuxRuntime {
             })
     }
 
-    /// True when the pane paints from a pane-log subscription (PT-111).
+    /// True when the pane paints from a pane-log subscription.
     pub(crate) fn is_log_backed(&self, pane: PaneId) -> bool {
         self.panes
             .get(&pane)
@@ -5563,7 +5563,7 @@ impl MuxRuntime {
 
     /// Replace a nested PTY attach with a log replica of `session_key`.
     ///
-    /// Used when a host pane's shell ran `pmux-attach` (PT-306). Failure
+    /// Used when a host pane's shell ran `pmux-attach`. Failure
     /// leaves the PTY child in place.
     pub(crate) fn promote_to_log_replica(
         &mut self,
@@ -5636,7 +5636,7 @@ impl MuxRuntime {
         Ok(true)
     }
 
-    /// Drop an attach mark: an adopted nested attach exited (PT-210).
+    /// Drop an attach mark: an adopted nested attach exited.
     pub(crate) fn clear_attach_session(&mut self, pane: PaneId) {
         if let Some(runtime) = self.panes.get_mut(&pane) {
             runtime.attach_session = None;
@@ -5675,7 +5675,7 @@ impl MuxRuntime {
             .and_then(|runtime| runtime.attach_session.as_deref())
     }
 
-    /// Pane title shown on the strip handle hover (PT-148).
+    /// Pane title shown on the strip handle hover.
     pub(crate) fn pane_title(&self, pane: PaneId) -> Option<&str> {
         self.panes
             .get(&pane)
@@ -5684,8 +5684,7 @@ impl MuxRuntime {
 
     /// Set the pane title locally (the server copy follows through
     /// `pmux rename-pane`; the attach re-emits it as OSC 2). A name pins
-    /// the title against the child's OSC updates; an empty name unpins it
-    /// (PT-221).
+    /// the title against the child's OSC updates; an empty name unpins it.
     pub(crate) fn set_pane_title(&mut self, pane: PaneId, title: Option<String>) {
         if let Some(runtime) = self.panes.get_mut(&pane) {
             runtime.title = title.filter(|title| !title.trim().is_empty());
@@ -5693,7 +5692,7 @@ impl MuxRuntime {
         }
     }
 
-    /// Adopt the server pane title and pin from a mux snapshot (PT-230).
+    /// Adopt the server pane title and pin from a mux snapshot.
     pub(crate) fn apply_server_pane_title(&mut self, pane: PaneId, title: &str, pinned: bool) {
         if let Some(runtime) = self.panes.get_mut(&pane) {
             runtime.apply_server_title(title, pinned);
@@ -6181,7 +6180,7 @@ impl MuxRuntime {
     }
 
     /// Replace the active window's tree and re-fit every pane; `Ok(false)`
-    /// when the layout cannot fit (left unchanged) (PT-125).
+    /// when the layout cannot fit (left unchanged).
     fn replace_layout(&mut self, next: PaneLayout) -> Result<bool> {
         let window = self.active_window();
         let Some(current) = self.domain.window(window).map(|win| win.layout.clone()) else {
@@ -6205,7 +6204,7 @@ impl MuxRuntime {
     }
 
     /// Exchange the focused pane with its neighbour `delta` slots away in
-    /// depth-first order (wrapping); focus follows the pane (PT-125).
+    /// depth-first order (wrapping); focus follows the pane.
     pub(crate) fn swap_focused(&mut self, delta: i32) -> Result<bool> {
         self.unzoom()?;
         let window = self.active_window();
@@ -6282,7 +6281,7 @@ impl MuxRuntime {
     }
 
     /// Rotate every pane of the active window one slot (+1 forward, -1
-    /// back); focus stays with the same pane (PT-125).
+    /// back); focus stays with the same pane.
     pub(crate) fn rotate_panes(&mut self, delta: i32) -> Result<bool> {
         self.unzoom()?;
         let window = self.active_window();

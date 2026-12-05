@@ -13,6 +13,9 @@ use std::time::Duration;
 /// Rotate a daemon log larger than this.
 pub const DAEMON_LOG_LIMIT: u64 = 32 * 1024 * 1024;
 
+/// Largest log retained across a fresh spawn. A file of exactly 16 MiB is archived.
+pub const STARTUP_LOG_LIMIT: u64 = 16 * 1024 * 1024 - 1;
+
 /// How often a running daemon checks its own log.
 pub const DAEMON_LOG_CHECK: Duration = Duration::from_secs(60);
 

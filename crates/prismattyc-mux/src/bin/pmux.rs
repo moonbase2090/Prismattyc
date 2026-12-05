@@ -3225,9 +3225,9 @@ fn cmd_resume_run(paths: &Paths, rest: Vec<String>) -> Result<()> {
         });
         anyhow::anyhow!(message)
     };
-    let Some(name) = argv.first() else {
+    if argv.is_empty() {
         return Err(fail("the resume command is empty".into()));
-    };
+    }
     // Run the file the server verified, not whatever the name finds now.
     let Some(program) = program.filter(|path| path.is_absolute()) else {
         return Err(fail(
@@ -3246,7 +3246,7 @@ fn cmd_resume_run(paths: &Paths, rest: Vec<String>) -> Result<()> {
     {
         use std::os::unix::process::CommandExt as _;
         let mut command = std::process::Command::new(&program);
-        command.arg0(name).args(&argv[1..]);
+        command.arg0(&argv[0]).args(&argv[1..]);
         let error = prismattyc_process::exec(&mut command);
         Err(fail(format!("could not resume {shown}: {error}")))
     }

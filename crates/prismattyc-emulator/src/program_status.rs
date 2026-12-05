@@ -421,6 +421,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_progress_cannot_replace_status_or_raise_attention() {
+        let mut term = Emulator::new(10, 2, 0);
+        report(&mut term, "state=blocked:kind=question:progress=21");
+        term.feed(b"\x1b]9;4;1;80\x07");
+        let record = term.program_status().get("").unwrap();
+        assert_eq!(
+            (record.state, record.kind, record.progress),
+            (ProgramState::Blocked, Some(BlockKind::Question), Some(21))
+        );
+        assert!(term.take_pending_attention().is_none());
+        term.feed(b"\x1bc\x1b]9;4;0\x07");
+        assert!(term.program_status().get("").is_none());
+        assert!(term.take_pending_attention().is_none());
+    }
+
+    #[test]
     fn random_partitions_preserve_complete_reports_and_wire_query_order() {
         let wire=b"OK\x1b]7501;state=blocked:kind=auth:progress=100:id=download\x1b\\\x1b]7501;?\x07\x1b]7501;state=done:unknown=too;many;fields;to;fit;in;the;vte;osc;parameter;table;but;the;rest;is;read:msg=cmVhZHk\x07\x1b]7501;?\x1b\\";
         for initial_seed in 0..48 {

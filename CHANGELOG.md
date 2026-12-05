@@ -2,13 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `pmux stop` lets a server with many open panes finish shutting down. It used to kill the server about four seconds after asking it to stop, while its panes were still closing, so the server was recorded as crashed and the next `pmux up` reported that crash as its own failed start. The server now closes its panes together, `pmux stop` waits up to 30 seconds after the server accepts the stop and 15 after TERM, and `pmux up` counts only a crash of a server started for that start. Two `pmux up` calls that overlap both report the failed start; one of them used to wait 30 seconds and say only that the socket was not ready. Once every caller has reported it, the next `pmux up` does not report it again. Past 32 waiting calls, a new `pmux up` is refused instead of dropping one that still waits. If the server exits during the wait and another one takes over the socket, `pmux stop` leaves the new one running and keeps its pidfile.
+
+## [0.3.90] - 2026-12-04
+
 ### Added
 
 - `pmux resume set -- COMMAND [ARGS...]` records the command that restarts a pane's program after a pmux restart, so a hook or script can register one without writing the OSC 7577 report itself. `--cwd DIR` sets the directory, `--pid PID` names the program's process, and `pmux resume set --clear` removes the record. The report uses the pane's own token, and the server checks it like any other report. `docs/program-resume.md` has a guide for agent and tool authors.
 
 ### Fixed
 
-- `pmux stop` lets a server with many open panes finish shutting down. It used to kill the server about four seconds after asking it to stop, while its panes were still closing, so the server was recorded as crashed and the next `pmux up` reported that crash as its own failed start. The server now closes its panes together, `pmux stop` waits up to 30 seconds after the server accepts the stop and 15 after TERM, and `pmux up` counts only a crash of a server started for that start. Two `pmux up` calls that overlap both report the failed start; one of them used to wait 30 seconds and say only that the socket was not ready. Once every caller has reported it, the next `pmux up` does not report it again. Past 32 waiting calls, a new `pmux up` is refused instead of dropping one that still waits. If the server exits during the wait and another one takes over the socket, `pmux stop` leaves the new one running and keeps its pidfile.
+- The activity monitor loads fonts between frames in large pixel panes. If a worker times out, the same view redraws on the next tick without repeating the last key. A damaged bundled plug-in archive is restored on the next catalog read.
 - On Linux, a valid `pmux resume set` report could be discarded as the reporting process exited, leaving the pane without its restart command.
 
 ## [0.3.89] - 2026-12-04

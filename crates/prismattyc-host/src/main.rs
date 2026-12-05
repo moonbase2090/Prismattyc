@@ -41,6 +41,7 @@ mod icon;
 mod instance;
 mod keybind;
 use keybind::KeyMapExt;
+mod key_trace;
 mod keys;
 mod launch_timing;
 mod link_click;
@@ -5428,6 +5429,7 @@ impl App {
     }
 
     fn paint(host: &mut HostState) -> Result<()> {
+        key_trace::frame_started();
         let size = host.window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -5472,7 +5474,16 @@ impl App {
             host.render_frame.present_succeeded = false;
             return Err(error);
         }
+        let present = host.render_frame.present.unwrap_or_default();
+        let parts = key_trace::Parts {
+            raster_us: host.render_frame.timing.raster_us,
+            present_us: host.render_frame.timing.present_us,
+            write_us: present.write_us,
+            commit_us: present.commit_us,
+            dirty_tiles: present.dirty_tiles,
+        };
         Self::finish_paint(host);
+        key_trace::committed(parts);
         Ok(())
     }
 
@@ -9873,6 +9884,9 @@ impl App {
             |session, session_id| remove_exited_session_from_space(host, session, session_id),
         ));
         let (pty_dirty, more) = host.mux.drain_all_until(deadline);
+        if pty_dirty {
+            key_trace::echoed();
+        }
         let exited_attaches = host.mux.take_exited_attach_sessions();
         for (pane, session_id, session) in &exited_attaches {
             host.mux.clear_attach_session(*pane);
@@ -23480,6 +23494,7 @@ impl ApplicationHandler<UserAction> for App {
                 if is_synthetic {
                     return;
                 }
+                key_trace::input();
                 // Every dialog, menu and overlay below matches Escape by its
                 // logical key. Name it one way however the platform reports it.
                 if is_escape_event(&event) {
@@ -23808,6 +23823,7 @@ impl ApplicationHandler<UserAction> for App {
                     },
                 ) {
                     let _ = host.try_send_bytes(bytes);
+                    key_trace::written();
                 }
                 // The echo wakes the event loop. On Wayland an idle frame
                 // commits in that turn instead of waiting for a callback.

@@ -275,3 +275,27 @@ cargo run -p prismattyc-host --locked
 
 Use the native checks in [the native test guide](../tests/native/README.md) to verify
 window rendering and restart behavior.
+
+## Keystroke-to-paint latency
+
+`scripts/mac-key-latency.sh [SAMPLES] [PROGRAM...]` measures a typed key on a
+real display. It opens a real window with a private `HOME`, posts real key
+events to it (the terminal running the script needs Accessibility permission),
+and prints p50, p95 and max per stage. The host prints one line per key when
+`PRISMATTYC_KEY_TRACE=1`; the variable is off by default.
+
+| Stage | From | To |
+|-------|------|----|
+| `input_to_write_us` | key event reaches the host | bytes handed to the child writer |
+| `write_to_echo_us` | bytes handed over | the echo is drained from the child |
+| `echo_to_frame_us` | echo drained | the frame that carries it starts |
+| `frame_to_commit_us` | frame starts | the frame is committed to the window |
+
+`frame_to_commit_us` splits further into `raster_us` and `present_us`;
+`present_us` is `write_us` (copy and premultiply the dirty tiles, build the
+images) plus `commit_us` (the Core Animation transaction). `total_us` ends when
+the commit returns. The panel scans the frame out after that, so it is a lower
+bound on key-to-photon time by up to one refresh.
+
+The script measures the main display's refresh rate with a display link and
+prints it first. Treat 120 Hz numbers as valid only when it reports 120.

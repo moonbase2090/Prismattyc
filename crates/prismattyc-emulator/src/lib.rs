@@ -30,6 +30,8 @@ use stream_parser::StreamParser as Parser;
 use vte::{Params, Perform};
 
 mod graphics;
+pub mod program_status;
+mod status_frame;
 mod stream_parser;
 #[cfg(test)]
 mod utf8_chunk_tests;
@@ -386,6 +388,8 @@ impl ParserBoundary {
 /// Stateful decoder for the conservative VT subset supported by the MVP.
 pub struct Emulator {
     parser: Parser,
+    status_frame: status_frame::StatusFrame,
+    program_status: program_status::ProgramStatus,
     parser_boundary: ParserBoundary,
     screen: Screen,
     /// Present only when experimental APC collection is enabled.
@@ -444,6 +448,8 @@ impl Emulator {
     pub fn new(columns: usize, rows: usize, max_scrollback: usize) -> Self {
         Self {
             parser: Parser::new(),
+            status_frame: Default::default(),
+            program_status: Default::default(),
             parser_boundary: ParserBoundary::default(),
             screen: Screen::new(columns, rows, max_scrollback),
             apc: None,
@@ -475,6 +481,8 @@ impl Emulator {
     pub fn new_experimental(columns: usize, rows: usize, max_scrollback: usize) -> Self {
         Self {
             parser: Parser::new(),
+            status_frame: Default::default(),
+            program_status: Default::default(),
             parser_boundary: ParserBoundary::default(),
             screen: Screen::new(columns, rows, max_scrollback),
             apc: Some(ApcCollector::new()),
@@ -513,7 +521,7 @@ impl Emulator {
     /// Export stable emulator state. Call this only between complete parser
     /// sequences; split CSI/OSC/DCS/APC and UTF-8 input is rejected.
     pub fn export_state(&self) -> Result<EmulatorStateV1, StateError> {
-        if !self.parser_boundary.is_ground() || self.apc_pending() {
+        if !self.parser_boundary.is_ground() || self.apc_pending() || self.status_frame.pending() {
             return Err(StateError::ParserNotAtBoundary);
         }
         let graphics = self
@@ -575,6 +583,8 @@ impl Emulator {
             graphics::GraphicsState::import_state(state.graphics).map_err(StateError::Invalid)?;
         Ok(Self {
             parser: Parser::new(),
+            status_frame: Default::default(),
+            program_status: Default::default(),
             parser_boundary: ParserBoundary::default(),
             screen,
             apc: state.collects_apc.then(ApcCollector::new),
@@ -778,6 +788,20 @@ impl Emulator {
         self.pending_title.take()
     }
 
+    pub fn program_status(&self) -> &program_status::ProgramStatus {
+        &self.program_status
+    }
+
+    /// A restored pane can replay screen bytes, but starts with fresh status.
+    pub fn forget_program_status(&mut self) {
+        self.program_status = Default::default();
+        self.status_frame.discard_pending();
+    }
+
+    pub fn program_exited(&mut self) {
+        self.program_status.end_command();
+    }
+
     /// Take the OSC 7577 program resume report bodies received since the
     /// last take, oldest first. Each is the raw text between `7577;` and the
     /// terminator. They are unverified: the caller checks each one's MAC
@@ -839,6 +863,8 @@ impl Emulator {
     fn advance_parser(&mut self, bytes: &[u8]) {
         let Self {
             parser,
+            status_frame,
+            program_status,
             screen,
             bracketed_paste,
             cursor_visible,
@@ -861,8 +887,10 @@ impl Emulator {
             cell_height_px,
             ..
         } = self;
-        parser.advance(
+        status_frame.advance(
+            parser,
             &mut ScreenPerformer {
+                program_status,
                 screen,
                 bracketed_paste,
                 cursor_visible,
@@ -911,6 +939,7 @@ fn validate_keyboard_state(state: &KeyboardModeStateV1) -> Result<(), StateError
 }
 
 struct ScreenPerformer<'a> {
+    program_status: &'a mut program_status::ProgramStatus,
     screen: &'a mut Screen,
     bracketed_paste: &'a mut bool,
     cursor_visible: &'a mut bool,
@@ -966,6 +995,10 @@ impl Perform for ScreenPerformer<'_> {
     fn unhook(&mut self) {}
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        if matches!(params, [b"133", b"A", ..]) {
+            self.program_status.end_command();
+            return;
+        }
         // OSC 7577 ; body — program resume report. Kept whole for the mux to
         // verify; a report over the protocol's size limit is ignored.
         if params.first().is_some_and(|p| *p == b"7577") {
@@ -979,6 +1012,12 @@ impl Perform for ScreenPerformer<'_> {
         }
         // OSC 9 ; body — agent attention (iTerm2-compatible producer path).
         if params.first().is_some_and(|p| *p == b"9") {
+            // OSC 9 ; 4 ; state ; percent is a progress report (ConEmu,
+            // Windows Terminal), not a message: a first field of exactly
+            // `4`. Text that only starts with 4 is still a message.
+            if params.get(1).is_some_and(|p| *p == b"4") {
+                return;
+            }
             if let Some(message) = join_attention_parts(params.get(1..).unwrap_or_default()) {
                 *self.pending_attention = Some(message);
             }
@@ -1333,6 +1372,7 @@ impl Perform for ScreenPerformer<'_> {
                     self.screen.leave_alt_screen(AltScreenMode::Mode1049);
                 }
                 self.screen.ris_reset();
+                *self.program_status = Default::default();
                 *self.bracketed_paste = false;
                 // mouse input: RIS clears application mouse modes.
                 self.mouse.clear();
@@ -4907,6 +4947,105 @@ mod tests {
         let _ = emulator.feed(b"\x07");
         assert!(emulator.take_pending_attention().is_none());
         assert!(emulator.take_pending_bell());
+    }
+
+    /// Progress reports share OSC 9 with attention messages. None of them,
+    /// well formed or not, becomes attention or reaches the screen.
+    #[test]
+    fn osc9_progress_is_neither_attention_nor_painted() {
+        let bodies: [&[u8]; 14] = [
+            b"4;1;50",
+            b"4;0",
+            b"4;0;0",
+            b"4;2;10",
+            b"4;3",
+            b"4;4;75",
+            b"4",
+            b"4;",
+            b"4;1",
+            b"4;1;99999999999999999999",
+            b"4;-1;-5",
+            b"4;x;y;z",
+            b"4;\xff;\x01",
+            b"4;1;50;extra",
+        ];
+        for body in bodies {
+            for terminator in [&b"\x07"[..], b"\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                let mut bytes = b"a\x1b]9;".to_vec();
+                bytes.extend_from_slice(body);
+                bytes.extend_from_slice(terminator);
+                bytes.push(b'b');
+                emulator.feed(&bytes);
+                let case = String::from_utf8_lossy(&bytes).into_owned();
+                assert_eq!(emulator.take_pending_attention(), None, "{case:?}");
+                assert!(!emulator.take_pending_bell(), "{case:?}");
+                assert_eq!(row_text(&emulator, 0).trim_end(), "ab", "{case:?}");
+            }
+        }
+        let long = format!("\x1b]9;4;1;{}\x07", "9".repeat(MAX_ATTENTION_BYTES * 2));
+        let mut emulator = Emulator::new(20, 2, 10);
+        emulator.feed(long.as_bytes());
+        assert_eq!(emulator.take_pending_attention(), None);
+    }
+
+    /// Only a first field of exactly `4` is progress. A message that starts
+    /// with 4, or any other OSC 9 text, is still attention.
+    #[test]
+    fn osc9_messages_that_start_with_4_are_still_attention() {
+        for (body, message) in [
+            ("4 files changed", "4 files changed"),
+            ("42", "42"),
+            ("4x;1;50", "4x;1;50"),
+            (" 4;1;50", " 4;1;50"),
+            ("needs input", "needs input"),
+        ] {
+            for terminator in ["\x07", "\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(format!("\x1b]9;{body}{terminator}").as_bytes());
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    Some(message),
+                    "{body:?}"
+                );
+            }
+        }
+    }
+
+    /// The same holds when the sequence arrives over several reads.
+    #[test]
+    fn osc9_progress_and_messages_split_across_reads() {
+        let cases: [(&[u8], Option<&str>); 4] = [
+            (b"\x1b]9;4;1;50\x07", None),
+            (b"\x1b]9;4;3\x1b\\", None),
+            (b"\x1b]9;4 files changed\x1b\\", Some("4 files changed")),
+            (b"\x1b]9;needs input\x07", Some("needs input")),
+        ];
+        for (sequence, message) in cases {
+            for split in 1..sequence.len() {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(&sequence[..split]);
+                emulator.feed(&sequence[split..]);
+                emulator.feed(b"z");
+                let case = String::from_utf8_lossy(sequence).into_owned();
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    message,
+                    "{case:?} split at {split}"
+                );
+                assert_eq!(
+                    row_text(&emulator, 0).trim_end(),
+                    "z",
+                    "{case:?} split at {split}"
+                );
+            }
+            // One byte at a time.
+            let mut emulator = Emulator::new(20, 2, 10);
+            for byte in sequence {
+                emulator.feed(std::slice::from_ref(byte));
+            }
+            assert_eq!(emulator.take_pending_attention().as_deref(), message);
+        }
     }
 
     #[test]

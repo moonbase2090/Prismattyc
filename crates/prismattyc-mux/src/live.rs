@@ -631,6 +631,7 @@ fn restored_screen(record: &crate::handoff::PaneHandoff) -> (Emulator, usize, us
     for frame in record.tail.iter().filter(|frame| frame.seq > replay_from) {
         replay_event(&mut emulator, &frame.event);
     }
+    emulator.forget_program_status();
     (emulator, cols, rows, cell_w, cell_h)
 }
 
@@ -1037,6 +1038,7 @@ impl LivePane {
             ChildExitState::Draining { status, .. } => Some(status),
             ChildExitState::Exited => unreachable!("exited pane returned as alive"),
         };
+        self.emulator.program_exited();
         self.emulator.reset_input_reporting();
         self.record(PaneEvent::Output {
             bytes: prismattyc_emulator::RESET_INPUT_REPORTING.to_vec(),
@@ -3389,6 +3391,37 @@ mod handoff_tests {
                 "never saw {needle:?} in {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn program_status_query_reaches_the_child_and_exit_expires_only_active_records() {
+        let mut runtime = one_pane(
+            r"stty raw -echo
+printf '\033]7501;state=done:id=build\007\033]7501;state=blocked\007\033]7501;?\007'
+dd bs=1 count=9 2>/dev/null | od -An -tx1",
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runtime.panes[&1].child_alive() {
+            if !await_output(&mut runtime, 1, deadline) {
+                runtime.drain();
+                assert!(
+                    !runtime.panes[&1].child_alive(),
+                    "child did not receive the query reply"
+                );
+            }
+        }
+        let pane = runtime.panes.get_mut(&1).unwrap();
+        let output = pane.content(1).lines.join(" ");
+        assert_eq!(
+            output.split_ascii_whitespace().collect::<Vec<_>>(),
+            ["1b", "5d", "37", "35", "30", "31", "3b", "3f", "07"]
+        );
+        assert!(pane.emulator.program_status().get("").is_none());
+        assert_eq!(
+            pane.emulator.program_status().get("build").unwrap().state,
+            prismattyc_emulator::program_status::ProgramState::Done
+        );
+        assert!(pane.emulator.take_pending_attention().is_none());
     }
 
     #[test]

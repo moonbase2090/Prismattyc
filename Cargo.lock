@@ -3573,8 +3573,10 @@ name = "prismattyc-emulator"
 version = "0.3.90"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "flate2",
  "libc",
+ "memchr",
  "nix",
  "png 0.17.16",
  "portable-pty",

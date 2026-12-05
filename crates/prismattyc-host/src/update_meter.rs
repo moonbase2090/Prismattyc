@@ -83,8 +83,9 @@ pub(super) enum Sessions {
     /// nothing (live updates off for a `--live-only` restart or a server one
     /// protocol generation behind).
     Kept,
-    /// The saved session list could not be read back. The restart checks it
-    /// before anything stops, so it stops nothing.
+    /// The host could not read the saved session list back. The restart
+    /// reads it again before anything stops: it stops nothing if that read
+    /// fails too, and otherwise does what the user chose.
     Unread,
 }
 
@@ -289,8 +290,9 @@ impl Meter {
                  running."
             }
             (Sessions::Unread, _) => {
-                "The saved session list could not be read back, so the restart stops nothing and \
-                 the sessions keep running."
+                "The saved session list could not be read back. The restart reads it again \
+                 before anything stops: if it still cannot, nothing is stopped; if it can, the \
+                 restart goes ahead as chosen."
             }
             (Sessions::HandOver, true) => {
                 "Moving the running sessions to the new pmux server, where they keep running. \
@@ -605,9 +607,11 @@ mod tests {
         unread.apply(&restart(1, 3, "Saving the sessions"));
         assert_eq!(
             unread.note(),
-            "The saved session list could not be read back, so the restart stops nothing and the \
-             sessions keep running."
+            "The saved session list could not be read back. The restart reads it again before anything stops: if it still cannot, nothing is stopped; if it can, the restart goes ahead as chosen."
         );
+        // The restart may still read the list and go ahead, so the note
+        // promises neither outcome.
+        assert!(!unread.note().contains("keep running"), "{}", unread.note());
 
         for meter in [&discard, &down, &kept, &unread] {
             assert!(

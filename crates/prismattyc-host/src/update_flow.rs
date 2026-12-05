@@ -405,8 +405,10 @@ fn restart_sessions(
         };
     };
     if let SavedFile::Unreadable(_) = saved {
-        // `pmux restart` checks the consented list before it stops or
-        // deletes anything, so a file it cannot read stops nothing.
+        // `pmux restart` reads the consented list again before it stops or
+        // deletes anything. If that read fails too it stops nothing; if it
+        // works the restart goes ahead as chosen, so the note promises
+        // neither.
         return Sessions::Unread;
     }
     if delete_consent {
@@ -2378,8 +2380,7 @@ esac"#,
                 "missing",
                 false,
                 None,
-                "The saved session list could not be read back, so the restart stops nothing and \
-                 the sessions keep running.",
+                "The saved session list could not be read back. The restart reads it again before anything stops: if it still cannot, nothing is stopped; if it can, the restart goes ahead as chosen.",
             ),
             (
                 "down",
@@ -2415,6 +2416,52 @@ esac"#,
             assert_eq!(meter.note(), note, "{case}");
             assert!(!meter.note().contains("saved and come back"), "{case}");
         }
+
+        // A read error that passes: with **Restart without saving** the
+        // host cannot read the list, but the restart reads it again and,
+        // finding it, still ends the sessions. The note must not say
+        // nothing stops.
+        let _ = std::fs::remove_file(dir.join("saves"));
+        let snapshot = dir.join("passing.json");
+        let mut meter = install_meter(&plan, false, false);
+        let events = std::cell::RefCell::new(Vec::new());
+        let prepared = prepare_restart(
+            &plan,
+            &pmux,
+            MainRestart::Snapshot,
+            false,
+            false,
+            || Ok(snapshot.clone()),
+            &|event| events.borrow_mut().push(event),
+        )
+        .unwrap();
+        for event in events.into_inner() {
+            meter_event(&mut meter, &event);
+        }
+        assert!(
+            matches!(prepared.saved, Some(SavedFile::Unreadable(_))),
+            "{:?}",
+            prepared.saved
+        );
+        // The file turns up before the restart reads it.
+        std::fs::write(&snapshot, r#"{"version":1,"sessions":[]}"#).unwrap();
+        let args = restart_daemon_args(
+            prepared.file.as_deref(),
+            prepared.delete_consent,
+            prepared.restore_saved,
+            false,
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--delete-consented-config"),
+            "{args:?}"
+        );
+        meter.apply(&restart_progress("Stopping the sessions", 1, 3));
+        let note = meter.note();
+        assert!(
+            note.contains("if it can, the restart goes ahead as chosen"),
+            "{note}"
+        );
+        assert!(!note.contains("keep running"), "{note}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

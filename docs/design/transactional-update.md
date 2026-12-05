@@ -6,7 +6,8 @@ trial, commits only when it is healthy, and otherwise the previous verified
 version comes back with the same running sessions. It ends with a failing
 test matrix and one-seat slices.
 
-Base: `origin/main` `5973d8e9`. References name the file and function.
+Base: `origin/main` `5973d8e9`. References name the file and function. Each
+slice re-checks the functions it names against `main` when it starts.
 
 Goal: **a failed update leaves the user exactly where they were.** The same
 release keeps running, the same programs keep running in the same panes, and
@@ -65,7 +66,8 @@ new server during the hand-over still loses every running program.
 - **`handoff::exec` failing exits the old server.** If `exec` itself fails
   (missing file, wrong architecture, permission), the old process is still
   intact with every descriptor, yet `pmuxd.rs` calls `exit(1)` and the panes
-  hang up. It could resume serving instead (`resume_after_handoff`).
+  hang up. The standby below covers this case: it sees the server exit and
+  rolls back with the panes kept.
 - **Update subprocesses without a deadline.** `complete::capture` runs the
   install, launcher repair, `versions` and `restart` steps with
   `wait_with_output` and no deadline. The app's `update_flow::run_with_progress`
@@ -74,10 +76,13 @@ new server during the hand-over still loses every running program.
 - **No durable record of an update in flight.** If the machine stops during
   the hand-over, the next start cannot tell an update in progress from a
   normal start. It runs whatever `current` names.
-- **The previous version is not kept as a rollback target on macOS.** The
-  displaced app bundle is discarded right after the swap
-  (`discard_replaced_app`). `pmux update --rollback` exists, but it is manual
-  and says `restart_required`.
+- **The rollback target is kept but not protected.** Linux and Windows keep
+  the previous version directory behind the `previous` link. macOS keeps the
+  displaced bundle as `previous_app` / `previous_version` in the macOS app
+  state and discards only the bundle from the update before. But nothing
+  verifies the target before a live update, a later update replaces it, and
+  using it takes a manual `pmux update --rollback` that reports
+  `restart_required`.
 - **"Skip and continue"** in the app's preflight dialog
   (`update_flow::Action::SkipAndContinue`) continues into `begin_install`,
   which restarts a server that KeepAlive brought back. The acceptance rule is
@@ -127,7 +132,17 @@ server did not.
 While the standby lives:
 
 - the PTY masters stay open, so **no program gets a hangup** even if the new
-  server dies;
+  server dies. The standby inherits every descriptor at the **same number**
+  (they are passed without remapping), so the record's descriptor numbers
+  stay valid for the rollback exec below;
+- the standby **leaves the service job**. It calls `setsid` first, so it is in
+  its own session and process group. The launchd job already sets
+  `AbandonProcessGroup` and the systemd unit `KillMode=process`
+  (`login.rs`), so when the job's process is killed or restarted, the job's
+  other processes are left running. Slice 4 makes both settings a tested
+  requirement, and rows 8 and 19 run under a real launchd job and a real
+  systemd user unit. A full logout or shutdown still ends it; that is the
+  no-standby case in section 5;
 - the instance lock stays held, so a supervisor restart (launchd KeepAlive,
   systemd `Restart=on-failure`) cannot start a fresh server that restores
   over the top. A `pmuxd` that finds the lock held and a record in `trial`
@@ -147,6 +162,25 @@ standby, which closes its duplicates and exits. Writing the record first
 means a lost signal cannot cause a rollback of a healthy server: before
 acting, the standby rereads the record and asks the socket itself.
 
+### 3a. The updater during the trial
+
+Today, when `wait_for_new_server` returns `Lost`, `pmux restart` stops what is
+left, writes the workspace and runs `up --restore-workspace`. With a standby
+that is rolling back, that would stop the server and restore over it.
+
+So the updater reads the record before any fallback:
+
+- While the phase is `trial`, it waits for `committed` or `rolled_back`, up
+  to the trial deadline plus 30 s, and **never** runs the stop-and-restore
+  fallback. `committed` reports `updated_live`. `rolled_back` reports
+  `rolled_back` with the reason.
+- If neither comes by then, it reports `undecided`, stops nothing and leaves
+  the standby or the next start to decide. The receipt says to run
+  `pmux versions`.
+- The stop-and-restore fallback runs only when no record is in `trial`: the
+  hand-over was refused before the exec, or the server is from a version
+  without the standby.
+
 ### 4. Rollback
 
 On the server ending, or the deadline passing with no commit (default 20 s,
@@ -163,6 +197,16 @@ the proof):
 4. The record moves to `rolled_back` with the reason. `pmux restart` and the
    app report "Update to X was rolled back: <reason>. Your sessions kept
    running on Y."
+
+**Scrollback.** The record carries each pane's screen snapshot and recent
+output log (`PaneHandoff::snapshot` and `tail`), so everything up to the exec
+comes back. During the trial the new server reads the PTYs, which consumes
+that output. It writes what it reads to the pane-log checkpoint as it does
+after any start, and the rolled-back server replays checkpoint frames newer
+than the record's `snapshot_seq`. Output the new server read but had not
+checkpointed when it died is lost from the scrollback; the program itself is
+unaffected. Slice 4 measures how much can be lost, and the proof prints a
+marker during the trial and reports whether it survived.
 
 Programs whose server died are re-parented to the system. The rolled-back
 server sees their output and their end through the PTY, but not their exit
@@ -185,16 +229,19 @@ and the server is never touched by it.
 
 ### 6. Deadlines and Skip
 
-- Every update subprocess and probe gets a deadline and is killed when it
-  passes: `complete::capture`, `update_flow::run_with_progress` (on top of
-  its stop flag), and the existing `handoff::probe` and
-  `wait_for_new_server`.
-- Skip, Later and Cancel in every update dialog never stop or restart the
-  server. A Skip that today continues into the install
-  (`SkipAndContinue`) only installs and leaves the running server alone.
-  The new release applies at the next idle restart.
-- A failed `exec` resumes the old server (`resume_after_handoff`) instead of
-  exiting.
+- Every update probe gets a deadline and is killed when it passes:
+  `pmux update --check` and `pmux plugin pending` (120 s), `pmux versions` and
+  `pmux restart --plan` (30 s), in the app and in `pmux update`, plus the
+  existing `handoff::probe` and `wait_for_new_server`. Steps that change state
+  (install, restart, save, restore) are not killed halfway; the trial covers
+  them.
+- Skip never stops the server. "Skip and continue" runs the rest of the
+  update hand-over-only: a running server is handed over, and if it refuses,
+  the update defers to "Restart when idle". The exception is a user who
+  already chose "Restart without saving". Later, Cancel, Close and Restart
+  when idle already never stop it.
+- A failed `exec` is not resumed in the old process: re-entering the
+  server's one-time startup in place is risky, and the standby handles it.
 
 ### Older servers
 
@@ -221,7 +268,9 @@ version. The receipt says which kind of protection applied.
 
 "Main today" is what current source does, read from the code. Each row is a
 test that must fail on `main` before its slice lands, except the rows marked
-as guards (they pass today and must keep passing). Fault injection uses a
+as guards (they pass today and must keep passing) and the rows marked as new
+behavior (there is nothing to fail on `main`; they are written with the
+feature). Fault injection uses a
 debug-only `PMUX_TEST_UPDATE_FAULT` read at `pmuxd` start, the same pattern
 as `PMUX_TEST_PREVIOUS_GENERATION`. Release builds never read it.
 
@@ -231,19 +280,21 @@ as `PMUX_TEST_PREVIOUS_GENERATION`. Release builds never read it.
 | 2 | New server killed mid-trial, after adopting, before commit | Same as 1 | Same as 1 | `kill-after-adopt` | 4 |
 | 3 | New server hangs, never answers `ServerInfo` | `wait_for_new_server` reports `Lost` after its wait; panes lost when the server is stopped | Standby kills it at the deadline, rolls back | `hang-after-adopt`, short test deadline | 4 |
 | 4 | New server rejects the record (format) after the exec | Exits; panes hang up | Rolled back as 1 | `refuse-record` | 4 |
-| 5 | `exec` fails (missing or non-executable binary) | Old server exits; panes hang up | Old server resumes; nothing changes | Make the live-update binary non-executable after the probe | 1 |
+| 5 | `exec` fails (missing or non-executable binary) | Old server exits; panes hang up | The standby sees the exit and rolls back with the panes kept | Make the live-update binary non-executable after the probe | 4 |
 | 6 | Fallback restore under a 256 open-file soft limit (0.3.89 step 3) | EMFILE | Rows 1–4 never reach the restore. The restore itself is fixed separately; this row is a guard. | Run rows 1 and 2 under `ulimit -n 256` with 60 panes | 4 |
 | 7 | Machine stops during the trial (no standby) | Next start runs `current` with no idea an update was in flight | Retry the trial once from the snapshot, then roll back | Write a `trial` record, start `pmuxd` with a crashing new binary twice | 2, 4 |
-| 8 | Supervisor restarts `pmuxd` during the trial | A fresh server may race the hand-over and restore over it | Waits for the standby while the lock is held and the record is `trial` | Start a second `pmuxd` during `hang-after-adopt` | 4 |
-| 9 | Commit signal lost while the server is healthy | n/a | No rollback: the standby rereads the record and probes the socket | `drop-commit-signal` | 4 |
-| 10 | Rollback target missing or fails verification | n/a | No live update starts; deferred with the reason. The server is never touched. | Remove the `previous` link before `pmux restart` | 3 |
-| 11 | macOS: app bundle replaced, new `pmuxd` killed | Displaced bundle already discarded | Kept bundle restored; previous `pmuxd` adopts | Row 1 on the macOS VM with a real release pair | 3, 4 |
+| 8 | The service job restarts `pmuxd` during the trial | A fresh server may race the hand-over and restore over it | The job's new `pmuxd` waits while the lock is held and the record is `trial`; the standby survives the job restart and rolls back | Under a **real launchd job** (macOS VM) and a **real systemd user unit** (Linux VM): `kill -9` the new server during `hang-after-adopt`, let the job restart it | 4 |
+| 9 | Commit signal lost while the server is healthy | New behavior | No rollback: the standby rereads the record and probes the socket | `drop-commit-signal` | 4 |
+| 10 | Rollback target missing or fails verification | New behavior | No live update starts; deferred with the reason. The server is never touched. | Remove the `previous` link (Linux) or `previous_app` (macOS) before `pmux restart` | 3 |
+| 11 | macOS: app bundle replaced, new `pmuxd` killed | `previous_app` is kept, but panes are lost and restoring it is a manual `pmux update --rollback` plus restart | `previous_app` verified and restored by the standby; previous `pmuxd` adopts the panes | Row 1 on the macOS VM with a real release pair | 3, 4 |
 | 12 | Windows: new server dies inside the holders' grace | Holders end their programs after 30 s; restore | Standby re-adopts the holders on the previous version | Row 1 on Windows | 5 |
 | 13 | Hung update step (`versions`, install, launcher repair, the app's update command) | Waits forever | Killed at its deadline; the update reports which step timed out; server untouched | Fake `pmux` that sleeps, short test deadline | 1 |
 | 14 | Hung `--handoff-probe` | Times out after 5 s (guard) | Same | Existing behavior, kept as a test | 1 |
 | 15 | Skip, Later, Cancel in each update dialog | `SkipAndContinue` can restart a server KeepAlive brought back | Server pid and sessions unchanged | Host dialog test per choice, server pid compared | 1 |
 | 16 | Install fails during download or verify | Staging discarded; server untouched (guard) | Same, plus no pending record left in `trial` | Existing install tests plus a record check | 2 |
 | 17 | Update from a server without the standby | Today's fallback | Binary rollback plus snapshot restore on the previous version; receipt names the kind of protection | Previous-generation path (`PMUX_TEST_PREVIOUS_GENERATION`) with `kill-at-start` | 4 |
+| 18 | `pmux restart` sees `Lost` while the record is `trial` | Stops what is left and restores over it | Waits for `committed` or `rolled_back`; never runs the fallback; `undecided` if neither comes | `kill-after-adopt` with the CLI restart; check the server pid and that no restore ran | 4 |
+| 19 | The service job is stopped (not restarted) during the trial | The job's other processes stay (`AbandonProcessGroup`, `KillMode=process`), but nothing rolls back | The standby, in its own session, survives and rolls back; the next job start finds the previous version serving | `launchctl kickstart -k` / `systemctl --user restart` and `stop` during `hang-after-adopt` on the VMs | 4 |
 
 Rows 1, 2 and 15 are the ticket's named tests ("kill the new server
 mid-trial", "Skip leaves the server running", "a hung probe times out" is
@@ -265,10 +316,14 @@ private `PMUX_SOCKET`:
    a marker. Record the `sleep` pid and `pmux versions`.
 2. Stage release B with a `pmuxd` that kills itself at start (a real release
    pair, fault injected only through the staged binary).
-3. Run `pmux update` to B. Expect the receipt `rolled_back`, `pmux versions`
-   on A, the same `sleep` pid, the marker in scrollback, and the app notice.
-4. Stage a good B. Update. Expect `updated_live` and the same `sleep` pid.
-5. Open the update dialog and choose Skip, Later and Cancel in turn. Expect
+3. Run `pmux update` to B, with a loop printing a second marker every 100 ms
+   during the trial. Expect the receipt `rolled_back`, `pmux versions` on A,
+   the same `sleep` pid, the first marker in scrollback, and the app notice.
+   Record how many trial markers survived.
+4. Repeat 3 with the app's login service running (launchd on macOS, systemd
+   on Linux), and let the job restart `pmuxd` during the trial (row 8).
+5. Stage a good B. Update. Expect `updated_live` and the same `sleep` pid.
+6. Open the update dialog and choose Skip, Later and Cancel in turn. Expect
    the server pid unchanged each time.
 
 Record the receipts and a screenshot of the rolled-back notice.
@@ -277,18 +332,20 @@ Record the receipts and a screenshot of the rolled-back notice.
 
 Each is one PR for one seat, in order, on by default.
 
-1. **Deadlines, Skip and a failed exec** (trunk: update flow and server
-   exit). Add deadlines to every update subprocess, make Skip, Later and
-   Cancel never stop the server, and resume the old server when `exec`
-   fails. Rows 5, 13, 14, 15.
+1. **Deadlines and Skip** (trunk: update flow). Deadlines on every update
+   probe, and Skip hands over only. Rows 13, 14, 15. Row 5 moves to slice 4.
 2. **Pending-update record** (trunk: update state). Durable writes, phases,
    and the start-up decision as a pure function with a table test. Rows 7
    (decision only) and 16.
-3. **Keep the rollback target** (trunk: install). Keep the previous verified
-   install until commit on every platform, verify it before a live update,
-   and defer with the reason when it is missing. Rows 10, 11 (install half).
+3. **Pin and verify the rollback target** (trunk: install). The target
+   already exists (`previous` link on Linux and Windows, `previous_app` on
+   macOS). Verify it before a live update, keep the next update from
+   replacing a target still in `trial`, and defer with the reason when it is
+   missing. Rows 10, 11 (install half).
 4. **Standby, trial and commit on macOS and Linux** (trunk: server
-   lifecycle). Rows 1–4, 6–9, 11, 17. Depends on 2 and 3.
+   lifecycle). The standby, its own session, the updater's wait during
+   `trial`, and tests that the service settings stay. Rows 1–9, 11, 17–19.
+   Depends on 2 and 3.
 5. **Windows standby** (trunk). Row 12. Depends on 4.
 6. **Proof** (docs). The clean-VM proof above on all three platforms, under
    `docs/proof/`.

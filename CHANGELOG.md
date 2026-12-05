@@ -2,12 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.90] - 2026-12-04
+
 ### Added
 
 - `pmux resume set -- COMMAND [ARGS...]` records the command that restarts a pane's program after a pmux restart, so a hook or script can register one without writing the OSC 7577 report itself. `--cwd DIR` sets the directory, `--pid PID` names the program's process, and `pmux resume set --clear` removes the record. The report uses the pane's own token, and the server checks it like any other report. `docs/program-resume.md` has a guide for agent and tool authors.
 
 ### Fixed
 
+- The activity monitor loads fonts between frames in large pixel panes. If a worker times out, the same view redraws on the next tick without repeating the last key. A damaged bundled plug-in archive is restored on the next catalog read.
 - On Linux, a valid `pmux resume set` report could be discarded as the reporting process exited, leaving the pane without its restart command.
 
 ## [0.3.89] - 2026-12-04

@@ -1371,7 +1371,7 @@ fn start_supervisor(
     let log = open_supervisor_log(
         &paths.logfile,
         start,
-        prismattyc_mux::daemon_log::DAEMON_LOG_LIMIT,
+        prismattyc_mux::daemon_log::STARTUP_LOG_LIMIT,
     )?;
     let pmux = std::env::current_exe().context("locate pmux")?;
     let mut command = Command::new(&pmux);
@@ -4490,7 +4490,10 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
         if abandoned() {
             return Ok(());
         }
-        rotate_supervisor_log(&paths.logfile, prismattyc_mux::daemon_log::DAEMON_LOG_LIMIT);
+        rotate_supervisor_log(
+            &paths.logfile,
+            prismattyc_mux::daemon_log::STARTUP_LOG_LIMIT,
+        );
         let mark = crash_record::log_len(&paths.logfile);
         let log = prismattyc_mux::private_fs::append(&paths.logfile)?;
         let mut command = Command::new(find_bin(&["PMUX_SERVER"], &["pmuxd"]));
@@ -8762,7 +8765,7 @@ fn log_tail(path: &Path, lines: usize) -> String {
 fn rotate_daemon_log(log: &Path) {
     if let Err(error) = prismattyc_mux::daemon_log::rotate_if_over(
         log,
-        prismattyc_mux::daemon_log::DAEMON_LOG_LIMIT,
+        prismattyc_mux::daemon_log::STARTUP_LOG_LIMIT,
     ) {
         eprintln!("pmux: could not rotate {}: {error}", log.display());
     }

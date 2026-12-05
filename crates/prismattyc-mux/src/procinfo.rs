@@ -293,9 +293,30 @@ fn linux_last_thread_exited(mut read_stat: impl FnMut() -> std::io::Result<Strin
     }
 }
 
-/// `root` and every descendant, or None when the tree cannot be listed in
-/// full (callers that need every process must then refuse).
-pub(crate) fn process_tree_strict(root: u32) -> Option<Vec<u32>> {
+pub(crate) fn same_controlling_terminal(root: u32, pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    let device = |pid| {
+        let tty = macos::running_bsd_info(pid).ok()??.e_tdev;
+        (tty != u32::MAX).then_some(tty)
+    };
+    #[cfg(target_os = "linux")]
+    let device = |pid| {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = raw.rsplit_once(')')?;
+        let tty = fields.split_whitespace().nth(4)?.parse::<i32>().ok()?;
+        (tty != 0).then_some(tty)
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return device(root).is_some_and(|tty| device(pid) == Some(tty));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (root, pid);
+        false
+    }
+}
+
+/// Descendants and processes sharing the pane root’s controlling terminal.
+pub(crate) fn pane_processes(root: u32) -> Option<Vec<u32>> {
     #[cfg(target_os = "linux")]
     {
         // Every process's parent, from a full /proc scan; this does not
@@ -313,21 +334,16 @@ pub(crate) fn process_tree_strict(root: u32) -> Option<Vec<u32>> {
             match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
                 Ok(raw) => {
                     let close = raw.rfind(')')?;
-                    let ppid = raw
-                        .get(close + 1..)?
-                        .split_whitespace()
-                        .nth(1)?
-                        .parse::<u32>()
-                        .ok()?;
-                    parents.push((pid, ppid));
+                    let mut stat = raw.get(close + 1..)?.split_whitespace();
+                    let parent = stat.nth(1)?.parse::<u32>().ok()?;
+                    let tty = stat.nth(2)?.parse::<i32>().ok()?;
+                    parents.push((pid, parent, tty));
                 }
                 Err(error) if proc_entry_gone(&error) => {}
                 Err(_) => return None,
             }
         }
-        if !parents.iter().any(|(pid, _)| *pid == root) {
-            return None;
-        }
+        let tty = parents.iter().find(|(pid, _, _)| *pid == root)?.2;
         let mut tree = vec![root];
         let mut index = 0;
         while index < tree.len() {
@@ -335,31 +351,33 @@ pub(crate) fn process_tree_strict(root: u32) -> Option<Vec<u32>> {
             tree.extend(
                 parents
                     .iter()
-                    .filter(|(_, ppid)| *ppid == parent)
-                    .map(|(pid, _)| *pid),
+                    .filter(|(_, ppid, _)| *ppid == parent)
+                    .map(|(pid, _, _)| *pid),
             );
             index += 1;
+        }
+        if tty != 0 {
+            tree.extend(
+                parents
+                    .into_iter()
+                    .filter(|(_, _, device)| *device == tty)
+                    .map(|(pid, _, _)| pid),
+            );
+            tree.sort_unstable();
+            tree.dedup();
         }
         return Some(tree);
     }
     #[cfg(target_os = "macos")]
     {
-        if !pid_alive(root) {
-            return None;
+        let mut members = macos::descendants_strict(root)?;
+        let tty = macos::running_bsd_info(root).ok()??.e_tdev;
+        if tty != u32::MAX {
+            members.extend(macos::tty_processes(tty)?);
+            members.sort_unstable();
+            members.dedup();
         }
-        let mut tree = vec![root];
-        let mut index = 0;
-        while index < tree.len() {
-            let children = macos::list_children_strict(tree[index])?;
-            tree.extend(
-                children
-                    .into_iter()
-                    .filter(|child| !tree.contains(child))
-                    .collect::<Vec<_>>(),
-            );
-            index += 1;
-        }
-        return Some(tree);
+        return Some(members);
     }
     #[allow(unreachable_code)]
     {
@@ -2081,7 +2099,7 @@ fn pid_holds_socket_impl(_pid: u32, _inode: u64) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-mod macos {
+pub(crate) mod macos {
     use super::*;
     use std::ptr;
 
@@ -2203,6 +2221,54 @@ mod macos {
     }
 
     /// Children of `pid`, or None when the list could not be read in full.
+    pub(crate) fn descendants_strict(root: u32) -> Option<Vec<u32>> {
+        if !super::pid_alive(root) {
+            return None;
+        }
+        let mut tree = vec![root];
+        let mut index = 0;
+        while index < tree.len() {
+            let children = list_children_strict(tree[index])?;
+            tree.extend(
+                children
+                    .into_iter()
+                    .filter(|child| !tree.contains(child))
+                    .collect::<Vec<_>>(),
+            );
+            index += 1;
+        }
+        Some(tree)
+    }
+
+    fn tty_processes_inner(tty: u32, buffer: &mut [i32]) -> Option<usize> {
+        const PROC_TTY_ONLY: u32 = 3;
+        let bytes = std::mem::size_of_val(buffer);
+        let ptr = if buffer.is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr().cast()
+        };
+        // A null buffer asks for the required byte count.
+        let written =
+            unsafe { libc::proc_listpids(PROC_TTY_ONLY, tty, ptr, bytes.try_into().ok()?) };
+        usize::try_from(written).ok()
+    }
+
+    pub(super) fn tty_processes(tty: u32) -> Option<Vec<u32>> {
+        let bytes = tty_processes_inner(tty, &mut [])?;
+        let mut pids = vec![0; bytes / size_of::<i32>() + 16];
+        let written = tty_processes_inner(tty, &mut pids)?;
+        if written == 0 || written >= std::mem::size_of_val(pids.as_slice()) {
+            return None;
+        }
+        pids.truncate(written / size_of::<i32>());
+        Some(
+            pids.into_iter()
+                .filter_map(|pid| u32::try_from(pid).ok())
+                .collect(),
+        )
+    }
+
     pub(super) fn list_children_strict(pid: u32) -> Option<Vec<u32>> {
         // SAFETY: a null buffer asks only for the count.
         let need = unsafe { libc::proc_listchildpids(pid as libc::pid_t, ptr::null_mut(), 0) };
@@ -3337,6 +3403,35 @@ mod tests {
         let (pgrp, tpgid) = parse_proc_stat(raw).expect("parse");
         assert_eq!(pgrp, 99);
         assert_eq!(tpgid, 99);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pane_members_include_a_reparented_process_on_its_terminal() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::{BufRead, BufReader};
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.arg("-c");
+        command.arg("(/bin/sleep 10 & echo $!); exec /bin/sleep 10");
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        let root = child.process_id().unwrap();
+        let mut line = String::new();
+        BufReader::new(pair.master.try_clone_reader().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let orphan = line.trim().parse::<u32>().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while is_process_descendant(root, orphan) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let descendant = is_process_descendant(root, orphan);
+        let members = pane_processes(root);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!descendant);
+        assert!(members.expect("pane members").contains(&orphan));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

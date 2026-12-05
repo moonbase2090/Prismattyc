@@ -843,7 +843,7 @@ impl LivePane {
     /// The pane as a live-update record, reached through `transport`.
     #[cfg(any(unix, windows))]
     fn to_handoff(
-        &self,
+        &mut self,
         pane_id: u64,
         transport: crate::handoff::PaneTransport,
     ) -> crate::handoff::PaneHandoff {
@@ -853,6 +853,7 @@ impl LivePane {
         } else {
             self.log.oldest_seq().unwrap_or(1).saturating_sub(1)
         };
+        self.resume.collect_sample(true);
         let (resume_token, resume_record, resume_times) = self.resume.handoff_parts();
         crate::handoff::PaneHandoff {
             pane_id,
@@ -876,6 +877,8 @@ impl LivePane {
             resume_token,
             resume_record,
             resume_times,
+            resume_distrust: self.resume.distrust(),
+            resume_distrust_noted: self.resume.distrust_noted,
         }
     }
 
@@ -921,6 +924,8 @@ impl LivePane {
                 record.resume_token,
                 record.resume_record,
                 record.resume_times,
+                record.resume_distrust,
+                record.resume_distrust_noted,
             ),
             resume_checked: None,
         })
@@ -981,6 +986,8 @@ impl LivePane {
                 record.resume_token,
                 record.resume_record,
                 record.resume_times,
+                record.resume_distrust,
+                record.resume_distrust_noted,
             ),
             resume_checked: None,
         })
@@ -988,7 +995,7 @@ impl LivePane {
 
     /// At most once a second: forget a resume record whose owner has exited.
     fn refresh_resume_owner(&mut self) {
-        if self.resume.record().is_none() {
+        if self.resume.record().is_none() && !self.resume.needs_sample() {
             return;
         }
         let now = Instant::now();
@@ -999,6 +1006,8 @@ impl LivePane {
             return;
         }
         self.resume_checked = Some(now);
+        self.resume.collect_sample(false);
+        self.resume.start_sample(self.child_pid);
         let lookup = crate::program_resume::SystemLookup {
             root: self.child_pid,
         };
@@ -1145,9 +1154,7 @@ impl LivePane {
                         reason,
                         first: true,
                     } => {
-                        eprintln!(
-                            "pmuxd: program resume reports from a pane are ignored while {reason}"
-                        );
+                        eprintln!("pmuxd: program resume report refused: {reason}");
                     }
                     _ => {}
                 }
@@ -1715,7 +1722,7 @@ impl LiveRuntime {
         ids.sort_unstable();
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let pane = &self.panes[id];
+            let pane = self.panes.get_mut(id).expect("listed pane");
             let master = pane
                 .session
                 .dup_master()
@@ -1743,7 +1750,7 @@ impl LiveRuntime {
         ids.sort_unstable();
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let pane = &self.panes[id];
+            let pane = self.panes.get_mut(id).expect("listed pane");
             let endpoint = match &pane.holder {
                 _ if !pane.child_alive() => crate::pty_holder::HolderEndpoint::default(),
                 Some(holder) => holder.endpoint(),
@@ -2716,7 +2723,7 @@ mod tests {
             }
         }
         assert!(shows_marker(&runtime), "the command did not finish");
-        let pane = runtime.panes.get(&1).expect("pane");
+        let pane = runtime.panes.get_mut(&1).expect("pane");
         assert!(!pane.child_alive());
         // Its holder ended with the program: nothing answers at this pipe.
         let gone = crate::pty_holder::HolderEndpoint {

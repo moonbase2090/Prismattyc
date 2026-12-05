@@ -5,6 +5,7 @@
 ### Fixed
 
 - The release text check scans archives of up to 2 GiB in total instead of 512 MiB. The macOS app archive had grown past the old limit, so the check reported the artifact as unreadable and stopped the release from publishing.
+- When the release text check cannot read an artifact, it now names the artifact and the reason, such as the total scan budget, the per-member limit, or an archive that could not be opened, instead of only saying the artifact could not be read. It still fails the check.
 
 ## [0.3.90] - 2026-12-04
 

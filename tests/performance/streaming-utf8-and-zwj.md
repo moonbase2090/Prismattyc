@@ -2,12 +2,12 @@
 
 ## Changes
 
-PT-312 preserves following ASCII when a UTF-8 scalar spans feed calls. A
+The first change, the split UTF-8 fix, preserves following ASCII when a UTF-8 scalar spans feed calls. A
 fixed-size parser wrapper finishes the pending prefix before handing the
 remaining buffer to bulk parsing. It allocates no buffers and inspects at
 most three trailing bytes after a bulk call.
 
-PT-313 skips the previous-cell ZWJ lookup when the existing cluster store is
+The second change, the ZWJ shortcut, skips the previous-cell ZWJ lookup when the existing cluster store is
 empty. Every stored tail, including restored and copied tails, has a handle
 in that store. Nonempty stores use the existing lookup. There is no new cache,
 per-cell field, timer, configuration, or presenter effect. Once a screen has
@@ -15,7 +15,7 @@ stored clusters, the shortcut is unavailable until collection removes them.
 
 ## Correctness evidence
 
-- The split-input regression failed before PT-312 and passed after it.
+- The split-input regression failed before the split UTF-8 fix and passed after it.
 - 189 core and 133 emulator unit tests pass. New fixtures exercise UTF-8
   partitions, empty/malformed/incomplete feeds, wide and combining text,
   ZWJ/RI/modifier clusters, styles, hyperlinks, wrapping, history, resize,
@@ -31,7 +31,7 @@ stored clusters, the shortcut is unavailable until collection removes them.
   release's split capture loses the space and differs from its whole capture.
   Comparisons exclude the 24-pixel title strip, whose activity indicator
   depends on input timing.
-- All 60 paired PT-313 feed receipts have identical final text, cursor,
+- All 60 paired feed receipts for the ZWJ shortcut have identical final text, cursor,
   retained history bytes, history line count, and cell size.
 - Independent code review found no issues at `0bdbe791`.
 
@@ -41,13 +41,13 @@ These are local Linux CPU-presenter measurements, not cross-platform claims.
 Release builds use Rust 1.90.0 on Ubuntu 22.04. Jobs run serially, with two
 container CPUs, a 4 GiB runtime memory cap, private Xvfb/Openbox, JetBrains Mono
 16 px, and default ligatures disabled. Source revisions are `9d0debce`
-(corrected PT-312 baseline) and `1009abc` (PT-313 runtime change); later commits
+(corrected baseline with the split UTF-8 fix) and `1009abc` (the ZWJ shortcut); later commits
 only strengthen tests and document results.
 
 Five alternating trials per case, 80 columns, 24 rows, 8 KiB feed chunks,
 300,000 repetitions. Values are median MiB/s:
 
-| Input | History limit | PT-312 | PT-313 | Change |
+| Input | History limit | Split UTF-8 fix | ZWJ shortcut | Change |
 |---|---:|---:|---:|---:|
 | ASCII | 0 | 65.24 | 79.93 | +22.5% |
 | ASCII | 10,000 | 55.09 | 65.01 | +18.0% |
@@ -62,7 +62,7 @@ Five alternating trials per case, 80 columns, 24 rows, 8 KiB feed chunks,
 Initial Unicode medians were 0.7–3.9% lower. A longer confirmation used ten
 alternating trials and 1.5 million repetitions at each history limit:
 
-| History limit | PT-312 median (range) | PT-313 median (range) | Change |
+| History limit | Split UTF-8 fix median (range) | ZWJ shortcut median (range) | Change |
 |---|---:|---:|---:|
 | 0 | 78.65 (77.43–79.16) | 77.53 (75.62–78.19) | -1.43% |
 | 10,000 | 57.90 (56.41–59.05) | 57.75 (56.49–58.24) | -0.25% |
@@ -75,7 +75,7 @@ by the existing 96 MiB history byte budget.
 The 100 native host trials cover idle, ASCII, Unicode, and paced repeated and
 varying styled text with one and four panes. Median host CPU seconds:
 
-| Workload | One pane PT-312 → PT-313 | Four panes PT-312 → PT-313 |
+| Workload | One pane, fix → shortcut | Four panes, fix → shortcut |
 |---|---:|---:|
 | ASCII | 0.39 → 0.33 | 1.46 → 1.22 |
 | Unicode | 0.11 → 0.12 | 0.29 → 0.29 |
@@ -86,8 +86,8 @@ varying styled text with one and four panes. Median host CPU seconds:
 ASCII host CPU falls 15–16%; other workload ranges overlap. Idle differences
 are within the 10 ms process-accounting resolution and observed 0–20 ms range.
 Maximum host RSS is 158.76 versus 158.79 MiB. No Cell layout change occurs.
-PT-312 alone cost 0.7–2.6% in the earlier ASCII feed comparison against 0.2.19;
-PT-313's measured gain exceeds that cost. The old release is not a correct
+The split UTF-8 fix alone cost 0.7–2.6% in the earlier ASCII feed comparison against 0.2.19;
+The ZWJ shortcut's measured gain exceeds that cost. The old release is not a correct
 Unicode reference for split inputs.
 
 ## Reproduction
@@ -97,5 +97,4 @@ Run tests with `cargo test --locked -p prismattyc-core -p prismattyc-emulator
 --lib`. Mutations are filtered to the changed lines and the `utf8_chunk_tests`
 and `plain_output_tests` selectors; do not substitute a workspace mutation
 run. Frozen binaries, hashes, scripts, raw timings, mutation outcomes, logs,
-and native captures are retained under `build/pt312` and `build/pt313` in the
-implementation worktree. Performance receipts cover Linux X11 only.
+and native captures are retained under `build/` in the implementation worktree. Performance receipts cover Linux X11 only.

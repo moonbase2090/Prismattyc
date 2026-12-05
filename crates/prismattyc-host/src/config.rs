@@ -199,6 +199,16 @@ macro_rules! config_choice {
         }
     };
 }
+/// How terminal panes are drawn. Absent means `cpu`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+pub enum RendererMode {
+    Gpu,
+    #[default]
+    Cpu,
+}
+
 config_choice!(FocusBorderAnimation { None => "none", LightCycle => "light-cycle" });
 config_choice!(SessionNaming { Ask => "ask", Auto => "auto", Blank => "blank" });
 config_choice!(SpaceStartup { Ask => "ask", Restore => "restore", Fresh => "fresh" });
@@ -241,6 +251,8 @@ pub struct ConfigFile {
     pub render_timer: Option<RenderTimer>,
     /// macOS present path: `tiles` (default) or `iosurface`. Startup only.
     pub macos_present: Option<String>,
+    /// Pane renderer. Opaque windows may opt into GPU drawing at startup.
+    pub renderer: Option<RendererMode>,
     /// Maximum PTY parsing time per event-loop pump in milliseconds. Default 8; hot-reloaded.
     pub pty_drain_budget_ms: Option<u64>,
     /// Log every rendered frame when `render_timer` includes `log`. Default false.

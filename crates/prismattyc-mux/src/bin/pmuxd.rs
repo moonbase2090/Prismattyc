@@ -443,6 +443,8 @@ fn main() -> Result<()> {
     prismattyc_mux::workspace::Workspace::resume_panes(&server.plane(), &deferred_resumes)?;
     // Off the startup path; a failure is logged and the daemon keeps running.
     server.seed_default_plugins();
+    // Includes fds opened while resuming panes. Not on the key path.
+    prismattyc_mux::fd_budget::note(&cli.socket);
     let checkpoint = prismattyc_mux::workspace::Checkpointer::start(
         server.plane(),
         cli.socket.clone(),

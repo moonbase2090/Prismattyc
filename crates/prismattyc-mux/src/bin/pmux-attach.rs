@@ -9466,9 +9466,16 @@ mod tests {
         write_named_space(&dir, "beta", "grok-pc");
         let path = dir.join("beta.json");
         let file = std::fs::File::open(&path).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
-            .unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1);
+        file.set_modified(old).unwrap();
         drop(file);
+        // The stamp is the newer of the directory and its json files. Rewind
+        // the directory too, or a create that landed in the same tick hides
+        // the rewrite.
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         let before = spaces_dir_stamp(&dir).unwrap();
         write_named_space(&dir, "beta", "other");
         let after = spaces_dir_stamp(&dir).unwrap();

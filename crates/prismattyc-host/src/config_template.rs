@@ -91,6 +91,13 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         value: ConfigValue::String("off"),
     },
     ConfigKey {
+        name: "renderer",
+        group: ConfigGroup::Appearance,
+        doc: "Terminal pane renderer. cpu uses the platform presenter (default). gpu draws opaque windows with a glyph atlas. Startup only",
+        range: "gpu|cpu",
+        value: ConfigValue::String("cpu"),
+    },
+    ConfigKey {
         name: "macos_present",
         group: ConfigGroup::Appearance,
         doc: "macOS present backend; startup only, ignored on other platforms, unknown values warn and use tiles",

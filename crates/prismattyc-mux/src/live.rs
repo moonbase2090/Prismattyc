@@ -1547,6 +1547,9 @@ impl LiveRuntime {
             Ok(runtime) => {
                 self.failures.remove(&pane.pane_id);
                 self.panes.insert(pane.pane_id, runtime);
+                if let Some(socket) = &self.mux_socket {
+                    crate::fd_budget::note(socket);
+                }
             }
             Err(error) => {
                 // One pane's spawn error stays on that pane. The server keeps
@@ -1591,6 +1594,10 @@ impl LiveRuntime {
         let failed = self.failures.remove(&pane_id).is_some();
         if removed || failed {
             self.watch.note();
+            // The pane's descriptors are closed by the drop above.
+            if let Some(socket) = &self.mux_socket {
+                crate::fd_budget::note(socket);
+            }
         }
     }
 

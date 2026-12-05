@@ -427,6 +427,53 @@ Linux, run it under Xvfb with Openbox as in the drives above; the figures then
 reflect software rendering. On macOS in a VM, pass `--key-relay DIR` with a
 relay that sends the keys over VNC. Never run it in the owner's session.
 
+## Terminal GPU renderer
+
+Use an opaque window. Build the host and mux binaries with the default Cargo
+features in release mode. Run the two presenters against the same terminal
+updates on macOS, or in a clean Linux desktop with Mesa and a display:
+
+```sh
+python3 tests/native/pane-latency.py --bins "$verify_bins" --rounds 5 --samples 20
+```
+
+Each JSON record identifies the presenter and reports the median host time to
+record or rasterize the dirty row, composite chrome, and submit the surface for
+presentation. The GPU record also names the adapter, backend, device type and
+upload size. The clock stops at submission. The fixture requires one uploaded
+GPU row or one rasterized CPU row per sample. Startup or layout paints appear
+under `other_paints`, and updates without a paint under `no_paint`. Both restart
+the three one-row warmup paints. The drive
+fails if partial updates never stabilize, upload a full chrome surface, or
+never reuse the chrome. A reused chrome layer must upload zero bytes.
+
+To count host presents per actual key, run this in a private X11 display:
+
+```sh
+xvfb-run -a python3 tests/native/pane-latency.py --bins "$verify_bins" --x11-key-census --rounds 1 --samples 40
+```
+
+The terminal acknowledges each key. The drive records all host presents through
+250 ms after its echo and counts zero-row, one-row, and full paints. It also
+reports the idle present rate from the two seconds before typing.
+
+For pixel evidence, set `PRISMATTYC_GPU_PROOF_DIR` to a fresh directory and run
+`cargo test --release -p prismattyc-host --locked pane_gpu::tests -- --nocapture`.
+The generated image pairs compare offscreen composited GPU pixels to the CPU
+rasterizer. The host's CPU framebuffer dump contains the chrome layer when GPU
+panes are active.
+
+On Linux, check the modal scrim separately from the one-row timings:
+
+```sh
+cargo test --locked -p prismattyc-host --features gpu render_window_tests::modal_scrim_blurs_gpu_pane_cells -- --exact
+```
+
+The fixture opens a Space prompt in a private X11 window and samples a pane
+cell outside the prompt card. While the modal is open, the host keeps pane
+cells in the composited buffer so the scrim can blur and dim them. The sampled
+cell must stay opaque.
+
 ## Measure keystroke latency
 
 A change that could touch typing (the server, `pmux attach`, the host input

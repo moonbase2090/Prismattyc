@@ -106,7 +106,7 @@ def main():
         return 0
     if args.write_audit:
         data = {target: runtime_audit(target) for target in TARGETS}
-        AUDIT.write_text('{\n' + ',\n'.join('  ' + json.dumps(target) + ': [\n' + ',\n'.join('    ' + json.dumps(record, separators=(",", ":")) for record in records) + '\n  ]' for target, records in data.items()) + '\n}\n')
+        AUDIT.write_text('{\n  "_graphics_review": "The optional GPU presenter uses libloading through ash and khronos-egl to load graphics driver libraries at runtime. Device and shader setup execute in process.",\n' + ',\n'.join('  ' + json.dumps(target) + ': [\n' + ',\n'.join('    ' + json.dumps(record, separators=(",", ":")) for record in records) + '\n  ]' for target, records in data.items()) + '\n}\n')
         print('Wrote dependency audit; review changed sources and features before accepting it.')
         return 0
     target = args.target

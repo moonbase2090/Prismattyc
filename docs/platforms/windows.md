@@ -295,6 +295,14 @@ checksums do not authenticate an unsigned publisher. The preview uses the normal
 configuration and runtime locations, so launching it may connect to an existing
 daemon. Do not stop that daemon to try the preview while it owns active sessions.
 
+## Open files
+
+Windows does not apply a launchd or systemd open-file limit, and the
+installer does not change the handle budget. The daemon compares its open
+handles with a budget of 8192 and warns once when it reaches 80 percent of
+that budget. While the daemon is running, `pmux status` prints
+`fds: USED/LIMIT`. That count is open handles, compared with 8192.
+
 ## Platform boundaries
 
 - The local control protocol remains NDJSON over native AF_UNIX sockets.

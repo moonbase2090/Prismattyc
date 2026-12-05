@@ -1877,3 +1877,28 @@ fn remapped_settings_keys_act_and_the_old_keys_do_not() {
         "Q closes it"
     );
 }
+
+#[test]
+fn keybindings_section_labels_use_sentence_case() {
+    let mut fixture = Fixture::new("");
+    fixture.panel.section = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Keybindings)
+        .expect("Keybindings section");
+    let (_, rows) = fixture.panel.rows();
+    assert!(rows.len() > 1, "expected keybinding controls");
+    for row in rows.iter().skip(1) {
+        assert!(
+            !row.name.contains('_'),
+            "keybinding label {:?} must not contain underscores",
+            row.name
+        );
+        assert!(
+            row.name.chars().next().is_some_and(char::is_uppercase),
+            "keybinding label {:?} must use Sentence case",
+            row.name
+        );
+    }
+    assert!(rows.iter().any(|row| row.name == "Split right"));
+    assert!(rows.iter().any(|row| row.name == "Check plug-ins"));
+}

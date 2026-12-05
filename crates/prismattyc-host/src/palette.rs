@@ -59,12 +59,21 @@ impl PaletteEntry {
         }
     }
 
-    /// Name column text.
+    /// Raw `snake_case` action identifier or collapsed family pattern.
     pub fn name(self) -> String {
         match self {
             PaletteEntry::Action(action) => action.name(),
             PaletteEntry::SelectTabFamily => "select_tab_1…9".into(),
             PaletteEntry::LayoutFamily => "layout_2…9".into(),
+        }
+    }
+
+    /// Human-readable display title for the name column and detail box.
+    pub fn title(self) -> String {
+        match self {
+            PaletteEntry::Action(action) => action.title(),
+            PaletteEntry::SelectTabFamily => "Select tab 1…9".into(),
+            PaletteEntry::LayoutFamily => "Layout 2…9".into(),
         }
     }
 
@@ -111,10 +120,11 @@ impl PaletteEntry {
     }
 
     /// Chord column: aliases joined by ` · `; families show the digit range.
+    /// Empty when unbound so the shortcut column stays blank.
     pub fn chord_label(self, keymap: &KeyMap) -> String {
         let label = keymap.palette_label(self.representative());
         if label.is_empty() {
-            return "unbound".into();
+            return String::new();
         }
         match self {
             PaletteEntry::Action(_) => label,
@@ -201,7 +211,7 @@ impl PaletteRow {
     fn new(entry: PaletteEntry, keymap: &KeyMap) -> Self {
         PaletteRow {
             entry,
-            name: entry.name(),
+            name: entry.title(),
             describe: entry.describe(),
             chord_label: entry.chord_label(keymap),
             full_width: false,
@@ -285,10 +295,15 @@ impl PaletteView {
     #[must_use]
     pub fn detail(&self, index: usize) -> Option<PaletteDetail> {
         let row = self.row(index)?;
+        let chords = if row.chord_label.is_empty() {
+            "unbound".into()
+        } else {
+            row.chord_label.clone()
+        };
         Some(PaletteDetail {
             name: row.name.clone(),
             text: row.entry.detail_text(),
-            chords: row.chord_label.clone(),
+            chords,
             config_key: row.entry.config_key(),
         })
     }
@@ -401,7 +416,15 @@ impl Palette {
         if self.filter.is_some_and(|group| entry.group() != group) {
             return None;
         }
-        match_score(query, &folded(&entry.name()), &folded(&entry.describe()))
+        let title = folded(&entry.title());
+        let key = folded(&entry.name());
+        let config_key = folded(&entry.config_key());
+        let describe = folded(&entry.describe());
+        match_score(query, &title, &describe)
+            .into_iter()
+            .chain(match_score(query, &key, &[]))
+            .chain(match_score(query, &config_key, &[]))
+            .max()
     }
 
     /// Return the sections for the current query, chip, and recents.
@@ -1304,19 +1327,22 @@ mod tests {
         let view = Palette::default().view(&keymap());
         let names = names(&view.matches);
         for name in [
-            "preset_single",
-            "preset_split_h",
-            "preset_split_v",
-            "preset_grid",
+            "Preset single",
+            "Preset split horizontal",
+            "Preset split vertical",
+            "Preset grid",
         ] {
             assert!(names.contains(&name), "missing {name} in {names:?}");
         }
-        let grid = view
+        let grid_index = view
             .matches
             .iter()
-            .find(|row| row.entry == PaletteEntry::Action(Action::PresetGrid))
+            .position(|row| row.entry == PaletteEntry::Action(Action::PresetGrid))
             .expect("preset_grid row");
-        assert_eq!(grid.chord_label, "unbound");
+        assert_eq!(view.matches[grid_index].chord_label, "");
+        let detail = view.detail(grid_index).expect("preset_grid detail");
+        assert_eq!(detail.chords, "unbound");
+        assert_eq!(detail.config_key, "preset_grid");
 
         let filtered = Palette {
             query: "preset_grid".into(),
@@ -1327,7 +1353,10 @@ mod tests {
             view.matches.first().map(|row| row.entry),
             Some(PaletteEntry::Action(Action::PresetGrid))
         );
-        assert!(view.matches.iter().all(|row| row.name.contains("preset")));
+        assert!(view
+            .matches
+            .iter()
+            .all(|row| row.name.to_ascii_lowercase().contains("preset")));
     }
 
     #[test]
@@ -1337,19 +1366,23 @@ mod tests {
             ..Palette::default()
         };
         let view = palette.view(&keymap());
-        let row = view
+        let index = view
             .matches
             .iter()
-            .find(|row| row.entry == PaletteEntry::Action(Action::OpenConfig))
+            .position(|row| row.entry == PaletteEntry::Action(Action::OpenConfig))
             .expect("open_config row");
+        let row = &view.matches[index];
         assert_eq!(row.entry.group(), ActionGroup::ViewEdit);
-        assert_eq!(row.name, "open_config");
+        assert_eq!(row.name, "Open config");
         assert!(row.describe.starts_with("edit the config file — "));
         assert!(row
             .describe
             .contains(&config::config_path().display().to_string()));
         assert!(row.entry.detail_text().contains("edit the config file — "));
-        assert_eq!(row.chord_label, "unbound");
+        assert_eq!(row.chord_label, "");
+        let detail = view.detail(index).expect("open_config detail");
+        assert_eq!(detail.chords, "unbound");
+        assert_eq!(detail.config_key, "open_config");
     }
 
     fn shift() -> ModifiersState {
@@ -1409,7 +1442,7 @@ mod tests {
             view.matches.first().map(|row| row.entry),
             Some(PaletteEntry::Action(Action::RenamePane))
         );
-        assert!(names(&view.matches).contains(&"rename_pane"));
+        assert!(names(&view.matches).contains(&"Rename pane"));
 
         let mut symbols = Palette::default();
         assert_eq!(
@@ -1448,24 +1481,24 @@ mod tests {
         };
         let graphite_view = graphite.view(&keymap());
         let graphite_names = names(&graphite_view.matches);
-        assert!(graphite_names.contains(&"transparency"));
+        assert!(graphite_names.contains(&"Transparency"));
         let view = Palette::default().view(&keymap());
         let names = names(&view.matches);
-        assert_eq!(names.first(), Some(&"split_right"));
-        assert!(!names.contains(&"command_palette"));
-        assert!(!names.contains(&"palette_filter_next"));
+        assert_eq!(names.first(), Some(&"Split right"));
+        assert!(!names.contains(&"Command palette"));
+        assert!(!names.contains(&"Palette filter next"));
         assert!(
-            !names.contains(&"transparency"),
+            !names.contains(&"Transparency"),
             "classic palettes hide the graphite dialog"
         );
         assert_eq!(
-            names.iter().filter(|n| n.starts_with("select_tab")).count(),
+            names.iter().filter(|n| n.starts_with("Select tab")).count(),
             1
         );
-        assert_eq!(names.iter().filter(|n| n.starts_with("layout_")).count(), 1);
-        assert!(names.contains(&"select_tab_1…9"));
-        assert!(names.contains(&"layout_2…9"));
-        assert!(names.contains(&"preset_grid"));
+        assert_eq!(names.iter().filter(|n| n.starts_with("Layout ")).count(), 1);
+        assert!(names.contains(&"Select tab 1…9"));
+        assert!(names.contains(&"Layout 2…9"));
+        assert!(names.contains(&"Preset grid"));
         let family = view
             .matches
             .iter()
@@ -1554,8 +1587,8 @@ mod tests {
             .matches
             .iter()
             .all(|row| row.entry.group() == ActionGroup::Panes));
-        assert!(names(&view.matches).contains(&"split_right"));
-        assert!(!names(&view.matches).contains(&"new_tab"));
+        assert!(names(&view.matches).contains(&"Split right"));
+        assert!(!names(&view.matches).contains(&"New tab"));
 
         let _ = palette.key(&Key::Named(NamedKey::ArrowLeft), ctrl(), None, &keymap());
         assert_eq!(palette.filter, None);
@@ -1585,22 +1618,22 @@ mod tests {
         assert_eq!(
             names(&view.matches),
             vec![
-                "space_rail_focus",
-                "space_rail_context_menu",
-                "space_settings",
-                "space_rail_next",
-                "space_rail_prev",
-                "open_space",
-                "delete_space",
-                "move_pane_to_space",
-                "undo_space_change",
-                "save_space",
-                "stop_server",
-                "start_server",
-                "attach_session",
-                "activity_monitor",
-                "jump_needs_you",
-                "terminal_switcher"
+                "Space rail focus",
+                "Space rail context menu",
+                "Space settings",
+                "Space rail next",
+                "Space rail previous",
+                "Open space",
+                "Delete space",
+                "Move pane to space",
+                "Undo space change",
+                "Save space",
+                "Stop server",
+                "Start server",
+                "Attach session",
+                "Activity Monitor",
+                "Jump to needs you",
+                "Terminal switcher"
             ]
         );
         let panes = Palette {
@@ -1611,11 +1644,11 @@ mod tests {
         let view = panes.view(&keymap());
         assert_eq!(
             names(&view.matches).first(),
-            Some(&"split_right"),
+            Some(&"Split right"),
             "{:?}",
             names(&view.matches)
         );
-        assert!(!names(&view.matches).contains(&"open_space"));
+        assert!(!names(&view.matches).contains(&"Open space"));
     }
 
     #[test]
@@ -1647,7 +1680,7 @@ mod tests {
         let mut palette = Palette::with_recent(recent.clone());
         let view = palette.view(&keymap());
         assert_eq!(view.recent.len(), RECENT_CAP);
-        assert_eq!(view.recent[0].name, "select_tab_4");
+        assert_eq!(view.recent[0].name, "Select tab 4");
         assert_eq!(
             view.row(0).map(|row| row.entry),
             Some(PaletteEntry::Action(Action::SelectTab(4)))
@@ -1659,8 +1692,8 @@ mod tests {
 
         palette.query = "split".into();
         let view = palette.view(&keymap());
-        assert_eq!(names(&view.recent), vec!["split_right"]);
-        assert_eq!(names(&view.matches).first(), Some(&"split_right"));
+        assert_eq!(names(&view.recent), vec!["Split right"]);
+        assert_eq!(names(&view.matches).first(), Some(&"Split right"));
 
         palette.query.clear();
         palette.filter = Some(ActionGroup::Tabs);
@@ -1668,10 +1701,10 @@ mod tests {
         assert_eq!(
             names(&view.recent),
             vec![
-                "select_tab_4",
-                "select_tab_3",
-                "select_tab_2",
-                "select_tab_1"
+                "Select tab 4",
+                "Select tab 3",
+                "Select tab 2",
+                "Select tab 1"
             ],
             "split_right is Panes; rename_tab fell off the cap"
         );
@@ -1705,7 +1738,7 @@ mod tests {
         };
         let view = palette.view(&keymap());
         let detail = view.detail(0).unwrap();
-        assert_eq!(detail.name, "split_right");
+        assert_eq!(detail.name, "Split right");
         assert_eq!(
             detail.text,
             "split the focused pane to the right. New pane inherits the cwd."
@@ -1723,13 +1756,67 @@ mod tests {
     }
 
     #[test]
+    fn human_titles_keep_snake_case_search_and_omit_unbound_row_noise() {
+        let palette = Palette {
+            show_graphite: true,
+            ..Palette::default()
+        };
+        let view = palette.view(&keymap());
+        assert!(!view.matches.is_empty());
+        for (index, row) in view.matches.iter().enumerate() {
+            assert!(
+                !row.name.contains('_'),
+                "palette row {:?} must use a human-readable label",
+                row.name
+            );
+            assert!(
+                row.name.chars().next().is_some_and(char::is_uppercase),
+                "palette row {:?} must be Sentence-case",
+                row.name
+            );
+            assert_ne!(
+                row.chord_label, "unbound",
+                "unbound rows must leave the right shortcut column blank"
+            );
+            let detail = view.detail(index).expect("detail box for row");
+            assert_eq!(detail.config_key, row.entry.config_key());
+            if row.chord_label.is_empty() {
+                assert_eq!(detail.chords, "unbound");
+            } else {
+                assert_eq!(detail.chords, row.chord_label);
+            }
+        }
+
+        // Searching by raw snake_case key or human title both find the command.
+        for query in [
+            "chrome_layout",
+            "Chrome layout",
+            "plugins_check",
+            "Check plug-ins",
+            "select_tab_N",
+            "layout_N",
+        ] {
+            let searched = Palette {
+                query: query.into(),
+                show_graphite: true,
+                ..Palette::default()
+            };
+            let matches = searched.view(&keymap()).matches;
+            assert!(
+                !matches.is_empty(),
+                "expected query {query:?} to match a command"
+            );
+        }
+    }
+
+    #[test]
     fn split_ranking_prefers_name_prefix_and_keeps_ties_in_order() {
         let palette = Palette {
             query: "split".into(),
             ..Palette::default()
         };
         let view = palette.view(&keymap());
-        assert_eq!(names(&view.matches)[..2], ["split_right", "split_down"]);
+        assert_eq!(names(&view.matches)[..2], ["Split right", "Split down"]);
     }
 
     #[test]
@@ -1739,7 +1826,7 @@ mod tests {
             ..Palette::default()
         };
         let view = palette.view(&keymap());
-        assert_eq!(names(&view.matches).first(), Some(&"split_right"));
+        assert_eq!(names(&view.matches).first(), Some(&"Split right"));
     }
 
     #[test]
@@ -1751,11 +1838,12 @@ mod tests {
         let view = palette.view(&keymap());
         let top: Vec<&str> = names(&view.matches).into_iter().take(5).collect();
         assert!(
-            top.iter().all(|name| name.contains("tab")),
+            top.iter()
+                .all(|name| name.to_ascii_lowercase().contains("tab")),
             "name matches lead: {top:?}"
         );
         assert!(
-            names(&view.matches).contains(&"focus_down"),
+            names(&view.matches).contains(&"Focus down"),
             "description hits still list"
         );
     }

@@ -275,3 +275,42 @@ cargo run -p prismattyc-host --locked
 
 Use the native checks in [the native test guide](../tests/native/README.md) to verify
 window rendering and restart behavior.
+
+## Keystroke-to-paint latency
+
+`scripts/mac-key-latency.sh [SAMPLES] [PROGRAM...]` measures a typed key on a
+real display. It opens a real window with a private `HOME`, posts real key
+events to it (the terminal running the script needs Accessibility permission),
+and prints p50, p95 and max per stage. The host prints one line per key when
+`PRISMATTYC_KEY_TRACE=1`; the variable is off by default.
+
+| Stage | From | To |
+|-------|------|----|
+| `input_to_write_us` | key event reaches the host | bytes handed to the child writer |
+| `write_to_echo_us` | bytes handed over | the echo is drained from the child |
+| `echo_to_frame_us` | echo drained | the frame that carries it starts |
+| `frame_to_commit_us` | frame starts | the frame is committed to the window |
+
+`frame_to_commit_us` splits further into `raster_us` and `present_us`;
+`present_us` is `write_us` (copy and premultiply the dirty tiles, build the
+images) plus `commit_us` (the Core Animation transaction). `total_us` ends when
+the commit returns. The panel scans the frame out after that, so it is a lower
+bound on key-to-photon time by up to one refresh.
+
+The script measures the main display's refresh rate with a display link and
+prints it first. Treat 120 Hz numbers as valid only when it reports 120.
+
+## Frame pacing and republished tiles
+
+The tile presenter keeps a copy of what the layers show and republishes only
+the damaged tiles whose pixels changed. The pane border ring is repainted on
+every frame, so one typed character used to damage about twenty tiles; it now
+republishes one or two. `changed_tiles` in the key trace is the republished
+count and `dirty_tiles` is what the rasterizer damaged.
+
+On macOS the host paints at most once per refresh interval while output keeps
+arriving: 8.3 ms on a 120 Hz display, 16.7 ms on 60 Hz, read from the display
+the window is on. A frame that follows idle time, including an animation frame
+a moment earlier, paints at once, so a typed key never waits for a frame
+boundary. The throttle starts only when the last two paints were less than two
+intervals apart.

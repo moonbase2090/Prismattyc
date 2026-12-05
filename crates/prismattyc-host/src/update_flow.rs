@@ -330,6 +330,24 @@ fn show(app: &mut App, text: &str, actions: &[(&str, Action)]) {
 }
 
 /// Redraw the meter after it changed, while the install is still running.
+/// Apply an event that changes the progress meter. Returns whether the
+/// meter changed.
+fn meter_event(meter: &mut Meter, event: &Event) -> bool {
+    match event {
+        Event::Progress(progress) => {
+            meter.apply(progress);
+            true
+        }
+        Event::Doing(text) => {
+            meter.doing(text);
+            true
+        }
+        Event::Tick => meter.tick(),
+        Event::Sessions(sessions) => meter.set_sessions(*sessions),
+        _ => false,
+    }
+}
+
 fn refresh_meter(app: &mut App, change: impl FnOnce(&mut Meter) -> bool) {
     let Flow::Installing(meter, _) = &mut app.full_update else {
         return;
@@ -386,6 +404,11 @@ fn restart_sessions(
             Sessions::Stop
         };
     };
+    if let SavedFile::Unreadable(_) = saved {
+        // `pmux restart` checks the consented list before it stops or
+        // deletes anything, so a file it cannot read stops nothing.
+        return Sessions::Unread;
+    }
     if delete_consent {
         // Restart without saving: the consented sessions are ended.
         return Sessions::Discard;
@@ -668,16 +691,9 @@ pub(super) fn event(app: &mut App, event: Event) {
                 show(app, &hand_off_question(&reason), &[]);
             }
         }
-        Event::Progress(progress) => refresh_meter(app, |meter| {
-            meter.apply(&progress);
-            true
-        }),
-        Event::Doing(text) => refresh_meter(app, |meter| {
-            meter.doing(text);
-            true
-        }),
-        Event::Tick => refresh_meter(app, Meter::tick),
-        Event::Sessions(sessions) => refresh_meter(app, |meter| meter.set_sessions(sessions)),
+        event @ (Event::Progress(_) | Event::Doing(_) | Event::Tick | Event::Sessions(_)) => {
+            refresh_meter(app, |meter| meter_event(meter, &event));
+        }
         Event::SessionServersDown {
             plan,
             save,
@@ -942,6 +958,20 @@ fn unreachable_servers(main: &Path, skipped: &[PathBuf]) -> Vec<DownServer> {
     down
 }
 
+/// The meter an install opens with. Until the install checks the server, it
+/// expects this generation's server to be saved; [`prepare_restart`]
+/// corrects the note when the server is down or older, or the saved list
+/// cannot be read back.
+fn install_meter(plan: &Plan, save: bool, live_only: bool) -> Meter {
+    Meter::new(plan.update_available).with_sessions(restart_sessions(
+        Some(&SavedFile::Restorable),
+        !save,
+        false,
+        live_only,
+        hands_off_expected(),
+    ))
+}
+
 /// How the main session server is restarted.
 enum MainRestart {
     /// A snapshot was just written, so stopping its sessions is allowed.
@@ -958,15 +988,7 @@ fn begin_install(
     after_preflight: bool,
     live_only: bool,
 ) {
-    // Until the install checks the server, expect this generation's server
-    // to be saved; `install` corrects the note when it is down or older.
-    let meter = Meter::new(plan.update_available).with_sessions(restart_sessions(
-        Some(&SavedFile::Restorable),
-        !save,
-        false,
-        live_only,
-        hands_off_expected(),
-    ));
+    let meter = install_meter(&plan, save, live_only);
     let stop = Arc::new(AtomicBool::new(false));
     // The dialog turns into the update's progress.
     restart_modal::show_progress(app, &meter);
@@ -1049,33 +1071,22 @@ fn install(
     report: &dyn Fn(Event),
 ) -> Result<Resume> {
     let pmux = find_mux_bin();
-    let (file, delete_consent, restore_saved) = match mode {
-        MainRestart::RestoreSaved => {
-            report(Event::Doing("Checking the session servers"));
-            (None, true, true)
-        }
-        MainRestart::Snapshot => {
-            require_same_sessions(&plan, &pmux)?;
-            let file = snapshot_path("update")?;
-            report(Event::Doing("Saving the session configuration"));
-            run(&pmux, &["session-config", "save", &file.to_string_lossy()])?;
-            (Some(file), !save, false)
-        }
-    };
-    // A server one protocol generation behind gets a consent-only file: the
-    // sessions a live update may keep, with no layouts. It is not a backup,
-    // so nothing offers to restore it or says it is saved. Neither is a file
-    // that cannot be read back.
-    let saved = file.as_deref().map(SavedFile::read);
-    let consent_only = matches!(saved, Some(SavedFile::ConsentOnly));
-    let backup = restorable_backup(file.clone(), save, restore_saved, saved.as_ref());
-    report(Event::Sessions(restart_sessions(
-        saved.as_ref(),
+    let Prepared {
+        file,
+        saved,
         delete_consent,
         restore_saved,
+    } = prepare_restart(
+        &plan,
+        &pmux,
+        mode,
+        save,
         live_only,
-        hands_off_expected(),
-    )));
+        || snapshot_path("update"),
+        report,
+    )?;
+    let consent_only = matches!(saved, Some(SavedFile::ConsentOnly));
+    let backup = restorable_backup(file.clone(), save, restore_saved, saved.as_ref());
     let result = complete_install(
         &plan,
         &pmux,
@@ -1119,6 +1130,61 @@ fn install(
             Err(error).context(failure_context(backup.as_deref(), saved.as_ref()))
         }
     }
+}
+
+/// What [`prepare_restart`] saved for the restart.
+struct Prepared {
+    /// The snapshot just written; `None` for a down server.
+    file: Option<PathBuf>,
+    /// What the snapshot turned out to be when read back.
+    saved: Option<SavedFile>,
+    delete_consent: bool,
+    restore_saved: bool,
+}
+
+/// Save the sessions the restart may stop (a running server), read the file
+/// back and tell the meter what the restart does with the sessions.
+/// `snapshot` names the file to save to.
+fn prepare_restart(
+    plan: &Plan,
+    pmux: &Path,
+    mode: MainRestart,
+    save: bool,
+    live_only: bool,
+    snapshot: impl FnOnce() -> Result<PathBuf>,
+    report: &dyn Fn(Event),
+) -> Result<Prepared> {
+    let (file, delete_consent, restore_saved) = match mode {
+        MainRestart::RestoreSaved => {
+            report(Event::Doing("Checking the session servers"));
+            (None, true, true)
+        }
+        MainRestart::Snapshot => {
+            require_same_sessions(plan, pmux)?;
+            let file = snapshot()?;
+            report(Event::Doing("Saving the session configuration"));
+            run(pmux, &["session-config", "save", &file.to_string_lossy()])?;
+            (Some(file), !save, false)
+        }
+    };
+    // A server one protocol generation behind gets a consent-only file: the
+    // sessions a live update may keep, with no layouts. It is not a backup,
+    // so nothing offers to restore it or says it is saved. Neither is a file
+    // that cannot be read back.
+    let saved = file.as_deref().map(SavedFile::read);
+    report(Event::Sessions(restart_sessions(
+        saved.as_ref(),
+        delete_consent,
+        restore_saved,
+        live_only,
+        hands_off_expected(),
+    )));
+    Ok(Prepared {
+        file,
+        saved,
+        delete_consent,
+        restore_saved,
+    })
 }
 
 /// What a saved session configuration turned out to be when read back.
@@ -2220,6 +2286,7 @@ echo note >&2"#,
         let file = PathBuf::from("/tmp/prismattyc-consent.json");
         let restorable = SavedFile::Restorable;
         let older = SavedFile::ConsentOnly;
+        let unreadable = SavedFile::Unreadable("No such file or directory".into());
         // (case, saved, delete_consent, restore_saved, live_only, live
         // updates on, an argument the command carries, the note's mode)
         #[rustfmt::skip]
@@ -2228,6 +2295,11 @@ echo note >&2"#,
             // updates on: nothing is handed over or saved.
             ("without saving", Some(&restorable), true, false, false, true, "--delete-consented-config", Sessions::Discard),
             ("without saving, older server", Some(&older), true, false, false, true, "--delete-consented-config", Sessions::Discard),
+            // `pmux restart` reads the consented list before it stops or
+            // deletes anything: a file it cannot read stops nothing.
+            ("without saving, unreadable", Some(&unreadable), true, false, false, true, "--delete-consented-config", Sessions::Unread),
+            ("save, unreadable", Some(&unreadable), false, false, false, true, "--consented-config", Sessions::Unread),
+            ("one step, unreadable", Some(&unreadable), false, false, true, true, "--live-only", Sessions::Unread),
             // A server still down after the preflight starts from its saved
             // workspace; there is nothing running to hand over.
             ("down server", None, true, true, false, true, "--restore-workspace", Sessions::FromWorkspace),
@@ -2257,48 +2329,93 @@ echo note >&2"#,
         }
     }
 
-    /// The meter starts from the dialog's choice and changes when the
-    /// install finds the server down or one generation behind.
+    /// The install opens the meter on its first guess, then corrects the
+    /// note once it has checked the server and read the saved list back.
+    /// The events come from [`prepare_restart`] and reach the meter through
+    /// the dialog's own handler.
+    #[cfg(unix)]
     #[test]
     fn the_install_corrects_the_note_once_it_checks_the_server() {
-        let restart = |meter: &mut Meter| {
-            meter.apply(&restart_progress("Saving the sessions", 1, 3));
-            meter.note()
+        let _run = run_lock();
+        // A server with one session. `session-config save` copies `saves`
+        // next to the script to the snapshot (the last argument), or writes
+        // nothing without it.
+        let pmux = fake_pmux(
+            "prepare",
+            r#"dir=$(dirname "$0")
+for last; do :; done
+case " $* " in
+*" restart --plan "*) echo '{"sessions":[[1,"main"]]}' ;;
+*" session-config save "*) if [ -f "$dir/saves" ]; then cp "$dir/saves" "$last"; fi ;;
+*) exit 2 ;;
+esac"#,
+        );
+        let dir = pmux.parent().unwrap().to_path_buf();
+        let plan = Plan {
+            installed: "0.4.0".into(),
+            available: "0.4.0".into(),
+            update_available: false,
+            sessions: vec![(1, "main".into())],
         };
-        let mut meter = Meter::new(true).with_sessions(restart_sessions(
-            Some(&SavedFile::Restorable),
-            false,
-            false,
-            false,
-            true,
-        ));
-        assert!(meter.set_sessions(restart_sessions(None, true, true, false, true)));
-        assert!(
-            restart(&mut meter).starts_with("Starting the pmux server from its saved workspace"),
-            "{}",
-            meter.note()
-        );
-
-        let mut meter = Meter::new(true).with_sessions(restart_sessions(
-            Some(&SavedFile::Restorable),
-            false,
-            false,
-            false,
-            true,
-        ));
-        assert!(meter.set_sessions(restart_sessions(
-            Some(&SavedFile::ConsentOnly),
-            false,
-            false,
-            false,
-            true
-        )));
-        let note = restart(&mut meter);
-        assert!(
-            note.ends_with("If it cannot take them, nothing is stopped."),
-            "{note}"
-        );
-        assert!(!note.contains("saved and come back"), "{note}");
+        let stopping = "Stopping the running sessions and restarting each component.";
+        // (case, the server is down, what `session-config save` writes,
+        // the note at the restart step)
+        let cases = [
+            (
+                "current",
+                false,
+                Some(r#"{"version":1,"sessions":[]}"#),
+                stopping,
+            ),
+            (
+                "older",
+                false,
+                Some(r#"{"consent_only":true}"#),
+                "This restart cannot hand the sessions over, so it stops nothing and they keep \
+                 running.",
+            ),
+            (
+                "missing",
+                false,
+                None,
+                "The saved session list could not be read back, so the restart stops nothing and \
+                 the sessions keep running.",
+            ),
+            (
+                "down",
+                true,
+                None,
+                "Starting the pmux server from its saved workspace and restarting each component.",
+            ),
+        ];
+        for (case, down, saves, note) in cases {
+            let _ = std::fs::remove_file(dir.join("saves"));
+            if let Some(body) = saves {
+                std::fs::write(dir.join("saves"), body).unwrap();
+            }
+            let mode = if down {
+                MainRestart::RestoreSaved
+            } else {
+                MainRestart::Snapshot
+            };
+            let mut meter = install_meter(&plan, true, false);
+            // A restart of the installed version opens on the restart step,
+            // with the guess that this generation's server is saved.
+            assert_eq!(meter.note(), stopping, "{case}");
+            let events = std::cell::RefCell::new(Vec::new());
+            let snapshot = dir.join(format!("{case}.json"));
+            prepare_restart(&plan, &pmux, mode, true, false, || Ok(snapshot), &|event| {
+                events.borrow_mut().push(event)
+            })
+            .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            for event in events.into_inner() {
+                meter_event(&mut meter, &event);
+            }
+            meter.apply(&restart_progress("Saving the sessions", 1, 3));
+            assert_eq!(meter.note(), note, "{case}");
+            assert!(!meter.note().contains("saved and come back"), "{case}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The one-step restart runs `--live-only`. When the new server does not

@@ -288,6 +288,11 @@ impl ActiveComponent {
         }
     }
 
+    /// Fuel left after the most recent operation, and the allowance for that operation.
+    pub fn call_fuel(&self) -> Result<(u64, u64)> {
+        Ok((self.0.store.get_fuel()?, CALL_FUEL))
+    }
+
     pub fn stop(mut self) -> Result<()> {
         self.0.store.data_mut().phase = Phase::Revoked;
         reset_budget(&mut self.0.store)?;

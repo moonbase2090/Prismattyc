@@ -61,6 +61,18 @@ Run the test against a broken version of the code to see that it can fail. For a
 
 Release text and artifacts must not reference private infrastructure, hostnames, personal paths, or internal tooling.
 
+## 9. Re-reviews are scoped to the delta
+
+When a PR comes back after a previous verdict (SHIP, CHANGES, or any other review verdict), do not review the whole PR again. A re-review should take minutes, not an hour.
+
+- Review only `git diff <last-reviewed-sha>..<new-head>`: the commits pushed since your last verdict.
+- Check that each item you asked for is resolved, and that nothing else in that diff introduces a new problem.
+- Everything outside that diff stands as already reviewed. Do not raise new findings on unchanged code. The only exception is a serious bug or security issue you happen to notice, and you flag it as such.
+- If the only open item was non-code (an owner acknowledgment, proof at the head, CI finishing), confirm just that item.
+- If the new diff is a rebase or merge of main, review only the conflict resolutions and the PR's own changes since the last verdict.
+- Record the verdict at the exact new head SHA, and name the last-reviewed SHA you diffed from.
+- Do not wait on CI to start the read. Review the delta right away and report the result. Record a formal SHIP only after required CI is green at that same head SHA.
+
 ## Review exceptions
 
 These rules narrow when a fresh review is needed. They replace nothing above unless they say so.

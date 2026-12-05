@@ -225,6 +225,13 @@ impl View {
             frame::Event::Close => return Ok(lifecycle::Reply::Closed),
             frame::Event::Resize(viewport) => self.reference.viewport = viewport,
             frame::Event::Tick(clock) => {
+                // The current cell frame stays on screen while the guest prepares text.
+                if self
+                    .monitor
+                    .load_fonts(self.reference.viewport.pixels.is_some())
+                {
+                    return Ok(lifecycle::Reply::Idle);
+                }
                 self.first_tick.get_or_insert(clock.monotonic_ms);
                 let polled = self.rescan_pending;
                 self.poll(&clock);

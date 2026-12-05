@@ -13,7 +13,7 @@ anyhow = "1.0"
 ctrlc = { version = "3.5", features = ["termination"] }
 serde_json = "1.0"
 prismattyc-core = { path = "../../crates/prismattyc-core" }
-prismattyc-mux = { path = "../../crates/prismattyc-mux" }
+prismattyc-mux = { path = "../../crates/prismattyc-mux", default-features = false }
 
 [patch.crates-io]
 portable-pty = { path = "../../third_party/portable-pty" }

@@ -108,12 +108,15 @@ fn unix_main() {
     let server_p50 = percentile(&server_us, 50);
     let shutdown_us = micros(shutdown);
     println!(
-        "samples={SAMPLES} server_p50_us={server_p50} server_p95_us={} paint_p50_us={} paint_p95_us={} key_to_paint_p50_us={} key_to_paint_p95_us={} idle_cpu_percent={:.2} typing_cpu_percent={:.2} typing_wall_us={} typing_cpu_us={} shutdown_us={shutdown_us}",
+        "samples={SAMPLES} server_p50_us={server_p50} server_p95_us={} server_p99_us={} paint_p50_us={} paint_p95_us={} paint_p99_us={} key_to_paint_p50_us={} key_to_paint_p95_us={} key_to_paint_p99_us={} idle_cpu_percent={:.2} typing_cpu_percent={:.2} typing_wall_us={} typing_cpu_us={} shutdown_us={shutdown_us}",
         percentile(&server_us, 95),
+        percentile(&server_us, 99),
         percentile(&paint_us, 50),
         percentile(&paint_us, 95),
+        percentile(&paint_us, 99),
         percentile(&end_to_end_us, 50),
         percentile(&end_to_end_us, 95),
+        percentile(&end_to_end_us, 99),
         idle_cpu,
         typing_cpu / typing_wall_secs * 100.0,
         micros(typing_wall),

@@ -13,6 +13,15 @@ and **Save and restart** confirms the pmux server restart in that step.
 all platforms. **Roll Back Last Update…** restores the previous verified app.
 The command-line update path remains available on all platforms.
 
+With live updates on (the default), **Review Update**, the Linux and Windows
+update notice and **Restart now** on the Plug-ins page skip that dialog: the
+running sessions move to the new pmux server and keep running, so there is
+nothing to confirm, and the dialog shows the update's progress instead. If the
+hand-over cannot happen, nothing is stopped: the sessions keep running on the
+old server, and the dialog opens with the reason, so you choose whether to
+stop them and bring them back as with **Save and restart**. With
+`live_update = false` the dialog asks as described below.
+
 On Linux and Windows the app runs the same check (`pmux update --check --json`)
 on launch and daily while `automatic_update_checks` is on. When a newer release
 exists it shows one notice naming the version and its top change, then stays
@@ -48,8 +57,9 @@ On macOS, choose **Restart…** from the Prismattyc app menu. A dialog shows
 what `pmux restart --plan` reports: the running sessions, which keep running,
 and the app windows and MCP adapters that will restart. Choose **Restart** to
 save a session configuration snapshot and then run `pmux restart`. If the
-snapshot cannot be saved, nothing restarts. This never stops sessions, so the
-daemon is left alone while any session is running. **Roll Back Last Update…**
+snapshot cannot be saved, nothing restarts. Running sessions move to the new
+pmux server with their programs (see [Keeping programs running](#keeping-programs-running));
+if that cannot happen they are saved and restored. **Roll Back Last Update…**
 also saves a snapshot first and reports where it was written or why it was not.
 
 ## Update and restart all components
@@ -124,8 +134,8 @@ Restart those components before removing the retained bundle.
 
 ## Keeping programs running
 
-**Save and restart** first asks the running pmux server to hand its sessions
-to the new one. On macOS and Linux the new pmux server takes over each pane's
+`pmux restart`, `pmux update` and **Save and restart** first ask the running
+pmux server to hand its sessions to the new one. On macOS and Linux the new pmux server takes over each pane's
 terminal in the same process; on Windows it is a new process that reconnects
 to each pane's holder (see below). Either way the programs in your panes keep running with
 their screens, scrollback and unsaved state. Nothing is restarted: the
@@ -153,9 +163,22 @@ How an interactive attach recovers from a lost connection:
 The old server checks first that the new one can take its sessions. If it
 cannot (an older release on either side, or a pane that does not pause in
 time), nothing changes and the restart below runs instead. If the new server
-fails to start after the hand-over, the sessions come back from the saved
-workspace as after a restart. Set `live_update = false` in the `[mux]` section
-of the config file to always restart instead.
+does not answer within 20 seconds, the restart cannot tell whether it is
+still taking over the panes. On macOS and Linux the new server runs in the old
+server's process, so while that process still holds the server lock it is left
+running with the sessions, and the restart fails with the reason and where the
+saved sessions are. If it never answers, `pmux stop` ends it and the programs
+in its panes, and `pmux up --restore-workspace` then brings the sessions back
+from their last save. On Windows the new server is a process of its own: when the old one
+still holds the lock and does not answer, it is stopped and the sessions come
+back from the saved workspace as after a restart. A new server that answers
+after those 20 seconds has the sessions: it is left running and the restart
+reports them as kept. The restart stops the old server only while it runs
+exactly the sessions and panes it saved, and waits for that server alone to
+exit. When a session was opened or closed in the meantime, the server keeps
+running and the restart is deferred. When another server holds the socket by
+the time the old one is gone, it is left running and the restart fails. Set `live_update = false` in the `[mux]`
+section of the config file to always restart instead.
 
 ### Pane holders on Windows
 
@@ -246,23 +269,21 @@ pmux versions
 
 `pmux update` is the one command for an update. It installs the newest
 release, includes its official monitor launcher on Linux and Windows, restarts
-what can restart without stopping a session, and ends with one receipt:
+what can restart, and ends with one receipt:
 
 ```text
 Updated Prismattyc 0.3.72 to 0.3.73.
   Core: installed 0.3.73
   Monitor launcher: installed 0.3.73
-  Daemon: deferred (sessions are running; use --stop-sessions only when ready to end them)
-  Official plug-ins: pending (bundled plug-in migration waits for the daemon restart)
+  Daemon: updated_live
+  Sessions: kept (kept running: work, notes)
+  Official plug-ins: reconciled
   App window 4211: restarted
   MCP adapter: restarted
-Next:
-  - Daemon: Sessions keep running on the old daemon. To move them to the new release, choose Update and restart in the app (it saves and restores them), or run pmux restart --daemon --stop-sessions to end them.
-  - Official plug-ins: They move to the new release when the daemon restarts.
 ```
 
 Sessions keep running. The restart is the same as `pmux restart`: app windows
-and MCP adapters restart, and the daemon restarts only when it has no sessions.
+and MCP adapters restart, and running sessions move to the new pmux server.
 Anything that has to wait is listed under **Next** with what to do. When the
 newest release is already installed, the command still checks the monitor
 launcher and restarts only components still running an older release.
@@ -422,9 +443,15 @@ pmux restart --daemon
 | --- | --- |
 | Host | Save window views, replace the host process, and reconnect to live mux sessions. Defer if a window owns blank terminals, has an unfinished Space operation, or displays an exact secondary pane that the session-based cache cannot restore. A window from 0.3.72 or earlier that has had nothing to draw for a few seconds stops answering; it is reported as `idle`; close and reopen it to run the new release. |
 | MCP | Restart registered supervised adapters. Keep the client connection. Report interrupted requests; never replay tool calls. |
-| Daemon | Restart only when there are no sessions. Otherwise report a deferral. |
+| Daemon | With no sessions, restart. With running sessions, hand them to the new pmux server. If it refuses, or does not answer within 20 seconds, save the sessions, stop the old server in order and start the new one with them. Defer only when both fail, and say why. |
 
-The default restarts every safe component. A deferred component remains
+The default restarts every safe component. The receipt's `sessions` entry
+names the sessions that kept running (`kept`), the ones that came back from
+the saved workspace with their programs started again (`restored`), and any
+that did not come back (`failed`). The save, ordered stop and start run in a
+detached helper, so they finish even when the calling pane is one of the
+sessions; the command waits up to a minute for its result and otherwise
+names the helper and its log. A deferred component remains
 running. Close blank terminals before restarting their host. Older hosts
 and unsupervised MCP adapters must be restarted through their launcher.
 The daemon checks that it is empty atomically and refuses later requests

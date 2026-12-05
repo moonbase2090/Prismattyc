@@ -408,15 +408,62 @@ pub(crate) fn display(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// A listing of `names` under `path`, for tests.
+#[cfg(test)]
+pub(crate) fn listing(path: &str, parent: Option<&str>, names: &[&str]) -> DirListing {
+    DirListing {
+        path: PathBuf::from(path),
+        parent: parent.map(PathBuf::from),
+        entries: names
+            .iter()
+            .map(|name| dir_list::DirEntry {
+                name: (*name).into(),
+                hidden: name.starts_with('.'),
+                symlink: false,
+            })
+            .collect(),
+        truncated: false,
+        skipped: 0,
+    }
+}
+
+/// A picker that has already received [`listing`], for tests.
+#[cfg(test)]
+pub(crate) fn loaded(path: &str, parent: Option<&str>, names: &[&str]) -> DirPicker {
+    let mut picker = DirPicker::new();
+    let (generation, sender) = picker.begin(path.into());
+    sender
+        .send((generation, Ok(listing(path, parent, names))))
+        .unwrap();
+    assert!(picker.poll());
+    picker
+}
+
 // ---- the window's side -------------------------------------------------
 
 use super::*;
 
 /// Open the picker at the focused pane's working directory.
+/// What the picker says for a pane whose server is too old to name its folder.
+const SERVER_LACKS_PANE_DIRECTORY: &str =
+    "The pmux server is older than this app, so it cannot say where this pane is. Update the pmux server to list its folders.";
+
+/// Whether the server is known to lack pane directories. Before the probe has
+/// asked, the picker asks the server as before.
+fn lacks_pane_directory(compat: Option<&prismattyc_mux::compat::ServerCompat>) -> bool {
+    compat.is_some_and(|compat| !compat.has(prismattyc_mux::compat::PANE_DIRECTORY))
+}
+
 pub(super) fn open(host: &mut HostState) {
     let mut picker = DirPicker::new();
     let focused = host.mux.focused_id();
-    if let Some(pane) = host.mux.remote_pane_id(focused) {
+    if host.mux.remote_pane_id(focused).is_some()
+        && lacks_pane_directory(host.server_compat.as_ref())
+    {
+        // An older server cannot say where its panes are; say so at once
+        // instead of waiting for an answer that never comes.
+        picker.fail(SERVER_LACKS_PANE_DIRECTORY.into());
+    } else if let Some(pane) = host.mux.remote_pane_id(focused) {
         // A pane the pmux server runs: ask the server where it is.
         let (generation, sender) = picker.begin("this pane's folder".into());
         let hidden = picker.hidden;
@@ -521,13 +568,45 @@ pub(super) fn handle_key(host: &mut HostState, event: &winit::event::KeyEvent) -
         event.text.as_deref(),
         host.modifiers,
     );
+    resolve(host, &typed, modifiers, (overlay, text));
+    true
+}
+
+/// Run a key the keymap already resolved through the picker, and act on it.
+fn resolve(
+    host: &mut HostState,
+    key: &Key,
+    modifiers: ModifiersState,
+    actions: (Option<&str>, Option<&str>),
+) {
     let verdict = host
         .dir_picker
         .as_mut()
         .expect("picker is open")
-        .key_resolved(&typed, modifiers, (overlay, text));
+        .key_resolved(key, modifiers, actions);
     apply(host, verdict);
-    true
+}
+
+/// A named key pressed in the open picker, through the window's keymap as
+/// [`handle_key`] resolves it (tests that cannot build a key event).
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn press(host: &mut HostState, key: Key, physical: winit::keyboard::PhysicalKey) {
+    let action = |context| {
+        keybind::overlay_action(
+            &host.keymap,
+            context,
+            &key,
+            physical,
+            host.modifiers,
+            keybind::Facts::default(),
+        )
+    };
+    let actions = (
+        action(keybind::Context::DirPicker),
+        action(keybind::Context::Text),
+    );
+    let modifiers = host.modifiers;
+    resolve(host, &key, modifiers, actions);
 }
 
 /// A click on a row opens that folder in a new tab, as Enter does.
@@ -606,7 +685,6 @@ pub(super) const FOOTER: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prismattyc_mux::dir_list::DirEntry;
 
     #[test]
     fn remapped_dir_picker_keys_act_and_the_old_keys_do_not() {
@@ -637,33 +715,6 @@ mod tests {
             press(&mut picker, enter, ModifiersState::empty()),
             Verdict::Open(_, OpenAs::Tab)
         ));
-    }
-
-    fn listing(path: &str, parent: Option<&str>, names: &[&str]) -> DirListing {
-        DirListing {
-            path: PathBuf::from(path),
-            parent: parent.map(PathBuf::from),
-            entries: names
-                .iter()
-                .map(|name| DirEntry {
-                    name: (*name).into(),
-                    hidden: name.starts_with('.'),
-                    symlink: false,
-                })
-                .collect(),
-            truncated: false,
-            skipped: 0,
-        }
-    }
-
-    fn loaded(path: &str, parent: Option<&str>, names: &[&str]) -> DirPicker {
-        let mut picker = DirPicker::new();
-        let (generation, sender) = picker.begin(path.into());
-        sender
-            .send((generation, Ok(listing(path, parent, names))))
-            .unwrap();
-        assert!(picker.poll());
-        picker
     }
 
     fn key(name: NamedKey) -> Key {
@@ -848,5 +899,26 @@ mod tests {
         assert_eq!(rank("my_app", "ap"), Some(1));
         assert_eq!(rank("a-p-x", "ap"), Some(2));
         assert_eq!(rank("docs", "ap"), None);
+    }
+
+    #[test]
+    fn an_older_server_turns_off_pane_folders_without_waiting_for_it() {
+        let older = prismattyc_mux::compat::ServerCompat::Compatible {
+            package_version: Some("0.3.83".into()),
+            features: Default::default(),
+        };
+        assert!(lacks_pane_directory(Some(&older)));
+        assert!(
+            !lacks_pane_directory(None),
+            "before the probe asks, the picker asks the server"
+        );
+        let current = prismattyc_mux::compat::ServerCompat::Compatible {
+            package_version: Some("9.9.9".into()),
+            features: [prismattyc_mux::compat::PANE_DIRECTORY.to_string()].into(),
+        };
+        assert!(!lacks_pane_directory(Some(&current)));
+        let mut picker = DirPicker::new();
+        picker.fail(SERVER_LACKS_PANE_DIRECTORY.into());
+        assert!(SERVER_LACKS_PANE_DIRECTORY.contains("Update the pmux server"));
     }
 }

@@ -1467,9 +1467,7 @@ fn up_supervised(
             // Another `pmux up` that overlapped this one waits for the same
             // start and still has to read the record. The last one to read
             // it retires it, so the next start does not report it again.
-            if attempt.withdraw_seen(&record) {
-                let _ = std::fs::remove_file(crash_record::path(&paths.socket));
-            }
+            attempt.withdraw_reported(&record);
             let tail = record.log_tail.join("\n");
             bail!(
                 "server exited during start — {} — log tail ({}):\n{tail}",

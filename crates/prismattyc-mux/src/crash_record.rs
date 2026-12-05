@@ -78,8 +78,11 @@ pub fn load(socket: &Path) -> Option<CrashRecord> {
 }
 
 /// Replace the record. A reader sees the old or the new one, never a torn file.
+/// It is written under the start attempts' lock, so a `pmux up` retiring the
+/// record it read never removes a newer one written meanwhile.
 pub fn save(socket: &Path, record: &CrashRecord) -> Result<()> {
-    replace(&path(socket), &serde_json::to_vec_pretty(record)?)
+    let bytes = serde_json::to_vec_pretty(record)?;
+    with_attempts(socket, |_| replace(&path(socket), &bytes))
 }
 
 fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
@@ -116,19 +119,24 @@ impl Attempt {
         &self.id
     }
 
-    /// Withdraw this attempt after it read `record`, and say whether it was
-    /// the last attempt the record names that still waits. Overlapping
-    /// callers withdraw one at a time, so exactly one of them is last, and
-    /// that one retires the record.
-    pub fn withdraw_seen(&self, record: &CrashRecord) -> bool {
-        edit_attempts(&self.socket, |attempts| {
+    /// Withdraw this attempt after it reported `record`. The last attempt
+    /// the record names to do so removes it, so the next start does not
+    /// report it again. Overlapping callers withdraw one at a time under the
+    /// lock [`save`] also takes, so exactly one of them is last, and it
+    /// removes only the record it read, never a newer one. When the attempts
+    /// cannot be read or written, the record stays: another caller may still
+    /// need it.
+    pub fn withdraw_reported(&self, record: &CrashRecord) {
+        let _ = edit_attempts(&self.socket, |attempts| {
             attempts.retain(|attempt| *attempt != self.id);
-            Ok(!attempts
+            let another_waits = attempts
                 .iter()
-                .any(|waiting| record.attempts.contains(waiting)))
-        })
-        // Without the file no other attempt can be shown to wait.
-        .unwrap_or(true)
+                .any(|waiting| record.attempts.contains(waiting));
+            if !another_waits && load(&self.socket).as_ref() == Some(record) {
+                std::fs::remove_file(path(&self.socket))?;
+            }
+            Ok(())
+        });
     }
 }
 
@@ -179,13 +187,11 @@ pub fn current_attempts(socket: &Path) -> Vec<String> {
     read_attempts(&mut file)
 }
 
-/// Change the published attempts under an exclusive lock, so overlapping
-/// callers each keep theirs. Nothing is written when `change` fails.
-fn edit_attempts<T>(
+/// Run `work` holding the start attempts' exclusive lock, with their file.
+fn with_attempts<T>(
     socket: &Path,
-    change: impl FnOnce(&mut Vec<String>) -> Result<T>,
+    work: impl FnOnce(&mut std::fs::File) -> Result<T>,
 ) -> Result<T> {
-    use std::io::Write;
     let mut file = crate::private_fs::open(
         &attempt_path(socket),
         std::fs::OpenOptions::new()
@@ -194,7 +200,24 @@ fn edit_attempts<T>(
             .create(true),
     )?;
     file.lock()?;
-    let mut attempts = read_attempts(&mut file);
+    work(&mut file)
+}
+
+/// Change the published attempts under an exclusive lock, so overlapping
+/// callers each keep theirs. Nothing is written when `change` fails.
+fn edit_attempts<T>(
+    socket: &Path,
+    change: impl FnOnce(&mut Vec<String>) -> Result<T>,
+) -> Result<T> {
+    with_attempts(socket, |file| write_attempts(file, change))
+}
+
+fn write_attempts<T>(
+    file: &mut std::fs::File,
+    change: impl FnOnce(&mut Vec<String>) -> Result<T>,
+) -> Result<T> {
+    use std::io::Write;
+    let mut attempts = read_attempts(file);
     let result = change(&mut attempts)?;
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
@@ -791,18 +814,83 @@ mod tests {
             "began after the spawn"
         );
         // `later` still waits, but for a daemon the record is not about.
-        assert!(
-            !first.withdraw_seen(&record),
+        first.withdraw_reported(&record);
+        assert_eq!(current_attempts(&socket), [second.id(), later.id()]);
+        assert_eq!(
+            load(&socket),
+            Some(record.clone()),
             "the second caller still waits"
         );
-        assert_eq!(current_attempts(&socket), [second.id(), later.id()]);
-        assert!(second.withdraw_seen(&record), "the last caller to read it");
+        second.withdraw_reported(&record);
         assert_eq!(current_attempts(&socket), [later.id()]);
+        assert_eq!(load(&socket), None, "the last caller to read it retires it");
         // A caller that returns withdraws its name.
         drop((first, second));
         assert_eq!(current_attempts(&socket), [later.id()]);
         drop(later);
         assert!(current_attempts(&socket).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The last caller to read a report leaves a newer one, written after it
+    /// read, for the start that report is about.
+    #[test]
+    fn the_last_reader_keeps_a_newer_record() {
+        let dir = scratch("newer");
+        let socket = dir.join("pmux.sock");
+        let first = begin_attempt(&socket).unwrap();
+        let second = begin_attempt(&socket).unwrap();
+        let reported = CrashRecord {
+            at: unix_now(),
+            cause: "too many open files".into(),
+            crashes: 1,
+            attempts: current_attempts(&socket),
+            ..CrashRecord::default()
+        };
+        save(&socket, &reported).unwrap();
+        first.withdraw_reported(&reported);
+        // The supervisor records the next start's crash before the second
+        // caller gets to retire the first one.
+        let next = begin_attempt(&socket).unwrap();
+        let newer = CrashRecord {
+            crashes: 2,
+            attempts: current_attempts(&socket),
+            ..reported.clone()
+        };
+        save(&socket, &newer).unwrap();
+        second.withdraw_reported(&reported);
+        assert_eq!(load(&socket), Some(newer.clone()));
+        assert!(ends_the_start(&newer, next.id()));
+        drop((first, second, next));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// When the waiting attempts cannot be read or written, a caller cannot
+    /// tell whether another one still waits, so it leaves the record.
+    #[test]
+    fn a_caller_that_cannot_update_the_attempts_leaves_the_record() {
+        let dir = scratch("unwritable");
+        let socket = dir.join("pmux.sock");
+        let first = begin_attempt(&socket).unwrap();
+        let second = begin_attempt(&socket).unwrap();
+        let record = CrashRecord {
+            at: unix_now(),
+            cause: "too many open files".into(),
+            crashes: 1,
+            attempts: current_attempts(&socket),
+            ..CrashRecord::default()
+        };
+        save(&socket, &record).unwrap();
+        // The attempts file cannot be opened any more.
+        std::fs::remove_file(attempt_path(&socket)).unwrap();
+        std::fs::create_dir(attempt_path(&socket)).unwrap();
+        first.withdraw_reported(&record);
+        assert_eq!(
+            load(&socket),
+            Some(record),
+            "the second caller may still need it"
+        );
+        drop((first, second));
         let _ = std::fs::remove_dir_all(dir);
     }
 

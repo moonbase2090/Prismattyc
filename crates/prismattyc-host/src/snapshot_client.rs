@@ -38,6 +38,10 @@ struct Cache {
     /// attempt. [`SnapshotClient::fresh`] returns `None` while this is set,
     /// matching a failed `live_snapshot` for periodic callers.
     stale: bool,
+    /// Counts changes to what [`SnapshotClient::fresh_observed`] would return:
+    /// new content, or the cache going stale or fresh. A repeat of the same
+    /// snapshot does not count, so an idle poll stays quiet.
+    revision: u64,
 }
 
 struct Inner {
@@ -72,6 +76,7 @@ impl SnapshotClient {
                 snapshot: None,
                 fetched_at: None,
                 stale: true,
+                revision: 0,
             }),
             connects: AtomicU64::new(0),
             wake,
@@ -112,6 +117,11 @@ impl SnapshotClient {
 
     /// A cache with no background thread. The Linux window fixture publishes
     /// snapshots directly. Other targets do not compile that fixture.
+    /// Revision of the observed snapshot, for paint fingerprints.
+    pub(crate) fn observed_revision(&self) -> u64 {
+        lock(&self.inner.cache).revision
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn detached() -> Self {
         let inner = Arc::new(Inner {
@@ -119,6 +129,7 @@ impl SnapshotClient {
                 snapshot: None,
                 fetched_at: None,
                 stale: true,
+                revision: 0,
             }),
             connects: AtomicU64::new(0),
             wake: Arc::new(|| {}),
@@ -141,6 +152,7 @@ impl SnapshotClient {
         cache.snapshot = Some(snapshot);
         cache.fetched_at = Some(fetched_at);
         cache.stale = false;
+        cache.revision += 1;
     }
 
     /// Ask the client thread to pull events now. The caller does not wait.
@@ -320,9 +332,13 @@ fn publish(inner: &Inner, snapshot: Snapshot, observed_at: SystemTime) {
     let changed = {
         let mut cache = lock(&inner.cache);
         let changed = cache.snapshot.as_ref() != Some(&snapshot);
+        let was_stale = cache.stale;
         cache.snapshot = Some(snapshot);
         cache.fetched_at = Some(observed_at);
         cache.stale = false;
+        if changed || was_stale {
+            cache.revision += 1;
+        }
         changed
     };
     // Wake after the mutex drops. The host wake handler re-enters `fresh`.
@@ -332,7 +348,11 @@ fn publish(inner: &Inner, snapshot: Snapshot, observed_at: SystemTime) {
 }
 
 fn mark_stale(inner: &Inner) {
-    lock(&inner.cache).stale = true;
+    let mut cache = lock(&inner.cache);
+    if !cache.stale {
+        cache.revision += 1;
+    }
+    cache.stale = true;
 }
 
 fn needs_snapshot(error: &anyhow::Error) -> bool {

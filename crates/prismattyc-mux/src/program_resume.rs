@@ -1375,6 +1375,41 @@ mod tests {
     }
 
     #[test]
+    fn what_pmux_resume_set_writes_is_recorded_and_its_clear_removes_it() {
+        let lookup = FakeLookup::new(&[7]);
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let dir = std::env::temp_dir();
+        let body_of = |bytes: &[u8]| {
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            text.strip_prefix("\x1b]7577;")
+                .and_then(|rest| rest.strip_suffix('\x07'))
+                .unwrap()
+                .as_bytes()
+                .to_vec()
+        };
+        let send = |list: &[&str], time: u64| {
+            let request = crate::resume_report::parse(
+                &list
+                    .iter()
+                    .map(|arg| (*arg).to_string())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let sequences =
+                crate::resume_report::sequences(&request, TOKEN, time, &dir, 1, |_| None, |_| None)
+                    .unwrap();
+            assert_eq!(sequences.len(), 1);
+            body_of(&sequences[0])
+        };
+        let set = send(&["--pid", "7", "--", "nvim", "-S", "a b"], NOW);
+        assert_eq!(pane.receive(&set, NOW, &lookup), Outcome::Recorded);
+        assert_eq!(pane.record().unwrap().argv, ["nvim", "-S", "a b"]);
+        let clear = send(&["--clear", "--pid", "7"], NOW);
+        assert_eq!(pane.receive(&clear, NOW, &lookup), Outcome::Cleared);
+        assert!(pane.record().is_none());
+    }
+
+    #[test]
     fn a_pane_without_a_token_takes_no_reports() {
         let lookup = FakeLookup::new(&[7]);
         let mut pane = PaneResume::new(None, None);

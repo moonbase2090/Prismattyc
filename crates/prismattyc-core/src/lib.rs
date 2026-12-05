@@ -669,6 +669,10 @@ pub struct Screen {
     /// Monotonic epoch for selection invalidation: any region scroll, alt
     /// enter/leave, or resize bumps this even when final alt_active is unchanged.
     content_epoch: u64,
+    /// Times the alternate screen was entered or left, so a caller can see a
+    /// switch even when a feed starts and ends on the same screen. It does not
+    /// affect logical equality or snapshots.
+    alt_switches: u64,
     /// DECOM (CSI ? 6): CUP/VPA/etc. are relative to the scroll region; cursor
     /// is confined to the margins. Default off (absolute addressing).
     origin_mode: bool,
@@ -877,6 +881,7 @@ impl Screen {
             scrollback_budget_warned: false,
             scrolled_lines: 0,
             content_epoch: 0,
+            alt_switches: 0,
             origin_mode: false,
             autowrap: true,
             retain_alt_history: false,
@@ -1010,6 +1015,7 @@ impl Screen {
             scrollback_budget_warned: false,
             scrolled_lines: state.scrolled_lines,
             content_epoch: state.content_epoch,
+            alt_switches: 0,
             origin_mode: state.origin_mode,
             autowrap: state.autowrap,
             retain_alt_history: state.retain_alt_history,
@@ -1121,6 +1127,11 @@ impl Screen {
     /// Monotonic content/viewport epoch for selection invalidation (matrix F6).
     pub const fn content_epoch(&self) -> u64 {
         self.content_epoch
+    }
+
+    /// Times the alternate screen was entered or left.
+    pub const fn alt_switches(&self) -> u64 {
+        self.alt_switches
     }
 
     fn bump_epoch(&mut self) {
@@ -1965,6 +1976,7 @@ impl Screen {
             }
         }
         self.alt_active = true;
+        self.alt_switches = self.alt_switches.wrapping_add(1);
         self.alt_history_rows = 0;
         self.damage.mark_all();
         self.bump_epoch();
@@ -1983,6 +1995,7 @@ impl Screen {
         // Capture active (alt) pen before switching buffers (reverse path).
         let alt_pen = self.active().style;
         self.alt_active = false;
+        self.alt_switches = self.alt_switches.wrapping_add(1);
         self.alt_history_rows = 0;
         if matches!(mode, AltScreenMode::Mode1049) {
             // Active is primary again: same restore as ESC 8 / DECRC (saved pen).
@@ -4305,6 +4318,26 @@ mod tests {
         screen.set_cursor_position(0, 0);
         screen.erase_line(0);
         assert!(!screen.history_line_wrapped(0));
+    }
+
+    #[test]
+    fn alt_switches_count_only_real_switches() {
+        let mut screen = Screen::new(3, 2, 10);
+        screen.leave_alt_screen(AltScreenMode::Mode1049);
+        assert_eq!(screen.alt_switches(), 0, "leaving the primary is no switch");
+        screen.enter_alt_screen(AltScreenMode::Mode1049);
+        screen.enter_alt_screen(AltScreenMode::Mode1047);
+        assert_eq!(
+            screen.alt_switches(),
+            1,
+            "re-entering clears but is no switch"
+        );
+        screen.leave_alt_screen(AltScreenMode::Mode1049);
+        screen.enter_alt_screen(AltScreenMode::Mode47);
+        assert_eq!(screen.alt_switches(), 3);
+        let restored = Screen::import_state(screen.export_state()).unwrap();
+        assert_eq!(restored.alt_switches(), 0, "not part of the saved state");
+        assert!(restored == screen, "nor of equality");
     }
 
     #[test]

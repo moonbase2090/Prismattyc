@@ -432,6 +432,12 @@ fn main() -> Result<()> {
     // before any of them can open one.
     ensure_default_space(&cli.socket, adopt);
     instance.publish_pid(&cli.socket)?;
+    // The log stays open for the daemon's whole life; keep it bounded.
+    #[cfg(unix)]
+    if let Err(error) = prismattyc_mux::daemon_log::spawn_rotation(cli.socket.with_extension("log"))
+    {
+        eprintln!("pmuxd: log rotation is off: {error}");
+    }
     // Send workspace resume commands only after the control socket is bound and
     // ready for clients such as `pmux-activity-monitor` or agent CLI tools.
     prismattyc_mux::workspace::Workspace::resume_panes(&server.plane(), &deferred_resumes)?;
@@ -460,10 +466,58 @@ fn main() -> Result<()> {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{}", server.path().display());
     }
+    // The system's way of ending the daemon (logout, power-off, a service
+    // stop, a plain kill) is an orderly stop that saves first.
+    let ended_by = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
+    let on_notice: std::sync::Arc<dyn Fn(&'static str) + Send + Sync> = {
+        let ended_by = std::sync::Arc::clone(&ended_by);
+        let trigger = server.shutdown_trigger();
+        std::sync::Arc::new(move |why: &'static str| {
+            if let Ok(mut slot) = ended_by.lock() {
+                slot.get_or_insert(why);
+            }
+            trigger.request();
+        })
+    };
+    #[cfg(unix)]
+    {
+        let on_notice = std::sync::Arc::clone(&on_notice);
+        if let Err(error) = prismattyc_mux::shutdown_signals::install(move |why| on_notice(why)) {
+            eprintln!("pmuxd: SIGTERM and SIGHUP will not save first: {error}");
+        }
+    }
+    // Held until the save below is written, then released at once.
+    #[cfg(all(target_os = "linux", feature = "logind"))]
+    let shutdown_inhibitor = {
+        let on_notice = std::sync::Arc::clone(&on_notice);
+        match prismattyc_mux::logind_inhibit::start(move || on_notice("the system shutdown")) {
+            Ok(inhibitor) => Some(inhibitor),
+            Err(reason) => {
+                eprintln!("pmuxd: no shutdown inhibitor ({reason}); SIGTERM still saves");
+                None
+            }
+        }
+    };
+    #[cfg(windows)]
+    {
+        let on_notice = std::sync::Arc::clone(&on_notice);
+        if let Err(error) = prismattyc_mux::session_end::start(move || on_notice("the session end"))
+        {
+            eprintln!("pmuxd: the session end will not save first: {error}");
+        }
+    }
+    drop(on_notice);
     server.wait_shutdown();
     drop(activity_webhook);
     let handing_over = server.handoff_pending();
     if !handing_over {
+        let why = ended_by.lock().ok().and_then(|slot| *slot);
+        if let Some(why) = why {
+            match prismattyc_mux::workspace::save_now(&server.plane(), &cli.socket) {
+                Ok(count) => eprintln!("pmuxd: {why}: saved {count} sessions before stopping"),
+                Err(error) => eprintln!("pmuxd: {why}: could not save the sessions: {error:#}"),
+            }
+        }
         prismattyc_mux::private_fs::write(&stopped_path, b"intentional shutdown\n")?;
     }
     drop(activity_config);
@@ -506,6 +560,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
     drop(server);
+    // Only now is everything written: the layout saved above and every pane's
+    // scrollback, which the server flushes as it is dropped. The system may go
+    // on with its shutdown or logoff.
+    #[cfg(all(target_os = "linux", feature = "logind"))]
+    drop(shutdown_inhibitor);
+    #[cfg(windows)]
+    prismattyc_mux::session_end::saved();
     Ok(())
 }
 

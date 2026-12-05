@@ -3647,6 +3647,15 @@ pub(crate) fn paint_tooltip(
     if chip.w == 0 || chip.h == 0 {
         return chip;
     }
+    crate::modal_scrim::frost_around(
+        buffer,
+        stride,
+        chip.x,
+        chip.y,
+        chip.w,
+        chip.h,
+        chrome.px(6.0),
+    );
     outlined_round_rect(
         buffer,
         stride,
@@ -4256,6 +4265,289 @@ mod sidebar_render_tests {
             std::fs::create_dir_all(&dir).expect("stills dir");
             write_still_png(&dir.join("focused-session.png"), &buffer, w, h);
         }
+    }
+
+    /// Headless presented-frame sequence: hover follows from row A to row B
+    /// and clears on leave. Set `PRISMATTYC_DUMP_SIDEBAR_HOVER` to a
+    /// directory to write the stills, pixel-diff bounds, and host damage
+    /// rects. A plain `cargo test` run still asserts the highlight and
+    /// damage without writing files.
+    #[test]
+    fn sidebar_hover_highlight_follows_and_clears_in_presented_frames() {
+        use crate::frame_damage::{
+            compose_frame_damage, ChromeSnapshot, FrameDamage, LayoutSnapshot, PixelRect,
+        };
+
+        let chrome = chrome();
+        let tok = &DARK;
+        let accent = rgb(0x5aa2ff);
+        let (w, h) = (800usize, 480usize);
+        let column_rect = Rect::new(0, 0, SIDEBAR_W.px(chrome), h);
+        let layout = sidebar_layout(chrome, column_rect, 4, 0);
+        let labels = ["work", "default", "lab", "notes"];
+        let row_a = 0usize;
+        let row_b = 2usize;
+        let selected = 1usize;
+        let toggle = sidebar_toggle_rect(chrome, column_rect, layout.head, false);
+        let tree_fold = sidebar_tree_fold_rect(chrome, column_rect, toggle, false, "Spaces");
+
+        let paint_rows = |hovered: Option<usize>| -> Vec<SidebarRow<'_>> {
+            layout
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| SidebarRow {
+                    slot: *slot,
+                    depth: usize::from(index % 2 == 1),
+                    chevron: (index % 2 == 0).then_some(false),
+                    dot: (index % 2 == 1).then_some(if index == selected {
+                        Dot::Working
+                    } else {
+                        Dot::Idle
+                    }),
+                    label: labels[index],
+                    mail: 0,
+                    needs_you: 0,
+                    selected: index == selected,
+                    hovered: hovered == Some(index),
+                })
+                .collect()
+        };
+
+        let paint_frame = |hovered: Option<usize>| -> Vec<u32> {
+            let mut buffer = vec![pack_argb(0xff, tok.ground); w * h];
+            let rows = paint_rows(hovered);
+            paint_sidebar(
+                &mut buffer,
+                w,
+                &SidebarPaint {
+                    chrome,
+                    tok,
+                    accent,
+                    layout: &layout,
+                    title: "Spaces",
+                    rows: &rows,
+                    actions: ["+ New tab", "+ New space", "Commands"],
+                    commands_hint: "",
+                    action_hovered: None,
+                    alpha: 0xff,
+                    grip_hot: false,
+                    dock_right: false,
+                    toggle,
+                    toggle_hovered: false,
+                    tree_fold,
+                    tree_fold_hovered: false,
+                    tree_fold_expand: false,
+                    row_seats: &[],
+                },
+            );
+            buffer
+        };
+
+        let fill_at = |buffer: &[u32], slot: Rect| {
+            buffer[(slot.y + slot.h / 2) * w + slot.x + slot.w.saturating_sub(16)]
+        };
+        let hover_fill = pack_argb(0xff, tok.tab_hover);
+        let ground_fill = pack_argb(0xff, tok.status_bar);
+        let selected_fill = pack_argb(0xff, tok.tab_active);
+
+        let idle = paint_frame(None);
+        let hover_a = paint_frame(Some(row_a));
+        let hover_b = paint_frame(Some(row_b));
+        let leave = paint_frame(None);
+
+        assert_eq!(
+            fill_at(&hover_a, layout.rows[row_a]),
+            hover_fill,
+            "row A carries the hover fill"
+        );
+        assert_ne!(
+            fill_at(&hover_a, layout.rows[row_b]),
+            hover_fill,
+            "row B is not hovered in the first frame"
+        );
+        assert_eq!(
+            fill_at(&hover_b, layout.rows[row_b]),
+            hover_fill,
+            "row B carries the hover fill after the move"
+        );
+        assert_ne!(
+            fill_at(&hover_b, layout.rows[row_a]),
+            hover_fill,
+            "row A is no longer hovered after the move"
+        );
+        assert_eq!(
+            fill_at(&leave, layout.rows[row_a]),
+            ground_fill,
+            "row A is clear after leave"
+        );
+        assert_eq!(
+            fill_at(&leave, layout.rows[row_b]),
+            ground_fill,
+            "row B is clear after leave"
+        );
+        assert_eq!(
+            fill_at(&hover_a, layout.rows[selected]),
+            fill_at(&leave, layout.rows[selected]),
+            "the selected row is unchanged by hover"
+        );
+        assert_eq!(fill_at(&leave, layout.rows[selected]), selected_fill);
+
+        let pixel_bounds =
+            |from: &[u32], to: &[u32]| -> Option<(usize, usize, usize, usize, usize)> {
+                let mut min_x = w;
+                let mut min_y = h;
+                let mut max_x = 0usize;
+                let mut max_y = 0usize;
+                let mut count = 0usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        if from[y * w + x] != to[y * w + x] {
+                            count += 1;
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                (count > 0).then_some((min_x, min_y, max_x, max_y, count))
+            };
+
+        let slot_rect = |slot: Rect| PixelRect::new(slot.x, slot.y, slot.w, slot.h);
+        let layout_snap = LayoutSnapshot { panes: Vec::new() };
+        let chrome_for = |hovered: Option<usize>| ChromeSnapshot {
+            hover_boxes: hovered
+                .map(|index| vec![slot_rect(layout.rows[index])])
+                .unwrap_or_default(),
+            ..ChromeSnapshot::default()
+        };
+        let damage_of = |prior: Option<usize>, current: Option<usize>| {
+            compose_frame_damage(
+                Some(&layout_snap),
+                &layout_snap,
+                Some(&chrome_for(prior)),
+                &chrome_for(current),
+                &[],
+                false,
+            )
+        };
+        let move_damage = damage_of(Some(row_a), Some(row_b));
+        let leave_damage = damage_of(Some(row_b), None);
+        assert!(
+            !matches!(move_damage, FrameDamage::Full),
+            "a hover move must not force a full-window repaint"
+        );
+        assert!(
+            !matches!(leave_damage, FrameDamage::Full),
+            "leaving hover must not force a full-window repaint"
+        );
+        let move_rects = move_damage.rects_slice();
+        let leave_rects = leave_damage.rects_slice();
+        assert!(
+            !move_rects.is_empty(),
+            "move damages the old and new hover boxes"
+        );
+        assert!(!leave_rects.is_empty(), "leave damages the last hover box");
+
+        let in_row = |bounds: (usize, usize, usize, usize, usize), a: Rect, b: Option<Rect>| {
+            let (min_x, min_y, max_x, max_y, _) = bounds;
+            let right = |r: Rect| r.x + r.w;
+            let bottom = |r: Rect| r.y + r.h;
+            let min_slot_x = a.x.min(b.map(|r| r.x).unwrap_or(a.x));
+            let min_slot_y = a.y.min(b.map(|r| r.y).unwrap_or(a.y));
+            let max_slot_x = right(a).max(b.map(right).unwrap_or(right(a)));
+            let max_slot_y = bottom(a).max(b.map(bottom).unwrap_or(bottom(a)));
+            min_x >= min_slot_x && min_y >= min_slot_y && max_x < max_slot_x && max_y < max_slot_y
+        };
+        let enter = pixel_bounds(&idle, &hover_a).expect("entering row A changes pixels");
+        let moved = pixel_bounds(&hover_a, &hover_b).expect("moving to row B changes pixels");
+        let left = pixel_bounds(&hover_b, &leave).expect("leaving hover changes pixels");
+        assert!(
+            in_row(enter, layout.rows[row_a], None),
+            "enter damage stays inside row A: {enter:?}"
+        );
+        assert!(
+            in_row(moved, layout.rows[row_a], Some(layout.rows[row_b])),
+            "move damage stays inside rows A and B: {moved:?}"
+        );
+        assert!(
+            in_row(left, layout.rows[row_b], None),
+            "leave damage stays inside row B: {left:?}"
+        );
+
+        let Some(dir) = std::env::var_os("PRISMATTYC_DUMP_SIDEBAR_HOVER") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("stills dir");
+        write_still_png(&dir.join("01-hover-row-a.png"), &hover_a, w, h);
+        write_still_png(&dir.join("02-hover-row-b.png"), &hover_b, w, h);
+        write_still_png(&dir.join("03-hover-cleared.png"), &leave, w, h);
+
+        let fmt_bounds = |b: (usize, usize, usize, usize, usize)| {
+            format!(
+                "x={} y={} w={} h={} changed_pixels={}",
+                b.0,
+                b.1,
+                b.2 - b.0 + 1,
+                b.3 - b.1 + 1,
+                b.4
+            )
+        };
+        let fmt_rects = |rects: &[PixelRect]| {
+            rects
+                .iter()
+                .map(|r| format!("x={} y={} w={} h={}", r.x, r.y, r.width, r.height))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let slot_line = |name: &str, i: usize| {
+            let s = layout.rows[i];
+            format!(
+                "{name}: label={} x={} y={} w={} h={}",
+                labels[i], s.x, s.y, s.w, s.h
+            )
+        };
+        let rev = std::env::var("PRISMATTYC_PROOF_REVISION")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let status = format!(
+            "headless presented-frame capture (graphite paint_sidebar)\n\
+             revision: {rev}\n\
+             size: {w}x{h}\n\
+             host_status:\n\
+               hover_01: Sidebar row A ({a})\n\
+               hover_02: Sidebar row B ({b}) after pointer move\n\
+               hover_03: none (pointer left the column)\n\
+             rows:\n\
+               {ra}\n\
+               selected: label=default x={sx} y={sy} w={sw} h={sh}\n\
+               {rb}\n\
+             damage (compose_frame_damage hover_boxes, not Full):\n\
+               move A->B: [{move}]\n\
+               leave B: [{leave}]\n\
+             pixel_diff bounds (presented frames):\n\
+               idle->A: {enter}\n\
+               A->B: {moved}\n\
+               B->cleared: {left}\n",
+            rev = rev,
+            a = labels[row_a],
+            b = labels[row_b],
+            ra = slot_line("row_A", row_a),
+            rb = slot_line("row_B", row_b),
+            sx = layout.rows[selected].x,
+            sy = layout.rows[selected].y,
+            sw = layout.rows[selected].w,
+            sh = layout.rows[selected].h,
+            move = fmt_rects(move_rects),
+            leave = fmt_rects(leave_rects),
+            enter = fmt_bounds(enter),
+            moved = fmt_bounds(moved),
+            left = fmt_bounds(left),
+        );
+        std::fs::write(dir.join("status.txt"), status).expect("status");
     }
 
     /// Job-only stills for design review (issue #113): set

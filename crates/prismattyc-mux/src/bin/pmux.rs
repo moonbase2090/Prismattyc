@@ -8659,7 +8659,7 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
             paths.socket.display()
         ),
         SocketLiveness::Missing => {
-            let _ = std::fs::remove_file(&paths.pidfile);
+            remove_stopped_pidfile(paths);
             println!("not running");
             return Ok(());
         }
@@ -8671,7 +8671,7 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
     }
     let pid = read_valid_pid(paths).or_else(|| find_server_pid(&paths.socket));
     if liveness == SocketLiveness::Stale && !pid.is_some_and(pid_alive) {
-        let _ = std::fs::remove_file(&paths.pidfile);
+        remove_stopped_pidfile(paths);
         println!("not running");
         return Ok(());
     }
@@ -8681,7 +8681,7 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
             let pid_gone = pid.is_none_or(|pid| server_gone(pid, &paths.socket));
             let socket_gone = !matches!(probe_socket_liveness(&paths.socket), SocketLiveness::Live);
             if pid_gone && socket_gone {
-                let _ = std::fs::remove_file(&paths.pidfile);
+                remove_stopped_pidfile(paths);
                 match pid {
                     Some(pid) => println!("stopped pid {pid}"),
                     None => println!("stopped"),
@@ -8708,7 +8708,7 @@ fn cmd_stop(paths: &Paths, session: Option<String>) -> Result<()> {
 /// replacement daemon serving the socket, whose files stay as they are.
 fn signal_stop(paths: &Paths, pid: u32) -> Result<()> {
     if server_gone(pid, &paths.socket) {
-        remove_pidfile_naming(paths, pid);
+        remove_stopped_pidfile(paths);
         if probe_socket_liveness(&paths.socket) == SocketLiveness::Live {
             println!(
                 "stopped pid {pid}; another pmuxd now serves {} and was left running",
@@ -8739,18 +8739,27 @@ fn signal_stop(paths: &Paths, pid: u32) -> Result<()> {
     if !server_gone(pid, &paths.socket) {
         bail!("pid {pid} survived TERM and KILL; stop it manually");
     }
-    let _ = std::fs::remove_file(&paths.pidfile);
+    remove_stopped_pidfile(paths);
     println!("stopped pid {pid}");
     Ok(())
 }
 
-/// Remove the pidfile only while it still names `pid`: a replacement daemon
-/// may already have written its own.
-fn remove_pidfile_naming(paths: &Paths, pid: u32) {
-    let named = std::fs::read_to_string(&paths.pidfile)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok());
-    if named == Some(pid) {
+/// Remove the pidfile of a daemon that has stopped. A daemon writes its
+/// pidfile only while it holds the instance lock, so the pidfile is removed
+/// only while this process holds that lock. A replacement that already holds
+/// it keeps its pidfile, and one starting now waits for the lock until the
+/// removal is done.
+fn remove_stopped_pidfile(paths: &Paths) {
+    let Ok(lock) = prismattyc_mux::private_fs::open(
+        &paths.socket.with_extension("lock"),
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true),
+    ) else {
+        return;
+    };
+    if prismattyc_mux::platform::try_lock_exclusive(&lock).is_ok() {
         let _ = std::fs::remove_file(&paths.pidfile);
     }
 }
@@ -9312,6 +9321,82 @@ mod tests {
         }
     }
 
+    /// A replacement daemon that holds the instance lock and has written its
+    /// pidfile before the stopped daemon's cleanup keeps that pidfile. With
+    /// no replacement, the cleanup removes the pidfile.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_keeps_the_pidfile_a_replacement_published_during_shutdown() {
+        let directory = std::env::temp_dir().join(format!(
+            "pmux-stop-replacement-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let paths = Paths {
+            view_path: None,
+            target_is_explicit: false,
+            socket: directory.join("pmux.sock"),
+            pidfile: directory.join("pmux.pid"),
+            logfile: directory.join("pmux.log"),
+        };
+        // A stand-in daemon: its command line is `pmuxd ... --socket PATH`,
+        // and TERM ends it. It says when it runs, and a thread reaps it.
+        let pmuxd = directory.join("pmuxd");
+        std::os::unix::fs::symlink("/bin/sh", &pmuxd).unwrap();
+        let start = || {
+            let mut daemon = prismattyc_process::spawn(
+                Command::new(&pmuxd)
+                    .args(["-c", "echo running; read _", "pmuxd", "--socket"])
+                    .arg(&paths.socket)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped()),
+            )
+            .expect("spawn stand-in daemon");
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(daemon.stdout.take().unwrap()),
+                &mut line,
+            )
+            .unwrap();
+            assert_eq!(line, "running\n");
+            let pid = daemon.id();
+            assert!(cmdline_matches(pid, &paths.socket), "stand-in {pid}");
+            (pid, std::thread::spawn(move || daemon.wait()))
+        };
+
+        // The replacement takes the instance lock and writes its pidfile
+        // while the old daemon is still shutting down.
+        let (old, reaped) = start();
+        let replacement = prismattyc_mux::daemon_lock::DaemonLock::acquire(&paths.socket)
+            .expect("replacement lock");
+        replacement.publish_pid(&paths.socket).unwrap();
+        let stopped = signal_stop(&paths, old);
+        let _ = reaped.join();
+        let kept = std::fs::read_to_string(&paths.pidfile).ok();
+        drop(replacement);
+
+        // Nothing replaced this one.
+        let (alone, reaped) = start();
+        std::fs::write(&paths.pidfile, format!("{alone}\n")).unwrap();
+        let stopped_alone = signal_stop(&paths, alone);
+        let _ = reaped.join();
+        let left = paths.pidfile.exists();
+        let _ = std::fs::remove_dir_all(&directory);
+
+        stopped.expect("stop the old daemon");
+        assert_eq!(
+            kept.as_deref(),
+            Some(format!("{}\n", std::process::id()).as_str()),
+            "the replacement's pidfile was removed"
+        );
+        stopped_alone.expect("stop a daemon with no replacement");
+        assert!(!left, "the stopped daemon's pidfile was left behind");
+    }
+
     /// `pmux stop` reads the daemon's pid before it waits up to 30 seconds
     /// for an orderly exit. If the daemon exits in that wait and the pid now
     /// belongs to another process, that process is not signalled, and no
@@ -9344,7 +9429,10 @@ mod tests {
         )
         .expect("spawn stand-in");
         let pid = other.id();
-        std::fs::write(&paths.pidfile, format!("{}\n", pid + 1)).unwrap();
+        // A replacement daemon holds the instance and has written its pidfile.
+        let replacement = prismattyc_mux::daemon_lock::DaemonLock::acquire(&paths.socket)
+            .expect("replacement lock");
+        replacement.publish_pid(&paths.socket).unwrap();
 
         let result = signal_stop(&paths, pid);
         let survived = other.try_wait().expect("poll stand-in").is_none();
@@ -9352,6 +9440,7 @@ mod tests {
         let _ = other.wait();
         let marker = paths.socket.with_extension("stopped").exists();
         let pidfile = std::fs::read_to_string(&paths.pidfile).ok();
+        drop(replacement);
         let _ = std::fs::remove_dir_all(&directory);
 
         result.expect("stop of an exited daemon");
@@ -9362,7 +9451,7 @@ mod tests {
         assert!(!marker, "pmux stop marked a shutdown it did not cause");
         assert_eq!(
             pidfile.as_deref(),
-            Some(format!("{}\n", pid + 1).as_str()),
+            Some(format!("{}\n", std::process::id()).as_str()),
             "a pidfile naming another daemon was removed"
         );
     }

@@ -62,6 +62,9 @@ arboard = { version = "3.6", default-features = false, features = [
     "image-data",
     "wayland-data-control",
 ] }
+# Checks for the Wayland data-control clipboard before arboard would fall
+# back to X11; the same version arboard uses.
+wl-clipboard-rs = "0.9"
 # PT-118: native Wayland alpha present (wl_shm ARGB8888 on the winit
 # surface). Versions must stay in lockstep with winit's Wayland stack so the
 # guest backend wraps the same libwayland connection.

@@ -17,6 +17,7 @@ mod border_underlay;
 mod bundled_fonts;
 mod capability;
 mod chrome_inputs;
+mod clipboard_open;
 mod config;
 mod config_document;
 mod config_schema;
@@ -5017,7 +5018,7 @@ impl App {
             &mux,
             tab_strip_visible(tab_strip_mode, mux.tab_count(), mux.active_pane_count() > 1),
         ));
-        let clipboard = match arboard::Clipboard::new() {
+        let clipboard = match crate::clipboard_open::open() {
             Ok(clipboard) => Some(clipboard),
             Err(error) => {
                 eprintln!("prismattyc-host: native clipboard unavailable: {error}");
@@ -13560,7 +13561,7 @@ fn handle_space_name_key(host: &mut HostState, event: &winit::event::KeyEvent) {
             Some("select_all") => host.space_rail.edit.as_mut().unwrap().selected = true,
             Some("paste") => {
                 if host.clipboard.is_none() {
-                    host.clipboard = arboard::Clipboard::new().ok();
+                    host.clipboard = crate::clipboard_open::open().ok();
                 }
                 if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
                     for ch in text.trim().chars() {
@@ -20291,7 +20292,7 @@ fn copy_selection_native(host: &mut HostState) -> bool {
         return false;
     };
     if host.clipboard.is_none() {
-        match arboard::Clipboard::new() {
+        match crate::clipboard_open::open() {
             Ok(clipboard) => host.clipboard = Some(clipboard),
             Err(error) => {
                 eprintln!("prismattyc-host: native clipboard unavailable: {error}");
@@ -20329,7 +20330,7 @@ fn note_copied_announce(host: &mut HostState, text: &str) {
 /// copied from a file manager is pasted by path without copying it.
 fn paste_clipboard_native(host: &mut HostState) -> bool {
     if host.clipboard.is_none() {
-        match arboard::Clipboard::new() {
+        match crate::clipboard_open::open() {
             Ok(clipboard) => host.clipboard = Some(clipboard),
             Err(error) => {
                 eprintln!("prismattyc-host: native clipboard unavailable: {error}");
@@ -22561,7 +22562,7 @@ fn handle_editor_clipboard_action(host: &mut HostState, action: keybind::Action)
     }
     let pasted = if action == Action::Paste {
         if host.clipboard.is_none() {
-            host.clipboard = arboard::Clipboard::new().ok();
+            host.clipboard = crate::clipboard_open::open().ok();
         }
         host.clipboard
             .as_mut()
@@ -22590,7 +22591,7 @@ fn handle_editor_clipboard_action(host: &mut HostState, action: keybind::Action)
         Action::Copy if *selected => {
             let text = buffer.clone();
             if host.clipboard.is_none() {
-                host.clipboard = arboard::Clipboard::new().ok();
+                host.clipboard = crate::clipboard_open::open().ok();
             }
             if let Some(clipboard) = host.clipboard.as_mut() {
                 let _ = clipboard.set_text(text);

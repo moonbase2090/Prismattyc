@@ -12,6 +12,7 @@ sidebar_collapsed = true
 sidebar_harness_icons = true
 render_timer = "both"
 macos_present = "tiles"
+renderer = "cpu"
 pty_drain_budget_ms = 7
 render_timer_log_every_frame = true
 async_file_writes = true

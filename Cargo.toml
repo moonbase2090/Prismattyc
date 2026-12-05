@@ -5,6 +5,7 @@ members = [
     "crates/prismattyc-core",
     "crates/prismattyc-process",
     "crates/prismattyc-emulator",
+    "crates/prismattyc-gpu",
     "crates/prismattyc-host",
     "crates/prismattyc-keys",
     "crates/prismattyc-labs",

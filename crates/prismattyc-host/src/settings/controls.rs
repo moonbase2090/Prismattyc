@@ -179,7 +179,7 @@ fn row(section: Section, key: &str, kind: Kind) -> Control {
 }
 fn timing(key: &str) -> &'static str {
     match key {
-        "macos_present" | "async_file_writes" | "snapshot_client" | "a11y.os_tree" => {
+        "renderer" | "macos_present" | "async_file_writes" | "snapshot_client" | "a11y.os_tree" => {
             "Next host launch"
         }
         "panes" | "splash" | "space_startup" => "Next startup",
@@ -230,6 +230,7 @@ pub(super) fn catalog() -> Vec<Control> {
         row(Section::Layout, "sidebar_collapsed", Kind::Bool),
         row(Section::Layout, "sidebar_harness_icons", Kind::Bool),
         row(Section::Advanced, "render_timer", choice("render_timer")),
+        row(Section::Advanced, "renderer", choice("renderer")),
         row(Section::Advanced, "macos_present", Kind::Text),
         row(
             Section::Advanced,

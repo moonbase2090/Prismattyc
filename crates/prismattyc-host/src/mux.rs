@@ -480,6 +480,8 @@ pub(crate) enum StripHit {
     NewTab,
     /// Graphite: the `Run a command` field.
     Command,
+    /// Graphite: the Settings gear button beside `Run a command`.
+    Settings,
 }
 
 /// One draggable gap between the two halves of a split (PT-133).

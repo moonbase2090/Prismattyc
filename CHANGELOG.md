@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a Settings gear button beside `Run a command` in the Graphite top bar for one-click mouse access to Full Settings.
+
+### Changed
+
+- `space_settings` now opens Full Settings directly on the `Spaces` section, and `Legacy autosave override` (`space_autosave`) now lives under `Advanced` so the `Spaces` section stays focused on primary Space controls.
+
 ### Fixed
 
 - The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. For a server one protocol generation behind, a refused hand-over stops nothing, and the note says so. **Restart without saving** says the sessions are stopped without being saved, and a pmux server that is down says it starts from its saved workspace. If the app cannot read the saved session list back, the note says the restart reads it again before anything stops, and stops nothing only if that read fails too. With `live_update = false` it still says the sessions are stopped.

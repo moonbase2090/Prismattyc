@@ -941,13 +941,13 @@ mod tests {
         assert_eq!(record.attempts.len(), 3, "{record:?}");
         save(&socket, &record).unwrap();
         let one_name = record.attempts.iter().map(String::len).max().unwrap() + 1;
-        let limit = libc::rlimit {
-            rlim_cur: one_name as libc::rlim_t,
-            rlim_max: libc::RLIM_INFINITY,
-        };
-        // SAFETY: plain libc calls on this process; a write past the limit
-        // then fails with EFBIG instead of raising SIGXFSZ.
+        // SAFETY: plain libc calls on this process. Only the soft limit
+        // drops; the inherited hard limit stays, whatever it is. A write past
+        // the soft limit then fails with EFBIG instead of raising SIGXFSZ.
         unsafe {
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = (one_name as libc::rlim_t).min(limit.rlim_max);
             libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
             assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
         }

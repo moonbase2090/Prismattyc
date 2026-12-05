@@ -45,6 +45,10 @@ pub struct CrashRecord {
     /// Sessions the relaunched daemon restored.
     #[serde(default)]
     pub restored: Option<usize>,
+    /// The daemon that went away was one the supervisor adopted, not one it
+    /// started, so the start that `pmux up` waits for has not failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
 }
 
 pub fn path(socket: &Path) -> PathBuf {
@@ -97,23 +101,6 @@ pub fn mark_restored(socket: &Path, restored: usize) -> Result<()> {
 /// The length of the log now, so a later tail shows only what came after.
 pub fn log_len(log: &Path) -> u64 {
     std::fs::metadata(log).map_or(0, |meta| meta.len())
-}
-
-/// A daemon log at least this large is renamed aside before the next spawn.
-pub const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Rename `log` to `log.1` when it is at least [`LOG_ROTATE_BYTES`].
-/// A missing or smaller file is left alone. An existing `log.1` is replaced.
-pub fn rotate_log_if_large(log: &Path) {
-    let Ok(len) = std::fs::metadata(log).map(|meta| meta.len()) else {
-        return;
-    };
-    if len < LOG_ROTATE_BYTES {
-        return;
-    }
-    let rotated = PathBuf::from(format!("{}.1", log.display()));
-    let _ = std::fs::remove_file(&rotated);
-    let _ = std::fs::rename(log, rotated);
 }
 
 /// The last `lines` non-empty lines written to `log` at or after byte
@@ -326,6 +313,19 @@ fn utc_minutes_of_day(unix: u64) -> u64 {
     (unix / 60) % (24 * 60)
 }
 
+/// Whether `record` means the start `pmux up` began at `started_at` has
+/// failed. `previous` is the record that was there before that start.
+pub fn ends_the_start(
+    record: &CrashRecord,
+    started_at: u64,
+    previous: Option<&CrashRecord>,
+) -> bool {
+    record.restarted_at.is_none()
+        && record.at >= started_at
+        && previous != Some(record)
+        && (!record.adopted || record.gave_up)
+}
+
 /// The app's one-line notice for a crash the daemon came back from.
 pub fn restart_notice(record: &CrashRecord) -> Option<String> {
     let restored = record.restored?;
@@ -500,33 +500,6 @@ mod tests {
     }
 
     #[test]
-    fn a_large_log_is_renamed_aside_before_the_next_spawn() {
-        let dir = scratch("rotate");
-        let log = dir.join("pmux.log");
-        let kept = dir.join("pmux.log.1");
-        std::fs::write(&log, "small\n").unwrap();
-        rotate_log_if_large(&log);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "small\n");
-        assert!(!kept.exists(), "a small log stays where it is");
-        let mut big = vec![b'x'; LOG_ROTATE_BYTES as usize];
-        big.extend_from_slice(b"tail\n");
-        std::fs::write(&log, &big).unwrap();
-        rotate_log_if_large(&log);
-        assert!(!log.exists(), "the large log is no longer the current file");
-        let saved = std::fs::read(&kept).unwrap();
-        assert!(saved.ends_with(b"tail\n"), "the renamed log keeps its end");
-        assert_eq!(saved.len(), big.len());
-        std::fs::write(&log, vec![b'y'; LOG_ROTATE_BYTES as usize]).unwrap();
-        rotate_log_if_large(&log);
-        assert_eq!(
-            std::fs::metadata(&kept).unwrap().len(),
-            LOG_ROTATE_BYTES,
-            "the next large log replaces the previous one"
-        );
-        assert!(!log.exists());
-    }
-
-    #[test]
     fn mark_restored_answers_an_open_crash_once() {
         let dir = scratch("answer");
         let socket = dir.join("pmux.sock");
@@ -562,6 +535,43 @@ mod tests {
         save(&socket, &crash).unwrap();
         mark_restored(&socket, 4).unwrap();
         assert_eq!(load(&socket).unwrap(), crash);
+    }
+
+    #[test]
+    fn only_a_crash_of_the_started_daemon_ends_the_start() {
+        let started = CrashRecord {
+            at: 100,
+            cause: "too many open files".into(),
+            crashes: 1,
+            ..CrashRecord::default()
+        };
+        assert!(ends_the_start(&started, 100, None));
+        assert!(!ends_the_start(&started, 101, None), "older than the start");
+        assert!(
+            !ends_the_start(&started, 100, Some(&started)),
+            "was already there"
+        );
+        let answered = CrashRecord {
+            restarted_at: Some(101),
+            ..started.clone()
+        };
+        assert!(!ends_the_start(&answered, 100, None), "already restarted");
+        // A daemon adopted on the way out (after a failed live update) went
+        // away; the supervisor starts a new one, so the start goes on.
+        let adopted = CrashRecord {
+            cause: "stopped unexpectedly".into(),
+            adopted: true,
+            ..started.clone()
+        };
+        assert!(!ends_the_start(&adopted, 100, None));
+        let gave_up = CrashRecord {
+            gave_up: true,
+            ..adopted
+        };
+        assert!(
+            ends_the_start(&gave_up, 100, None),
+            "a supervisor that gave up ends it"
+        );
     }
 
     #[test]

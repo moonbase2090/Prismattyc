@@ -2170,6 +2170,19 @@ To move a blank terminal, right-click its pane and select **Move pane to space**
 Select the destination Space. The terminal leaves the current view and
 appears in the destination. Its process, directory, and scrollback stay intact.
 
+### Command lookup in login-shell panes
+
+On Unix, a login shell starts with the pane's environment and then reads its
+startup files. On stock macOS, zsh's system login profile can move system
+directories ahead of a directory you prepended to `PATH`. To give your
+directory priority, prepend it in `~/.zprofile`.
+
+In the MoonbaseOS sandbox, the system profile adds `~/.local/bin` and
+`~/bin` to `PATH` when those directories exist and are missing. Your own
+login profile takes effect afterward. If it replaces `PATH`, that value
+wins, even if it drops those directories. Run `command -v <command>` in
+the pane to see which executable the shell will use.
+
 ### Alternate-screen scrollback
 
 Full-screen TUIs keep the classic live-only view by default. Set

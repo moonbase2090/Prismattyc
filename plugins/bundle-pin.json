@@ -2,10 +2,10 @@
   "version": 1,
   "source": {
     "kind": "official",
-    "tag": "pmux-plugins-v1.7.0"
+    "tag": "pmux-plugins-v1.8.0"
   },
-  "catalog_sha256": "d84e4912eda23d9b129a7c2c7c44733a8f903ddd5ed8aa6c93a62efc1ba3b21a",
-  "catalog_bytes": 3091,
-  "receipt_sha256": "7cba843d88405adbb57fd33bf53940fa089f47a62aa814497048cec30985e267",
-  "receipt_bytes": 8274
+  "catalog_sha256": "65b35dc1c57aa2292b28f1b2bae36aa55513d477e258da9e042986c365021c20",
+  "catalog_bytes": 3282,
+  "receipt_sha256": "722cb7567ae3309400f0d546fe9f14ada01a08ecbcf050408965f4c304828a27",
+  "receipt_bytes": 8785
 }

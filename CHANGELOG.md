@@ -9,6 +9,7 @@
 ### Fixed
 
 - `pmux stop` lets a server with many open panes finish shutting down. It used to kill the server about four seconds after asking it to stop, while its panes were still closing, so the server was recorded as crashed and the next `pmux up` reported that crash as its own failed start. The server now closes its panes together, `pmux stop` waits up to 30 seconds after the server accepts the stop and 15 after TERM, and `pmux up` counts only a crash of a server started for that start. If the server exits during the wait and another one takes over the socket, `pmux stop` leaves the new one running.
+- On Linux, a valid `pmux resume set` report could be discarded as the reporting process exited, leaving the pane without its restart command.
 
 ## [0.3.89] - 2026-12-04
 

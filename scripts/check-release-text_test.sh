@@ -358,7 +358,7 @@ if [[ "$code" -eq 0 ]]; then
   cat "$out" "$err" >&2
   exit 1
 fi
-if ! grep -F -q "artifact could not be read" "$err"; then
+if ! grep -F -q "artifact could not be read: $work/encrypted.zip: zip member could not be read" "$err"; then
   echo "encrypted zip missing fail-closed notice" >&2
   cat "$err" >&2
   exit 1
@@ -386,12 +386,101 @@ if [[ "$code" -eq 0 ]]; then
   cat "$out" "$err" >&2
   exit 1
 fi
-if ! grep -F -q "artifact could not be read" "$err"; then
+if ! grep -F -q "artifact could not be read: $work/oversize.zip: member larger than the 8388608-byte member limit" "$err"; then
   echo "oversize zip missing fail-closed notice" >&2
   cat "$err" >&2
   exit 1
 fi
 rm -f "$out" "$err"
+
+# An archive whose members add up to more than the old 512 MiB total budget, with each
+# member under the per-member limit, must still scan (the macOS app archive grew past it).
+python3 - "$work/large.zip" <<'PY'
+import pathlib
+import sys
+import zipfile
+
+path = pathlib.Path(sys.argv[1])
+chunk = b"\0" * (1024 * 1024)
+with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    for index in range(3):
+        with archive.open(f"App.app/Contents/MacOS/bin{index}", "w", force_zip64=True) as member:
+            for _ in range(180):
+                member.write(chunk)
+PY
+clean_tree "$work/large"
+out="$(mktemp)"
+err="$(mktemp)"
+code=0
+"${checker[@]}" --root "$work/large" --artifact "$work/large.zip" >"$out" 2>"$err" || code=$?
+if [[ "$code" -ne 0 || -s "$out" || -s "$err" ]]; then
+  echo "a 540 MiB archive of small members must scan clean" >&2
+  cat "$out" "$err" >&2
+  exit 1
+fi
+rm -f "$out" "$err" "$work/large.zip"
+
+# The checker either scans ARTIFACT clean or fails closed naming REASON, with any
+# VAR=VALUE limits set: scan_with LIMITS... -- ARTIFACT [REASON].
+scan_with() {
+  local limits=()
+  while [[ "$1" != "--" ]]; do
+    limits+=("$1")
+    shift
+  done
+  shift
+  local artifact="$1"
+  local reason="${2-}"
+  local out err code=0
+  clean_tree "$work/limits"
+  out="$(mktemp)"
+  err="$(mktemp)"
+  env ${limits[@]+"${limits[@]}"} "${checker[@]}" --root "$work/limits" --artifact "$artifact" >"$out" 2>"$err" || code=$?
+  if [[ -z "$reason" ]]; then
+    if [[ "$code" -ne 0 || -s "$out" || -s "$err" ]]; then
+      echo "${limits[*]}: expected $artifact to scan clean" >&2
+      cat "$out" "$err" >&2
+      exit 1
+    fi
+  elif [[ "$code" -eq 0 ]] || ! grep -F -q "artifact could not be read: $artifact: $reason" "$err"; then
+    echo "${limits[*]}: expected $artifact to fail closed with: $reason" >&2
+    cat "$out" "$err" >&2
+    exit 1
+  fi
+  rm -f "$out" "$err"
+}
+
+# Members of SIZE zero bytes each, stored: zeros_zip PATH SIZE...
+zeros_zip() {
+  python3 - "$@" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_STORED) as archive:
+    for index, size in enumerate(sys.argv[2:]):
+        archive.writestr(f"part{index}.bin", b"\0" * int(size))
+PY
+}
+
+# The total budget counts every member: filling it exactly passes, one byte
+# more fails closed and says it was the total budget, not a broken archive.
+zeros_zip "$work/budget.zip" 4194304 4194304
+scan_with RELEASE_TEXT_MAX_BYTES=8388608 -- "$work/budget.zip"
+scan_with RELEASE_TEXT_MAX_BYTES=8388607 -- "$work/budget.zip" \
+  "total scan budget of 8388607 bytes exhausted (RELEASE_TEXT_MAX_BYTES)"
+
+# The per-member cap holds under the larger total: a member at the cap passes,
+# one byte over fails closed and names the member limit.
+zeros_zip "$work/member-at-cap.zip" 4194304
+zeros_zip "$work/member-over-cap.zip" 4194305
+scan_with RELEASE_TEXT_MAX_MEMBER=4194304 -- "$work/member-at-cap.zip"
+scan_with RELEASE_TEXT_MAX_MEMBER=4194304 -- "$work/member-over-cap.zip" \
+  "member larger than the 4194304-byte member limit (RELEASE_TEXT_MAX_MEMBER)"
+rm -f "$work/budget.zip" "$work/member-at-cap.zip" "$work/member-over-cap.zip"
+
+# A .zip that is not a ZIP fails closed and says so.
+printf 'not a zip archive\n' >"$work/broken.zip"
+scan_with -- "$work/broken.zip" "zip could not be opened"
 
 # Nesting beyond the depth limit must fail closed (no silent skip).
 python3 - "$work/deep.zip" <<'PY'
@@ -423,7 +512,7 @@ if [[ "$code" -eq 0 ]]; then
   cat "$out" "$err" >&2
   exit 1
 fi
-if ! grep -F -q "artifact could not be read" "$err"; then
+if ! grep -F -q "artifact could not be read: $work/deep.zip: archive nesting exceeds depth limit" "$err"; then
   echo "deep zip missing fail-closed notice" >&2
   cat "$out" "$err" >&2
   exit 1

@@ -332,6 +332,16 @@ impl Palette {
         labels
     }
 
+    /// Context-aware footer hint. Filter keys are shown once on the chip bar.
+    #[must_use]
+    pub fn footer(&self) -> &'static str {
+        match self.awaiting_digit {
+            Some(PaletteEntry::SelectTabFamily) => "press the tab digit 1–9 · Esc back",
+            Some(PaletteEntry::LayoutFamily) => "press the column count 2–9 · Esc back",
+            _ => "Enter run · Esc close · ↑↓/wheel move",
+        }
+    }
+
     /// Index of the selected chip (0 = All).
     #[must_use]
     pub fn chip_index(&self) -> usize {
@@ -2251,5 +2261,17 @@ mod tests {
         ] {
             assert!(!is_escape(&other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn palette_footer_omits_conflicting_filter_hint() {
+        let palette = Palette::default();
+        assert!(!palette.footer().contains("filter"));
+        assert!(!palette.footer().contains("C-←/→"));
+        let waiting = Palette {
+            awaiting_digit: Some(PaletteEntry::SelectTabFamily),
+            ..Palette::default()
+        };
+        assert!(waiting.footer().contains("1–9"));
     }
 }

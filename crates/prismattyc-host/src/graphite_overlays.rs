@@ -47,6 +47,46 @@ fn draw_text(
     );
 }
 
+/// Wrap `text` into at most `max_lines` lines within `max_width` pixels,
+/// breaking at spaces and only ellipsizing the final line if text overflows.
+fn wrap_graphite_lines(
+    face: Face,
+    px: f32,
+    text: &str,
+    max_width: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text.trim();
+    if max_lines == 0 || rest.is_empty() {
+        return out;
+    }
+    while !rest.is_empty() && out.len() < max_lines {
+        if out.len() + 1 == max_lines || graphite::text_width(face, px, rest) <= max_width {
+            out.push(graphite::ellipsize(face, px, rest, max_width));
+            break;
+        }
+        let mut cut = 0;
+        for (index, ch) in rest.char_indices() {
+            if ch != ' ' {
+                continue;
+            }
+            if graphite::text_width(face, px, &rest[..index]) <= max_width {
+                cut = index;
+            } else {
+                break;
+            }
+        }
+        if cut == 0 {
+            out.push(graphite::ellipsize(face, px, rest, max_width));
+            break;
+        }
+        out.push(rest[..cut].to_owned());
+        rest = rest[cut..].trim_start();
+    }
+    out
+}
+
 /// The rounded overlay panel, for modals that lay out their own content.
 pub(crate) fn modal_panel(
     buffer: &mut [u32],
@@ -804,45 +844,50 @@ pub(crate) fn palette(
             255,
         );
         let body = format!("{} — {}", detail.name, detail.text);
-        let body = graphite::ellipsize(
-            Face::Regular,
-            small_px,
-            &body,
-            detail_rect.w.saturating_sub(chrome.px(20.0)) as f32,
-        );
-        draw_text(
-            buffer,
-            width,
-            Rect::new(
-                detail_rect.x + chrome.px(10.0),
-                detail_rect.y + 2,
-                detail_rect.w,
-                cell_h,
-            ),
-            Face::Regular,
-            small_px,
-            &body,
-            tok.text,
-            detail_rect.x,
-            detail_rect.right(),
-        );
-        let meta = format!("{} · {}", detail.chords, detail.config_key);
-        draw_text(
-            buffer,
-            width,
-            Rect::new(
-                detail_rect.x + chrome.px(10.0),
-                detail_rect.y + cell_h + 2,
-                detail_rect.w,
-                cell_h,
-            ),
-            Face::Mono,
-            small_px,
-            &meta,
-            tok.muted,
-            detail_rect.x,
-            detail_rect.right(),
-        );
+        let body_max_w = detail_rect.w.saturating_sub(chrome.px(20.0)) as f32;
+        let body_lines = wrap_graphite_lines(Face::Regular, small_px, &body, body_max_w, 2);
+        let text_left = detail_rect.x + chrome.px(10.0);
+        let text_w = detail_rect.w.saturating_sub(chrome.px(20.0));
+        for (index, line) in body_lines.iter().enumerate() {
+            draw_text(
+                buffer,
+                width,
+                Rect::new(
+                    text_left,
+                    detail_rect.y + 1 + cell_h.saturating_mul(index),
+                    text_w,
+                    cell_h,
+                ),
+                Face::Regular,
+                small_px,
+                line,
+                tok.text,
+                detail_rect.x,
+                detail_rect.right(),
+            );
+        }
+        let meta = match (detail.chords.is_empty(), detail.config_key.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => detail.chords.clone(),
+            (true, false) => detail.config_key.clone(),
+            (false, false) => format!("{} · {}", detail.chords, detail.config_key),
+        };
+        if !meta.is_empty() {
+            let meta_line = body_lines.len().clamp(1, 2);
+            let meta_y = detail_rect.y + cell_h.saturating_mul(meta_line);
+            let meta = graphite::ellipsize(Face::Mono, small_px, &meta, body_max_w);
+            draw_text(
+                buffer,
+                width,
+                Rect::new(text_left, meta_y, text_w, cell_h),
+                Face::Mono,
+                small_px,
+                &meta,
+                tok.muted,
+                detail_rect.x,
+                detail_rect.right(),
+            );
+        }
     }
 
     let footer_y = bottom.saturating_sub(cell_h.saturating_mul(3) / 2);
@@ -3302,6 +3347,35 @@ mod tests {
         assert!(
             layout.rows.len() >= rail_context_menu::row_count(ContextMenuKind::RailSpace).unwrap(),
             "every rail space action is painted"
+        );
+    }
+
+    #[test]
+    fn palette_detail_box_wraps_long_descriptions_without_mid_word_clip() {
+        let entry = crate::palette::PaletteEntry::Action(crate::keybind::Action::ChromeLayout);
+        let body = format!("{} — {}", entry.name(), entry.detail_text());
+        let max_width = 760.0;
+        let lines = wrap_graphite_lines(Face::Regular, 11.0, &body, max_width, 2);
+        assert_eq!(
+            lines.len(),
+            2,
+            "long chrome_layout detail should wrap to two lines: {lines:?}"
+        );
+        assert!(
+            !lines[0].ends_with('…'),
+            "first line must wrap at a word boundary, not ellipsize mid-word: {:?}",
+            lines[0]
+        );
+        for line in &lines {
+            assert!(
+                graphite::text_width(Face::Regular, 11.0, line) <= max_width + 1.0,
+                "wrapped line exceeded max width: {line:?}"
+            );
+        }
+        assert!(
+            lines[1].contains("chrome_style") || lines[1].contains("graphite"),
+            "second line should continue the wrapped description: {:?}",
+            lines[1]
         );
     }
 }

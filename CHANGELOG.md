@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Reconciled Command Palette and Full Settings hints and layout: the Command Palette now shows a single consistent `←/→ filter` hint on the chip bar (removing the conflicting `C-←/→ filter` footer copy) and wraps long Graphite detail-box descriptions across two lines without mid-word clipping; Full Settings detail editors no longer repeat navigation hints in both header and footer and now show context-aware footers for root, detail editor, text input, and key-capture modes; and the Plug-ins section keeps the `←/→ sections` hint on row 0 while moving the raw daemon socket path to a non-focusable secondary detail line inside a plug-in's detail view.
 - The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. For a server one protocol generation behind, a refused hand-over stops nothing, and the note says so. **Restart without saving** says the sessions are stopped without being saved, and a pmux server that is down says it starts from its saved workspace. If the app cannot read the saved session list back, the note says the restart reads it again before anything stops, and stops nothing only if that read fails too. With `live_update = false` it still says the sessions are stopped.
 
 ## [0.3.90] - 2026-12-04

@@ -1877,3 +1877,71 @@ fn remapped_settings_keys_act_and_the_old_keys_do_not() {
         "Q closes it"
     );
 }
+
+#[test]
+fn detail_editor_header_and_footer_are_context_aware_and_plugins_keeps_section_hint() {
+    let mut fixture = Fixture::new("font_px = 16.0\n");
+
+    // Root view mentions sections in footer.
+    let root_footer = fixture.panel.footer();
+    assert!(root_footer.contains("sections"), "{root_footer}");
+
+    // Detail editor header does not repeat nav hints, and footer omits sections.
+    fixture.open_key("font_px");
+    let (editor_header, _) = fixture.panel.rows();
+    assert_eq!(editor_header, "Font px");
+    let editor_footer = fixture.panel.footer();
+    assert!(!editor_footer.contains("section"), "{editor_footer}");
+    assert!(editor_footer.contains("value"), "{editor_footer}");
+
+    // Text-field editing mode has its own context-aware footer.
+    let none = ModifiersState::empty();
+    assert!(!fixture.panel.key(&Key::Named(NamedKey::Enter), none, false));
+    let text_footer = fixture.panel.footer();
+    assert!(!text_footer.contains("section"), "{text_footer}");
+    assert!(text_footer.contains("caret"), "{text_footer}");
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+
+    // Key-capture mode has its own context-aware footer.
+    fixture.open_key("keys.find");
+    assert!(!fixture.panel.key(&Key::Named(NamedKey::Enter), none, false));
+    let capture_footer = fixture.panel.footer();
+    assert!(!capture_footer.contains("section"), "{capture_footer}");
+    assert!(capture_footer.contains("chord"), "{capture_footer}");
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+
+    // Plug-ins row 0 keeps the section hint and omits raw Unix socket paths at top level.
+    let plugins_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Plugins)
+        .expect("Plugins section");
+    fixture.panel.section = plugins_idx;
+    fixture.panel.focus = Focus::Sections;
+    fixture.panel.plugins.bind(
+        Some(PathBuf::from("/tmp/test-pmux.sock")),
+        std::sync::Arc::new(|| {}),
+    );
+    let (_, plugin_rows) = fixture.panel.rows();
+    assert!(
+        plugin_rows[0].describe.contains("←/→ sections"),
+        "Plug-ins row 0 must keep section hint: {:?}",
+        plugin_rows[0].describe
+    );
+    assert!(
+        plugin_rows
+            .iter()
+            .all(|row| !row.describe.contains("test-pmux.sock")
+                && !row.name.contains("test-pmux.sock")),
+        "raw Unix socket path must not appear at top level of Plug-ins: {plugin_rows:?}"
+    );
+}

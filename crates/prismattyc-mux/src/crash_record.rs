@@ -127,11 +127,20 @@ impl Attempt {
     /// cannot be read or written, the record stays: another caller may still
     /// need it.
     pub fn withdraw_reported(&self, record: &CrashRecord) {
-        let _ = edit_attempts(&self.socket, |attempts| {
+        let _ = with_attempts(&self.socket, |file| {
+            let mut attempts = read_attempts(file)?;
+            // Without this attempt's own name the file was lost or replaced,
+            // so it cannot tell who else still waits.
+            anyhow::ensure!(
+                attempts.contains(&self.id),
+                "the start attempts no longer name this one"
+            );
             attempts.retain(|attempt| *attempt != self.id);
             let another_waits = attempts
                 .iter()
                 .any(|waiting| record.attempts.contains(waiting));
+            // Withdraw first: the record goes only once that is written.
+            rewrite_attempts(file, &attempts)?;
             if !another_waits && load(&self.socket).as_ref() == Some(record) {
                 std::fs::remove_file(path(&self.socket))?;
             }
@@ -184,7 +193,7 @@ pub fn current_attempts(socket: &Path) -> Vec<String> {
     if file.lock_shared().is_err() {
         return Vec::new();
     }
-    read_attempts(&mut file)
+    read_attempts(&mut file).unwrap_or_default()
 }
 
 /// Run `work` holding the start attempts' exclusive lock, with their file.
@@ -204,21 +213,23 @@ fn with_attempts<T>(
 }
 
 /// Change the published attempts under an exclusive lock, so overlapping
-/// callers each keep theirs. Nothing is written when `change` fails.
+/// callers each keep theirs. Nothing is written when `change` fails. A file
+/// that cannot be read counts as empty: it names no attempt that could be
+/// kept.
 fn edit_attempts<T>(
     socket: &Path,
     change: impl FnOnce(&mut Vec<String>) -> Result<T>,
 ) -> Result<T> {
-    with_attempts(socket, |file| write_attempts(file, change))
+    with_attempts(socket, |file| {
+        let mut attempts = read_attempts(file).unwrap_or_default();
+        let result = change(&mut attempts)?;
+        rewrite_attempts(file, &attempts)?;
+        Ok(result)
+    })
 }
 
-fn write_attempts<T>(
-    file: &mut std::fs::File,
-    change: impl FnOnce(&mut Vec<String>) -> Result<T>,
-) -> Result<T> {
+fn rewrite_attempts(file: &mut std::fs::File, attempts: &[String]) -> Result<()> {
     use std::io::Write;
-    let mut attempts = read_attempts(file);
-    let result = change(&mut attempts)?;
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
     let mut text = attempts.join("\n");
@@ -226,22 +237,23 @@ fn write_attempts<T>(
         text.push('\n');
     }
     file.write_all(text.as_bytes())?;
-    Ok(result)
+    Ok(())
 }
 
 /// The attempts in the file whose `pmux up` still runs: one that was killed
-/// while it waited never withdrew its name.
-fn read_attempts(file: &mut std::fs::File) -> Vec<String> {
+/// while it waited never withdrew its name. A file that cannot be read whole
+/// as text is an error.
+fn read_attempts(file: &mut std::fs::File) -> Result<Vec<String>> {
+    const LIMIT: u64 = 64 * ATTEMPTS_KEPT as u64 * 2;
     let mut raw = String::new();
-    if file.seek(SeekFrom::Start(0)).is_err()
-        || (&*file)
-            .take(64 * ATTEMPTS_KEPT as u64 * 2)
-            .read_to_string(&mut raw)
-            .is_err()
-    {
-        return Vec::new();
-    }
-    raw.lines()
+    file.seek(SeekFrom::Start(0))?;
+    (&*file).take(LIMIT + 1).read_to_string(&mut raw)?;
+    anyhow::ensure!(
+        raw.len() as u64 <= LIMIT,
+        "the start attempts file is too large"
+    );
+    Ok(raw
+        .lines()
         .map(str::trim)
         .filter(|attempt| {
             attempt
@@ -251,7 +263,7 @@ fn read_attempts(file: &mut std::fs::File) -> Vec<String> {
                 .is_some_and(|pid| pid == std::process::id() || crate::procinfo::pid_alive(pid))
         })
         .map(str::to_string)
-        .collect()
+        .collect())
 }
 
 /// Called by a daemon that has just restored the workspace: a crash the
@@ -866,32 +878,48 @@ mod tests {
     }
 
     /// When the waiting attempts cannot be read or written, a caller cannot
-    /// tell whether another one still waits, so it leaves the record.
+    /// tell whether another one still waits, so it leaves the record: for a
+    /// file that cannot be opened, one that is gone, one that is not text,
+    /// and one that no longer names the caller.
     #[test]
     fn a_caller_that_cannot_update_the_attempts_leaves_the_record() {
-        let dir = scratch("unwritable");
-        let socket = dir.join("pmux.sock");
-        let first = begin_attempt(&socket).unwrap();
-        let second = begin_attempt(&socket).unwrap();
-        let record = CrashRecord {
-            at: unix_now(),
-            cause: "too many open files".into(),
-            crashes: 1,
-            attempts: current_attempts(&socket),
-            ..CrashRecord::default()
-        };
-        save(&socket, &record).unwrap();
-        // The attempts file cannot be opened any more.
-        std::fs::remove_file(attempt_path(&socket)).unwrap();
-        std::fs::create_dir(attempt_path(&socket)).unwrap();
-        first.withdraw_reported(&record);
-        assert_eq!(
-            load(&socket),
-            Some(record),
-            "the second caller may still need it"
-        );
-        drop((first, second));
-        let _ = std::fs::remove_dir_all(dir);
+        type Break = fn(&Path);
+        let breaks: [(&str, Break); 4] = [
+            ("not-a-file", |file| {
+                std::fs::remove_file(file).unwrap();
+                std::fs::create_dir(file).unwrap();
+            }),
+            ("gone", |file| std::fs::remove_file(file).unwrap()),
+            ("not-text", |file| {
+                std::fs::write(file, b"\xff\xfe\n").unwrap()
+            }),
+            ("replaced", |file| {
+                std::fs::write(file, format!("{}-1-0\n", std::process::id())).unwrap();
+            }),
+        ];
+        for (case, break_file) in breaks {
+            let dir = scratch(&format!("unusable-{case}"));
+            let socket = dir.join("pmux.sock");
+            let first = begin_attempt(&socket).unwrap();
+            let second = begin_attempt(&socket).unwrap();
+            let record = CrashRecord {
+                at: unix_now(),
+                cause: "too many open files".into(),
+                crashes: 1,
+                attempts: current_attempts(&socket),
+                ..CrashRecord::default()
+            };
+            save(&socket, &record).unwrap();
+            break_file(&attempt_path(&socket));
+            first.withdraw_reported(&record);
+            assert_eq!(
+                load(&socket),
+                Some(record),
+                "{case}: the second caller may still need it"
+            );
+            drop((first, second));
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// Past the limit a new caller is refused, and every caller already

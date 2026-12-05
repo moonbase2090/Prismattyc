@@ -7,6 +7,7 @@
 ### Added
 
 - Opaque windows can use a GPU glyph atlas (`renderer = "gpu"` or `--gpu`). The CPU presenter stays the default. Opacity and blur still use the native presenter.
+- Login services on macOS and Linux set the open-file limit to 8192, or to the hard limit when that is lower. The daemon warns once when open files reach 80 percent of its soft limit. It samples when it starts, when a client connects or leaves, when a pane is created or removed, and when `pmux status` asks, and that command prints the files in use against the limit while the daemon is running. On Windows the same 8192 budget is the warning and status comparison. The installer does not change the Windows handle limit.
 
 ### Fixed
 
@@ -14,12 +15,10 @@
 - The release text check scans archives of up to 2 GiB in total instead of 512 MiB. The macOS app archive had grown past the old limit, so the check reported the artifact as unreadable and stopped the release from publishing. When it cannot read an artifact, it now names the artifact and the reason, such as the total scan budget, the per-member limit, or an archive that could not be opened. It still fails the check.
 - Ordinary mail injects no longer write a line to the daemon log. A line is written only when an inject is stuck, or skipped because it is stuck or exhausted.
 
-
 ## [0.3.90] - 2026-12-04
 
 ### Added
 
-- Login services on macOS and Linux set the open-file limit to 8192, or to the hard limit when that is lower. The daemon warns once when open files reach 80 percent of its soft limit. It samples when it starts, when a client connects or leaves, when a pane is created or removed, and when `pmux status` asks, and that command prints the files in use against the limit while the daemon is running. On Windows the same 8192 budget is the warning and status comparison. The installer does not change the Windows handle limit.
 - `pmux resume set -- COMMAND [ARGS...]` records the command that restarts a pane's program after a pmux restart, so a hook or script can register one without writing the OSC 7577 report itself. `--cwd DIR` sets the directory, `--pid PID` names the program's process, and `pmux resume set --clear` removes the record. The report uses the pane's own token, and the server checks it like any other report. `docs/program-resume.md` has a guide for agent and tool authors.
 
 ### Fixed

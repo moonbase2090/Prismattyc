@@ -85,7 +85,7 @@ Use `--level full` to run every mutation. Use `hard` or `soft` when you add a
 project wrapper around the mutator and want differential reuse. The project
 script uses `full` so each deliberate run gives a fresh result.
 
-## cargo-mutants gate (PT-225)
+## cargo-mutants gate
 
 This is a separate gate from Gherkin acceptance mutation. Keep
 `scripts/acceptance-mutate.sh`. Do not replace it.

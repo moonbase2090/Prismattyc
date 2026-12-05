@@ -207,8 +207,53 @@ drawing in a pane.
 
 Only trusted programs are resumed without asking, and trust applies to the
 verified program, not to the name a report claims. By default these are
-`nvim`, `vim`, `hx`, `emacs`, `kak`, `micro`, `lazygit` and `tig`: editors and
-Git interfaces that reopen files or a repository.
+`nvim`, `vim`, `hx`, `emacs`, `kak`, `micro`, `lazygit` and `tig`, editors and
+Git interfaces that reopen files or a repository, and the agent CLIs that
+continue a session: `claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`,
+`agy` and `grok`.
+
+A name matches the executable the reporting process is really running, or the
+command's own name when that command resolves to that executable. The second
+case is how agent CLIs are installed: the real file has a versioned name
+(`versions/2.1.336`) behind a link called `claude`.
+
+### Interpreter limit
+
+The match needs the real executable, so a program that is a script does not
+match. A script run through `node`, `python`, `bash` or another interpreter
+reports its interpreter as the running program: a report naming `claude`
+from such a process is not bound (`reported command does not match the
+running program`), and a link called `claude` that points at an interpreter
+is not trusted by that name. Agent CLIs that ship as scripts (some installs
+of `gemini` and `cursor-agent` are) are therefore resumed only after you list
+the interpreter yourself, which trusts every script it runs; the default does
+not.
+
+### Argument rules
+
+While the default list is in use, some arguments are not replayed. The record
+is kept and shows in `not_resumed` with the reason, and the program is not
+started:
+
+- `nvim`, `vim`: `-c`, `--cmd`, `+command`, `-u`, `-U`, `-s`, `--listen`,
+  `--server`, `--remote-expr`, `--remote-send`. `-S session`, `+12` and file
+  names are fine.
+- `emacs`: `--eval`, `--execute`, `--funcall`, `--load`, `--script`, `-f`, `-l`.
+- `kak`: `-e`, `-E`.
+- `claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`, `agy`, `grok`: flags
+  that turn off permission prompts (`--dangerously-skip-permissions`,
+  `--yolo`, `--trust-all-tools`, `--always-approve`, `--force`,
+  `--permission-mode bypassPermissions`, `--ask-for-approval never`,
+  `--sandbox danger-full-access` and similar), flags that load code or
+  settings (`--settings`, `--mcp-config`, `--plugin-dir`, codex's `-c`) and
+  flags that widen what the agent may use without asking (`--allowed-tools`,
+  `--add-dir`). Resuming by session id, continuing, a model and a working
+  directory are fine.
+
+These rules are a guard against a record written by another process in the
+pane, not a sandbox. They apply only to the default list: a list you set in
+`resume_trusted`, or `"*"`, replaces them, and the arguments then reach the
+program unchanged.
 
 Trusting a program trusts the arguments its reports carry. Several of these
 programs run commands given as arguments, such as `nvim -c` or

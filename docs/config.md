@@ -312,7 +312,7 @@ allow_mixed_case_session_names = true
 experimental_activity = true
 # Activity monitor cell graph style. Kitty pixels remain independent. braille|block|ascii; default braille.
 activity_graph_style = "braille"
-# Commands a program may ask the pmux server to resume after a restart (OSC 7577), by file name; "*" trusts all. list of names; default common editors and Git interfaces.
+# Commands a program may ask the pmux server to resume after a restart (OSC 7577), by file name; "*" trusts all. list of names; default common editors, Git interfaces and native agent CLIs.
 # resume_trusted = ["nvim", "lazygit"]
 # Take program resume reports and resume programs while the pmux server runs as root. true|false; default false.
 resume_allow_elevated = false

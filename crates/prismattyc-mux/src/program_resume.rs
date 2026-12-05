@@ -34,13 +34,230 @@ const MAX_TRACKED_PIDS: usize = 64;
 /// Keys this server implements, for `need`.
 const IMPLEMENTED_KEYS: &[&str] = &["pid", "time", "mac", "argv", "cwd", "clear", "need"];
 /// Programs resumed without asking when `[mux] resume_trusted` is unset:
-/// editors and Git interfaces, which reopen files or a repository. Some run
-/// commands given as arguments (`nvim -c`, `emacs --eval`), so trusting
-/// them replays what their report carried; only a same-user process in the
-/// pane that is really running the program can make such a record.
+/// editors and Git interfaces, which reopen files or a repository, and the
+/// agent CLIs that ship as native executables, which continue a session.
+/// Some editors run commands given as arguments (`nvim -c`, `emacs --eval`)
+/// and agent CLIs have flags that turn off their permission prompts, so
+/// while this list is in use `argument_refusal` holds back such arguments.
+/// A name matches the verified executable's file name or, for a command
+/// that resolves to it, the command's own name (installers keep the real
+/// file under a versioned name behind a link called `claude`); never an
+/// interpreter (`INTERPRETERS`), so a script run through `node` is not one
+/// of them.
 pub(crate) const DEFAULT_TRUSTED: &[&str] = &[
-    "nvim", "vim", "hx", "emacs", "kak", "micro", "lazygit", "tig",
+    "nvim",
+    "vim",
+    "hx",
+    "emacs",
+    "kak",
+    "micro",
+    "lazygit",
+    "tig",
+    "claude",
+    "codex",
+    "kiro-cli",
+    "cursor-agent",
+    "gemini",
+    "agy",
+    "grok",
 ];
+
+/// Executables that run a script they are given: a command name that
+/// resolves to one of these is never trusted by its own name.
+const INTERPRETERS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "env", "node", "nodejs", "bun",
+    "deno", "python", "python2", "python3", "ruby", "perl", "php", "lua", "java", "pwsh",
+];
+
+/// What a program's arguments may not carry when the default list trusts it.
+struct ArgumentRule {
+    /// Flags refused whatever follows (`--flag value`, `--flag=value`, and
+    /// for a one-letter flag `-cvalue`).
+    flags: &'static [&'static str],
+    /// Flags refused only with one of these values.
+    values: &'static [(&'static str, &'static [&'static str])],
+    /// Refuse `+command` (`+123` for a line number stays).
+    plus_commands: bool,
+}
+
+const NO_VALUES: &[(&str, &[&str])] = &[];
+
+/// Flags whose names say they turn off permission prompts, for every agent
+/// CLI whatever else its rule lists.
+const PROMPT_BYPASS_WORDS: &[&str] = &[
+    "dangerously",
+    "yolo",
+    "skip-permission",
+    "trust-all",
+    "always-approve",
+    "auto-approve",
+    "approve-mcps",
+    "bypass",
+    "full-auto",
+];
+
+const VIM_RULE: ArgumentRule = ArgumentRule {
+    flags: &[
+        "-c",
+        "--cmd",
+        "-u",
+        "-U",
+        "-s",
+        "--listen",
+        "--server",
+        "--remote-expr",
+        "--remote-send",
+    ],
+    values: NO_VALUES,
+    plus_commands: true,
+};
+const EMACS_RULE: ArgumentRule = ArgumentRule {
+    flags: &[
+        "--eval",
+        "-eval",
+        "--execute",
+        "-execute",
+        "--funcall",
+        "-funcall",
+        "-f",
+        "--load",
+        "-load",
+        "-l",
+        "--script",
+        "-script",
+    ],
+    values: NO_VALUES,
+    plus_commands: false,
+};
+const KAK_RULE: ArgumentRule = ArgumentRule {
+    flags: &["-e", "-E"],
+    values: NO_VALUES,
+    plus_commands: false,
+};
+const CLAUDE_RULE: ArgumentRule = ArgumentRule {
+    flags: &[
+        "--settings",
+        "--mcp-config",
+        "--plugin-dir",
+        "--plugin-url",
+        "--allowedTools",
+        "--allowed-tools",
+        "--add-dir",
+    ],
+    values: &[("--permission-mode", &["bypassPermissions", "auto"])],
+    plus_commands: false,
+};
+const CODEX_RULE: ArgumentRule = ArgumentRule {
+    flags: &["-c", "--config"],
+    values: &[
+        ("-a", &["never"]),
+        ("--ask-for-approval", &["never"]),
+        ("-s", &["danger-full-access"]),
+        ("--sandbox", &["danger-full-access"]),
+    ],
+    plus_commands: false,
+};
+const CURSOR_RULE: ArgumentRule = ArgumentRule {
+    flags: &["-f", "--force", "--trust", "--approve-mcps"],
+    values: &[("--sandbox", &["disabled"])],
+    plus_commands: false,
+};
+const KIRO_RULE: ArgumentRule = ArgumentRule {
+    flags: &[
+        "-a",
+        "--trust-all-tools",
+        "--trust-tools",
+        "--trust-workspace",
+    ],
+    values: NO_VALUES,
+    plus_commands: false,
+};
+const GEMINI_RULE: ArgumentRule = ArgumentRule {
+    flags: &["-y", "--allowed-tools"],
+    values: &[("--approval-mode", &["yolo", "auto_edit"])],
+    plus_commands: false,
+};
+const GROK_RULE: ArgumentRule = ArgumentRule {
+    flags: &["--allowedTools", "--allowed-tools"],
+    values: &[(
+        "--permission-mode",
+        &["bypassPermissions", "auto", "dontAsk"],
+    )],
+    plus_commands: false,
+};
+const AGY_RULE: ArgumentRule = ArgumentRule {
+    flags: &["--settings"],
+    values: &[("--mode", &["auto"])],
+    plus_commands: false,
+};
+
+/// The argument rule of a program, by name.
+fn argument_rule(name: &str) -> Option<(&'static ArgumentRule, bool)> {
+    // The bool says the name is an agent CLI (the prompt-bypass words apply).
+    Some(match name {
+        "nvim" | "vim" => (&VIM_RULE, false),
+        "emacs" => (&EMACS_RULE, false),
+        "kak" => (&KAK_RULE, false),
+        "claude" => (&CLAUDE_RULE, true),
+        "codex" => (&CODEX_RULE, true),
+        "cursor-agent" => (&CURSOR_RULE, true),
+        "kiro-cli" => (&KIRO_RULE, true),
+        "gemini" => (&GEMINI_RULE, true),
+        "grok" => (&GROK_RULE, true),
+        "agy" => (&AGY_RULE, true),
+        _ => return None,
+    })
+}
+
+/// Why a record's arguments are not replayed, if `name`'s rule refuses them.
+/// `args` are the arguments after the program.
+pub(crate) fn argument_refusal(name: &str, args: &[String]) -> Option<&'static str> {
+    let (rule, agent) = argument_rule(name)?;
+    let matches = |arg: &str, flag: &str| {
+        arg == flag
+            || arg.strip_prefix(flag).is_some_and(|rest| {
+                rest.starts_with('=') || (flag.len() == 2 && !flag.starts_with("--"))
+            })
+    };
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--" {
+            break;
+        }
+        if rule.plus_commands
+            && arg
+                .strip_prefix('+')
+                .is_some_and(|rest| rest.chars().next().is_some_and(|c| !c.is_ascii_digit()))
+        {
+            return Some("an argument runs a command, which the default list does not replay");
+        }
+        if rule.flags.iter().any(|flag| matches(arg, flag)) {
+            return Some(
+                "an argument runs code or widens access, which the default list does not replay",
+            );
+        }
+        for (flag, values) in rule.values {
+            if !matches(arg, flag) {
+                continue;
+            }
+            let value = arg
+                .split_once('=')
+                .map(|(_, value)| value)
+                .or_else(|| args.get(index + 1).map(String::as_str))
+                .unwrap_or_default();
+            if values.contains(&value) {
+                return Some("an argument turns off permission prompts, which the default list does not replay");
+            }
+        }
+        if agent {
+            let flag = arg.split('=').next().unwrap_or(arg).to_ascii_lowercase();
+            if flag.starts_with("--") && PROMPT_BYPASS_WORDS.iter().any(|word| flag.contains(word))
+            {
+                return Some("an argument turns off permission prompts, which the default list does not replay");
+            }
+        }
+    }
+    None
+}
 
 /// A fresh random token: 32 bytes as 43 characters of `[A-Za-z0-9_-]`.
 pub(crate) fn new_token() -> anyhow::Result<String> {
@@ -748,6 +965,9 @@ pub(crate) struct ResumePolicy {
     pub trusted: Vec<String>,
     /// Accept reports and resume while the pmux server runs as root.
     pub allow_elevated: bool,
+    /// `[mux] resume_trusted` is unset, so the default list is in use and
+    /// `argument_refusal` applies. A list the owner sets is their decision.
+    pub default_list: bool,
 }
 
 impl Default for ResumePolicy {
@@ -758,6 +978,7 @@ impl Default for ResumePolicy {
                 .map(|name| (*name).to_string())
                 .collect(),
             allow_elevated: false,
+            default_list: true,
         }
     }
 }
@@ -766,6 +987,7 @@ impl ResumePolicy {
     pub(crate) fn from_mux(section: &crate::MuxSection) -> Self {
         let default = Self::default();
         Self {
+            default_list: section.resume_trusted.is_none(),
             trusted: section.resume_trusted.clone().unwrap_or(default.trusted),
             allow_elevated: section.resume_allow_elevated.unwrap_or(false),
         }
@@ -833,7 +1055,10 @@ pub(crate) fn verified_executable(
             _ => Err(UNBOUND),
         };
     }
-    if exe.file_name().and_then(|name| name.to_str()) != Some(program.as_str()) {
+    // A bare name is the executable's own file name, or a link to it found
+    // on PATH (installers keep the file under a versioned name).
+    let named = exe.file_name().and_then(|name| name.to_str()) == Some(program.as_str());
+    if !named && on_path(program).as_ref() != Some(exe) {
         return Err(UNBOUND);
     }
     match on_path(program) {
@@ -891,8 +1116,21 @@ pub(crate) fn restore_decision(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    if !policy.trusts(name) {
+    // The command's own name counts when it resolved to the owner's file,
+    // unless that file is an interpreter.
+    let command = Path::new(&record.argv[0])
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let by_command = !INTERPRETERS.contains(&name) && policy.trusts(command);
+    if !policy.trusts(name) && !by_command {
         return Err("its command is not in [mux] resume_trusted");
+    }
+    if policy.default_list {
+        let rule_name = if by_command { command } else { name };
+        if let Some(reason) = argument_refusal(rule_name, &record.argv[1..]) {
+            return Err(reason);
+        }
     }
     if record.cwd.as_deref().is_some_and(|cwd| !dir_exists(cwd)) {
         return Err("its directory no longer exists");
@@ -1670,8 +1908,181 @@ mod tests {
         let all = ResumePolicy {
             trusted: vec!["*".into()],
             allow_elevated: false,
+            default_list: false,
         };
         assert!(decide(&record(&["ssh", "host"], None), &all).is_ok());
+    }
+
+    /// A record whose owner runs `exe`, a file the command `argv[0]` links to.
+    fn linked(exe: &str, argv: &[&str]) -> ResumeRecord {
+        let mut linked = record(argv, None);
+        linked.owner_exe = Some(PathBuf::from(exe));
+        linked
+    }
+
+    /// Resolution as an installer leaves it: `exe` is what the command name
+    /// finds on PATH, and every path is canonical already.
+    fn decide_linked(
+        record: &ResumeRecord,
+        policy: &ResumePolicy,
+    ) -> Result<PathBuf, &'static str> {
+        let exe = record.owner_exe.clone().unwrap();
+        restore_decision(
+            record,
+            policy,
+            true,
+            Some(501),
+            |path| Some(path.to_path_buf()),
+            |_| Some(exe.clone()),
+            |_| true,
+        )
+    }
+
+    #[test]
+    fn each_native_agent_cli_resumes_by_default_from_its_versioned_file() {
+        for (name, exe) in [
+            ("claude", "/data/claude/versions/2.1.336"),
+            ("codex", "/data/codex/0.172.0/bin/codex"),
+            ("kiro-cli", "/Apps/Kiro CLI.app/MacOS/kiro-cli"),
+            ("cursor-agent", "/data/cursor-agent/2026.10.22/cursor-agent"),
+            ("gemini", "/data/gemini/gemini-0.9-linux-arm64"),
+            ("agy", "/data/agy/agy"),
+            ("grok", "/data/grok/grok-1.0.100-macos-aarch64"),
+        ] {
+            let resume = linked(exe, &[name, "--resume", "5f2c"]);
+            assert_eq!(
+                decide_linked(&resume, &ResumePolicy::default()),
+                Ok(PathBuf::from(exe)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_interpreter_reporting_an_agent_name_is_unbound_or_untrusted() {
+        let policy = ResumePolicy::default();
+        // A script run by node: the owner is node, and `claude` on PATH is another file.
+        let mut script = record(&["claude", "--resume", "x"], None);
+        script.owner_exe = Some(PathBuf::from("/usr/bin/node"));
+        assert_eq!(decide(&script, &policy), Err(UNBOUND));
+        // A link named claude that resolves to an interpreter is bound, but not trusted.
+        for interpreter in ["/usr/bin/node", "/bin/bash", "/usr/bin/python3"] {
+            let linked = linked(interpreter, &["claude", "--resume", "x"]);
+            assert_eq!(
+                decide_linked(&linked, &policy),
+                Err("its command is not in [mux] resume_trusted"),
+                "{interpreter}"
+            );
+        }
+    }
+
+    fn refused(name: &str, args: &[&str]) -> bool {
+        let exe = format!("/opt/bin/{name}");
+        let mut argv = vec![name];
+        argv.extend_from_slice(args);
+        decide_linked(&linked(&exe, &argv), &ResumePolicy::default()).is_err()
+    }
+
+    #[test]
+    fn editors_do_not_replay_arguments_that_run_commands() {
+        for args in [
+            &["-c", "!touch x"][..],
+            &["--cmd", "set x"],
+            &["+!touch x"],
+            &["-u", "evil.vim"],
+            &["--listen", "/tmp/s"],
+            &["-s", "keys"],
+            &["-cset"],
+        ] {
+            assert!(refused("nvim", args), "nvim {args:?}");
+            assert!(refused("vim", args), "vim {args:?}");
+        }
+        assert!(!refused("nvim", &["-S", "Session.vim"]));
+        assert!(!refused("nvim", &["+12", "src/main.rs"]));
+        assert!(!refused("nvim", &["-O", "a", "b"]));
+        assert!(refused("emacs", &["--eval", "(shell-command \"x\")"]));
+        assert!(refused("emacs", &["--eval=(x)"]));
+        assert!(refused("emacs", &["-l", "x.el"]));
+        assert!(refused("emacs", &["--load", "x.el"]));
+        assert!(!refused("emacs", &["notes.org"]));
+        assert!(refused("kak", &["-e", "nop %sh{x}"]));
+        assert!(!refused("kak", &["-c", "session"]));
+    }
+
+    #[test]
+    fn agent_clis_resume_a_session_but_not_with_prompts_off_or_commands_added() {
+        for (name, ok) in [
+            ("claude", &["--resume", "5f2c", "--model", "opus"][..]),
+            ("claude", &["--continue"]),
+            ("codex", &["resume", "5f2c", "-C", "/src"]),
+            ("kiro-cli", &["chat", "--resume-id", "5f2c"]),
+            ("cursor-agent", &["--resume", "5f2c"]),
+            ("gemini", &["--resume", "latest"]),
+            ("agy", &["-c"]),
+            ("agy", &["--conversation", "5f2c"]),
+            ("grok", &["--resume", "5f2c", "--session-id", "5f2c"]),
+        ] {
+            assert!(!refused(name, ok), "{name} {ok:?}");
+        }
+        for (name, bad) in [
+            ("claude", &["--dangerously-skip-permissions"][..]),
+            ("claude", &["--permission-mode", "bypassPermissions"]),
+            ("claude", &["--permission-mode=bypassPermissions"]),
+            ("claude", &["--settings", "{\"hooks\":{}}"]),
+            ("claude", &["--mcp-config", "x.json"]),
+            ("codex", &["--dangerously-bypass-approvals-and-sandbox"]),
+            ("codex", &["-c", "notify=[\"sh\"]"]),
+            ("codex", &["--ask-for-approval", "never"]),
+            ("codex", &["-s", "danger-full-access"]),
+            ("cursor-agent", &["--force"]),
+            ("cursor-agent", &["--yolo"]),
+            ("kiro-cli", &["chat", "--trust-all-tools"]),
+            ("kiro-cli", &["chat", "-a"]),
+            ("gemini", &["--yolo"]),
+            ("gemini", &["--approval-mode", "yolo"]),
+            ("agy", &["--dangerously-skip-permissions"]),
+            ("grok", &["--always-approve"]),
+            ("grok", &["--permission-mode", "bypassPermissions"]),
+        ] {
+            assert!(refused(name, bad), "{name} {bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_argument_gives_its_reason_and_keeps_nothing_running() {
+        let resume = linked("/opt/bin/nvim", &["nvim", "-c", "!touch x"]);
+        assert_eq!(
+            decide_linked(&resume, &ResumePolicy::default()),
+            Err("an argument runs code or widens access, which the default list does not replay")
+        );
+    }
+
+    #[test]
+    fn a_list_the_owner_sets_replaces_the_defaults_and_their_argument_rules() {
+        let mine = ResumePolicy::from_mux(&crate::MuxSection {
+            resume_trusted: Some(vec!["nvim".into()]),
+            ..Default::default()
+        });
+        assert!(!mine.default_list);
+        // The owner's list: claude is no longer trusted, nvim -c is their call.
+        assert!(decide_linked(&linked("/opt/bin/claude", &["claude"]), &mine).is_err());
+        assert!(decide_linked(&linked("/opt/bin/nvim", &["nvim", "-c", "q"]), &mine).is_ok());
+        let unset = ResumePolicy::from_mux(&crate::MuxSection::default());
+        assert!(unset.default_list);
+        assert_eq!(unset, ResumePolicy::default());
+        let all = ResumePolicy::from_mux(&crate::MuxSection {
+            resume_trusted: Some(vec!["*".into()]),
+            ..Default::default()
+        });
+        assert!(decide_linked(&linked("/opt/bin/ssh", &["ssh", "host"]), &all).is_ok());
+        assert!(decide_linked(
+            &linked(
+                "/opt/bin/claude",
+                &["claude", "--dangerously-skip-permissions"]
+            ),
+            &all
+        )
+        .is_ok());
     }
 
     #[test]

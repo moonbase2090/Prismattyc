@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native agent CLIs (`claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`, `agy`, `grok`) are resumed after a restart by default, with the OSC 7577 program resume protocol. A command name matches the real executable behind it, such as a versioned file behind a link, and never an interpreter, so a script run through `node` or `python` is not resumed. While the default list is in use, arguments that run code or turn off permission prompts (`nvim -c`, `emacs --eval`, `--dangerously-skip-permissions` and similar) are not replayed; the record is kept with the reason. A `[mux] resume_trusted` list replaces the defaults and these rules. See `docs/program-resume.md`.
+
 ## [0.3.90] - 2026-12-04
 
 ### Added

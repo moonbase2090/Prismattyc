@@ -3076,6 +3076,7 @@ echo '{"status":"restart_results"}'"#,
     /// against a server that came back while the dialog was open: the
     /// handler's own decision, then the arguments `prepare_restart` and
     /// `complete_install` build from it (`delete_consent` is `!save`).
+    #[cfg(unix)]
     fn restart_after_preflight(action: Action, save: bool, live_only: bool) -> Vec<String> {
         let flow = Flow::Preflight {
             plan: Plan {

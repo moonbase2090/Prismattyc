@@ -294,8 +294,11 @@ and prints p50, p95 and max per stage. The host prints one line per key when
 `frame_to_commit_us` splits further into `raster_us` and `present_us`;
 `present_us` is `write_us` (copy and premultiply the dirty tiles, build the
 images) plus `commit_us` (the Core Animation transaction). `total_us` ends when
-the commit returns. The panel scans the frame out after that, so it is a lower
-bound on key-to-photon time by up to one refresh.
+the commit returns. A second line, `key-visible`, follows it with
+`commit_to_visible_us` and `input_to_visible_us`: the host arms a display link
+at commit and stamps the target time of the first refresh after it, which is
+when Core Animation can first show the frame. That is the end of the
+key-to-visible figure; panel scan-out adds a little after it.
 
 The script measures the main display's refresh rate with a display link and
 prints it first. Treat 120 Hz numbers as valid only when it reports 120.

@@ -16,6 +16,8 @@ STAGES = (
     "dirty_tiles",
     "changed_tiles",
     "total_us",
+    "commit_to_visible_us",
+    "input_to_visible_us",
 )
 
 
@@ -24,6 +26,8 @@ def parse(lines):
     for line in lines:
         if "key-trace" in line:
             rows.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
+        elif "key-visible" in line and rows:
+            rows[-1].update({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
     return rows
 
 

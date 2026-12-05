@@ -21,6 +21,12 @@ class SummarizeTest(unittest.TestCase):
         self.assertNotIn("frame_to_commit_us", summarize.summarize(rows))
         self.assertIn("total_us", summarize.summarize(rows))
 
+    def test_a_visible_line_joins_the_key_trace_line_before_it(self):
+        lines = [LINES[0], "host: key-visible commit_to_visible_us=3000 input_to_visible_us=9000"]
+        stats = summarize.summarize(summarize.parse(lines))
+        self.assertEqual(stats["commit_to_visible_us"], (3000, 3000, 3000))
+        self.assertEqual(stats["input_to_visible_us"], (9000, 9000, 9000))
+
 
 if __name__ == "__main__":
     unittest.main()

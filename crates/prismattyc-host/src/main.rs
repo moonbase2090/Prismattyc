@@ -50,6 +50,8 @@ mod local_views;
 #[cfg(target_os = "macos")]
 mod mac_present;
 #[cfg(target_os = "macos")]
+mod macos_key_visible;
+#[cfg(target_os = "macos")]
 mod macos_menu;
 #[cfg(target_os = "macos")]
 mod macos_update;
@@ -5392,7 +5394,12 @@ impl App {
             changed_tiles: present.changed_tiles.unwrap_or(present.dirty_tiles),
         };
         Self::finish_paint(host);
-        key_trace::committed(parts);
+        #[cfg(target_os = "macos")]
+        if key_trace::committed(parts) {
+            macos_key_visible::arm(&host.window);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = key_trace::committed(parts);
         Ok(())
     }
 

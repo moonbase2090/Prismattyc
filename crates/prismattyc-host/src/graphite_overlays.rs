@@ -185,6 +185,48 @@ fn palette_row_name_width(full_width: bool, natural_width: usize, available: usi
     }
 }
 
+fn wrap_graphite_lines(
+    face: Face,
+    font_px: f32,
+    text: &str,
+    max_px: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    if max_lines == 0 || max_px <= 0.0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() && lines.len() < max_lines {
+        if graphite::text_width(face, font_px, rest) <= max_px {
+            lines.push(rest.to_owned());
+            break;
+        }
+        if lines.len() + 1 == max_lines {
+            lines.push(graphite::ellipsize(face, font_px, rest, max_px));
+            break;
+        }
+        let mut cut = 0;
+        for (idx, ch) in rest.char_indices() {
+            if ch != ' ' {
+                continue;
+            }
+            if graphite::text_width(face, font_px, &rest[..idx]) <= max_px {
+                cut = idx;
+            } else {
+                break;
+            }
+        }
+        if cut == 0 {
+            lines.push(graphite::ellipsize(face, font_px, rest, max_px));
+            break;
+        }
+        lines.push(rest[..cut].to_owned());
+        rest = rest[cut..].trim_start();
+    }
+    lines
+}
+
 fn menu_row_label(text: &str, max_px: f32, font_px: f32) -> String {
     if graphite::text_width(Face::Regular, font_px, text) <= max_px {
         return text.to_owned();
@@ -656,8 +698,44 @@ pub(crate) fn palette(
                 let name_w =
                     palette_row_name_width(row.full_width, natural_name_width, available_name_w);
                 let name = menu_row_label(&row.name, name_w as f32, px);
-                let description_x = text_x.saturating_add(name_w).saturating_add(gap);
+                let mut description_x = text_x.saturating_add(name_w).saturating_add(gap);
                 let description_right = chord_x.saturating_sub(gap);
+                if !row.full_width {
+                    let swatch_size = cell_h.saturating_sub(6).clamp(8, 16);
+                    let swatch_y = text_y.saturating_add(cell_h.saturating_sub(swatch_size) / 2);
+                    let swatch_gap = chrome.px(5.0).max(4);
+                    for rgb in row.swatches.into_iter().flatten() {
+                        if description_x.saturating_add(swatch_size) > description_right {
+                            break;
+                        }
+                        graphite::fill_round_rect(
+                            buffer,
+                            width,
+                            Rect::new(description_x, swatch_y, swatch_size, swatch_size),
+                            3.0,
+                            tok.field_line,
+                            255,
+                        );
+                        if swatch_size > 2 {
+                            graphite::fill_round_rect(
+                                buffer,
+                                width,
+                                Rect::new(
+                                    description_x + 1,
+                                    swatch_y + 1,
+                                    swatch_size - 2,
+                                    swatch_size - 2,
+                                ),
+                                2.0,
+                                rgb,
+                                255,
+                            );
+                        }
+                        description_x = description_x
+                            .saturating_add(swatch_size)
+                            .saturating_add(swatch_gap);
+                    }
+                }
                 let description = if row.full_width {
                     String::new()
                 } else {
@@ -803,46 +881,58 @@ pub(crate) fn palette(
             tok.field_line,
             255,
         );
-        let body = format!("{} — {}", detail.name, detail.text);
-        let body = graphite::ellipsize(
-            Face::Regular,
-            small_px,
-            &body,
-            detail_rect.w.saturating_sub(chrome.px(20.0)) as f32,
-        );
-        draw_text(
-            buffer,
-            width,
-            Rect::new(
-                detail_rect.x + chrome.px(10.0),
-                detail_rect.y + 2,
-                detail_rect.w,
-                cell_h,
-            ),
-            Face::Regular,
-            small_px,
-            &body,
-            tok.text,
-            detail_rect.x,
-            detail_rect.right(),
-        );
-        let meta = format!("{} · {}", detail.chords, detail.config_key);
-        draw_text(
-            buffer,
-            width,
-            Rect::new(
-                detail_rect.x + chrome.px(10.0),
-                detail_rect.y + cell_h + 2,
-                detail_rect.w,
-                cell_h,
-            ),
-            Face::Mono,
-            small_px,
-            &meta,
-            tok.muted,
-            detail_rect.x,
-            detail_rect.right(),
-        );
+        let body_max_w = detail_rect.w.saturating_sub(chrome.px(20.0)) as f32;
+        let body = if detail.text.is_empty() {
+            detail.name.clone()
+        } else {
+            format!("{} — {}", detail.name, detail.text)
+        };
+        let body_lines = wrap_graphite_lines(Face::Regular, small_px, &body, body_max_w, 2);
+        for (index, line) in body_lines.iter().enumerate() {
+            draw_text(
+                buffer,
+                width,
+                Rect::new(
+                    detail_rect.x + chrome.px(10.0),
+                    detail_rect.y + cell_h.saturating_mul(index) + 1,
+                    detail_rect.w,
+                    cell_h,
+                ),
+                Face::Regular,
+                small_px,
+                line,
+                tok.text,
+                detail_rect.x,
+                detail_rect.right(),
+            );
+        }
+        let meta = match detail.meta_line.as_deref() {
+            Some(line) => line.to_owned(),
+            None if detail.chords.is_empty() && detail.config_key.is_empty() => String::new(),
+            None if detail.chords.is_empty() => detail.config_key.clone(),
+            None if detail.config_key.is_empty() => detail.chords.clone(),
+            None => format!("{} · {}", detail.chords, detail.config_key),
+        };
+        if !meta.is_empty() {
+            let meta_line_index = if body_lines.len() >= 2 { 2 } else { 1 };
+            let meta_text = graphite::ellipsize(Face::Mono, small_px, &meta, body_max_w);
+            draw_text(
+                buffer,
+                width,
+                Rect::new(
+                    detail_rect.x + chrome.px(10.0),
+                    detail_rect.y + cell_h.saturating_mul(meta_line_index) + 1,
+                    detail_rect.w,
+                    cell_h,
+                ),
+                Face::Mono,
+                small_px,
+                &meta_text,
+                tok.muted,
+                detail_rect.x,
+                detail_rect.right(),
+            );
+        }
     }
 
     let footer_y = bottom.saturating_sub(cell_h.saturating_mul(3) / 2);

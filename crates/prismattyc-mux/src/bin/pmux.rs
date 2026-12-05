@@ -1425,6 +1425,7 @@ fn up_supervised(
     {
         eprintln!("{}", crash_record::stopped_report(record));
     }
+    // Withdrawn when this function returns.
     let attempt = crash_record::begin_attempt(&paths.socket).context("name the start attempt")?;
     let mut supervisor = start_supervisor(paths, Start::Fresh { restore }, program)?;
     let mut retry_at = Instant::now() + Duration::from_secs(1);
@@ -1437,7 +1438,7 @@ fn up_supervised(
     // up.
     let fresh_crash = || {
         crash_record::load(&paths.socket)
-            .filter(|record| crash_record::ends_the_start(record, &attempt))
+            .filter(|record| crash_record::ends_the_start(record, attempt.id()))
     };
     while Instant::now() < deadline {
         if probe_socket_liveness(&paths.socket) == SocketLiveness::Live {
@@ -1463,7 +1464,11 @@ fn up_supervised(
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            let _ = std::fs::remove_file(crash_record::path(&paths.socket));
+            // Another `pmux up` that overlapped this one waits for the same
+            // start and still has to read the record.
+            if !crash_record::shared_with_another_start(&record, attempt.id()) {
+                let _ = std::fs::remove_file(crash_record::path(&paths.socket));
+            }
             let tail = record.log_tail.join("\n");
             bail!(
                 "server exited during start — {} — log tail ({}):\n{tail}",
@@ -4414,7 +4419,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
                    ending: Ending,
                    mark: u64,
                    uptime: Duration,
-                   attempt: Option<String>| {
+                   attempts: Vec<String>| {
         let tail = crash_record::log_tail(&paths.logfile, mark, 20);
         let cause = crash_record::cause(ending, &tail);
         let next = backoff.crashed(uptime);
@@ -4428,7 +4433,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             restarted_at: None,
             restored: None,
             adopted: ending == Ending::Vanished,
-            attempt,
+            attempts,
         };
         if let Err(error) = crash_record::save(&paths.socket, &record) {
             eprintln!("pmux: could not record the pmuxd crash: {error:#}");
@@ -4465,7 +4470,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             // before it, or the one a live update handed the sessions to.
             let mark = crash_record::log_len(&paths.logfile);
             let since = Instant::now();
-            let attempt = crash_record::current_attempt(&paths.socket);
+            let attempts = crash_record::current_attempts(&paths.socket);
             while alive() {
                 if released()? {
                     return Ok(());
@@ -4480,7 +4485,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
                 Ending::Vanished,
                 mark,
                 since.elapsed(),
-                attempt,
+                attempts,
             ) {
                 Next::GiveUp => return Ok(()),
                 Next::RestartAfter(delay) => std::thread::sleep(delay),
@@ -4537,9 +4542,9 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         let started = Instant::now();
-        // Read before the spawn: a `pmux up` that begins after it is waiting
-        // for a later daemon, not this one.
-        let attempt = crash_record::current_attempt(&paths.socket);
+        // Read before the spawn: every `pmux up` waiting now waits for this
+        // daemon, and one that begins after it waits for a later daemon.
+        let attempts = crash_record::current_attempts(&paths.socket);
         let spawned_at = std::time::SystemTime::now();
         // spawn_detached keeps the caller's console handles private. detach
         // plus spawn still inherits them, and a new pmuxd on each retry looks
@@ -4577,7 +4582,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
             Ending::from_status(status),
             mark,
             started.elapsed(),
-            attempt,
+            attempts,
         ) {
             Next::GiveUp => return Ok(()),
             Next::RestartAfter(delay) => std::thread::sleep(delay),

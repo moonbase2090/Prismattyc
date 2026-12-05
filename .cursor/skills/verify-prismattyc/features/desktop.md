@@ -463,6 +463,17 @@ The generated image pairs compare offscreen composited GPU pixels to the CPU
 rasterizer. The host's CPU framebuffer dump contains the chrome layer when GPU
 panes are active.
 
+On Linux, check the modal scrim separately from the one-row timings:
+
+```sh
+cargo test --locked -p prismattyc-host --features gpu render_window_tests::modal_scrim_blurs_gpu_pane_cells -- --exact
+```
+
+The fixture opens a Space prompt in a private X11 window and samples a pane
+cell outside the prompt card. While the modal is open, the host keeps pane
+cells in the composited buffer so the scrim can blur and dim them. The sampled
+cell must stay opaque.
+
 ## Measure keystroke latency
 
 A change that could touch typing (the server, `pmux attach`, the host input

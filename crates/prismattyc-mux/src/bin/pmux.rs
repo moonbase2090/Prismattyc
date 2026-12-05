@@ -1465,8 +1465,9 @@ fn up_supervised(
                 let _ = child.wait();
             }
             // Another `pmux up` that overlapped this one waits for the same
-            // start and still has to read the record.
-            if !crash_record::shared_with_another_start(&record, attempt.id()) {
+            // start and still has to read the record. The last one to read
+            // it retires it, so the next start does not report it again.
+            if attempt.withdraw_seen(&record) {
                 let _ = std::fs::remove_file(crash_record::path(&paths.socket));
             }
             let tail = record.log_tail.join("\n");

@@ -97,7 +97,8 @@ pub fn attempt_path(socket: &Path) -> PathBuf {
     socket.with_extension("start-attempt")
 }
 
-/// The most attempts the file keeps; older ones are dropped first.
+/// The most start attempts that may wait at once. A caller past it is
+/// refused rather than dropping one that still waits.
 const ATTEMPTS_KEPT: usize = 32;
 
 /// A `pmux up` start attempt, published while it waits. Every daemon the
@@ -114,18 +115,34 @@ impl Attempt {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    /// Withdraw this attempt after it read `record`, and say whether it was
+    /// the last attempt the record names that still waits. Overlapping
+    /// callers withdraw one at a time, so exactly one of them is last, and
+    /// that one retires the record.
+    pub fn withdraw_seen(&self, record: &CrashRecord) -> bool {
+        edit_attempts(&self.socket, |attempts| {
+            attempts.retain(|attempt| *attempt != self.id);
+            Ok(!attempts
+                .iter()
+                .any(|waiting| record.attempts.contains(waiting)))
+        })
+        // Without the file no other attempt can be shown to wait.
+        .unwrap_or(true)
+    }
 }
 
 impl Drop for Attempt {
     fn drop(&mut self) {
         let _ = edit_attempts(&self.socket, |attempts| {
             attempts.retain(|attempt| *attempt != self.id);
+            Ok(())
         });
     }
 }
 
 /// Name a new start attempt and publish it next to the attempts still
-/// waiting.
+/// waiting. Refused while [`ATTEMPTS_KEPT`] others wait.
 pub fn begin_attempt(socket: &Path) -> Result<Attempt> {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -137,9 +154,13 @@ pub fn begin_attempt(socket: &Path) -> Result<Attempt> {
         crate::private_fs::create_dir(dir)?;
     }
     edit_attempts(socket, |attempts| {
+        anyhow::ensure!(
+            attempts.len() < ATTEMPTS_KEPT,
+            "{} other pmux up calls already wait for this server to start; try again when they finish",
+            attempts.len()
+        );
         attempts.push(id.clone());
-        let extra = attempts.len().saturating_sub(ATTEMPTS_KEPT);
-        attempts.drain(..extra);
+        Ok(())
     })?;
     Ok(Attempt {
         socket: socket.to_path_buf(),
@@ -159,8 +180,11 @@ pub fn current_attempts(socket: &Path) -> Vec<String> {
 }
 
 /// Change the published attempts under an exclusive lock, so overlapping
-/// callers each keep theirs.
-fn edit_attempts(socket: &Path, change: impl FnOnce(&mut Vec<String>)) -> Result<()> {
+/// callers each keep theirs. Nothing is written when `change` fails.
+fn edit_attempts<T>(
+    socket: &Path,
+    change: impl FnOnce(&mut Vec<String>) -> Result<T>,
+) -> Result<T> {
     use std::io::Write;
     let mut file = crate::private_fs::open(
         &attempt_path(socket),
@@ -171,7 +195,7 @@ fn edit_attempts(socket: &Path, change: impl FnOnce(&mut Vec<String>)) -> Result
     )?;
     file.lock()?;
     let mut attempts = read_attempts(&mut file);
-    change(&mut attempts);
+    let result = change(&mut attempts)?;
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
     let mut text = attempts.join("\n");
@@ -179,7 +203,7 @@ fn edit_attempts(socket: &Path, change: impl FnOnce(&mut Vec<String>)) -> Result
         text.push('\n');
     }
     file.write_all(text.as_bytes())?;
-    Ok(())
+    Ok(result)
 }
 
 /// The attempts in the file whose `pmux up` still runs: one that was killed
@@ -447,12 +471,6 @@ pub fn ends_the_start(record: &CrashRecord, attempt: &str) -> bool {
     record.restarted_at.is_none()
         && record.attempts.iter().any(|named| named == attempt)
         && (!record.adopted || record.gave_up)
-}
-
-/// Another `pmux up` that overlapped `attempt` waits for the same start and
-/// still has to see the record, so the caller that reports first leaves it.
-pub fn shared_with_another_start(record: &CrashRecord, attempt: &str) -> bool {
-    record.attempts.iter().any(|named| named != attempt)
 }
 
 /// The app's one-line notice for a crash the daemon came back from.
@@ -743,8 +761,8 @@ mod tests {
     }
 
     /// Two `pmux up` calls that both begin before the supervisor starts a
-    /// daemon wait for that one daemon: its crash ends both starts, and the
-    /// first to report it leaves it for the other.
+    /// daemon wait for that one daemon: its crash ends both starts, the first
+    /// to report it leaves it for the other, and the last one retires it.
     #[test]
     fn overlapping_starts_both_see_the_crash_of_the_daemon_they_wait_for() {
         let dir = scratch("overlap");
@@ -772,17 +790,53 @@ mod tests {
             !ends_the_start(&record, later.id()),
             "began after the spawn"
         );
-        assert!(shared_with_another_start(&record, second.id()));
-        let alone = CrashRecord {
-            attempts: vec![later.id().to_string()],
-            ..record
-        };
-        assert!(!shared_with_another_start(&alone, later.id()));
-        // A caller that returns withdraws its name.
-        drop(first);
+        // `later` still waits, but for a daemon the record is not about.
+        assert!(
+            !first.withdraw_seen(&record),
+            "the second caller still waits"
+        );
         assert_eq!(current_attempts(&socket), [second.id(), later.id()]);
-        drop((second, later));
+        assert!(second.withdraw_seen(&record), "the last caller to read it");
+        assert_eq!(current_attempts(&socket), [later.id()]);
+        // A caller that returns withdraws its name.
+        drop((first, second));
+        assert_eq!(current_attempts(&socket), [later.id()]);
+        drop(later);
         assert!(current_attempts(&socket).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Past the limit a new caller is refused, and every caller already
+    /// waiting, the oldest included, still sees the crash it waits for.
+    #[test]
+    fn a_caller_past_the_limit_is_refused_and_every_waiting_caller_keeps_its_place() {
+        let dir = scratch("limit");
+        let socket = dir.join("pmux.sock");
+        let waiting: Vec<Attempt> = (0..ATTEMPTS_KEPT)
+            .map(|_| begin_attempt(&socket).unwrap())
+            .collect();
+        let error = begin_attempt(&socket).err().expect("one caller too many");
+        assert!(
+            error
+                .to_string()
+                .contains("32 other pmux up calls already wait"),
+            "{error:#}"
+        );
+        let crash = CrashRecord {
+            at: unix_now(),
+            cause: "too many open files".into(),
+            crashes: 1,
+            attempts: current_attempts(&socket),
+            ..CrashRecord::default()
+        };
+        for attempt in &waiting {
+            assert!(ends_the_start(&crash, attempt.id()), "{}", attempt.id());
+        }
+        // A place frees up when a caller returns.
+        drop(waiting);
+        let next = begin_attempt(&socket).unwrap();
+        assert_eq!(current_attempts(&socket), [next.id()]);
+        drop(next);
         let _ = std::fs::remove_dir_all(dir);
     }
 

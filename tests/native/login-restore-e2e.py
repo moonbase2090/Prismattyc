@@ -912,7 +912,17 @@ def overlapping_up_crash(f):
         assert caller.returncode != 0, stderr
         assert "server exited during start — too many open files" in stderr, stderr
     wait_for(lambda: not processes_for(f.socket), "no supervisor left after both callers failed")
-    return {"case": "up-overlap-crash", "callers": len(callers), "both_told": True, "result": "PASS"}
+    # The last caller to report the crash retires it: the next start that
+    # works does not tell it again.
+    assert not f.socket.with_suffix(".crash.json").exists(), "the reported crash is still recorded"
+    f.env["PMUX_SERVER"] = str(f.binaries / "pmuxd")
+    up = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "up"], env=f.env, cwd=f.root,
+                        text=True, capture_output=True, timeout=60)
+    assert up.returncode == 0, up.stderr
+    assert "started pmuxd" in up.stdout, up.stdout
+    assert "too many open files" not in up.stdout + up.stderr, up.stderr
+    return {"case": "up-overlap-crash", "callers": len(callers), "both_told": True,
+            "next_start_quiet": True, "result": "PASS"}
 
 
 def stand_in(f, name, body):

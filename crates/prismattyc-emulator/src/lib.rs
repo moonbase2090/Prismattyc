@@ -1012,6 +1012,12 @@ impl Perform for ScreenPerformer<'_> {
         }
         // OSC 9 ; body — agent attention (iTerm2-compatible producer path).
         if params.first().is_some_and(|p| *p == b"9") {
+            // OSC 9 ; 4 ; state ; percent is a progress report (ConEmu,
+            // Windows Terminal), not a message: a first field of exactly
+            // `4`. Text that only starts with 4 is still a message.
+            if params.get(1).is_some_and(|p| *p == b"4") {
+                return;
+            }
             if let Some(message) = join_attention_parts(params.get(1..).unwrap_or_default()) {
                 *self.pending_attention = Some(message);
             }
@@ -4941,6 +4947,105 @@ mod tests {
         let _ = emulator.feed(b"\x07");
         assert!(emulator.take_pending_attention().is_none());
         assert!(emulator.take_pending_bell());
+    }
+
+    /// Progress reports share OSC 9 with attention messages. None of them,
+    /// well formed or not, becomes attention or reaches the screen.
+    #[test]
+    fn osc9_progress_is_neither_attention_nor_painted() {
+        let bodies: [&[u8]; 14] = [
+            b"4;1;50",
+            b"4;0",
+            b"4;0;0",
+            b"4;2;10",
+            b"4;3",
+            b"4;4;75",
+            b"4",
+            b"4;",
+            b"4;1",
+            b"4;1;99999999999999999999",
+            b"4;-1;-5",
+            b"4;x;y;z",
+            b"4;\xff;\x01",
+            b"4;1;50;extra",
+        ];
+        for body in bodies {
+            for terminator in [&b"\x07"[..], b"\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                let mut bytes = b"a\x1b]9;".to_vec();
+                bytes.extend_from_slice(body);
+                bytes.extend_from_slice(terminator);
+                bytes.push(b'b');
+                emulator.feed(&bytes);
+                let case = String::from_utf8_lossy(&bytes).into_owned();
+                assert_eq!(emulator.take_pending_attention(), None, "{case:?}");
+                assert!(!emulator.take_pending_bell(), "{case:?}");
+                assert_eq!(row_text(&emulator, 0).trim_end(), "ab", "{case:?}");
+            }
+        }
+        let long = format!("\x1b]9;4;1;{}\x07", "9".repeat(MAX_ATTENTION_BYTES * 2));
+        let mut emulator = Emulator::new(20, 2, 10);
+        emulator.feed(long.as_bytes());
+        assert_eq!(emulator.take_pending_attention(), None);
+    }
+
+    /// Only a first field of exactly `4` is progress. A message that starts
+    /// with 4, or any other OSC 9 text, is still attention.
+    #[test]
+    fn osc9_messages_that_start_with_4_are_still_attention() {
+        for (body, message) in [
+            ("4 files changed", "4 files changed"),
+            ("42", "42"),
+            ("4x;1;50", "4x;1;50"),
+            (" 4;1;50", " 4;1;50"),
+            ("needs input", "needs input"),
+        ] {
+            for terminator in ["\x07", "\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(format!("\x1b]9;{body}{terminator}").as_bytes());
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    Some(message),
+                    "{body:?}"
+                );
+            }
+        }
+    }
+
+    /// The same holds when the sequence arrives over several reads.
+    #[test]
+    fn osc9_progress_and_messages_split_across_reads() {
+        let cases: [(&[u8], Option<&str>); 4] = [
+            (b"\x1b]9;4;1;50\x07", None),
+            (b"\x1b]9;4;3\x1b\\", None),
+            (b"\x1b]9;4 files changed\x1b\\", Some("4 files changed")),
+            (b"\x1b]9;needs input\x07", Some("needs input")),
+        ];
+        for (sequence, message) in cases {
+            for split in 1..sequence.len() {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(&sequence[..split]);
+                emulator.feed(&sequence[split..]);
+                emulator.feed(b"z");
+                let case = String::from_utf8_lossy(sequence).into_owned();
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    message,
+                    "{case:?} split at {split}"
+                );
+                assert_eq!(
+                    row_text(&emulator, 0).trim_end(),
+                    "z",
+                    "{case:?} split at {split}"
+                );
+            }
+            // One byte at a time.
+            let mut emulator = Emulator::new(20, 2, 10);
+            for byte in sequence {
+                emulator.feed(std::slice::from_ref(byte));
+            }
+            assert_eq!(emulator.take_pending_attention().as_deref(), message);
+        }
     }
 
     #[test]

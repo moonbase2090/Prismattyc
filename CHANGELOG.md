@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A progress report (`OSC 9;4;state;percent`, as sent by ConEmu and Windows Terminal style tools) no longer raises an attention notice such as "4;1;50" for the pane. Other `OSC 9` messages, including ones that start with 4 such as "4 files changed", still raise attention.
+
 ## [0.3.90] - 2026-12-04
 
 ### Added

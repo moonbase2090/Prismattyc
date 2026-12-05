@@ -495,7 +495,10 @@ pub(crate) fn read_persist(path: &Path) -> Result<PersistFile, RestoreFail> {
 /// Replay screen output, geometry, and child exit without sending terminal replies.
 pub(crate) fn replay_event(emulator: &mut Emulator, event: &PaneEvent) {
     match event {
-        PaneEvent::Exited { .. } => emulator.reset_input_reporting(),
+        PaneEvent::Exited { .. } => {
+            emulator.program_exited();
+            emulator.reset_input_reporting();
+        }
         PaneEvent::Output { bytes } => {
             let _ = emulator.feed(bytes);
             let _ = emulator.take_pending_replies();
@@ -543,6 +546,7 @@ pub(crate) fn restore_emulator(
     for frame in rec.tail.iter().filter(|frame| frame.seq > replay_from) {
         replay_event(&mut emulator, &frame.event);
     }
+    emulator.forget_program_status();
     Ok(emulator)
 }
 
@@ -565,6 +569,28 @@ mod tests {
 
     const FIXTURE: &[u8] =
         include_bytes!("../../prismattyc-emulator/tests/fixtures/pt72-session.bin");
+
+    #[test]
+    fn program_status_is_not_resurrected_by_a_saved_output_tail() {
+        let mut saved = fixture_pane();
+        saved.snapshot = None;
+        saved.snapshot_seq = 0;
+        saved.tail = vec![PaneLogFrame {
+            seq: 1,
+            event: PaneEvent::Output {
+                bytes: b"old\x1b]7501;state=done\x07\x1b]7501;state=work".to_vec(),
+            },
+        }];
+        let mut terminal = restore_emulator(&saved, &ReplayCodec).unwrap();
+        assert!(terminal.program_status().get("").is_none());
+        terminal.feed(b"ing\x07");
+        assert!(terminal.program_status().get("").is_none());
+        terminal.feed(b"\x1b]7501;state=idle\x07");
+        assert_eq!(
+            terminal.program_status().get("").unwrap().state,
+            prismattyc_emulator::program_status::ProgramState::Idle
+        );
+    }
 
     #[test]
     fn replayed_exit_clears_input_reporting_without_clearing_text() {

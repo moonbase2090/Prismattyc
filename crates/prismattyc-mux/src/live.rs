@@ -202,7 +202,7 @@ struct LivePane {
     /// Last OSC 7 path already written to `log`.
     logged_cwd: Option<PathBuf>,
     watch: std::sync::Arc<PaneLogWatch>,
-    /// Copied onto the next logged Resize (PT-202).
+    /// Which client sized the pane, copied onto the next logged Resize.
     size_owner: Option<crate::remote_size::SizeOwner>,
     /// OSC 7577 token and record for this pane.
     resume: crate::program_resume::PaneResume,

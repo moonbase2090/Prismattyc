@@ -2170,6 +2170,11 @@ pub struct PtySession {
     reaped: bool,
     /// The program was given to another process. Distinct from `reaped`.
     handed_off: bool,
+    /// The program is a child of this process, so it may be signalled by
+    /// pid. False for a program that lives elsewhere ([`Self::from_parts`]),
+    /// whose pid means nothing here.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    own_child: bool,
 }
 
 /// Parse OSC 0/2 title params. Semicolons in the title are rejoined.
@@ -2388,6 +2393,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: false,
             handed_off: false,
+            own_child: true,
         })
     }
 
@@ -2406,6 +2412,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: false,
             handed_off: false,
+            own_child: false,
         })
     }
 
@@ -2427,6 +2434,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: exited,
             handed_off: false,
+            own_child: true,
         })
     }
 
@@ -2613,11 +2621,64 @@ impl PtySession {
             self.reaped = true;
             return;
         }
+        #[cfg(unix)]
+        if self.own_child && self.hang_up_then_kill() {
+            self.reaped = true;
+            return;
+        }
+        #[cfg(unix)]
+        if !self.own_child {
+            let _ = self.child.kill();
+        }
+        #[cfg(not(unix))]
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.reaped = true;
     }
+
+    /// Hang up on the child, give it [`HANGUP_GRACE`] to exit, then kill it.
+    /// True when it exited within the grace and has been reaped. Only for a
+    /// program that is a child of this process.
+    ///
+    /// The PTY library's own kill checks only every 50 ms, so even a shell
+    /// that exits on the hangup held a shutdown for 50 ms. These checks start
+    /// a tenth of a millisecond apart and back off.
+    #[cfg(unix)]
+    fn hang_up_then_kill(&mut self) -> bool {
+        let Some(pid) = self
+            .child
+            .process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        else {
+            let _ = self.child.kill();
+            return false;
+        };
+        // SAFETY: plain signal sends. The child is not reaped yet, so the pid
+        // is still this process's child.
+        unsafe { libc::kill(pid, libc::SIGHUP) };
+        let deadline = std::time::Instant::now() + HANGUP_GRACE;
+        let mut pause = std::time::Duration::from_micros(100);
+        loop {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: as above; the child is still unreaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        false
+    }
 }
+
+/// How long a hung-up child may take to exit before it is killed: the grace
+/// the PTY library's kill gave it.
+#[cfg(all(unix, feature = "pty"))]
+const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Drop a PTY input writer without its end-of-file.
 ///

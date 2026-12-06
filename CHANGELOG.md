@@ -9,7 +9,7 @@
 ### Fixed
 
 - `pmux stop` lets a server with many open panes finish shutting down. It used to kill the server about four seconds after asking it to stop, while its panes were still closing, so the server was recorded as crashed and the next `pmux up` reported that crash as its own failed start. The server now closes its panes together, `pmux stop` waits up to 30 seconds after the server accepts the stop and 15 after TERM, and `pmux up` counts only a crash of a server started for that start. Two `pmux up` calls that overlap both report the failed start; one of them used to wait 30 seconds and say only that the socket was not ready. Once every caller has reported it, the next `pmux up` does not report it again. Past 32 waiting calls, a new `pmux up` is refused instead of dropping one that still waits. If the server exits during the wait and another one takes over the socket, `pmux stop` leaves the new one running and keeps its pidfile.
-- On macOS and Linux, a program in a pane that ignores the hangup no longer keeps running after the pmux server stops. A client still connected at that moment, such as an attached window, used to keep the server from ending its panes.
+- On macOS and Linux, a program in a pane that ignores the hangup no longer keeps running after the pmux server stops. A client still connected at that moment, such as an attached window, used to keep the server from ending its panes. Ending a pane also no longer waits 50 ms when its program exits on the hangup.
 
 ## [0.3.91] - 2026-12-05
 

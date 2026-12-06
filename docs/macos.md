@@ -296,9 +296,12 @@ and prints p50, p95 and max per stage. The host prints one line per key when
 images) plus `commit_us` (the Core Animation transaction). `total_us` ends when
 the commit returns. A second line, `key-visible`, follows it with
 `commit_to_visible_us` and `input_to_visible_us`: the host arms a display link
-at commit and stamps the target time of the first refresh after it, which is
-when Core Animation can first show the frame. That is the end of the
-key-to-visible figure; panel scan-out adds a little after it.
+at commit and stamps the target time of the first refresh after it. That is
+the earliest refresh that can show the frame, so the figure is a lower bound:
+a commit close to the refresh deadline can land one refresh later (8.3 ms at
+120 Hz). Panel scan-out adds a little after it. The display link needs macOS 14;
+on older systems the stamp is skipped and the `key-trace` line still prints.
+The summary prints how many samples had a `key-visible` line.
 
 The script measures the main display's refresh rate with a display link and
 prints it first. Treat 120 Hz numbers as valid only when it reports 120.

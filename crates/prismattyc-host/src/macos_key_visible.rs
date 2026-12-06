@@ -64,6 +64,9 @@ fn create(window: &Window) -> Option<Armed> {
     };
     // SAFETY: winit's AppKit handle is a live NSView owned by the window.
     let view: &NSView = unsafe { &*handle.ns_view.as_ptr().cast() };
+    if !view.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
+        return None;
+    }
     let target: Retained<KeyVisibleTick> = unsafe { msg_send![KeyVisibleTick::alloc(mtm), init] };
     // SAFETY: `target` implements `tick:` with one CADisplayLink argument.
     let link = unsafe {

@@ -304,3 +304,226 @@ fn closing_the_last_window_empties_the_app(
         "closing the last window ends the loop"
     );
 }
+
+/// One real key press and what it must change. `setup` puts the window in the state the key
+/// is aimed at; the step passes once `done` holds.
+struct KeyStep {
+    name: &'static str,
+    keys: &'static [&'static str],
+    setup: fn(&mut HostState),
+    done: fn(&HostState) -> bool,
+}
+
+fn screen_text(host: &HostState) -> String {
+    let screen = host.emulator.screen();
+    screen.extract_text(prismattyc_core::CellRange {
+        start_row: 0,
+        start_col: 0,
+        end_row: screen.rows() - 1,
+        end_col: screen.columns() - 1,
+    })
+}
+
+/// A key for each stage of the key handler, in the order it tries them: the modifiers, a dialog
+/// that owns the keyboard, a panel, a menu, an open editor, a bound action, and the terminal.
+fn key_steps() -> Vec<KeyStep> {
+    vec![
+        KeyStep {
+            name: "typing reaches the terminal",
+            keys: &["type", "kbd"],
+            setup: quiet,
+            done: |host| screen_text(host).contains("kbd"),
+        },
+        KeyStep {
+            name: "holding Ctrl+Shift shows the chord footer",
+            keys: &["key", "ctrl+shift"],
+            setup: |host| {
+                quiet(host);
+                host.footer_until = None;
+            },
+            done: |host| host.footer_until.is_some(),
+        },
+        KeyStep {
+            name: "Escape closes the session prompt",
+            keys: &["key", "Escape"],
+            setup: |host| {
+                quiet(host);
+                session_prompt::create_pane(host, None);
+                assert!(host.session_prompt.is_some());
+            },
+            done: |host| host.session_prompt.is_none(),
+        },
+        KeyStep {
+            name: "Escape closes the tab overview",
+            keys: &["key", "Escape"],
+            setup: |host| {
+                quiet(host);
+                tab_overview::toggle(host);
+                assert!(tab_overview::is_open(host));
+            },
+            done: |host| !tab_overview::is_open(host),
+        },
+        KeyStep {
+            name: "Escape closes settings",
+            keys: &["key", "Escape"],
+            setup: |host| {
+                quiet(host);
+                settings::open(host);
+                assert!(host.settings.is_some());
+            },
+            done: |host| host.settings.is_none(),
+        },
+        KeyStep {
+            name: "Escape closes a pane's menu",
+            keys: &["key", "Escape"],
+            setup: |host| {
+                quiet(host);
+                let pane = host.mux.focused_id();
+                open_context_menu(host, ContextMenuTarget::Pane(pane));
+                assert!(host.context_menu.is_some());
+            },
+            done: |host| host.context_menu.is_none(),
+        },
+        KeyStep {
+            name: "a letter goes into the tab name being edited",
+            keys: &["type", "x"],
+            setup: |host| {
+                quiet(host);
+                let index = host.mux.selected_tab_index();
+                let window = host.mux.window_at_tab(index).unwrap();
+                host.tab_rename = Some(TabRename {
+                    index,
+                    window,
+                    pane: None,
+                    buffer: "ta".into(),
+                    selected: false,
+                });
+            },
+            done: |host| {
+                host.tab_rename
+                    .as_ref()
+                    .is_some_and(|edit| edit.buffer == "tax")
+            },
+        },
+        KeyStep {
+            name: "the split binding asks what to run in the new pane",
+            keys: &["key", "ctrl+shift+e"],
+            setup: quiet,
+            done: |host| host.session_prompt.is_some(),
+        },
+    ]
+}
+
+#[test]
+fn real_keys_reach_each_stage_of_the_key_handler() {
+    use std::process::{Command, Stdio};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    const TEST: &str = "window_events_tests::real_keys_reach_each_stage_of_the_key_handler";
+    const PER_STEP: Duration = Duration::from_secs(4);
+    if std::env::var_os(CHILD_ENV).is_none() {
+        render_window_tests::run_in_private_display(TEST);
+        return;
+    }
+    fn xdotool(args: &[&str]) -> bool {
+        prismattyc_process::status(Command::new("xdotool").args(args).stdout(Stdio::null()))
+            .expect("xdotool is installed on the test image")
+            .success()
+    }
+    fn x11_window_id(window: &Window) -> String {
+        match window.window_handle().unwrap().as_raw() {
+            RawWindowHandle::Xlib(handle) => handle.window.to_string(),
+            RawWindowHandle::Xcb(handle) => handle.window.get().to_string(),
+            other => panic!("not an X11 window: {other:?}"),
+        }
+    }
+    struct Proof {
+        app: App,
+        id: Option<WindowId>,
+        steps: Vec<KeyStep>,
+        index: usize,
+        sent_at: Option<Instant>,
+        completed: bool,
+    }
+    impl ApplicationHandler<UserAction> for Proof {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            self.id = Some(self.app.open_window(event_loop, false).unwrap());
+        }
+
+        fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+            self.app.window_event(event_loop, id, event);
+        }
+
+        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            self.app.about_to_wait(event_loop);
+            event_loop.set_control_flow(ControlFlow::Poll);
+            let Some(id) = self.id else {
+                return;
+            };
+            let Some(host) = self.app.windows.get_mut(&id) else {
+                return;
+            };
+            let step = &self.steps[self.index];
+            match self.sent_at {
+                None => {
+                    (step.setup)(host);
+                    assert!(
+                        !(step.done)(host),
+                        "{}: already true before the key",
+                        step.name
+                    );
+                    let window = x11_window_id(&host.window);
+                    // Typed through the X server's test extension to the focused window,
+                    // so the server's modifier state goes with the key.
+                    if xdotool(&["windowfocus", "--sync", &window]) && xdotool(step.keys) {
+                        self.sent_at = Some(Instant::now());
+                    }
+                }
+                Some(sent) => {
+                    if (step.done)(host) {
+                        eprintln!("key stages: {}", step.name);
+                        self.index += 1;
+                        self.sent_at = None;
+                        if self.index == self.steps.len() {
+                            self.completed = true;
+                            self.app.windows.clear();
+                            event_loop.exit();
+                        }
+                    } else if sent.elapsed() > PER_STEP {
+                        panic!("{}: nothing changed after {:?}", step.name, step.keys);
+                    }
+                }
+            }
+        }
+    }
+
+    let event_loop = EventLoop::<UserAction>::with_user_event()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let cli = Cli::parse(["--no-splash", "/bin/cat"].into_iter().map(String::from)).unwrap();
+    let config = config::ConfigFile {
+        a11y: Some(config::A11ySection {
+            os_tree: Some(false),
+            announce: Some(false),
+        }),
+        ..config::ConfigFile::default()
+    };
+    let app = App::new(cli, config, None, event_loop.create_proxy()).unwrap();
+    let mut proof = Proof {
+        app,
+        id: None,
+        steps: key_steps(),
+        index: 0,
+        sent_at: None,
+        completed: false,
+    };
+    event_loop.run_app(&mut proof).unwrap();
+    assert!(proof.completed, "every key step ran");
+    std::fs::write(
+        std::env::var_os(render_window_tests::RESULT_ENV).unwrap(),
+        b"complete",
+    )
+    .unwrap();
+}

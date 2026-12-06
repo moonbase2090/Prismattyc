@@ -213,6 +213,38 @@ pub fn live_trial_in(dir: &Path, now_ms: u64) -> Option<Record> {
         })
 }
 
+/// What a start that found the instance lock held does about the update
+/// record it found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhileHeld {
+    /// A trial is running and its standby holds the lock: wait for it.
+    WaitForTrial,
+    /// The trial just ended and a server holds the lock: stand aside once it
+    /// answers, and wait until then.
+    StandAside,
+    /// No update explains the held lock.
+    NoUpdate,
+}
+
+/// What a start that found the lock held does about `found` at `now_ms`.
+/// Both waits end [`REPORT_GRACE`] after the trial's deadline, so a standby
+/// that never finishes cannot keep a start waiting.
+#[must_use]
+pub fn while_held(found: &Loaded, now_ms: u64) -> WhileHeld {
+    let Loaded::Record(record) = found else {
+        return WhileHeld::NoUpdate;
+    };
+    let grace = u64::try_from(REPORT_GRACE.as_millis()).unwrap_or(u64::MAX);
+    let current = record
+        .trial_deadline_ms
+        .is_some_and(|deadline| now_ms <= deadline.saturating_add(grace));
+    match record.phase {
+        Phase::Trial if current => WhileHeld::WaitForTrial,
+        Phase::Committed | Phase::RolledBack if current => WhileHeld::StandAside,
+        _ => WhileHeld::NoUpdate,
+    }
+}
+
 /// Write `record` durably for the server on `socket`.
 pub fn write(socket: &Path, record: &Record) -> Result<()> {
     let path = path(socket);
@@ -683,6 +715,53 @@ mod tests {
         write(&dir.join("pmux-other.sock"), &record(Phase::Trial, 1)).unwrap();
         assert_eq!(live_trial_in(&dir, 500), Some(record(Phase::Trial, 1)));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_start_that_finds_the_lock_held_waits_only_for_a_current_update() {
+        // The trial's deadline is at 1 000 ms; both waits end the report
+        // grace after it.
+        let grace = u64::try_from(REPORT_GRACE.as_millis()).unwrap();
+        let found = |phase| Loaded::Record(record(phase, 0));
+        for now in [0, 1_000, 1_000 + grace] {
+            assert_eq!(
+                while_held(&found(Phase::Trial), now),
+                WhileHeld::WaitForTrial,
+                "{now}"
+            );
+            for phase in [Phase::Committed, Phase::RolledBack] {
+                assert_eq!(
+                    while_held(&found(phase), now),
+                    WhileHeld::StandAside,
+                    "{phase:?} at {now}"
+                );
+            }
+        }
+        for phase in [
+            Phase::Trial,
+            Phase::Committed,
+            Phase::RolledBack,
+            Phase::Installed,
+        ] {
+            assert_eq!(
+                while_held(&found(phase), 1_001 + grace),
+                WhileHeld::NoUpdate,
+                "{phase:?}"
+            );
+        }
+        // An installed release has not touched the server holding the lock.
+        assert_eq!(while_held(&found(Phase::Installed), 0), WhileHeld::NoUpdate);
+        // A record with no deadline was never handed over.
+        let undated = Loaded::Record(Record {
+            trial_deadline_ms: None,
+            ..record(Phase::Trial, 0)
+        });
+        assert_eq!(while_held(&undated, 0), WhileHeld::NoUpdate);
+        assert_eq!(while_held(&Loaded::Missing, 0), WhileHeld::NoUpdate);
+        assert_eq!(
+            while_held(&Loaded::Unreadable("format 9".into()), 0),
+            WhileHeld::NoUpdate
+        );
     }
 
     #[test]

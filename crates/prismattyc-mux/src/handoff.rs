@@ -410,7 +410,9 @@ pub fn adopt(fd: i32, socket: &std::path::Path) -> anyhow::Result<Adopted> {
     // SAFETY: each descriptor below was kept across the exec for this server.
     let lock = crate::daemon_lock::DaemonLock::inherited(
         unsafe { inherit(record.lock_fd) }.context("instance lock descriptor")?,
-    );
+        socket,
+    )
+    .context("record this server as the instance lock's owner")?;
     let listener = std::os::unix::net::UnixListener::from(
         unsafe { inherit(record.listener_fd) }.context("control socket descriptor")?,
     );

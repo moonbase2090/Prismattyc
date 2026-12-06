@@ -1856,6 +1856,51 @@ mod tests {
     }
 
     #[test]
+    fn an_inspection_cannot_replace_a_newer_report_with_a_stale_one() {
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let source = FakeLookup::new(&[7]);
+        pane.queue(&set_report(7, NOW, "stale"), NOW);
+        let stale_reports = std::mem::take(&mut pane.pending);
+        assert_eq!(stale_reports.len(), 1);
+
+        assert_eq!(
+            pane.receive(&set_report(7, NOW + 1, "current"), NOW + 1, &source),
+            Outcome::Recorded
+        );
+
+        let owners = InspectedOwners::read(&source, [7].into_iter(), || Some(vec![7]), |_| Ok(()));
+        pane.apply_inspection(Inspection {
+            owners,
+            tracked: None,
+            reports: stale_reports,
+        });
+
+        let record = pane.record().expect("newer report remains recorded");
+        assert_eq!(record.argv, ["current"]);
+        assert_eq!(record.reported_at, NOW + 1);
+    }
+
+    #[test]
+    fn the_pending_report_queue_drops_the_ninth_distinct_report() {
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        for pid in 7..15 {
+            pane.queue(&set_report(pid, NOW, "editor"), NOW);
+        }
+        assert_eq!(pane.pending.len(), 8);
+
+        pane.queue(&set_report(15, NOW, "editor"), NOW);
+
+        assert_eq!(pane.pending.len(), 8);
+        assert_eq!(
+            pane.pending
+                .iter()
+                .filter_map(PendingReport::pid)
+                .collect::<Vec<_>>(),
+            (7..15).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn eight_reports_share_one_membership_scan_and_one_owner_read_per_pid() {
         use std::cell::Cell;
         let mut pane = PaneResume::new(Some(TOKEN.into()), None);

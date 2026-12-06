@@ -5065,6 +5065,20 @@ mod tests {
     }
 
     #[test]
+    fn osc7577_junk_cannot_crowd_out_a_well_formed_signed_report() {
+        let mut emulator = Emulator::new(40, 2, 10);
+        for _ in 0..100 {
+            emulator.feed(b"\x1b]7577;junk\x07");
+        }
+        let valid = b"pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93";
+        emulator.feed(&[b"\x1b]7577;".as_slice(), valid, b"\x07"].concat());
+
+        let reports = emulator.take_resume_reports();
+        assert_eq!(reports.len(), 8);
+        assert_eq!(reports.last().map(Vec::as_slice), Some(valid.as_slice()));
+    }
+
+    #[test]
     fn feed_osc7_updates_emulator_cwd() {
         let mut emulator = Emulator::new(40, 10, 100);
         assert!(emulator.cwd().is_none());

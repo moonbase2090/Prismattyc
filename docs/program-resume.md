@@ -83,6 +83,10 @@ nothing, when:
 
 A launcher must still strip the token when it starts a restricted child.
 A process that starts and exits between inspections may go unobserved.
+Owner verification happens asynchronously. If a reporting process exits before
+the server can inspect it, the report is refused as unchecked; the server does
+not save a record without proof that its owner belonged to the pane. This is
+intentional fail-closed behavior.
 The resume client requires an absolute executable verified by the server.
 A missing executable ends the handoff and clears the pending record.
 

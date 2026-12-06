@@ -40,7 +40,7 @@ Requires `termwright` 0.2+ (`cargo install termwright --locked --version 0.2.0`)
 | `pt-99-space-attach.yaml` | Mux `space attach` then `C-\\ n` chrome switch (not in the default runner list; gated by `interactive_attach`) |
 | `pt-130-copy-search.yaml` | Mux attach copy-mode `/` search (not in the default runner list; gated by `pmux-attach` unit tests) |
 
-`pmux send` (PT-126/139/140) has no Termwright scenario on purpose: the
+`pmux send` has no Termwright scenario on purpose: the
 default runner rewrites `command` to the nested `prismattyc` binary, which
 has no mux pane to write to. Its proof is `crates/prismattyc-mux/tests/umbrella_cli.rs`
 (`send_keys_*`, `write_pane_lease_free_*`) and
@@ -48,7 +48,7 @@ has no mux pane to write to. Its proof is `crates/prismattyc-mux/tests/umbrella_
 (`send_force_over_live_attach_keeps_attach_alive_and_reacquires`, a real
 `pmux-attach` on a PTY).
 
-Copy-mode search (PT-130) is the same class: the runner cannot drive
+Copy-mode search is the same class: the runner cannot drive
 `pmux-attach` copy mode. Proof is `pmux-attach` unit tests
 (`copy_mode_search_*`).
 

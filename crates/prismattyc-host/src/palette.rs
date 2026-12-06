@@ -1386,7 +1386,7 @@ mod tests {
     }
 
     #[test]
-    fn open_config_is_a_palette_only_view_edit_action() {
+    fn open_config_is_a_palette_only_settings_action() {
         let palette = Palette {
             query: "open_config".into(),
             ..Palette::default()
@@ -1398,7 +1398,7 @@ mod tests {
             .position(|row| row.entry == PaletteEntry::Action(Action::OpenConfig))
             .expect("open_config row");
         let row = &view.matches[index];
-        assert_eq!(row.entry.group(), ActionGroup::ViewEdit);
+        assert_eq!(row.entry.group(), ActionGroup::Settings);
         assert_eq!(row.name, "Open config");
         assert!(row.describe.starts_with("edit the config file — "));
         assert!(row
@@ -1619,7 +1619,7 @@ mod tests {
         let _ = palette.key(&Key::Named(NamedKey::ArrowLeft), ctrl(), None, &keymap());
         assert_eq!(palette.filter, None);
         let _ = palette.key(&Key::Named(NamedKey::ArrowLeft), ctrl(), None, &keymap());
-        assert_eq!(palette.filter, Some(ActionGroup::ViewEdit));
+        assert_eq!(palette.filter, Some(ActionGroup::Settings));
         assert_eq!(palette.chip_index(), Palette::chip_labels().len() - 1);
 
         // The bindable actions cycle too, whatever key carried them.
@@ -1631,6 +1631,45 @@ mod tests {
         );
         assert_eq!(palette.filter, None);
         assert_eq!(palette.query, "", "a bound chip key does not type");
+    }
+
+    #[test]
+    fn layout_tab_features_chrome_layout_at_top_and_settings_tab_features_full_settings() {
+        assert!(Palette::chip_labels().contains(&"Settings"));
+        let layout_palette = Palette {
+            filter: Some(ActionGroup::Layout),
+            show_graphite: true,
+            ..Palette::default()
+        };
+        let layout_view = layout_palette.view(&keymap());
+        assert_eq!(
+            layout_view.matches.first().map(|row| row.entry),
+            Some(PaletteEntry::Action(Action::ChromeLayout)),
+            "chrome_layout must be the top featured row in Layout"
+        );
+        assert!(
+            layout_view.matches[0]
+                .describe
+                .contains("layout: bars | sidebar"),
+            "{}",
+            layout_view.matches[0].describe
+        );
+
+        let settings_palette = Palette {
+            filter: Some(ActionGroup::Settings),
+            show_graphite: true,
+            ..Palette::default()
+        };
+        let settings_view = settings_palette.view(&keymap());
+        assert_eq!(
+            settings_view.matches.first().map(|row| row.entry),
+            Some(PaletteEntry::Action(Action::FullSettings)),
+            "full_settings must be the top row in the Settings tab"
+        );
+        assert!(settings_view
+            .matches
+            .iter()
+            .all(|row| row.entry.group() == ActionGroup::Settings));
     }
 
     #[test]

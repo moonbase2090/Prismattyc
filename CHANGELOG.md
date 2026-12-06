@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The command palette's **Layout** tab now features `chrome_layout` (`layout: bars | sidebar`) as its top option so switching between Bars and Sidebar is immediately discoverable.
+- Full Settings is out of preview, enabled by default (`settings_panel = true`), and now has its own **Settings** tab and `full_settings` action in the command palette. Set `settings_panel = false` to opt back into the compact Space settings menu.
+
 ## [0.3.92] - 2026-12-06
 
 ### Changed

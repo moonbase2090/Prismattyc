@@ -574,17 +574,23 @@ pub(crate) fn palette(
                 chip.x.saturating_add(chip.width),
             );
         }
-        draw_text(
-            buffer,
-            width,
-            Rect::new(hint_x, row_y, hint_w, cell_h),
-            Face::Mono,
-            small_px,
-            hint,
-            tok.muted,
-            hint_x,
-            text_right,
-        );
+        let show_hint = layout
+            .filter_chips
+            .last()
+            .is_none_or(|chip| chip.x.saturating_add(chip.width).saturating_add(cell_w) <= hint_x);
+        if show_hint {
+            draw_text(
+                buffer,
+                width,
+                Rect::new(hint_x, row_y, hint_w, cell_h),
+                Face::Mono,
+                small_px,
+                hint,
+                tok.muted,
+                hint_x,
+                text_right,
+            );
+        }
         row_y = row_y.saturating_add(cell_h).saturating_add(blank);
     }
 

@@ -25,6 +25,9 @@ pub(crate) struct SavedPane {
     pub id: u64,
     pub title: String,
     pub title_pinned: bool,
+    /// Script address, unique per session. Older records have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub spawn: SpawnSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
@@ -196,6 +199,7 @@ impl Workspace {
                     cwd,
                     command,
                     title,
+                    label,
                     ..
                 } => {
                     let id = *next;
@@ -206,6 +210,7 @@ impl Workspace {
                         id,
                         title: title.clone().unwrap_or_default(),
                         title_pinned: title.is_some(),
+                        label: label.clone(),
                         spawn: SpawnSpec {
                             program,
                             argv: command_line,
@@ -409,6 +414,7 @@ impl Workspace {
                             id: pane.id,
                             title: pane.title,
                             title_pinned: pane.title_pinned,
+                            label: pane.label,
                             spawn: pane
                                 .spawn
                                 .context("workspace pane has no spawn specification")?,

@@ -1176,6 +1176,15 @@ pub enum ControlRequest {
         pane_id: u64,
         title: String,
     },
+    /// Set a pane's label, or clear it with `None`. No lease: any registered
+    /// client may label. A bad or taken label is `InvalidRequest` and names
+    /// the holder; nothing is taken over.
+    SetPaneLabel {
+        version: u16,
+        request_id: u64,
+        pane_id: u64,
+        label: Option<String>,
+    },
     /// `pmux resume-run`: the one-time handoff the server typed into a
     /// restored pane asks for the program to resume. `pid` must be a process
     /// in that pane; it becomes the record's owner.
@@ -1410,6 +1419,11 @@ impl ControlRequest {
                 request_id,
                 ..
             }
+            | Self::SetPaneLabel {
+                version,
+                request_id,
+                ..
+            }
             | Self::SetSyncInput {
                 version,
                 request_id,
@@ -1602,7 +1616,8 @@ impl ControlRequest {
             | Self::SetPaneStatus { .. }
             | Self::ResumeStart { .. }
             | Self::ResumeFailed { .. }
-            | Self::RenamePane { .. } => None,
+            | Self::RenamePane { .. }
+            | Self::SetPaneLabel { .. } => None,
         }
     }
 }
@@ -2039,6 +2054,9 @@ pub struct PaneSnapshot {
     /// True after `pmux rename-pane` with a non-empty title.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_pinned: bool,
+    /// Script address, unique per session ignoring case. Additive; old clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub controller_id: Option<u64>,
     pub geometry: PaneGeometry,
     pub spawn: Option<SpawnSpec>,
@@ -2465,6 +2483,11 @@ pub enum Event {
     PaneRenamed {
         pane_id: u64,
         title: String,
+    },
+    /// A pane label was set or cleared (`None`).
+    PaneLabelChanged {
+        pane_id: u64,
+        label: Option<String>,
     },
     SyncInputChanged {
         window_id: u64,
@@ -4668,6 +4691,7 @@ impl ControlPlane {
                         id: pane_id.get(),
                         title: pane.title.clone(),
                         title_pinned: pane.title_pinned,
+                        label: pane.label.clone(),
                         controller_id: pane.controller.map(|id| id.get()),
                         geometry: *geometry_by_pane
                             .get(&pane_id.get())
@@ -5788,6 +5812,9 @@ impl ControlPlane {
                 self.set_pane_status(pane_id, text)
             }
             ControlRequest::RenamePane { pane_id, title, .. } => self.rename_pane(pane_id, title),
+            ControlRequest::SetPaneLabel { pane_id, label, .. } => {
+                self.set_pane_label(pane_id, label)
+            }
             ControlRequest::ResumeStart { handoff, pid, .. } => self.resume_start(&handoff, pid),
             ControlRequest::ResumeFailed { handoff, .. } => self.resume_failed(&handoff),
             ControlRequest::MailHello {
@@ -6784,6 +6811,28 @@ impl ControlPlane {
         })
     }
 
+    fn set_pane_label(
+        &mut self,
+        pane_raw: u64,
+        label: Option<String>,
+    ) -> Result<ControlResponseData, ControlError> {
+        self.ensure_sequence_capacity()?;
+        let pane = pane_id(pane_raw)?;
+        if self.domain.pane(pane).is_none() {
+            return Err(stale_id("pane", pane_raw));
+        }
+        self.domain
+            .set_pane_label(pane, label.as_deref())
+            .map_err(control_domain_error)?;
+        let sequence = self.emit(Event::PaneLabelChanged {
+            pane_id: pane_raw,
+            label,
+        });
+        Ok(ControlResponseData::Mutation {
+            ack: MutationAck { sequence },
+        })
+    }
+
     fn sync_siblings(&self, pane: PaneId, pane_raw: u64) -> Vec<u64> {
         let Some(owner) = self.domain.pane_owner(pane) else {
             return Vec::new();
@@ -7583,6 +7632,8 @@ fn control_domain_error(error: DomainError) -> ControlError {
         }
         DomainError::EmptyName
         | DomainError::InvalidName
+        | DomainError::InvalidLabel
+        | DomainError::LabelTaken { .. }
         | DomainError::DuplicatePane(_)
         | DomainError::PaneOwnedElsewhere { .. } => {
             ControlError::new(ControlErrorCode::InvalidRequest, error.to_string())
@@ -15646,6 +15697,76 @@ function Read-Exact([int]$Count) {
         });
         assert_eq!(error_code(&stale), ControlErrorCode::StaleId);
         assert_eq!(plane.sequence(), mid, "rejections are unsequenced");
+    }
+
+    #[test]
+    fn set_pane_label_sets_clears_reports_and_names_the_holder_of_a_taken_label() {
+        let (mut plane, _, pane) = fixture(8);
+        let first = pane_id(pane).unwrap();
+        let window = plane.domain.pane_owner(first).unwrap();
+        let second = plane
+            .domain
+            .split_pane(
+                window,
+                first,
+                crate::layout::Axis::Horizontal,
+                0.5,
+                Some((80, 24, 2, 1)),
+            )
+            .unwrap();
+        let before = plane.sequence();
+        let set = |plane: &mut ControlPlane, id: u64, pane_id: u64, label: Option<&str>| {
+            plane.handle(ControlRequest::SetPaneLabel {
+                version: PROTOCOL_VERSION,
+                request_id: id,
+                pane_id,
+                label: label.map(str::to_string),
+            })
+        };
+        let ok = set(&mut plane, 1, pane, Some("Build"));
+        assert!(matches!(ok.body, ControlResponseBody::Ok { .. }), "{ok:?}");
+        assert_eq!(
+            plane.domain.pane(first).unwrap().label.as_deref(),
+            Some("Build")
+        );
+        assert!(plane.sequence() > before, "a label change is sequenced");
+        let snapshot = plane.handle(ControlRequest::Snapshot {
+            version: PROTOCOL_VERSION,
+            request_id: 2,
+        });
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(text.contains("\"label\":\"Build\""), "{text}");
+
+        let mid = plane.sequence();
+        let taken = set(&mut plane, 3, second.get(), Some("build"));
+        assert_eq!(error_code(&taken), ControlErrorCode::InvalidRequest);
+        let ControlResponseBody::Error { error } = &taken.body else {
+            panic!("{taken:?}");
+        };
+        assert!(
+            error.message.contains(&format!("pane {pane}")),
+            "names the holder: {}",
+            error.message
+        );
+        let bad = set(&mut plane, 4, second.get(), Some("12"));
+        assert_eq!(error_code(&bad), ControlErrorCode::InvalidRequest);
+        let stale = set(&mut plane, 5, 999_999, Some("ghost"));
+        assert_eq!(error_code(&stale), ControlErrorCode::StaleId);
+        assert_eq!(plane.sequence(), mid, "rejections are unsequenced");
+        assert_eq!(plane.domain.pane(second).unwrap().label, None);
+
+        let cleared = set(&mut plane, 6, pane, None);
+        assert!(matches!(cleared.body, ControlResponseBody::Ok { .. }));
+        assert_eq!(plane.domain.pane(first).unwrap().label, None);
+        let reused = set(&mut plane, 7, second.get(), Some("build"));
+        assert!(matches!(reused.body, ControlResponseBody::Ok { .. }));
+        let snapshot = plane.handle(ControlRequest::Snapshot {
+            version: PROTOCOL_VERSION,
+            request_id: 8,
+        });
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(!text.contains("\"label\":\"Build\""), "{text}");
+        assert!(text.contains("\"label\":\"build\""), "{text}");
     }
 
     #[test]

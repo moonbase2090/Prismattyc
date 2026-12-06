@@ -2146,6 +2146,7 @@ fn control_event_kind(event: &Event) -> &'static str {
         Event::WindowRenamed { .. } => "WindowRenamed",
         Event::PaneStatusChanged { .. } => "PaneStatusChanged",
         Event::PaneRenamed { .. } => "PaneRenamed",
+        Event::PaneLabelChanged { .. } => "PaneLabelChanged",
         Event::SyncInputChanged { .. } => "SyncInputChanged",
         Event::PaneMoved { .. } => "PaneMoved",
         Event::SpaceOwnershipChanged { .. } => "SpaceOwnershipChanged",
@@ -10385,6 +10386,7 @@ mod tests {
                         id: 1,
                         title: "p1".into(),
                         title_pinned: false,
+                        label: None,
                         controller_id: None,
                         geometry: PaneGeometry {
                             pane_id: 1,
@@ -12116,6 +12118,7 @@ mod tests {
                 id: pane_id,
                 title: String::new(),
                 title_pinned,
+                label: None,
                 controller_id: None,
                 geometry: PaneGeometry {
                     pane_id,
@@ -12152,6 +12155,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     root: SavedNode::Leaf {
+                        label: None,
                         cwd: None,
                         program: None,
                         command: None,

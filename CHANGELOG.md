@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native agent CLIs (`claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`, `agy`, `grok`) are resumed after a restart by default, with the OSC 7577 program resume protocol. A command name matches the real executable behind it, such as a versioned file behind a link, and never an interpreter, so a script run through `node` or `python` is not resumed. While the default list is in use, editor arguments that run code (`nvim -c`, `emacs --eval`) are not replayed, and an agent CLI is replayed only as a resume of a session (resume or continue with an id, a model, a working directory), never with a prompt or a permission flag; the record is kept with the reason. A `[mux] resume_trusted` list replaces the defaults and these rules. See `docs/program-resume.md`.
+
 ### Changed
 
 - The command palette's **Layout** tab now features `chrome_layout` (`layout: bars | sidebar`) as its top option so switching between Bars and Sidebar is immediately discoverable.

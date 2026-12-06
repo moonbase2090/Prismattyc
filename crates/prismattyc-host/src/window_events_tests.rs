@@ -22,6 +22,7 @@ fn window_events_reach_their_handlers() {
         occlusion_is_recorded(app, event_loop, id);
         input_method_text(app, event_loop, id);
         wheel_scrolls_the_history(app, event_loop, id);
+        mouse_buttons_over_the_pane(app, event_loop, id);
         closing_the_last_window_empties_the_app(app, event_loop, id);
     });
     std::fs::write(
@@ -289,6 +290,77 @@ fn wheel_scrolls_the_history(app: &mut App, event_loop: &ActiveEventLoop, id: Wi
     );
     app.window_event(event_loop, id, wheel(-50.0));
     assert_eq!(host(app, id).view_scroll, 0, "and stops at the newest line");
+}
+
+fn button(state: ElementState, button: MouseButton) -> WindowEvent {
+    WindowEvent::MouseInput {
+        device_id: device(),
+        state,
+        button,
+    }
+}
+
+fn mouse_buttons_over_the_pane(app: &mut App, event_loop: &ActiveEventLoop, id: WindowId) {
+    use ElementState::{Pressed, Released};
+    let h = host(app, id);
+    quiet(h);
+    h.view_scroll = 0;
+    let at = pane_point(h);
+    app.window_event(event_loop, id, moved(at));
+
+    // A left press over the text starts a selection; the release ends it.
+    host(app, id).left_button_down = false;
+    app.window_event(event_loop, id, button(Pressed, MouseButton::Left));
+    assert!(
+        host(app, id).left_button_down,
+        "a left press over the text starts a selection"
+    );
+    app.window_event(event_loop, id, button(Released, MouseButton::Left));
+    assert!(
+        !host(app, id).left_button_down,
+        "the release finishes the selection"
+    );
+
+    // A right click opens the pane's menu.
+    app.window_event(event_loop, id, button(Pressed, MouseButton::Right));
+    let h = host(app, id);
+    let focused = h.mux.focused_id();
+    assert!(
+        matches!(h.context_menu_target, Some(ContextMenuTarget::Pane(pane)) if pane == focused),
+        "a right click opens the menu for the pane under the pointer"
+    );
+    app.window_event(event_loop, id, button(Released, MouseButton::Right));
+    quiet(host(app, id));
+
+    // An app that tracks the mouse gets the button instead.
+    let _ = host(app, id).emulator.feed(b"\x1b[?1000h");
+    app.window_event(event_loop, id, button(Pressed, MouseButton::Left));
+    let h = host(app, id);
+    assert_eq!(
+        h.app_mouse_button,
+        Some(0),
+        "the app is told the left button is down"
+    );
+    assert!(
+        matches!(h.last_app_mouse_cell, Some((pane, _, _)) if pane == focused),
+        "the report names the cell under the pointer"
+    );
+    assert!(!h.left_button_down, "the app's click does not select");
+    app.window_event(event_loop, id, button(Released, MouseButton::Left));
+    assert_eq!(host(app, id).app_mouse_button, None, "and that it came up");
+    let _ = host(app, id).emulator.feed(b"\x1b[?1000l");
+
+    // In a full-screen program that does not track the mouse, a press does not select.
+    let h = host(app, id);
+    let _ = h.emulator.feed(b"\x1b[?1049h");
+    h.left_button_down = true;
+    app.window_event(event_loop, id, button(Pressed, MouseButton::Left));
+    assert!(
+        !host(app, id).left_button_down,
+        "a press inside a full-screen program does not start a selection"
+    );
+    app.window_event(event_loop, id, button(Released, MouseButton::Left));
+    let _ = host(app, id).emulator.feed(b"\x1b[?1049l");
 }
 
 fn closing_the_last_window_empties_the_app(

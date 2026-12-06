@@ -1218,4 +1218,91 @@ impl App {
             }
         }
     }
+    /// Text or a composition from an input method.
+    pub(super) fn on_ime(&mut self, id: WindowId, ime: Ime) {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        if let Some(panel) = host.settings.as_mut() {
+            if let Ime::Commit(text) = &ime {
+                panel.paste(text);
+            }
+            host.dirty = true;
+            host.window.request_redraw();
+            return;
+        }
+        let route = ime_text_route(inline_editor(host), &ime, &mut host.preedit);
+        apply_ime_text_route(host, route);
+        host.dirty = true;
+        host.window.request_redraw();
+    }
+    /// The held modifier keys changed.
+    pub(super) fn on_modifiers_changed(&mut self, id: WindowId, m: winit::event::Modifiers) {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        let prior_chord = host.modifiers.control_key() && host.modifiers.shift_key();
+        host.modifiers = m.state();
+        let now_chord = host.modifiers.control_key() && host.modifiers.shift_key();
+        if now_chord {
+            host.footer_until = Some(Instant::now() + FOOTER_LINGER);
+        }
+        // Show/hide bottom chord strip without resizing the PTY.
+        if prior_chord != now_chord {
+            host.dirty = true;
+            host.window.request_redraw();
+        }
+    }
+    /// The window gained or lost the keyboard focus.
+    pub(super) fn on_focus_changed(&mut self, id: WindowId, focused: bool) {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        host.window_focused = focused;
+        if !focused {
+            // The release of a modifier pressed while another window
+            // had focus is never delivered here; a stale modifier
+            // would make menus ignore keys.
+            host.modifiers = ModifiersState::empty();
+            if host.palette.take().is_some() {
+                host.palette_layout = None;
+                host.window
+                    .set_title(&window_title(&host.mux, show_tab_strip(host)));
+                host.dirty = true;
+            }
+            if host.context_menu.is_some() && !space_panel::keeps_on_focus_loss(host) {
+                close_context_menu(host);
+            }
+            host.left_button_down = false;
+            host.link_click_gesture.cancel_press();
+            host.suppress_left_release = false;
+            host.scrollbar_drag = None;
+            if host.selection.active {
+                host.selection.finish();
+                queue_selection_announce(host);
+            }
+        } else {
+            // The pulse was frozen while unfocused; repaint so the dot
+            // resumes from the current phase instead of a stale step.
+            host.dirty = true;
+        }
+        host.window.request_redraw();
+    }
+    /// The window became hidden or visible.
+    pub(super) fn on_occluded(&mut self, id: WindowId, occluded: bool) {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        host.window_occluded = occluded;
+        if occluded {
+            host.dirty |= host.pane_bells.cancel();
+        }
+        // Publish the occlusion state even when the status throttle
+        // would otherwise defer this event.
+        self.last_render_status = None;
+        if !occluded {
+            host.dirty = true;
+            host.window.request_redraw();
+        }
+    }
 }

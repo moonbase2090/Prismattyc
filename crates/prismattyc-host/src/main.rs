@@ -23172,33 +23172,8 @@ impl ApplicationHandler<UserAction> for App {
                 host.window.request_redraw();
             }
             WindowEvent::RedrawRequested => unreachable!("handled above"),
-            WindowEvent::Ime(ime) => {
-                if let Some(panel) = host.settings.as_mut() {
-                    if let Ime::Commit(text) = &ime {
-                        panel.paste(text);
-                    }
-                    host.dirty = true;
-                    host.window.request_redraw();
-                    return;
-                }
-                let route = ime_text_route(inline_editor(host), &ime, &mut host.preedit);
-                apply_ime_text_route(host, route);
-                host.dirty = true;
-                host.window.request_redraw();
-            }
-            WindowEvent::ModifiersChanged(m) => {
-                let prior_chord = host.modifiers.control_key() && host.modifiers.shift_key();
-                host.modifiers = m.state();
-                let now_chord = host.modifiers.control_key() && host.modifiers.shift_key();
-                if now_chord {
-                    host.footer_until = Some(Instant::now() + FOOTER_LINGER);
-                }
-                // Show/hide bottom chord strip without resizing the PTY.
-                if prior_chord != now_chord {
-                    host.dirty = true;
-                    host.window.request_redraw();
-                }
-            }
+            WindowEvent::Ime(ime) => self.on_ime(id, ime),
+            WindowEvent::ModifiersChanged(m) => self.on_modifiers_changed(id, m),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
@@ -23210,50 +23185,8 @@ impl ApplicationHandler<UserAction> for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 self.on_mouse_input(event_loop, id, state, button)
             }
-            WindowEvent::Focused(focused) => {
-                host.window_focused = focused;
-                if !focused {
-                    // The release of a modifier pressed while another window
-                    // had focus is never delivered here; a stale modifier
-                    // would make menus ignore keys.
-                    host.modifiers = ModifiersState::empty();
-                    if host.palette.take().is_some() {
-                        host.palette_layout = None;
-                        host.window
-                            .set_title(&window_title(&host.mux, show_tab_strip(host)));
-                        host.dirty = true;
-                    }
-                    if host.context_menu.is_some() && !space_panel::keeps_on_focus_loss(host) {
-                        close_context_menu(host);
-                    }
-                    host.left_button_down = false;
-                    host.link_click_gesture.cancel_press();
-                    host.suppress_left_release = false;
-                    host.scrollbar_drag = None;
-                    if host.selection.active {
-                        host.selection.finish();
-                        queue_selection_announce(host);
-                    }
-                } else {
-                    // The pulse was frozen while unfocused; repaint so the dot
-                    // resumes from the current phase instead of a stale step.
-                    host.dirty = true;
-                }
-                host.window.request_redraw();
-            }
-            WindowEvent::Occluded(occluded) => {
-                host.window_occluded = occluded;
-                if occluded {
-                    host.dirty |= host.pane_bells.cancel();
-                }
-                // Publish the occlusion state even when the status throttle
-                // would otherwise defer this event.
-                self.last_render_status = None;
-                if !occluded {
-                    host.dirty = true;
-                    host.window.request_redraw();
-                }
-            }
+            WindowEvent::Focused(focused) => self.on_focus_changed(id, focused),
+            WindowEvent::Occluded(occluded) => self.on_occluded(id, occluded),
             _ => {}
         }
     }

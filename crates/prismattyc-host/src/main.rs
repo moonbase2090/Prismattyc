@@ -156,6 +156,7 @@ mod window_events;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod window_events_tests;
+mod window_startup;
 #[cfg(any(windows, test))]
 mod windows_scan;
 
@@ -4686,35 +4687,7 @@ impl App {
         } else {
             None
         };
-        // Provisional size; cell metrics re-resolved after we know scale factor.
-        // `mut` is used only by the Wayland app-id block below (Linux/BSD).
-        #[allow(unused_mut)]
-        let os_tree = self.file_config.a11y_os_tree();
-        let mut attrs = Window::default_attributes()
-            .with_title("Prismattyc")
-            .with_window_icon(icon::load_window_icon())
-            .with_inner_size(winit::dpi::LogicalSize::new(80.0 * 9.0, 24.0 * 18.0))
-            .with_visible(!os_tree);
-        // App id / WM_CLASS so desktop files and compositors match the brand icon.
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            use winit::platform::wayland::WindowAttributesExtWayland;
-            attrs = attrs.with_name("prismattyc-host", "Prismattyc");
-        }
-        // Request alpha at creation time. Other platforms keep their opaque
-        // visual unless configured otherwise. macOS presentation remains alpha
-        // capable for hot reload, independently of the native window background.
-        let want_alpha = cfg!(target_os = "macos") || wants_alpha_visual(&self.file_config);
-        if wants_alpha_visual(&self.file_config) {
-            attrs = attrs.with_transparent(true);
-        }
-        if self.cli.gpu {
-            #[cfg(not(feature = "gpu"))]
-            bail!(
-                "prismattyc-host --gpu requires a build with --features gpu \
-                 (CPU rendering remains the default; see docs/rendering.md)"
-            );
-        }
+        let (attrs, os_tree, want_alpha) = self.window_attributes()?;
         let window = Arc::new(event_loop.create_window(attrs)?);
         let launch_window = launch_timing::next_window();
         launch_timing::mark("window_created", Some(launch_window));
@@ -4780,129 +4753,37 @@ impl App {
                 !attach_sessions.is_empty(),
             )
         };
-        let explicit_view = self.restart_view.clone().or_else(|| {
-            first_window
-                .then(|| std::env::var_os("PMUX_VIEW_PATH"))
-                .flatten()
-                .map(PathBuf::from)
-        });
-        let attach_layout_path = explicit_view.clone().or_else(|| {
-            host_mux_socket().map(|socket| {
-                if startup.cache_writer {
-                    attach_tabs::layout_path_from_socket(&socket)
-                } else {
-                    attach_tabs::window_layout_path(
-                        &socket,
-                        std::process::id(),
-                        u64::from(window.id()),
-                    )
-                }
-            })
-        });
-        let stored_layout = match if explicit_view.is_some() && !attach_sessions.is_empty() {
-            StartupAttachPlan::ExplicitWithCache
-        } else {
-            startup.attach
-        } {
-            StartupAttachPlan::ExplicitWithCache => attach_layout_path
-                .as_ref()
-                .and_then(|path| attach_tabs::load(path)),
-            StartupAttachPlan::Bare | StartupAttachPlan::ExplicitOneTabPerTarget => None,
-        };
-        // An explicit session selection must not inherit another Space's
-        // global cache merely because this process becomes the registered host.
-        let stored_layout = stored_layout.filter(|layout| {
-            restore_prompt::cache_matches_space(layout, &spaces_dir())
-                && (explicit_view.is_some()
-                    || attach_sessions.iter().all(|target| {
-                        layout
-                            .tabs
-                            .iter()
-                            .any(|tab| tab.sessions.contains(&target.session))
-                    }))
-        });
-        let startup_space = if (first_window || self.restart_view.is_some()) && !config_editor {
-            stored_layout
-                .as_ref()
-                .and_then(|layout| layout.space.clone())
-                .or_else(live_env_space)
-        } else {
-            None
-        };
-        let startup_owner = startup_space
-            .as_deref()
-            .and_then(|name| load_space(&spaces_dir(), name).ok())
-            .and_then(|space| space.id);
-        if startup_space.is_some() {
-            let snapshot = attach_log::live_snapshot();
-            attach_sessions.retain(|target| {
-                startup_owner
-                    .as_ref()
-                    .zip(snapshot.as_ref())
-                    .is_some_and(|(owner, snapshot)| {
-                        snapshot.sessions.iter().any(|session| {
-                            session.id.to_string() == target.session
-                                && session.space_id.as_ref() == Some(owner)
-                        })
-                    })
-            });
-        }
+        let (explicit_view, attach_layout_path) =
+            self.startup_layout_paths(first_window, startup, window.id());
+        let stored_layout = window_startup::startup_stored_layout(
+            explicit_view.as_ref(),
+            &attach_sessions,
+            startup.attach,
+            attach_layout_path.as_ref(),
+        );
+        let (startup_space, startup_owner) = self.startup_space(
+            first_window,
+            config_editor,
+            stored_layout.as_ref(),
+            &mut attach_sessions,
+        );
         let prior_cache_stamp = attach_layout_path
             .as_ref()
             .and_then(|path| cache_stamp(path));
-        let mut restore_prompt = if !complete_update
-            && startup.cache_writer
-            && startup.attach == StartupAttachPlan::Bare
-        {
-            attach_layout_path
-                .as_ref()
-                .and_then(|path| attach_tabs::load(path))
-                .or_else(|| {
-                    host_mux_socket().and_then(|socket| {
-                        prismattyc_mux::workspace::load(&socket)
-                            .ok()
-                            .flatten()
-                            .or_else(|| {
-                                prismattyc_mux::workspace::Workspace::from_saved_spaces(&socket)
-                                    .ok()
-                                    .flatten()
-                            })
-                            .and_then(|saved| saved.view)
-                    })
-                })
-                .filter(|layout| restore_prompt::cache_matches_space(layout, &spaces_dir()))
-                .and_then(restore_prompt::RestorePrompt::new)
-        } else {
-            None
-        };
-        if self
-            .file_config
-            .space_startup
-            .map(crate::config::SpaceStartup::as_str)
-            != Some("fresh")
-        {
-            if let Some(prompt) = restore_prompt.as_mut() {
-                if let Some(socket) =
-                    host_mux_socket().filter(|s| prismattyc_mux::login::enabled(s).unwrap_or(false))
-                {
-                    prompt.arm(socket, find_mux_bin(), Arc::clone(&self.wake));
-                }
-            }
-        }
+        let restore_prompt =
+            self.startup_restore_prompt(complete_update, startup, attach_layout_path.as_ref());
         // Consume this cache stamp once. While the choice is open the poll is
         // held; declining must not regroup this same cache on the next tick.
         let startup_cache_stamp = restore_prompt.as_ref().and(prior_cache_stamp);
         let grouped = attach_tabs::group_attach_targets(&attach_sessions, stored_layout.as_ref());
         let attach_groups = &grouped.groups;
-        let (boot_program, boot_args) = if complete_update {
-            (mux::EMPTY_SPACE_PROGRAM.to_string(), Vec::new())
-        } else if let Some(command) = editor_command {
-            (command.program, command.args)
-        } else if startup_space.is_some() && attach_sessions.is_empty() {
-            (mux::EMPTY_SPACE_PROGRAM.to_string(), Vec::new())
-        } else {
-            attach_boot_command(&attach_sessions, &self.cli, attach_groups)
-        };
+        let (boot_program, boot_args) = self.startup_boot_command(
+            complete_update,
+            editor_command,
+            startup_space.is_some(),
+            &attach_sessions,
+            attach_groups,
+        );
         let tab_strip_mode = self.file_config.tab_strip();
         let pane_count = if config_editor { 1 } else { self.cli.panes };
         let initial_tab_count = attach_groups.len().max(1);
@@ -4941,82 +4822,23 @@ impl App {
             e2e_initial_window_cells().unwrap_or((80, 24))
         };
         let _ = window.request_inner_size(initial_window_size(&font, geom, init_cols, init_rows));
-        #[cfg(target_os = "macos")]
-        let use_iosurface = self.macos_present == config::MacosPresent::Iosurface;
-        #[cfg(not(target_os = "macos"))]
-        let use_iosurface = false;
-        let present = open_present_backend(
-            window.clone(),
-            want_gpu_panes(
-                self.cli.gpu,
-                &self.file_config,
-                std::env::var("PRISMATTYC_RENDERER").ok().as_deref(),
-            ),
-            want_alpha,
-            self.file_config.window_blur(),
-            use_iosurface,
-        )?;
-        let alpha_visual = want_alpha && present.carries_alpha(&window);
-        if wants_alpha_visual(&self.file_config) && !alpha_visual {
-            eprintln!("prismattyc-host: {}", ALPHA_UNSUPPORTED_NOTICE);
-        }
-        #[cfg(target_os = "macos")]
-        let native_window_blur = alpha_visual
-            && self.file_config.window_blur()
-            && macos_window::set_window_blur(&window, true);
-        #[cfg(not(target_os = "macos"))]
-        let native_window_blur = false;
-        let blur_installed = native_window_blur || present.blur_active();
-        let blur_surface = if cfg!(target_os = "macos") {
-            BlurSurface::Macos
-        } else {
-            BlurSurface::Compositor
-        };
-        if blur_notice(self.file_config.window_blur(), blur_surface, blur_installed) {
-            eprintln!("prismattyc-host: {}", BLUR_UNSUPPORTED_NOTICE);
-        }
+        let (present, alpha_visual, native_window_blur, use_iosurface) =
+            self.open_window_present(&window, want_alpha)?;
 
-        let (cols, rows) = size_to_cells(window.inner_size(), &font, geom);
-        let mut attach_pane_sessions: HashMap<PaneId, String> = HashMap::new();
-        let mut attach_bound_at: HashMap<PaneId, SystemTime> = HashMap::new();
-        let mut mux = mux::MuxRuntime::spawn_with_geom(
-            &boot_program,
-            &boot_args,
-            cols,
-            rows,
+        let window_startup::WindowMux {
+            mut mux,
+            attach_pane_sessions,
+            attach_bound_at,
+        } = self.spawn_window_mux(
+            &window,
+            &font,
             geom,
-            self.cli.experimental(),
-            self.cli.alt_screen_scrollback || self.file_config.alt_screen_scrollback(),
-            Some(self.wake.clone()),
-        )
-        .with_context(|| format!("spawn {boot_program:?}"))?;
-        mux.space_id = startup_owner;
-        if attach_sessions.is_empty() && startup_space.is_none() {
-            for index in 1..pane_count {
-                let axis = if index % 2 == 1 {
-                    prismattyc_mux::Axis::Horizontal
-                } else {
-                    prismattyc_mux::Axis::Vertical
-                };
-                mux.split_focused(&self.cli.program, &self.cli.child_args, axis, 0.5)?;
-            }
-        } else {
-            let pane_sessions = open_attach_session_tabs(&mut mux, &grouped)?;
-            seed_attach_focus(&mut mux, &grouped, &pane_sessions);
-            attach_pane_sessions = pane_sessions.into_iter().collect();
-            // Stamp at creation. An empty map would let a process-wide cache
-            // from before this window treat the new attachment as already gone.
-            let bound_at = SystemTime::now();
-            for pane in attach_pane_sessions.keys() {
-                attach_bound_at.insert(*pane, bound_at);
-            }
-        }
-        if let Ok(raw) = std::env::var("PRISMATTYC_MAIL_ATTENTION") {
-            if let Ok(depth) = raw.parse::<u32>() {
-                let pane = mux.focused_id().get();
-                let _ = mux.apply_mail_attention(pane, depth);
-            }
-        }
+            (&boot_program, &boot_args),
+            startup_owner,
+            attach_sessions.is_empty() && startup_space.is_none(),
+            pane_count,
+            &grouped,
+        )?;
         window.set_title(&window_title(
             &mux,
             tab_strip_visible(tab_strip_mode, mux.tab_count(), mux.active_pane_count() > 1),

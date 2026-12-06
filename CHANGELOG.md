@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- In Full Settings, `settings_panel` now lives under **Advanced** instead of row 1 of **Appearance** so pressing Enter on the first Appearance setting cannot disable Full Settings, and `macos_present` is now a Cycle choice (`tiles` or `iosurface`) instead of free-form text.
+
 ## [0.3.93] - 2026-12-06
 
 This release also carries every change listed under 0.3.92, which was tagged but not published.

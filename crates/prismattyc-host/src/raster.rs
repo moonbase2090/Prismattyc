@@ -4246,16 +4246,38 @@ pub fn rasterize_palette_with_hover(
                     ink,
                     text_right,
                 );
-                let describe = ellipsized(&row.describe, desc_max);
+                let mut desc_x = text_x.saturating_add(font.cell_w.saturating_mul(desc_c));
+                let mut desc_limit = desc_max;
+                let swatch_count = row.swatches.iter().filter(|s| s.is_some()).count();
+                if swatch_count > 0 && desc_limit > 2 {
+                    let size = font.cell_h.saturating_sub(4).clamp(6, 14);
+                    let swatch_y = text_y.saturating_add(font.cell_h.saturating_sub(size) / 2);
+                    let gap = (font.cell_w / 2).max(3);
+                    let start_x = desc_x;
+                    for rgb in row.swatches.into_iter().flatten() {
+                        if desc_x.saturating_add(size) > text_right {
+                            break;
+                        }
+                        fill_rect(buffer, stride_px, desc_x, swatch_y, size, size, muted);
+                        if size > 2 {
+                            fill_rect(
+                                buffer,
+                                stride_px,
+                                desc_x + 1,
+                                swatch_y + 1,
+                                size - 2,
+                                size - 2,
+                                rgb,
+                            );
+                        }
+                        desc_x = desc_x.saturating_add(size).saturating_add(gap);
+                    }
+                    let used_cells = desc_x.saturating_sub(start_x).div_ceil(font.cell_w.max(1));
+                    desc_limit = desc_limit.saturating_sub(used_cells);
+                }
+                let describe = ellipsized(&row.describe, desc_limit);
                 draw_theme_text(
-                    buffer,
-                    stride_px,
-                    font,
-                    &describe,
-                    text_x.saturating_add(font.cell_w.saturating_mul(desc_c)),
-                    text_y,
-                    ink,
-                    text_right,
+                    buffer, stride_px, font, &describe, desc_x, text_y, ink, text_right,
                 );
                 draw_theme_text(
                     buffer,
@@ -4360,7 +4382,22 @@ pub fn rasterize_palette_with_hover(
                 }
                 line_y = line_y.saturating_add(font.cell_h);
             }
-            if !detail.chords.is_empty() || !detail.config_key.is_empty() {
+            if let Some(meta) = detail.meta_line.as_deref() {
+                if !meta.is_empty() {
+                    let meta_y = detail_y.saturating_add(font.cell_h.saturating_mul(2));
+                    let lx = text_x.saturating_add(font.cell_w);
+                    draw_theme_text(
+                        buffer,
+                        stride_px,
+                        font,
+                        &ellipsized(meta, inner),
+                        lx,
+                        meta_y,
+                        muted,
+                        text_right,
+                    );
+                }
+            } else if !detail.chords.is_empty() || !detail.config_key.is_empty() {
                 let meta_y = detail_y.saturating_add(font.cell_h.saturating_mul(2));
                 let lx = text_x.saturating_add(font.cell_w);
                 let lead = "chords: ";
@@ -12059,6 +12096,7 @@ mod tests {
             text: "split the focused pane to the right. New pane inherits the cwd.".into(),
             chords: "C-S-\\ · C-S-E".into(),
             config_key: "split_right".into(),
+            meta_line: None,
         };
         let frame = PaletteFrame {
             layout_mode: PaletteLayoutMode::FixedHeight,

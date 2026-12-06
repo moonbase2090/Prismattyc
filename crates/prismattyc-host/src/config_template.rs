@@ -1,4 +1,4 @@
-//! Full commented `config.toml` template (PT-84).
+//! Full commented `config.toml` template.
 //!
 //! [`CONFIG_KEYS`] is the source of truth for names, docs, ranges, and
 //! defaults. The generator, `--help`, and the field-coverage test read it.
@@ -656,7 +656,7 @@ fn emit_keys_table(out: &mut String) {
         if chords.is_empty() {
             assert!(keymap.spellings(action).is_empty());
             // Unbound by default: shown commented so the name is discoverable
-            // without an explicit `[]` line (PT-207).
+            // without an explicit `[]` line.
             out.push_str(&format!("# {name} = []\n"));
             continue;
         }
@@ -837,13 +837,15 @@ fn render_a11y_section() -> String {
     out.push_str("[a11y]\n");
     out.push_str("# Expose host chrome through AccessKit (VoiceOver / Orca). true|false.\n");
     out.push_str("os_tree = true\n");
-    out.push_str("# Speak mail, attention, pane-title notices, and cursor-line changes (PT-175). true|false.\n");
+    out.push_str(
+        "# Speak mail, attention, pane-title notices, and cursor-line changes. true|false.\n",
+    );
     out.push_str("announce = true\n");
     out
 }
 
 /// One `[theme_overrides]` key: name, doc, and the prismattyc-default value
-/// rendered as a TOML literal (PT-207).
+/// rendered as a TOML literal.
 pub struct ThemeOverrideKey {
     pub name: &'static str,
     pub doc: &'static str,
@@ -1446,7 +1448,7 @@ mod tests {
         }
     }
 
-    /// PT-207: uncommenting an override recolours the named theme; the
+    /// Uncommenting an override recolours the named theme; the
     /// example values are exactly the shipped Prismattyc palette.
     #[test]
     fn uncommented_theme_overrides_recolour_the_named_theme() {

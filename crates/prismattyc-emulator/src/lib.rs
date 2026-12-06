@@ -2976,10 +2976,9 @@ mod from_parts_tests {
     #[cfg(unix)]
     #[test]
     fn dropping_a_session_from_parts_never_signals_the_pid_it_reports() {
-        let mut bystander = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("start a bystander");
+        let mut bystander =
+            prismattyc_process::spawn(std::process::Command::new("sleep").arg("30"))
+                .expect("start a bystander");
         let shared = Arc::new(Mutex::new(Shared {
             pid: Some(bystander.id()),
             ..Shared::default()

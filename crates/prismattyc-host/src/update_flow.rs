@@ -390,6 +390,40 @@ fn hands_off_expected() -> bool {
 /// It takes the choices that build the `pmux restart` command
 /// ([`restart_daemon_args`]), plus what the saved file turned out to be
 /// (`saved`, `None` when nothing was saved) and whether live updates are on.
+/// The update that continues after a choice in the preflight dialog.
+struct AfterPreflight {
+    plan: Plan,
+    save: bool,
+    views: Vec<restart::WindowState>,
+    live_only: bool,
+}
+
+/// What Start and retry or Skip and continue go on with, from the preflight
+/// `flow`. `None` when the dialog is no longer open.
+///
+/// Skip never stops the server: a server that came back while the dialog was
+/// open is only handed over (`live_only`) and, if it refuses, left running
+/// with the update deferred. Restart without saving (`save` false) already
+/// consents to ending the sessions, so it keeps its choice.
+fn after_preflight(flow: Flow, action: Action) -> Option<AfterPreflight> {
+    let Flow::Preflight {
+        plan,
+        save,
+        views,
+        live_only,
+    } = flow
+    else {
+        return None;
+    };
+    let live_only = live_only || (matches!(action, Action::SkipAndContinue) && save);
+    Some(AfterPreflight {
+        plan,
+        save,
+        views,
+        live_only,
+    })
+}
+
 fn restart_sessions(
     saved: Option<&SavedFile>,
     delete_consent: bool,
@@ -559,16 +593,12 @@ pub(super) fn action(app: &mut App, action: Action) {
             // saved. One that is still down is restored from its workspace
             // by the new binary, after the release is installed. The binary
             // that just ran out of files is not started again first.
-            let Flow::Preflight {
-                plan,
-                save,
-                views,
-                live_only,
-            } = std::mem::replace(&mut app.full_update, Flow::Idle)
+            let Some(next) =
+                after_preflight(std::mem::replace(&mut app.full_update, Flow::Idle), action)
             else {
                 return;
             };
-            begin_install(app, plan, save, views, true, live_only);
+            begin_install(app, next.plan, next.save, next.views, true, next.live_only);
         }
         Action::Restore => {
             let Flow::Restore(resume) = &app.full_update else {
@@ -3119,6 +3149,78 @@ echo '{"status":"restart_results"}'"#,
         let plain = restart_daemon_args(None, false, false, false);
         assert!(!plain.iter().any(|arg| arg == "--stop-sessions"));
         assert!(!plain.iter().any(|arg| arg == "--restore-workspace"));
+    }
+
+    /// The restart the update runs after `action` in the preflight dialog,
+    /// against a server that came back while the dialog was open: the
+    /// handler's own decision, then the arguments `prepare_restart` and
+    /// `complete_install` build from it (`delete_consent` is `!save`).
+    #[cfg(unix)]
+    fn restart_after_preflight(action: Action, save: bool, live_only: bool) -> Vec<String> {
+        let flow = Flow::Preflight {
+            plan: Plan {
+                installed: "0.3.89".into(),
+                available: "0.3.90".into(),
+                update_available: true,
+                sessions: vec![(1, "work".into())],
+            },
+            save,
+            views: Vec::new(),
+            live_only,
+        };
+        let next = after_preflight(flow, action).expect("the preflight dialog is open");
+        let saved = PathBuf::from("/tmp/prismattyc-consent.json");
+        let mut args = restart_daemon_args(Some(&saved), !next.save, false, next.live_only);
+        args.extend(["--worker".into(), "--json".into()]);
+        args
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_after_the_preflight_never_stops_a_running_server() {
+        // A server that refuses the hand-over: with --live-only it is left
+        // running and the restart says deferred; without, it is stopped.
+        let deferred = r#"{"status":"restart_results","components":[{"component":"daemon","status":"deferred","live_only":true,"detail":"the new pmux server refused the hand-over"}]}"#;
+        let pmux = fake_pmux(
+            "skip-preflight",
+            &format!(
+                r#"echo "$*" >> "$(dirname "$0")/args"
+case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"restart_results","components":[{{"component":"daemon","status":"restarted"}}]}}';; esac"#
+            ),
+        );
+        let args = restart_after_preflight(Action::SkipAndContinue, true, false);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let error = restart_daemon(&pmux, &args, &|_| {})
+            .expect_err("Skip must never stop the server, so a refused hand-over defers");
+        assert!(
+            error.downcast_ref::<HandOffDeferred>().is_some(),
+            "not a deferral: {error:#}"
+        );
+        let ran = std::fs::read_to_string(pmux.parent().unwrap().join("args")).unwrap();
+        assert!(ran.contains("--live-only"), "{ran}");
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+
+        // Skip after Restart without saving keeps that explicit choice.
+        let discard = restart_after_preflight(Action::SkipAndContinue, false, false);
+        assert!(discard.iter().any(|arg| arg == "--delete-consented-config"));
+        assert!(
+            !discard.iter().any(|arg| arg == "--live-only"),
+            "{discard:?}"
+        );
+        // Start and retry keeps the confirmed update as chosen.
+        let retried = restart_after_preflight(Action::StartAndRetry, true, false);
+        assert!(
+            !retried.iter().any(|arg| arg == "--live-only"),
+            "{retried:?}"
+        );
+        // An update that was already hand-over-only stays so.
+        let one_step = restart_after_preflight(Action::StartAndRetry, true, true);
+        assert!(
+            one_step.iter().any(|arg| arg == "--live-only"),
+            "{one_step:?}"
+        );
+        // Any other flow is no longer the preflight dialog.
+        assert!(after_preflight(Flow::Idle, Action::SkipAndContinue).is_none());
     }
 
     #[test]

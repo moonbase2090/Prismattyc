@@ -8,9 +8,11 @@
 
 - Opaque windows can use a GPU glyph atlas (`renderer = "gpu"` or `--gpu`). The CPU presenter stays the default. Opacity and blur still use the native presenter.
 - Login services on macOS and Linux set the open-file limit to 8192, or to the hard limit when that is lower. The daemon warns once when open files reach 80 percent of its soft limit. It samples when it starts, when a client connects or leaves, when a pane is created or removed, and when `pmux status` asks, and that command prints the files in use against the limit while the daemon is running. On Windows the same 8192 budget is the warning and status comparison. The installer does not change the Windows handle limit.
+- The Graphite top bar has a Settings gear beside `Run a command` that opens Full Settings with one click.
 
 ### Changed
 
+- `space_settings` now opens Full Settings directly on the `Spaces` section, and `Legacy autosave override` (`space_autosave`) now lives under `Advanced` so the `Spaces` section stays focused on primary Space controls.
 - Full Settings rows now show each setting's resolved effective value (such as `bars (default)`, active default keybinding chords, and RGB swatches with `#hex` values for theme colors) instead of repeating boilerplate timing and interaction hints in the middle column. Reload timing, interaction hints, config key, and the full untruncated description now appear in a shared detail card at the bottom of the panel.
 
 ### Fixed
@@ -20,6 +22,7 @@
 - Ordinary mail injects no longer write a line to the daemon log. A line is written only when an inject is stuck, or skipped because it is stuck or exhausted.
 - A progress report (`OSC 9;4;state;percent`, as sent by ConEmu and Windows Terminal style tools) no longer raises an attention notice such as "4;1;50" for the pane. Other `OSC 9` messages, including ones that start with 4 such as "4 files changed", still raise attention.
 - The update check, `pmux versions`, `pmux restart --plan` and `pmux plugin pending` now stop at a deadline, together with everything they started, so a probe that hangs can no longer hang an update or its dialog.
+- **Skip and continue** in the update's session-server dialog no longer stops the pmux server. The rest of the update only hands sessions over: a server that came back while the dialog was open is handed to the new release, and if it refuses, the update is deferred and the server keeps running. **Restart without saving** still ends the sessions.
 
 ## [0.3.90] - 2026-12-04
 

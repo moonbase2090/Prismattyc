@@ -3793,16 +3793,29 @@ fn palette_filter_chips(
         .saturating_sub(font.cell_w.saturating_mul(geom.inset_cells));
     let hint_cells = text_cells("←/→ filter");
     let hint_x = text_right.saturating_sub(hint_cells.saturating_mul(font.cell_w));
+    let total_chips_w: usize = labels
+        .iter()
+        .map(|label| {
+            text_cells(label)
+                .saturating_add(3)
+                .saturating_mul(font.cell_w)
+        })
+        .sum();
+    let limit_x = if text_x
+        .saturating_add(font.cell_w)
+        .saturating_add(total_chips_w)
+        <= hint_x
+    {
+        hint_x
+    } else {
+        text_right
+    };
     let mut chip_x = text_x.saturating_add(font.cell_w);
     for (index, label) in labels.iter().enumerate() {
         let chip_width = text_cells(label)
             .saturating_add(2)
             .saturating_mul(font.cell_w);
-        if chip_x
-            .saturating_add(chip_width)
-            .saturating_add(font.cell_w)
-            > hint_x
-        {
+        if chip_x.saturating_add(chip_width) > limit_x {
             break;
         }
         chips.push(PaletteLaidChip {
@@ -4133,12 +4146,20 @@ pub fn rasterize_palette_with_hover(
                 chip.x.saturating_add(font.cell_w),
                 chip.y,
                 ink,
-                hint_x,
+                chip.x.saturating_add(chip.width),
             );
         }
-        draw_theme_text(
-            buffer, stride_px, font, hint, hint_x, row_y, muted, text_right,
-        );
+        let show_hint = layout.filter_chips.last().is_none_or(|chip| {
+            chip.x
+                .saturating_add(chip.width)
+                .saturating_add(font.cell_w)
+                <= hint_x
+        });
+        if show_hint {
+            draw_theme_text(
+                buffer, stride_px, font, hint, hint_x, row_y, muted, text_right,
+            );
+        }
         row_y = row_y.saturating_add(font.cell_h).saturating_add(blank);
     }
 
@@ -12825,12 +12846,17 @@ mod tests {
         assert_eq!(geom.chord_gap_cells, 2);
         let longest = crate::keybind::Action::all()
             .into_iter()
-            .map(|action| action.name().chars().count())
+            .flat_map(|action| {
+                [
+                    action.name().chars().count(),
+                    action.title().chars().count(),
+                ]
+            })
             .max()
             .unwrap_or(0);
         assert!(
             longest <= geom.name_cells,
-            "catalog id is {longest} cells; name column is {}",
+            "catalog id or title is {longest} cells; name column is {}",
             geom.name_cells
         );
     }
@@ -12845,12 +12871,13 @@ mod tests {
         let geom = palette_geom(width / font.cell_w, height / font.cell_h, font.cell_h);
         assert!(!geom.compact);
         for action in crate::keybind::Action::all() {
-            let name = action.name();
-            assert_eq!(
-                ellipsized(&name, geom.name_cells),
-                name,
-                "{name} must not truncate at 1920×1080"
-            );
+            for label in [action.name(), action.title()] {
+                assert_eq!(
+                    ellipsized(&label, geom.name_cells),
+                    label,
+                    "{label} must not truncate at 1920×1080"
+                );
+            }
         }
     }
 
@@ -13043,6 +13070,43 @@ mod tests {
             } else {
                 assert!(first.2 < font.cell_h * PALETTE_FIXED_HEIGHT_CELLS);
             }
+        }
+
+        // Every filter chip (including the dedicated Settings tab) must fit at
+        // both standard desktop widths and 80x24 compact windows.
+        for (cols, rows) in [(80usize, 24usize), (100, 40), (120, 48)] {
+            let width = cols * font.cell_w;
+            let height = rows * font.cell_h;
+            let palette = crate::palette::Palette::default();
+            let view = palette.view(&keymap);
+            let sections = [PaletteSection {
+                header: "MATCHES",
+                subtitle: "",
+                rows: &view.matches,
+            }];
+            let frame = PaletteFrame {
+                layout_mode: PaletteLayoutMode::FixedSize,
+                query: Some(""),
+                query_focused: true,
+                chips: Some((&chips, 0)),
+                sections: &sections,
+                selected: 0,
+                scroll: 0,
+                detail: None,
+                footer: "Enter run · Esc close",
+            };
+            let layout = palette_layout(&font, &frame, width, height)
+                .unwrap_or_else(|| panic!("{cols}x{rows}"));
+            assert_eq!(
+                layout.filter_chips.len(),
+                chips.len(),
+                "every filter chip including Settings must fit at {cols}x{rows}"
+            );
+            let last = layout.filter_chips.last().unwrap();
+            assert!(
+                last.x + last.width <= layout.panel_x + layout.panel_w,
+                "trailing chip must stay inside the panel at {cols}x{rows}"
+            );
         }
 
         let width = 140 * font.cell_w;

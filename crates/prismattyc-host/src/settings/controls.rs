@@ -427,7 +427,7 @@ pub(super) fn catalog() -> Vec<Control> {
             &format!("keys.{}", action.name()),
             Kind::Binding(action),
         );
-        control.label = action.name().replace('_', " ");
+        control.label = action.title();
         control.help = action.describe();
         rows.push(control);
     }

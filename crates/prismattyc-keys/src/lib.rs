@@ -334,6 +334,8 @@ pub enum Action {
     Quit,
     /// Open the host config in the user's editor. Unbound by default.
     OpenConfig,
+    /// Open the Full Settings editor directly. Unbound by default.
+    FullSettings,
     CommandPalette,
     /// Next command-palette filter chip. Unbound by default;
     /// Right inside the palette always works.
@@ -422,9 +424,6 @@ impl Action {
             Action::AgentMessages,
             Action::ActivityMonitor,
             Action::JumpNeedsYou,
-            Action::UpdateRestart,
-            Action::PluginsCheck,
-            Action::PluginsUpdate,
             Action::RecentMessages,
             Action::CloseTab,
             Action::RenameTab,
@@ -443,6 +442,7 @@ impl Action {
             Action::MoveTabLeft,
             Action::MoveTabRight,
         ]);
+        all.extend([Action::ChromeLayout]);
         all.extend((2..=9).map(Action::Layout));
         all.extend([
             Action::PresetSingle,
@@ -461,11 +461,16 @@ impl Action {
         all.extend([
             Action::NewWindow,
             Action::Quit,
+            Action::FullSettings,
+            Action::ThemePicker,
+            Action::Transparency,
             Action::OpenConfig,
+            Action::PluginsCheck,
+            Action::PluginsUpdate,
+            Action::UpdateRestart,
             Action::CommandPalette,
             Action::PaletteFilterNext,
             Action::PaletteFilterPrev,
-            Action::ThemePicker,
             Action::OpenSpace,
             Action::DeleteSpace,
             Action::MovePaneToSpace,
@@ -488,8 +493,6 @@ impl Action {
             Action::SelectAll,
             Action::ScrollLineUp,
             Action::ScrollLineDown,
-            Action::Transparency,
-            Action::ChromeLayout,
             Action::SidebarCollapse,
         ]);
         all
@@ -568,6 +571,7 @@ impl Action {
             Action::NewWindow => "new_window".into(),
             Action::Quit => "quit".into(),
             Action::OpenConfig => "open_config".into(),
+            Action::FullSettings => "full_settings".into(),
             Action::CommandPalette => "command_palette".into(),
             Action::PaletteFilterNext => "palette_filter_next".into(),
             Action::PaletteFilterPrev => "palette_filter_prev".into(),
@@ -597,6 +601,111 @@ impl Action {
             Action::Transparency => "transparency".into(),
             Action::ChromeLayout => "chrome_layout".into(),
             Action::SidebarCollapse => "sidebar_collapse".into(),
+        }
+    }
+
+    /// Human-readable Sentence-case label for the command palette and settings.
+    pub fn title(self) -> String {
+        match self {
+            Action::SplitRight => "Split right".into(),
+            Action::SplitDown => "Split down".into(),
+            Action::ClosePane => "Close pane".into(),
+            Action::Detach => "Detach".into(),
+            Action::FocusLeft => "Focus left".into(),
+            Action::FocusRight => "Focus right".into(),
+            Action::FocusUp => "Focus up".into(),
+            Action::FocusDown => "Focus down".into(),
+            Action::FocusBorderNext => "Focus border next".into(),
+            Action::FocusBorderPrev => "Focus border previous".into(),
+            Action::BarColorNext => "Bar color next".into(),
+            Action::BarColorPrev => "Bar color previous".into(),
+            Action::SwapPanePrev => "Swap pane previous".into(),
+            Action::SwapPaneNext => "Swap pane next".into(),
+            Action::RotatePanes => "Rotate panes".into(),
+            Action::RotatePanesBack => "Rotate panes back".into(),
+            Action::FocusLastPane => "Focus last pane".into(),
+            Action::LastTab => "Last tab".into(),
+            Action::NewTab => "New tab".into(),
+            Action::GoToDirectory => "Go to directory".into(),
+            Action::NewBlankTab => "New blank tab".into(),
+            Action::NewSessionTab => "New session tab".into(),
+            Action::BlankSplitRight => "Blank split right".into(),
+            Action::BlankSplitDown => "Blank split down".into(),
+            Action::SessionSplitRight => "Session split right".into(),
+            Action::SessionSplitDown => "Session split down".into(),
+            Action::TerminalSwitcher => "Terminal switcher".into(),
+            Action::StartServer => "Start server".into(),
+            Action::StopServer => "Stop server".into(),
+            Action::AttachSession => "Attach session".into(),
+            Action::AgentMessages => "Agent messages".into(),
+            Action::ActivityMonitor => "Activity Monitor".into(),
+            Action::JumpNeedsYou => "Jump to needs you".into(),
+            Action::UpdateRestart => "Update and restart".into(),
+            Action::PluginsCheck => "Check plug-ins".into(),
+            Action::PluginsUpdate => "Update plug-ins".into(),
+            Action::RecentMessages => "Recent messages".into(),
+            Action::CloseTab => "Close tab".into(),
+            Action::RenameTab => "Rename tab".into(),
+            Action::RenamePane => "Rename pane".into(),
+            Action::PrevTab => "Previous tab".into(),
+            Action::NextTab => "Next tab".into(),
+            Action::TabOverview => "Tab overview".into(),
+            Action::SelectTab(n) => format!("Select tab {n}"),
+            Action::MovePanePrevTab => "Move pane to previous tab".into(),
+            Action::MovePaneNextTab => "Move pane to next tab".into(),
+            Action::BreakPane => "Break pane".into(),
+            Action::JoinPane => "Join pane".into(),
+            Action::MoveTabLeft => "Move tab left".into(),
+            Action::MoveTabRight => "Move tab right".into(),
+            Action::Layout(n) => format!("Layout {n}"),
+            Action::PresetSingle => "Preset single".into(),
+            Action::PresetSplitH => "Preset split horizontal".into(),
+            Action::PresetSplitV => "Preset split vertical".into(),
+            Action::PresetGrid => "Preset grid".into(),
+            Action::PresetMainVertical => "Preset main vertical".into(),
+            Action::PresetMainHorizontal => "Preset main horizontal".into(),
+            Action::ArrangeSingle => "Arrange single".into(),
+            Action::ArrangeSplit => "Arrange split".into(),
+            Action::ArrangeGrid => "Arrange grid".into(),
+            Action::ZoomPane => "Zoom pane".into(),
+            Action::FloatPane => "Float pane".into(),
+            Action::ResizeFloat(0) => "Resize float wider".into(),
+            Action::ResizeFloat(1) => "Resize float narrower".into(),
+            Action::ResizeFloat(2) => "Resize float taller".into(),
+            Action::ResizeFloat(_) => "Resize float shorter".into(),
+            Action::NewWindow => "New window".into(),
+            Action::Quit => "Quit".into(),
+            Action::OpenConfig => "Open config".into(),
+            Action::FullSettings => "Full settings".into(),
+            Action::CommandPalette => "Command palette".into(),
+            Action::PaletteFilterNext => "Palette filter next".into(),
+            Action::PaletteFilterPrev => "Palette filter previous".into(),
+            Action::ThemePicker => "Theme picker".into(),
+            Action::OpenSpace => "Open space".into(),
+            Action::DeleteSpace => "Delete space".into(),
+            Action::MovePaneToSpace => "Move pane to space".into(),
+            Action::SpaceRailFocus => "Space rail focus".into(),
+            Action::SpaceRailContextMenu => "Space rail context menu".into(),
+            Action::SpaceSettings => "Space settings".into(),
+            Action::UndoSpaceChange => "Undo space change".into(),
+            Action::SpaceRailNext => "Space rail next".into(),
+            Action::SpaceRailPrev => "Space rail previous".into(),
+            Action::SaveSpace => "Save space".into(),
+            Action::Find => "Find".into(),
+            Action::ClearScrollback => "Clear scrollback".into(),
+            Action::IncreaseFontSize => "Increase font size".into(),
+            Action::DecreaseFontSize => "Decrease font size".into(),
+            Action::ResetFontSize => "Reset font size".into(),
+            Action::Walkthrough => "Walkthrough".into(),
+            Action::WalkthroughReset => "Walkthrough reset".into(),
+            Action::Copy => "Copy".into(),
+            Action::Paste => "Paste".into(),
+            Action::SelectAll => "Select all".into(),
+            Action::ScrollLineUp => "Scroll line up".into(),
+            Action::ScrollLineDown => "Scroll line down".into(),
+            Action::Transparency => "Transparency".into(),
+            Action::ChromeLayout => "Chrome layout".into(),
+            Action::SidebarCollapse => "Sidebar collapse".into(),
         }
     }
 
@@ -698,6 +807,7 @@ impl Action {
             Action::NewWindow => "open a new OS window".into(),
             Action::Quit => "quit Prismattyc".into(),
             Action::OpenConfig => "edit the config file".into(),
+            Action::FullSettings => "open Full Settings".into(),
             Action::CommandPalette => "open the command palette".into(),
             Action::PaletteFilterNext => "next command-palette filter chip".into(),
             Action::PaletteFilterPrev => "previous command-palette filter chip".into(),
@@ -728,7 +838,7 @@ impl Action {
             Action::ScrollLineDown => "scroll history down one line".into(),
             Action::Transparency => "open transparency settings (graphite chrome only)".into(),
             Action::ChromeLayout => {
-                "choose the Bars or Sidebar layout (graphite chrome only)".into()
+                "layout: bars | sidebar — switch between Bars and Sidebar (graphite chrome)".into()
             }
             Action::SidebarCollapse => "collapse or expand the spaces sidebar".into(),
         }
@@ -744,16 +854,18 @@ pub enum ActionGroup {
     Layout,
     Spaces,
     ViewEdit,
+    Settings,
 }
 
 impl ActionGroup {
     /// Chip order in the palette.
-    pub const ALL: [ActionGroup; 5] = [
+    pub const ALL: [ActionGroup; 6] = [
         ActionGroup::Panes,
         ActionGroup::Tabs,
         ActionGroup::Layout,
         ActionGroup::Spaces,
         ActionGroup::ViewEdit,
+        ActionGroup::Settings,
     ];
 
     /// Chip label.
@@ -764,6 +876,7 @@ impl ActionGroup {
             ActionGroup::Layout => "Layout",
             ActionGroup::Spaces => "Spaces",
             ActionGroup::ViewEdit => "View & Edit",
+            ActionGroup::Settings => "Settings",
         }
     }
 }
@@ -814,7 +927,8 @@ impl Action {
             | Action::SelectTab(_)
             | Action::MoveTabLeft
             | Action::MoveTabRight => ActionGroup::Tabs,
-            Action::Layout(_)
+            Action::ChromeLayout
+            | Action::Layout(_)
             | Action::PresetSingle
             | Action::PresetSplitH
             | Action::PresetSplitV
@@ -841,17 +955,12 @@ impl Action {
             | Action::SpaceRailNext
             | Action::SpaceRailPrev
             | Action::SaveSpace => ActionGroup::Spaces,
-            Action::UpdateRestart
-            | Action::PluginsCheck
-            | Action::PluginsUpdate
-            | Action::RecentMessages
+            Action::RecentMessages
             | Action::NewWindow
             | Action::Quit
-            | Action::OpenConfig
             | Action::CommandPalette
             | Action::PaletteFilterNext
             | Action::PaletteFilterPrev
-            | Action::ThemePicker
             | Action::Find
             | Action::ClearScrollback
             | Action::IncreaseFontSize
@@ -864,9 +973,14 @@ impl Action {
             | Action::SelectAll
             | Action::ScrollLineUp
             | Action::ScrollLineDown
-            | Action::Transparency
-            | Action::ChromeLayout
             | Action::SidebarCollapse => ActionGroup::ViewEdit,
+            Action::FullSettings
+            | Action::ThemePicker
+            | Action::Transparency
+            | Action::OpenConfig
+            | Action::PluginsCheck
+            | Action::PluginsUpdate
+            | Action::UpdateRestart => ActionGroup::Settings,
         }
     }
 
@@ -934,6 +1048,9 @@ impl Action {
             Action::WalkthroughReset => {
                 Some("Deletes walkthrough.json. The caption restarts at the first step.")
             }
+            Action::FullSettings => Some(
+                "Configure appearance, layout, keys, multiplexer, plug-ins, and advanced options.",
+            ),
             Action::Transparency => Some(
                 "Writes the existing opacity keys. Listed in the palette only when chrome_style is graphite.",
             ),
@@ -1707,7 +1824,7 @@ pub fn default_chords(action: Action) -> Vec<&'static str> {
         | Action::DecreaseFontSize
         | Action::ResetFontSize => vec![],
         Action::Quit => vec!["super+q"],
-        Action::OpenConfig => vec![],
+        Action::OpenConfig | Action::FullSettings => vec![],
         Action::CommandPalette => vec!["ctrl+shift+p"],
         Action::PaletteFilterNext | Action::PaletteFilterPrev => vec![],
         Action::ThemePicker => vec!["ctrl+shift+,"],
@@ -2189,5 +2306,24 @@ mod detail_contract_tests {
         }
         assert_eq!(unshift('A'), 'a');
         assert_eq!(unshift('é'), 'é');
+    }
+
+    #[test]
+    fn every_action_has_sentence_case_human_title() {
+        for action in Action::all() {
+            let title = action.title();
+            assert!(!title.is_empty(), "{} has empty title", action.name());
+            assert!(
+                !title.contains('_'),
+                "{} title {title:?} must not contain underscores",
+                action.name()
+            );
+            let first = title.chars().next().expect("non-empty title");
+            assert!(
+                first.is_uppercase(),
+                "{} title {title:?} must start with an uppercase letter",
+                action.name()
+            );
+        }
     }
 }

@@ -221,7 +221,7 @@ case is how agent CLIs are installed: the real file has a versioned name
 
 The match needs the real executable, so a program that is a script does not
 match. A script run through `node`, `python`, `bash` or another interpreter
-reports its interpreter as the running program: a report naming `claude`
+reports its interpreter as the running program (`python3.12` and `perl5.34` count as `python` and `perl`): a report naming `claude`
 from such a process is not bound (`reported command does not match the
 running program`), and a link called `claude` that points at an interpreter
 is not trusted by that name. Agent CLIs that ship as scripts (some installs
@@ -240,15 +240,29 @@ started:
   names are fine.
 - `emacs`: `--eval`, `--execute`, `--funcall`, `--load`, `--script`, `-f`, `-l`.
 - `kak`: `-e`, `-E`.
-- `claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`, `agy`, `grok`: flags
-  that turn off permission prompts (`--dangerously-skip-permissions`,
-  `--yolo`, `--trust-all-tools`, `--always-approve`, `--force`,
-  `--permission-mode bypassPermissions`, `--ask-for-approval never`,
-  `--sandbox danger-full-access` and similar), flags that load code or
-  settings (`--settings`, `--mcp-config`, `--plugin-dir`, codex's `-c`) and
-  flags that widen what the agent may use without asking (`--allowed-tools`,
-  `--add-dir`). Resuming by session id, continuing, a model and a working
-  directory are fine.
+- `claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`, `agy`, `grok`: only
+  a resume of a session is replayed, so a list of what is allowed replaces a
+  list of what is not. These are fine: the resume or continue flag with an
+  optional session id (`claude --resume ID`, `codex resume ID`,
+  `kiro-cli chat --resume`, `gemini --resume`, `agy --continue`), a model
+  (`--model`) and, for `codex`, a working directory (`-C`). The value of a
+  flag is one plain word (letters, digits and `. _ : / @ + ~ -`). Everything
+  else is not replayed: a prompt (positional, `-p`, `--prompt-interactive`,
+  `codex exec`), `--append-system-prompt`, flags that turn off permission
+  prompts (`--dangerously-skip-permissions`, `--yolo`, `-a never`,
+  `-s danger-full-access`), flags that load code or settings (`--settings`,
+  `--mcp-config`, `-c`) and any flag a release adds that is not listed. A
+  value may be attached to a one-letter flag (`-Cdir`) and is held to the same
+  rule. A prompt or option you start an agent with is therefore not replayed
+  after a restart; add the agent to `resume_trusted` if you want that.
+
+A link named for one program that points at another gets the rules of both
+names, so `tig` linked to `nvim` is held to the `nvim` rules.
+
+A pane that was open while an agent updated itself is not resumed: the record
+names the file that ran, and after an update the command finds a newer file,
+which is not the same program as far as the match goes. Start the agent again
+in that pane.
 
 These rules are a guard against a record written by another process in the
 pane, not a sandbox. They apply only to the default list: a list you set in

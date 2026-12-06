@@ -4872,21 +4872,29 @@ impl ControlPlane {
     /// failure the panes keep running here and the error says why.
     #[cfg(any(unix, windows))]
     fn prepare_handoff(&mut self, binary: &Path) -> Result<(), ControlError> {
+        self.prepare_handoff_within(binary, crate::handoff::ENCODE_LIMIT)
+    }
+
+    /// [`Self::prepare_handoff`], refused once encoding the panes for the
+    /// record takes longer than `encode_limit`.
+    #[cfg(any(unix, windows))]
+    fn prepare_handoff_within(
+        &mut self,
+        binary: &Path,
+        encode_limit: Duration,
+    ) -> Result<(), ControlError> {
         let refuse = |message: String| ControlError::new(ControlErrorCode::InvalidRequest, message);
         if self.live.is_none() {
             return Err(refuse("this server has no live panes to hand over".into()));
         }
         let probe = crate::handoff::probe(binary)
             .map_err(|error| refuse(format!("live update refused: {error}")))?;
-        if !probe
-            .handoff_formats
-            .contains(&crate::handoff::HANDOFF_FORMAT)
-        {
+        let Some(format) = crate::handoff::record_format(&probe.handoff_formats) else {
             return Err(refuse(format!(
                 "live update refused: pmuxd {} cannot read this server's record",
                 probe.package_version
             )));
-        }
+        };
         let live = self.live.as_mut().expect("checked above");
         if let Err(error) = live.quiesce_for_handoff(crate::handoff::QUIESCE_TIMEOUT) {
             let resumed = live.resume_after_handoff();
@@ -4910,8 +4918,13 @@ impl ControlPlane {
         // this scrollback.
         self.flush_pane_logs();
         let live = self.live.as_mut().expect("checked above");
-        let panes = match live.export_handoff() {
-            Ok(panes) => panes,
+        // Encoded before any pane is given up: if that is too slow, the
+        // update is refused and the panes carry on here.
+        let exported = live.export_handoff(|panes| {
+            crate::handoff::encode_panes(panes, format, encode_limit).map_err(anyhow::Error::from)
+        });
+        let (panes, encoded) = match exported {
+            Ok(exported) => exported,
             Err(error) => {
                 let _ = live.resume_after_handoff();
                 // The flush above stopped the checkpoint worker; the panes stay
@@ -4933,6 +4946,8 @@ impl ControlPlane {
             binary: binary.to_owned(),
             workspace,
             panes,
+            format,
+            encoded,
         });
         Ok(())
     }
@@ -18527,6 +18542,81 @@ function Read-Exact([int]$Count) {
         live_inject_plane(sh_c(script))
     }
 
+    /// A stand-in for the new pmuxd that only answers the live-update probe
+    /// as this build does.
+    #[cfg(unix)]
+    fn probe_only_pmuxd(tag: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pmuxd-probe-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("pmuxd");
+        let reply = serde_json::to_string(&crate::handoff::ProbeReply::current()).unwrap();
+        fs::write(&binary, format!("#!/bin/sh\nprintf '%s' '{reply}'\n")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, binary)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_too_slow_to_prepare_refuses_the_update_and_the_panes_keep_running() {
+        let (mut plane, pane) = live_inject_fixture(
+            "printf 'BEFORE\\n'; while read -r line; do printf 'got-%s\\n' \"$line\"; done",
+        );
+        wait_spawn_then_quiet(&mut plane, pane, "BEFORE");
+        let child = plane.live.as_ref().unwrap().child_pid(pane);
+        let (dir, binary) = probe_only_pmuxd("slow");
+
+        let error = plane
+            .prepare_handoff_within(&binary, Duration::ZERO)
+            .unwrap_err();
+        assert!(
+            error.message.contains("took longer than"),
+            "{}",
+            error.message
+        );
+        assert!(!plane.handed_over, "a refused update hands nothing over");
+        assert!(plane.take_handoff().is_none());
+
+        // The same program still runs in the pane and still answers.
+        let live = plane.live.as_ref().unwrap();
+        assert_eq!(live.child_pid(pane), child);
+        live.write(pane, b"after\r".to_vec()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            plane.drain_for_test();
+            let screen = plane
+                .live
+                .as_ref()
+                .and_then(|live| live.content(pane))
+                .map(|content| content.lines.join("\n"))
+                .unwrap_or_default();
+            if screen.contains("got-after") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the pane stopped reading:\n{screen}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prepared_update_writes_the_compact_format_for_a_binary_that_reads_it() {
+        let (mut plane, pane) = live_inject_fixture("printf 'READY\\n'; exec sleep 999");
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        let (dir, binary) = probe_only_pmuxd("compact");
+        plane.prepare_handoff(&binary).unwrap();
+        let prepared = plane.take_handoff().unwrap();
+        assert_eq!(prepared.format, crate::handoff::HANDOFF_FORMAT);
+        let encoded = prepared.encoded[0].get();
+        assert!(encoded.contains("\"compact_tail\""), "{encoded}");
+        assert!(encoded.contains("\"tail\":[]"), "{encoded}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn dropping_the_server_ends_panes_while_a_connection_still_holds_the_plane() {
@@ -19680,7 +19770,7 @@ function Read-Exact([int]$Count) {
         let live = plane.live.as_mut().unwrap();
         live.quiesce_for_handoff(crate::handoff::QUIESCE_TIMEOUT)
             .unwrap();
-        let panes = live.export_handoff().unwrap();
+        let (panes, ()) = live.export_handoff(|_| Ok(())).unwrap();
         let record = crate::handoff::HandoffRecord {
             format: crate::handoff::HANDOFF_FORMAT,
             from_version: env!("CARGO_PKG_VERSION").into(),

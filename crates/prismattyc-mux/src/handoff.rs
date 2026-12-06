@@ -29,19 +29,45 @@ use crate::program_resume::ResumeRecord;
 #[cfg(any(unix, windows))]
 use crate::remote_size::SizeOwner;
 
-/// The record format this build writes and reads. Windows records name pane
-/// holders instead of descriptors, so they have their own number and a
-/// probe never mistakes one platform's server for the other's.
+/// The record format this build writes. Windows records name pane holders
+/// instead of descriptors, so they have their own numbers and a probe never
+/// mistakes one platform's server for the other's. This format carries pane
+/// output as base64 text (see [`CompactTail`]).
 #[cfg(not(windows))]
-pub const HANDOFF_FORMAT: u32 = 1;
+pub const HANDOFF_FORMAT: u32 = 3;
 #[cfg(windows)]
-pub const HANDOFF_FORMAT: u32 = 2;
+pub const HANDOFF_FORMAT: u32 = 4;
+
+/// The format before [`HANDOFF_FORMAT`]: the same record with pane output as
+/// JSON arrays of numbers. Still read, and still written for a binary that
+/// reads nothing newer, such as the release a rollback goes back to.
+#[cfg(not(windows))]
+pub const LEGACY_HANDOFF_FORMAT: u32 = 1;
+#[cfg(windows)]
+pub const LEGACY_HANDOFF_FORMAT: u32 = 2;
 
 /// The record formats this build can take over from. A server of the
 /// previous protocol generation hands its sessions over only to a binary
 /// that lists its format, so a change to the record keeps the previous
 /// format here, with its reader, until that generation is left behind.
-pub const READABLE_HANDOFF_FORMATS: &[u32] = &[HANDOFF_FORMAT];
+pub const READABLE_HANDOFF_FORMATS: &[u32] = &[HANDOFF_FORMAT, LEGACY_HANDOFF_FORMAT];
+
+/// The format to write for a binary that reads `readable`: the newest both
+/// sides know, or `None` when it reads neither of this build's formats.
+pub(crate) fn record_format(readable: &[u32]) -> Option<u32> {
+    [HANDOFF_FORMAT, LEGACY_HANDOFF_FORMAT]
+        .into_iter()
+        .find(|format| readable.contains(format))
+}
+
+/// Output a pane hands over from before its screen snapshot. The snapshot
+/// already holds the screen and scrollback; these frames only let a client
+/// that was attached catch up without a gap.
+pub(crate) const HANDOFF_LOG_WINDOW: usize = 256 * 1024;
+
+/// The longest preparing the record may take. Past it the update is refused
+/// while the panes can still go back to the running server.
+pub(crate) const ENCODE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Refuse a record this build cannot take over.
 pub(crate) fn check_format(format: u32) -> std::io::Result<()> {
@@ -103,6 +129,10 @@ pub(crate) struct PaneHandoff {
     /// The pane's output log. Frames after `snapshot_seq` are replayed onto
     /// the snapshot; all of them stay available to clients that catch up.
     pub tail: Vec<PaneLogFrame>,
+    /// From format 3, `tail` travels here with output as base64 text, and
+    /// `tail` itself is empty. Reading the record moves it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_tail: Option<CompactTail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logged_cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +147,187 @@ pub(crate) struct PaneHandoff {
     pub(crate) resume_distrust: Option<crate::program_resume::Distrust>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) resume_distrust_noted: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl PaneHandoff {
+    /// Keep the log frames the next server needs: every frame when there is
+    /// no snapshot to start from, otherwise those after the snapshot plus
+    /// about [`HANDOFF_LOG_WINDOW`] bytes of the newest before it. The newest
+    /// frame always stays, so the next server carries on the same numbering.
+    pub(crate) fn trim_log(&mut self, window: usize) {
+        if self.snapshot.is_none() {
+            return;
+        }
+        let mut kept_bytes = 0usize;
+        let mut first_kept = self.tail.len();
+        for (index, frame) in self.tail.iter().enumerate().rev() {
+            let needed = frame.seq > self.snapshot_seq || index + 1 == self.tail.len();
+            kept_bytes = kept_bytes.saturating_add(frame.event.byte_len());
+            if !needed && kept_bytes > window {
+                break;
+            }
+            first_kept = index;
+        }
+        self.tail.drain(..first_kept);
+    }
+
+    /// Carry the log as [`CompactTail`] for a record of [`HANDOFF_FORMAT`].
+    fn compact(&mut self) {
+        self.compact_tail = Some(CompactTail(std::mem::take(&mut self.tail)));
+    }
+
+    /// Put a [`CompactTail`] read from a record back into `tail`.
+    fn expand(&mut self) {
+        if let Some(CompactTail(frames)) = self.compact_tail.take() {
+            self.tail = frames;
+        }
+    }
+}
+
+/// A pane's log frames as a record of [`HANDOFF_FORMAT`] carries them:
+/// output as base64 text. As JSON numbers each byte took up to four
+/// characters, and a full 4 MiB log took over 14 MB.
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct CompactTail(pub Vec<PaneLogFrame>);
+
+#[cfg(any(unix, windows))]
+impl Serialize for CompactTail {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+
+        struct Frame<'a>(&'a PaneLogFrame);
+        impl Serialize for Frame<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use base64::Engine as _;
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("seq", &self.0.seq)?;
+                match &self.0.event {
+                    crate::pane_log::PaneEvent::Output { bytes } => map.serialize_entry(
+                        "output",
+                        &base64::engine::general_purpose::STANDARD.encode(bytes),
+                    )?,
+                    event => map.serialize_entry("event", event)?,
+                }
+                map.end()
+            }
+        }
+
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for frame in &self.0 {
+            seq.serialize_element(&Frame(frame))?;
+        }
+        seq.end()
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl<'de> Deserialize<'de> for CompactTail {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Frame(PaneLogFrame);
+        impl<'de> Deserialize<'de> for Frame {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Fields;
+                impl<'de> serde::de::Visitor<'de> for Fields {
+                    type Value = Frame;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a log frame with seq and output or event")
+                    }
+
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Frame, A::Error> {
+                        use base64::Engine as _;
+                        use serde::de::Error as _;
+                        let mut seq = None;
+                        let mut event = None;
+                        while let Some(key) = map.next_key::<String>()? {
+                            match key.as_str() {
+                                "seq" => seq = Some(map.next_value()?),
+                                "output" => {
+                                    let text: String = map.next_value()?;
+                                    let bytes = base64::engine::general_purpose::STANDARD
+                                        .decode(text)
+                                        .map_err(A::Error::custom)?;
+                                    event = Some(crate::pane_log::PaneEvent::Output { bytes });
+                                }
+                                "event" => event = Some(map.next_value()?),
+                                _ => {
+                                    map.next_value::<serde::de::IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        Ok(Frame(PaneLogFrame {
+                            seq: seq.ok_or_else(|| A::Error::missing_field("seq"))?,
+                            event: event.ok_or_else(|| A::Error::missing_field("output"))?,
+                        }))
+                    }
+                }
+                deserializer.deserialize_map(Fields)
+            }
+        }
+
+        let frames = Vec::<Frame>::deserialize(deserializer)?;
+        Ok(Self(frames.into_iter().map(|Frame(frame)| frame).collect()))
+    }
+}
+
+/// Each pane's part of a record of `format`, encoded while the panes can
+/// still go back to the running server. Trims each log to what the next
+/// server needs. Fails, and the update is refused, once encoding has taken
+/// longer than `limit`.
+#[cfg(any(unix, windows))]
+pub(crate) fn encode_panes(
+    panes: &mut [KeptPane],
+    format: u32,
+    limit: std::time::Duration,
+) -> std::io::Result<Vec<Box<serde_json::value::RawValue>>> {
+    let started = std::time::Instant::now();
+    let mut encoded = Vec::with_capacity(panes.len());
+    for kept in panes.iter_mut() {
+        #[cfg(unix)]
+        let pane = &mut kept.0;
+        #[cfg(windows)]
+        let pane = kept;
+        pane.trim_log(HANDOFF_LOG_WINDOW);
+        if format == HANDOFF_FORMAT {
+            pane.compact();
+        }
+        let text = serde_json::to_string(&*pane).map_err(std::io::Error::other)?;
+        // The record now carries the frames; the copy here is not needed.
+        pane.tail = Vec::new();
+        pane.compact_tail = None;
+        encoded
+            .push(serde_json::value::RawValue::from_string(text).map_err(std::io::Error::other)?);
+        if started.elapsed() > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "preparing the panes for the new server took longer than {}s",
+                    limit.as_secs()
+                ),
+            ));
+        }
+    }
+    Ok(encoded)
+}
+
+/// A record as written: [`HandoffRecord`] with each pane already encoded by
+/// [`encode_panes`].
+#[cfg(any(unix, windows))]
+#[derive(Serialize)]
+struct WireRecord<'a> {
+    format: u32,
+    from_version: &'a str,
+    #[cfg(unix)]
+    listener_fd: i32,
+    #[cfg(unix)]
+    lock_fd: i32,
+    workspace: &'a crate::workspace::Workspace,
+    panes: &'a [Box<serde_json::value::RawValue>],
 }
 
 /// pmuxd prints a [`ProbeReply`] as JSON and exits when started with this
@@ -217,7 +428,7 @@ pub(crate) struct HandoffRecord {
 #[cfg(unix)]
 pub(crate) fn write_record(
     dir: &std::path::Path,
-    record: &HandoffRecord,
+    record: &impl Serialize,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::io::{Seek, Write};
 
@@ -242,21 +453,41 @@ pub(crate) fn write_record(
             );
         }
     }
-    let mut file = file?;
+    let file = file?;
     std::fs::remove_file(&path)?;
-    serde_json::to_writer(&mut file, record).map_err(std::io::Error::other)?;
+    let mut file = write_buffered(file, record)?;
     file.flush()?;
     file.rewind()?;
     Ok(file.into())
+}
+
+/// `record` as JSON into `sink`, buffered: serde_json writes each token on
+/// its own, and unbuffered a large record took one system call per token.
+#[cfg(any(unix, windows))]
+fn write_buffered<W: std::io::Write>(sink: W, record: &impl Serialize) -> std::io::Result<W> {
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, sink);
+    serde_json::to_writer(&mut writer, record).map_err(std::io::Error::other)?;
+    writer.into_inner().map_err(|error| error.into_error())
 }
 
 /// Read and check the record a previous server left on `fd`.
 #[cfg(unix)]
 pub(crate) fn read_record(fd: std::os::fd::OwnedFd) -> std::io::Result<HandoffRecord> {
     let file = std::fs::File::from(fd);
-    let record: HandoffRecord = serde_json::from_reader(std::io::BufReader::new(file))
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let record: HandoffRecord =
+        serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, file))
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    checked(record)
+}
+
+/// `record` once its format is one this build reads, with its pane logs
+/// back in `tail`.
+#[cfg(any(unix, windows))]
+fn checked(mut record: HandoffRecord) -> std::io::Result<HandoffRecord> {
     check_format(record.format)?;
+    for pane in &mut record.panes {
+        pane.expand();
+    }
     Ok(record)
 }
 
@@ -300,7 +531,12 @@ pub(crate) const QUIESCE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 pub struct PreparedHandoff {
     pub(crate) binary: std::path::PathBuf,
     pub(crate) workspace: crate::workspace::Workspace,
+    /// The panes given up; their logs are already in `encoded`.
     pub(crate) panes: Vec<KeptPane>,
+    /// The record format the new binary reads.
+    pub(crate) format: u32,
+    /// Each pane's part of the record, from [`encode_panes`].
+    pub(crate) encoded: Vec<Box<serde_json::value::RawValue>>,
 }
 
 /// Exec the new pmuxd in this process with every pane, the listening socket
@@ -330,17 +566,13 @@ pub fn exec(
         if let Err(error) = prepared.workspace.write(socket) {
             eprintln!("pmuxd: workspace not saved before the live update: {error:#}");
         }
-        let record = HandoffRecord {
-            format: HANDOFF_FORMAT,
-            from_version: env!("CARGO_PKG_VERSION").to_string(),
+        let record = WireRecord {
+            format: prepared.format,
+            from_version: env!("CARGO_PKG_VERSION"),
             listener_fd: listener.as_raw_fd(),
             lock_fd: lock.as_raw_fd(),
-            workspace: prepared.workspace,
-            panes: prepared
-                .panes
-                .iter()
-                .map(|(pane, _)| pane.clone())
-                .collect(),
+            workspace: &prepared.workspace,
+            panes: &prepared.encoded,
         };
         let dir = socket.parent().unwrap_or(std::path::Path::new("/tmp"));
         let record_fd = write_record(dir, &record)?;
@@ -470,10 +702,10 @@ pub const FILE_ARG: &str = "--handoff-file";
 #[cfg(windows)]
 pub(crate) fn write_record_file(
     dir: &std::path::Path,
-    record: &HandoffRecord,
+    record: &impl Serialize,
 ) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("pmuxd-handoff-{}.json", std::process::id()));
-    let bytes = serde_json::to_vec(record).map_err(std::io::Error::other)?;
+    let bytes = write_buffered(Vec::new(), record)?;
     crate::private_fs::write(&path, &bytes)?;
     Ok(path)
 }
@@ -485,8 +717,7 @@ pub(crate) fn read_record_file(path: &std::path::Path) -> std::io::Result<Handof
     let _ = std::fs::remove_file(path);
     let record: HandoffRecord = serde_json::from_slice(&bytes?)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    check_format(record.format)?;
-    Ok(record)
+    checked(record)
 }
 
 /// The new Windows server's arguments: the record file first, then this
@@ -519,11 +750,11 @@ pub fn start_successor(
     if let Err(error) = prepared.workspace.write(socket) {
         eprintln!("pmuxd: workspace not saved before the live update: {error:#}");
     }
-    let record = HandoffRecord {
-        format: HANDOFF_FORMAT,
-        from_version: env!("CARGO_PKG_VERSION").to_string(),
-        workspace: prepared.workspace,
-        panes: prepared.panes,
+    let record = WireRecord {
+        format: prepared.format,
+        from_version: env!("CARGO_PKG_VERSION"),
+        workspace: &prepared.workspace,
+        panes: &prepared.encoded,
     };
     let dir = socket
         .parent()
@@ -588,6 +819,250 @@ pub fn adopt_file(path: &std::path::Path, socket: &std::path::Path) -> anyhow::R
         resumes,
         from_version: record.from_version,
     })
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod record_tests {
+    use super::*;
+    use crate::pane_log::PaneEvent;
+
+    fn output(seq: u64, bytes: Vec<u8>) -> PaneLogFrame {
+        PaneLogFrame {
+            seq,
+            event: PaneEvent::Output { bytes },
+        }
+    }
+
+    fn pane(tail: Vec<PaneLogFrame>, snapshot_seq: Option<u64>) -> PaneHandoff {
+        PaneHandoff {
+            pane_id: 7,
+            #[cfg(unix)]
+            fd: -1,
+            #[cfg(windows)]
+            holder: crate::pty_holder::HolderEndpoint::default(),
+            pid: None,
+            exited: true,
+            cols: 80,
+            rows: 24,
+            outer_rows: 24,
+            cell_px: (8, 16),
+            revision: 1,
+            hive_cell: None,
+            snapshot: snapshot_seq.map(|_| {
+                prismattyc_emulator::Emulator::new(80, 24, 100)
+                    .export_state()
+                    .unwrap()
+            }),
+            snapshot_seq: snapshot_seq.unwrap_or(0),
+            tail,
+            compact_tail: None,
+            logged_cwd: None,
+            size_owner: None,
+            resume_token: None,
+            resume_record: None,
+            resume_times: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn kept(pane: PaneHandoff) -> KeptPane {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        (pane, file.into())
+    }
+    #[cfg(windows)]
+    fn kept(pane: PaneHandoff) -> KeptPane {
+        pane
+    }
+
+    fn workspace() -> crate::workspace::Workspace {
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "next_ids": {"session": 1, "window": 1, "pane": 1},
+            "sessions": [],
+            "view": null,
+        }))
+        .unwrap()
+    }
+
+    /// The record `panes` make in `format`, as the next server reads it.
+    fn through_a_record(panes: Vec<PaneHandoff>, format: u32) -> (Vec<u8>, HandoffRecord) {
+        let mut kept: Vec<KeptPane> = panes.into_iter().map(kept).collect();
+        let encoded = encode_panes(&mut kept, format, ENCODE_LIMIT).unwrap();
+        let workspace = workspace();
+        let record = WireRecord {
+            format,
+            from_version: "9.9.9",
+            #[cfg(unix)]
+            listener_fd: 3,
+            #[cfg(unix)]
+            lock_fd: 4,
+            workspace: &workspace,
+            panes: &encoded,
+        };
+        let bytes = write_buffered(Vec::new(), &record).unwrap();
+        let read = checked(serde_json::from_slice(&bytes).unwrap()).unwrap();
+        (bytes, read)
+    }
+
+    fn every_byte_and_an_event() -> Vec<PaneLogFrame> {
+        vec![
+            output(10, (0..=255).collect()),
+            PaneLogFrame {
+                seq: 11,
+                event: PaneEvent::Title {
+                    text: "build".into(),
+                },
+            },
+            output(12, b"\x1b[31mred\x1b[0m\r\n".to_vec()),
+            output(13, Vec::new()),
+        ]
+    }
+
+    #[test]
+    fn the_compact_record_carries_every_byte_and_event_through() {
+        let frames = every_byte_and_an_event();
+        let (bytes, read) = through_a_record(vec![pane(frames.clone(), None)], HANDOFF_FORMAT);
+        assert_eq!(read.format, HANDOFF_FORMAT);
+        assert_eq!(read.panes[0].tail, frames);
+        assert_eq!(read.panes[0].compact_tail, None);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains("\"output\":\""),
+            "output travels as text: {text}"
+        );
+    }
+
+    #[test]
+    fn an_older_binary_gets_the_legacy_record_it_reads() {
+        let frames = every_byte_and_an_event();
+        let (bytes, read) =
+            through_a_record(vec![pane(frames.clone(), None)], LEGACY_HANDOFF_FORMAT);
+        assert_eq!(read.panes[0].tail, frames);
+        // The shape the previous release reads: output as numbers in `tail`,
+        // and no field it does not know.
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let pane = &value["panes"][0];
+        assert!(pane.get("compact_tail").is_none(), "{pane}");
+        assert_eq!(pane["tail"][0]["event"]["bytes"][255], 255, "{pane}");
+    }
+
+    #[test]
+    fn a_full_log_takes_about_its_own_size_in_the_record() {
+        // A pane with no snapshot hands over its whole log: 4 MiB of output.
+        let chunk: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let frames: Vec<PaneLogFrame> = (1..=64).map(|seq| output(seq, chunk.clone())).collect();
+        let logged = 64 * chunk.len();
+        let (bytes, read) = through_a_record(vec![pane(frames, None)], HANDOFF_FORMAT);
+        assert_eq!(read.panes[0].tail.len(), 64);
+        // base64 is 4/3; numbers took up to four characters a byte.
+        assert!(
+            bytes.len() < logged * 3 / 2,
+            "{} bytes of record for {logged} bytes of output",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn writing_a_record_takes_a_handful_of_writes() {
+        struct Counting(usize);
+        impl std::io::Write for Counting {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let chunk: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let frames: Vec<PaneLogFrame> = (1..=16).map(|seq| output(seq, chunk.clone())).collect();
+        let mut kept = vec![kept(pane(frames, None))];
+        let encoded = encode_panes(&mut kept, LEGACY_HANDOFF_FORMAT, ENCODE_LIMIT).unwrap();
+        let workspace = workspace();
+        let record = WireRecord {
+            format: LEGACY_HANDOFF_FORMAT,
+            from_version: "9.9.9",
+            #[cfg(unix)]
+            listener_fd: 3,
+            #[cfg(unix)]
+            lock_fd: 4,
+            workspace: &workspace,
+            panes: &encoded,
+        };
+        let sink = write_buffered(Counting(0), &record).unwrap();
+        // About 3.5 MB of JSON numbers in 1 MiB writes.
+        assert!(sink.0 <= 8, "{} writes", sink.0);
+    }
+
+    #[test]
+    fn a_pane_with_a_snapshot_hands_over_only_recent_output() {
+        let chunk = vec![b'x'; 16 * 1024];
+        let frames: Vec<PaneLogFrame> = (1..=256).map(|seq| output(seq, chunk.clone())).collect();
+        let mut kept_pane = pane(frames, Some(256));
+        kept_pane.trim_log(HANDOFF_LOG_WINDOW);
+        let kept_bytes: usize = kept_pane.tail.iter().map(|f| f.event.byte_len()).sum();
+        assert!(kept_bytes <= HANDOFF_LOG_WINDOW, "{kept_bytes}");
+        assert!(
+            kept_bytes + chunk.len() > HANDOFF_LOG_WINDOW,
+            "{kept_bytes}"
+        );
+        // The newest frames, ending with the last, so numbering carries on.
+        let seqs: Vec<u64> = kept_pane.tail.iter().map(|f| f.seq).collect();
+        assert_eq!(seqs.last(), Some(&256));
+        assert!(
+            seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "{seqs:?}"
+        );
+    }
+
+    #[test]
+    fn frames_the_snapshot_does_not_hold_are_all_handed_over() {
+        let chunk = vec![b'x'; 64 * 1024];
+        let frames: Vec<PaneLogFrame> = (1..=16).map(|seq| output(seq, chunk.clone())).collect();
+        // The snapshot is at 4: frames 5 to 16 replay onto it.
+        let mut after = pane(frames.clone(), Some(4));
+        after.trim_log(HANDOFF_LOG_WINDOW);
+        assert_eq!(after.tail.first().map(|f| f.seq), Some(5));
+        // No snapshot: the whole log rebuilds the screen.
+        let mut whole = pane(frames.clone(), None);
+        whole.trim_log(HANDOFF_LOG_WINDOW);
+        assert_eq!(whole.tail, frames);
+    }
+
+    #[test]
+    fn the_newest_frame_stays_even_when_it_alone_is_over_the_window() {
+        let mut big = pane(
+            vec![
+                output(1, vec![b'a'; 8]),
+                output(2, vec![b'b'; HANDOFF_LOG_WINDOW * 2]),
+            ],
+            Some(2),
+        );
+        big.trim_log(HANDOFF_LOG_WINDOW);
+        let seqs: Vec<u64> = big.tail.iter().map(|f| f.seq).collect();
+        assert_eq!(seqs, [2]);
+    }
+
+    #[test]
+    fn encoding_past_its_limit_is_refused() {
+        let mut kept = vec![kept(pane(every_byte_and_an_event(), None))];
+        let error = encode_panes(&mut kept, HANDOFF_FORMAT, std::time::Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn the_newest_format_both_sides_read_is_written() {
+        assert_eq!(
+            record_format(&[LEGACY_HANDOFF_FORMAT, HANDOFF_FORMAT]),
+            Some(HANDOFF_FORMAT)
+        );
+        assert_eq!(
+            record_format(&[LEGACY_HANDOFF_FORMAT]),
+            Some(LEGACY_HANDOFF_FORMAT)
+        );
+        assert_eq!(record_format(&[HANDOFF_FORMAT + 2]), None);
+        assert_eq!(record_format(&[]), None);
+    }
 }
 
 #[cfg(test)]

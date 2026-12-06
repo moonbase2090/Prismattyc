@@ -872,6 +872,7 @@ impl LivePane {
             snapshot,
             snapshot_seq,
             tail: self.log.frames(),
+            compact_tail: None,
             logged_cwd: self.logged_cwd.clone(),
             size_owner: self.size_owner,
             resume_token,
@@ -1747,12 +1748,14 @@ impl LiveRuntime {
 
     /// Give every pane up for a live update, after
     /// [`LiveRuntime::quiesce_for_handoff`]. Each record comes with a duplicate
-    /// of its PTY master; the programs keep running. On an error nothing has
+    /// of its PTY master; the programs keep running. `encode` sees the records
+    /// before any pane is given up. On an error from it or here nothing has
     /// been given up.
     #[cfg(unix)]
-    pub(crate) fn export_handoff(
+    pub(crate) fn export_handoff<T>(
         &mut self,
-    ) -> Result<Vec<(crate::handoff::PaneHandoff, std::os::fd::OwnedFd)>> {
+        encode: impl FnOnce(&mut [crate::handoff::KeptPane]) -> Result<T>,
+    ) -> Result<(Vec<crate::handoff::KeptPane>, T)> {
         use std::os::fd::AsRawFd;
 
         let mut ids: Vec<u64> = self.panes.keys().copied().collect();
@@ -1766,6 +1769,7 @@ impl LiveRuntime {
                 .with_context(|| format!("keep the PTY of pane {id}"))?;
             out.push((pane.export_pane_handoff(*id, master.as_raw_fd()), master));
         }
+        let encoded = encode(&mut out)?;
         for id in ids {
             if let Some(mut pane) = self.panes.remove(&id) {
                 // The program keeps running for the next server. Drop joins
@@ -1774,15 +1778,19 @@ impl LiveRuntime {
             }
         }
         self.watch.note();
-        Ok(out)
+        Ok((out, encoded))
     }
 
     /// Give every Windows pane up for a live update, after
     /// [`LiveRuntime::quiesce_for_handoff`]: each record names the pane's
     /// holder, and each holder is told to keep its program for the next
-    /// server. On an error nothing has been given up.
+    /// server. `encode` sees the records before any pane is given up. On an
+    /// error from it or here nothing has been given up.
     #[cfg(windows)]
-    pub(crate) fn export_handoff(&mut self) -> Result<Vec<crate::handoff::KeptPane>> {
+    pub(crate) fn export_handoff<T>(
+        &mut self,
+        encode: impl FnOnce(&mut [crate::handoff::KeptPane]) -> Result<T>,
+    ) -> Result<(Vec<crate::handoff::KeptPane>, T)> {
         let mut ids: Vec<u64> = self.panes.keys().copied().collect();
         ids.sort_unstable();
         let mut out = Vec::with_capacity(ids.len());
@@ -1795,6 +1803,7 @@ impl LiveRuntime {
             };
             out.push(pane.export_pane_handoff(*id, endpoint));
         }
+        let encoded = encode(&mut out)?;
         for id in ids {
             if let Some(mut pane) = self.panes.remove(&id) {
                 if let Some(holder) = pane.holder.as_ref().filter(|_| pane.child_alive()) {
@@ -1808,7 +1817,7 @@ impl LiveRuntime {
             }
         }
         self.watch.note();
-        Ok(out)
+        Ok((out, encoded))
     }
 
     /// Take over Windows panes from a live update by reconnecting to their
@@ -3481,7 +3490,7 @@ mod handoff_tests {
     fn hand_over(mut old: LiveRuntime) -> LiveRuntime {
         old.quiesce_for_handoff(Duration::from_secs(5))
             .expect("quiesce");
-        let panes = old.export_handoff().expect("export");
+        let (panes, ()) = old.export_handoff(|_| Ok(())).expect("export");
         drop(old);
         // The record survives a round trip through its wire form.
         let panes = panes
@@ -3575,7 +3584,7 @@ mod handoff_tests {
         old.write(1, b"go\n".to_vec()).expect("write");
         old.quiesce_for_handoff(Duration::from_secs(5))
             .expect("quiesce");
-        let panes = old.export_handoff().expect("export");
+        let (panes, ()) = old.export_handoff(|_| Ok(())).expect("export");
         drop(old);
         // Wait, with no server reading, until the program's output is in the PTY.
         {
@@ -3643,7 +3652,7 @@ mod handoff_tests {
         let second = old.child_pid(2).expect("pid");
         old.quiesce_for_handoff(Duration::from_secs(5))
             .expect("quiesce");
-        let mut panes = old.export_handoff().expect("export");
+        let (mut panes, ()) = old.export_handoff(|_| Ok(())).expect("export");
         drop(old);
         // Damage pane 2's record: no program pid.
         for (record, _) in &mut panes {

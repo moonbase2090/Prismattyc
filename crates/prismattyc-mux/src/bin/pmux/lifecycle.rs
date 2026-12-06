@@ -153,9 +153,43 @@ fn shutdown_idle(paths: &Paths, client: &mut Client, client_id: u64) -> Result<(
     Ok(())
 }
 
+/// How long a restart waits for the running server to list its sessions.
+/// Each read gives up after its own timeout, so this allows several, as a
+/// server writing a live-update record can take a while.
+const SESSION_READ_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a server may be slow to list its sessions before the restart
+/// says it is waiting. A brief delay says nothing.
+const SESSION_READ_QUIET: Duration = Duration::from_secs(5);
+
+/// [`SESSION_READ_WAIT`], or `PMUX_SESSION_READ_WAIT_MS` when set (tests
+/// use a short wait to prove a busy server is still reported).
+fn session_read_wait() -> Duration {
+    std::env::var("PMUX_SESSION_READ_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(SESSION_READ_WAIT, Duration::from_millis)
+}
+
+/// Why the running server may not answer: a live update of it is under way,
+/// by its update record. That server keeps its sessions while it hands them
+/// over, so another restart now would only get in the way.
+fn update_under_way(paths: &Paths) -> Option<String> {
+    use prismattyc_mux::update_record::{load, Loaded, Phase};
+    match load(&paths.socket) {
+        Loaded::Record(record) if record.phase == Phase::Trial => Some(format!(
+            "A live update of the pmux server from {} to {} is under way: the sessions keep running while they are handed over. Try again once it has finished.",
+            record.from_version, record.to_version
+        )),
+        _ => None,
+    }
+}
+
 fn running_sessions(paths: &Paths, previous: bool) -> Result<Vec<(u64, String)>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let started = Instant::now();
+    let deadline = started + session_read_wait();
     let mut delay = Duration::from_millis(25);
+    let mut said_waiting = false;
     loop {
         let held = prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket)?;
         let result = match probe_socket_liveness(&paths.socket) {
@@ -177,12 +211,22 @@ fn running_sessions(paths: &Paths, previous: bool) -> Result<Vec<(u64, String)>>
             Err(error) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if !held || remaining.is_zero() {
+                    if let Some(under_way) = update_under_way(paths) {
+                        return Err(error).context(under_way);
+                    }
                     let holder = if held {
                         prismattyc_mux::daemon_lock::DaemonLock::holder_description(&paths.socket)
                     } else {
                         "the daemon".into()
                     };
                     return Err(error).context(format!("Could not read running sessions from {holder}. Wait for the daemon to respond and retry. No sessions were stopped."));
+                }
+                if !said_waiting && started.elapsed() >= SESSION_READ_QUIET {
+                    said_waiting = true;
+                    eprintln!(
+                        "pmux: the pmux server is busy; waiting up to {}s for its sessions",
+                        session_read_wait().as_secs()
+                    );
                 }
                 std::thread::sleep(delay.min(remaining));
                 delay = (delay * 2).min(Duration::from_millis(250));

@@ -345,3 +345,95 @@ fn a_retried_trial_restores_the_workspace_saved_before_the_hand_over() {
         root.log()
     );
 }
+
+/// A server that is busy, as one writing a live-update record is: it holds
+/// its lock and its listener queues connections, but nothing answers.
+struct Paused(libc::pid_t);
+
+impl Paused {
+    fn pause(server: &Child) -> Self {
+        let pid = server.id() as libc::pid_t;
+        // SAFETY: stops this test's own child; `Drop` continues it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        Self(pid)
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        // SAFETY: continues this test's own child.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+/// `pmux restart --daemon --plan`, with its stderr read line by line.
+fn planned_restart(root: &Root, env: &[(&str, &str)]) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pmux"));
+    root.isolate(&mut command);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    prismattyc_process::spawn(
+        command
+            .arg("--socket")
+            .arg(root.socket())
+            .args(["restart", "--daemon", "--plan"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .expect("run pmux restart")
+}
+
+#[test]
+fn a_restart_waits_for_a_busy_server_past_one_read_and_then_reads_its_sessions() {
+    let root = Root::new("busy-read");
+    let server = root.start();
+    let paused = Paused::pause(&server);
+    let mut restart = planned_restart(&root, &[]);
+    // The restart says it is waiting once the server has been silent for
+    // 5 s, longer than a read's own timeout and as long as a restart used to
+    // wait in all. Continue the server only then, so the sessions can come
+    // only from a read after that.
+    let mut stderr = std::io::BufReader::new(restart.stderr.take().unwrap());
+    let mut said = String::new();
+    loop {
+        let mut line = String::new();
+        let read = stderr.read_line(&mut line).unwrap();
+        said.push_str(&line);
+        if read == 0 || line.contains("busy; waiting") {
+            break;
+        }
+    }
+    assert!(said.contains("busy; waiting"), "{said}");
+    drop(paused);
+    let output = restart.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said}{stdout}");
+    let plan: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(plan["status"], "planned", "{plan}");
+    assert_eq!(plan["sessions"].as_array().map(Vec::len), Some(1), "{plan}");
+    root.stop(server);
+}
+
+#[test]
+fn a_server_busy_with_a_live_update_is_reported_as_one() {
+    let root = Root::new("busy-update");
+    let server = root.start();
+    let mut trial = Record::new("1.0.0", "1.0.1", None);
+    trial.phase = Phase::Trial;
+    update_record::write(&root.socket(), &trial).unwrap();
+    let paused = Paused::pause(&server);
+    let restart = planned_restart(&root, &[("PMUX_SESSION_READ_WAIT_MS", "1")]);
+    let output = restart.wait_with_output().unwrap();
+    drop(paused);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("A live update of the pmux server from 1.0.0 to 1.0.1 is under way"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("No sessions were stopped"), "{stderr}");
+    update_record::remove(&root.socket()).unwrap();
+    root.stop(server);
+}

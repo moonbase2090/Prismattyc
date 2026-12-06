@@ -531,7 +531,10 @@ pub(crate) const QUIESCE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 pub struct PreparedHandoff {
     pub(crate) binary: std::path::PathBuf,
     pub(crate) workspace: crate::workspace::Workspace,
-    /// The panes given up; their logs are already in `encoded`.
+    /// The panes given up; their logs are already in `encoded`. On unix
+    /// their PTY masters stay open across the exec; a Windows record names
+    /// each holder, so nothing more is needed from them there.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) panes: Vec<KeptPane>,
     /// The record format the new binary reads.
     pub(crate) format: u32,

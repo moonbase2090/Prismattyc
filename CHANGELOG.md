@@ -29,6 +29,8 @@ This release also carries every change listed under 0.3.92, which was tagged but
 
 ### Fixed
 
+- A live update of the pmux server with many sessions now hands them over in seconds. The server used to write each pane's whole output log as JSON numbers, one small write at a time; with about 60 sessions that took tens of minutes, and the server did not answer meanwhile. Pane output now travels compactly, a pane with a saved screen hands over only its recent output, and an update whose preparation takes over 10 seconds is refused with the sessions left running. This applies from the release after this one is installed: the server being updated writes the record.
+- `pmux restart`, and the update that runs it, now waits up to 20 seconds for a busy server to list its sessions, and says so after 5. If a live update of that server is already under way, it says that instead of reporting that the sessions could not be read.
 - On macOS and Linux, a program in a pane that ignores the hangup no longer keeps running after the pmux server stops. A client still connected at that moment, such as an attached window, used to keep the server from ending its panes. Ending a pane also no longer waits 50 ms when its program exits on the hangup.
 
 ## [0.3.92] - 2026-12-06

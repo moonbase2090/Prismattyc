@@ -2279,7 +2279,7 @@ pub(super) fn handle_key(
         match panel.input_key_resolved(&logical, host.modifiers, event.repeat, actions) {
             InputResult::Paste => {
                 if let Ok(text) =
-                    arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text())
+                    crate::clipboard_open::open().and_then(|mut clipboard| clipboard.get_text())
                 {
                     panel.paste(&text);
                 }

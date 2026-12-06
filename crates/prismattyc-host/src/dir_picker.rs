@@ -551,7 +551,7 @@ pub(super) fn handle_key(host: &mut HostState, event: &winit::event::KeyEvent) -
     let text = text_action(host, event);
     if overlay.is_none() && text == Some("paste") {
         if host.clipboard.is_none() {
-            host.clipboard = arboard::Clipboard::new().ok();
+            host.clipboard = crate::clipboard_open::open().ok();
         }
         if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
             host.dir_picker

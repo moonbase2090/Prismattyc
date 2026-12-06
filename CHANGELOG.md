@@ -2,9 +2,16 @@
 
 ## [Unreleased]
 
+## [0.3.92] - 2026-12-06
+
+### Changed
+
+- A live update of the pmux server now keeps a durable record of how far it got, beside the control socket, and every server start reads it. An update cut off during the hand-over, for example by the machine stopping, is no longer forgotten: the new release's first fresh start restores the workspace saved just before the hand-over, and a second failed start is logged for rollback.
+
 ### Fixed
 
 - `pmux stop` lets a server with many open panes finish shutting down. It used to kill the server about four seconds after asking it to stop, while its panes were still closing, so the server was recorded as crashed and the next `pmux up` reported that crash as its own failed start. The server now closes its panes together, `pmux stop` waits up to 30 seconds after the server accepts the stop and 15 after TERM, and `pmux up` counts only a crash of a server started for that start. Two `pmux up` calls that overlap both report the failed start; one of them used to wait 30 seconds and say only that the socket was not ready. Once every caller has reported it, the next `pmux up` does not report it again. Past 32 waiting calls, a new `pmux up` is refused instead of dropping one that still waits. If the server exits during the wait and another one takes over the socket, `pmux stop` leaves the new one running and keeps its pidfile.
+- On Linux, a one-finger tap on a touchscreen now acts as a left click where the finger came down, so tapping a tab, button or prompt works, including on phones in the browser try page. A drag, a second finger or a cancelled touch still sends nothing, and other systems keep their own touch handling.
 
 ## [0.3.91] - 2026-12-05
 

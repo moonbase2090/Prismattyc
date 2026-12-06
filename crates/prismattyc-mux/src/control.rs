@@ -10120,29 +10120,31 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         };
+        let pong = |stream: &mut UnixStream| {
+            assert!(matches!(
+                request(stream, &ping).body,
+                ControlResponseBody::Ok {
+                    response: ControlResponseData::Pong
+                }
+            ));
+        };
 
         let mut first = UnixStream::connect(server.path()).unwrap();
-        let first_pong = request(&mut first, &ping);
-        assert!(matches!(
-            first_pong.body,
-            ControlResponseBody::Ok {
-                response: ControlResponseData::Pong
-            }
-        ));
-        let one_client = published_fd_used(&budget);
+        pong(&mut first);
+        assert!(published_fd_used(&budget) > 0);
 
+        // The count covers the whole process, and other tests in this binary
+        // open and close files at the same time, so two samples cannot be
+        // compared. A stale marker can: nothing but this server writes this
+        // file, and the next client must replace the marker before its pong.
+        fs::write(&budget, "0 0\n").unwrap();
         let mut second = UnixStream::connect(server.path()).unwrap();
-        let second_pong = request(&mut second, &ping);
-        assert!(matches!(
-            second_pong.body,
-            ControlResponseBody::Ok {
-                response: ControlResponseData::Pong
-            }
-        ));
-        let two_clients = published_fd_used(&budget);
+        pong(&mut second);
+        let refreshed = published_fd_used(&budget);
+        // Both ends of both connections were open when it was sampled.
         assert!(
-            two_clients > one_client,
-            "one client published {one_client}, two published {two_clients}"
+            refreshed >= 4,
+            "the second client left the count at {refreshed}"
         );
         drop(second);
         drop(first);

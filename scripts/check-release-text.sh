@@ -280,6 +280,7 @@ expand_artifact_text() {
 import io
 import os
 import pathlib
+import re
 import sys
 import tarfile
 import zipfile
@@ -287,9 +288,10 @@ import zipfile
 src = pathlib.Path(sys.argv[1])
 out = pathlib.Path(sys.argv[2])
 MAX_DEPTH = 8
-MAX_BYTES = int(os.environ.get("RELEASE_TEXT_MAX_BYTES", 512 * 1024 * 1024))
+MAX_BYTES = int(os.environ.get("RELEASE_TEXT_MAX_BYTES", 2 * 1024**3))
 MAX_MEMBER = int(os.environ.get("RELEASE_TEXT_MAX_MEMBER", 256 * 1024 * 1024))
-PRINTABLE = set(range(0x20, 0x7F)) | {0x09, 0x0A, 0x0D}
+PRINTABLE_RUN = re.compile(rb"[\t\n\r -~]{6,}")
+ZERO_RUN = re.compile(rb"\x00{6,}")
 chunks: list[str] = []
 emitted = 0
 bytes_read = 0
@@ -334,44 +336,26 @@ def read_limited(stream, limit: int) -> bytes:
         parts.append(block)
         remaining -= len(block)
     if stream.read(1):
-        raise ArtifactError("payload exceeds scan budget")
+        if limit == MAX_BYTES - bytes_read:
+            raise ArtifactError("scan budget exhausted")
+        raise ArtifactError("member exceeds scan budget")
     data = b"".join(parts)
     account_read(len(data))
     return data
 
 
-def ascii_strings(data: bytes, minimum: int = 6) -> None:
-    start = None
-    for index, byte in enumerate(data):
-        if byte in PRINTABLE:
-            if start is None:
-                start = index
-            continue
-        if start is not None and index - start >= minimum:
-            add_text(data[start:index].decode("ascii", "replace"))
-        start = None
-    if start is not None and len(data) - start >= minimum:
-        add_text(data[start:].decode("ascii", "replace"))
+def ascii_strings(data: bytes) -> None:
+    for match in PRINTABLE_RUN.finditer(data):
+        add_text(match.group().decode("ascii"))
 
 
-def utf16le_strings(data: bytes, minimum: int = 6) -> None:
-    # Walk even offsets; also odd offsets so an unaligned payload is still found.
+def utf16le_strings(data: bytes) -> None:
     for offset in (0, 1):
-        if offset >= len(data):
-            continue
-        chars: list[str] = []
-        i = offset
-        while i + 1 < len(data):
-            code = data[i] | (data[i + 1] << 8)
-            i += 2
-            if 0x20 <= code < 0x7F or code in (0x09, 0x0A, 0x0D):
-                chars.append(chr(code))
-                continue
-            if len(chars) >= minimum:
-                add_text("".join(chars))
-            chars = []
-        if len(chars) >= minimum:
-            add_text("".join(chars))
+        # Printable ASCII in UTF-16LE has a zero high byte for every character.
+        low = data[offset::2]
+        for zeros in ZERO_RUN.finditer(data[offset + 1::2]):
+            for match in PRINTABLE_RUN.finditer(low, *zeros.span()):
+                add_text(match.group().decode("ascii"))
 
 
 def safe_name(name: str) -> bool:
@@ -525,8 +509,9 @@ try:
         with src.open("rb") as handle:
             raw = read_limited(handle, MAX_BYTES)
         scan_bytes(src.name, raw, 0)
-except (ArtifactError, OSError):
-    # The caller reports the unreadable artifact once.
+except ArtifactError as exc:
+    # Only this exception carries messages defined by the checker.
+    print(exc)
     sys.exit(2)
 out.write_text("\n".join(chunks) + ("\n" if chunks else ""), encoding="utf-8")
 PY
@@ -541,8 +526,9 @@ scan_artifact() {
     fail=1
     return 0
   fi
-  if ! expand_artifact_text "$file" "$strings_file"; then
-    echo "check-release-text: artifact could not be read" >&2
+  local reason
+  if ! reason="$(expand_artifact_text "$file" "$strings_file" 2>/dev/null)"; then
+    printf 'check-release-text: %s\n' "${reason:-artifact could not be read}" >&2
     fail=1
     rm -f "$strings_file"
     return 0

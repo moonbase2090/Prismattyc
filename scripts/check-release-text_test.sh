@@ -358,7 +358,7 @@ if [[ "$code" -eq 0 ]]; then
   cat "$out" "$err" >&2
   exit 1
 fi
-if ! grep -F -q "artifact could not be read" "$err"; then
+if ! grep -Fxq "check-release-text: zip member could not be read" "$err"; then
   echo "encrypted zip missing fail-closed notice" >&2
   cat "$err" >&2
   exit 1
@@ -386,12 +386,46 @@ if [[ "$code" -eq 0 ]]; then
   cat "$out" "$err" >&2
   exit 1
 fi
-if ! grep -F -q "artifact could not be read" "$err"; then
+if ! grep -Fxq "check-release-text: member exceeds scan budget" "$err"; then
   echo "oversize zip missing fail-closed notice" >&2
   cat "$err" >&2
   exit 1
 fi
 rm -f "$out" "$err"
+
+assert_refused() {
+  local path="$1" reason="$2" code=0
+  "${checker[@]}" --root "$work/clean" --artifact "$path" >"$work/refused.out" 2>"$work/refused.err" || code=$?
+  if [[ "$code" != 1 || -s "$work/refused.out" || "$(cat "$work/refused.err")" != "check-release-text: $reason" ]]; then
+    echo "expected a refusal reporting only '$reason'" >&2
+    exit 1
+  fi
+}
+# Start one byte above the old default, then append members to reach one byte
+# above the new default. Each member fits the 256 MiB cap.
+append_members() {
+  python3 - "$work/budget.zip" "$1" <<'PYZIP'
+import sys
+import zipfile
+
+chunk = bytes(1024 * 1024)
+with zipfile.ZipFile(sys.argv[1], "a", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+    if not archive.infolist():
+        archive.writestr("extra", bytes(1))
+    for _ in range(int(sys.argv[2])):
+        with archive.open(f"member{len(archive.infolist())}", "w") as member:
+            for _ in range(256):
+                member.write(chunk)
+PYZIP
+}
+append_members 2
+"${checker[@]}" --root "$work/clean" --artifact "$work/budget.zip"
+append_members 6
+assert_refused "$work/budget.zip" "scan budget exhausted"
+printf 'unreadable' >"$work/broken.zip"
+printf 'unreadable' >"$work/broken.tar.gz"
+assert_refused "$work/broken.zip" "zip could not be opened"
+assert_refused "$work/broken.tar.gz" "tar could not be opened"
 
 # Nesting beyond the depth limit must fail closed (no silent skip).
 python3 - "$work/deep.zip" <<'PY'
@@ -423,7 +457,7 @@ if [[ "$code" -eq 0 ]]; then
   cat "$out" "$err" >&2
   exit 1
 fi
-if ! grep -F -q "artifact could not be read" "$err"; then
+if ! grep -Fxq "check-release-text: archive nesting exceeds depth limit" "$err"; then
   echo "deep zip missing fail-closed notice" >&2
   cat "$out" "$err" >&2
   exit 1

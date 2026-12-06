@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The release text check now accepts archives with up to 2 GiB of member data and reports why it refused an archive. Individual members still have a 256 MiB limit.
+
 ## [0.3.90] - 2026-12-04
 
 ### Added

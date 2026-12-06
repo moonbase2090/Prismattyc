@@ -486,6 +486,7 @@ mod tests {
                 | Action::SpaceRailPrev
                 | Action::SaveSpace
                 | Action::OpenConfig
+                | Action::FullSettings
                 | Action::PaletteFilterNext
                 | Action::PaletteFilterPrev
                 | Action::Walkthrough
@@ -606,6 +607,22 @@ mod tests {
         assert!(map.chords(action).is_empty());
         assert_eq!(action.group(), ActionGroup::ViewEdit);
         assert!(action.describe().contains("hidden"));
+    }
+
+    #[test]
+    fn chrome_layout_is_in_layout_and_full_settings_is_in_settings() {
+        let map = KeyMap::default();
+        assert_eq!(Action::ChromeLayout.group(), ActionGroup::Layout);
+        assert!(Action::ChromeLayout
+            .describe()
+            .contains("layout: bars | sidebar"));
+        assert_eq!(Action::FullSettings.name(), "full_settings");
+        assert_eq!(
+            Action::from_name("full_settings"),
+            Some(Action::FullSettings)
+        );
+        assert!(map.chords(Action::FullSettings).is_empty());
+        assert_eq!(Action::FullSettings.group(), ActionGroup::Settings);
     }
 
     #[test]

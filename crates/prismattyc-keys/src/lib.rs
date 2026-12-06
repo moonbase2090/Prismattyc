@@ -334,6 +334,8 @@ pub enum Action {
     Quit,
     /// Open the host config in the user's editor. Unbound by default.
     OpenConfig,
+    /// Open the Full Settings editor directly. Unbound by default.
+    FullSettings,
     CommandPalette,
     /// Next command-palette filter chip. Unbound by default;
     /// Right inside the palette always works.
@@ -422,9 +424,6 @@ impl Action {
             Action::AgentMessages,
             Action::ActivityMonitor,
             Action::JumpNeedsYou,
-            Action::UpdateRestart,
-            Action::PluginsCheck,
-            Action::PluginsUpdate,
             Action::RecentMessages,
             Action::CloseTab,
             Action::RenameTab,
@@ -443,6 +442,7 @@ impl Action {
             Action::MoveTabLeft,
             Action::MoveTabRight,
         ]);
+        all.extend([Action::ChromeLayout]);
         all.extend((2..=9).map(Action::Layout));
         all.extend([
             Action::PresetSingle,
@@ -461,11 +461,16 @@ impl Action {
         all.extend([
             Action::NewWindow,
             Action::Quit,
+            Action::FullSettings,
+            Action::ThemePicker,
+            Action::Transparency,
             Action::OpenConfig,
+            Action::PluginsCheck,
+            Action::PluginsUpdate,
+            Action::UpdateRestart,
             Action::CommandPalette,
             Action::PaletteFilterNext,
             Action::PaletteFilterPrev,
-            Action::ThemePicker,
             Action::OpenSpace,
             Action::DeleteSpace,
             Action::MovePaneToSpace,
@@ -488,8 +493,6 @@ impl Action {
             Action::SelectAll,
             Action::ScrollLineUp,
             Action::ScrollLineDown,
-            Action::Transparency,
-            Action::ChromeLayout,
             Action::SidebarCollapse,
         ]);
         all
@@ -568,6 +571,7 @@ impl Action {
             Action::NewWindow => "new_window".into(),
             Action::Quit => "quit".into(),
             Action::OpenConfig => "open_config".into(),
+            Action::FullSettings => "full_settings".into(),
             Action::CommandPalette => "command_palette".into(),
             Action::PaletteFilterNext => "palette_filter_next".into(),
             Action::PaletteFilterPrev => "palette_filter_prev".into(),
@@ -672,6 +676,7 @@ impl Action {
             Action::NewWindow => "New window".into(),
             Action::Quit => "Quit".into(),
             Action::OpenConfig => "Open config".into(),
+            Action::FullSettings => "Full settings".into(),
             Action::CommandPalette => "Command palette".into(),
             Action::PaletteFilterNext => "Palette filter next".into(),
             Action::PaletteFilterPrev => "Palette filter previous".into(),
@@ -802,6 +807,7 @@ impl Action {
             Action::NewWindow => "open a new OS window".into(),
             Action::Quit => "quit Prismattyc".into(),
             Action::OpenConfig => "edit the config file".into(),
+            Action::FullSettings => "open Full Settings".into(),
             Action::CommandPalette => "open the command palette".into(),
             Action::PaletteFilterNext => "next command-palette filter chip".into(),
             Action::PaletteFilterPrev => "previous command-palette filter chip".into(),
@@ -832,7 +838,7 @@ impl Action {
             Action::ScrollLineDown => "scroll history down one line".into(),
             Action::Transparency => "open transparency settings (graphite chrome only)".into(),
             Action::ChromeLayout => {
-                "choose the Bars or Sidebar layout (graphite chrome only)".into()
+                "layout: bars | sidebar — switch between Bars and Sidebar (graphite chrome)".into()
             }
             Action::SidebarCollapse => "collapse or expand the spaces sidebar".into(),
         }
@@ -848,16 +854,18 @@ pub enum ActionGroup {
     Layout,
     Spaces,
     ViewEdit,
+    Settings,
 }
 
 impl ActionGroup {
     /// Chip order in the palette.
-    pub const ALL: [ActionGroup; 5] = [
+    pub const ALL: [ActionGroup; 6] = [
         ActionGroup::Panes,
         ActionGroup::Tabs,
         ActionGroup::Layout,
         ActionGroup::Spaces,
         ActionGroup::ViewEdit,
+        ActionGroup::Settings,
     ];
 
     /// Chip label.
@@ -868,6 +876,7 @@ impl ActionGroup {
             ActionGroup::Layout => "Layout",
             ActionGroup::Spaces => "Spaces",
             ActionGroup::ViewEdit => "View & Edit",
+            ActionGroup::Settings => "Settings",
         }
     }
 }
@@ -918,7 +927,8 @@ impl Action {
             | Action::SelectTab(_)
             | Action::MoveTabLeft
             | Action::MoveTabRight => ActionGroup::Tabs,
-            Action::Layout(_)
+            Action::ChromeLayout
+            | Action::Layout(_)
             | Action::PresetSingle
             | Action::PresetSplitH
             | Action::PresetSplitV
@@ -945,17 +955,12 @@ impl Action {
             | Action::SpaceRailNext
             | Action::SpaceRailPrev
             | Action::SaveSpace => ActionGroup::Spaces,
-            Action::UpdateRestart
-            | Action::PluginsCheck
-            | Action::PluginsUpdate
-            | Action::RecentMessages
+            Action::RecentMessages
             | Action::NewWindow
             | Action::Quit
-            | Action::OpenConfig
             | Action::CommandPalette
             | Action::PaletteFilterNext
             | Action::PaletteFilterPrev
-            | Action::ThemePicker
             | Action::Find
             | Action::ClearScrollback
             | Action::IncreaseFontSize
@@ -968,9 +973,14 @@ impl Action {
             | Action::SelectAll
             | Action::ScrollLineUp
             | Action::ScrollLineDown
-            | Action::Transparency
-            | Action::ChromeLayout
             | Action::SidebarCollapse => ActionGroup::ViewEdit,
+            Action::FullSettings
+            | Action::ThemePicker
+            | Action::Transparency
+            | Action::OpenConfig
+            | Action::PluginsCheck
+            | Action::PluginsUpdate
+            | Action::UpdateRestart => ActionGroup::Settings,
         }
     }
 
@@ -1038,6 +1048,9 @@ impl Action {
             Action::WalkthroughReset => {
                 Some("Deletes walkthrough.json. The caption restarts at the first step.")
             }
+            Action::FullSettings => Some(
+                "Configure appearance, layout, keys, multiplexer, plug-ins, and advanced options.",
+            ),
             Action::Transparency => Some(
                 "Writes the existing opacity keys. Listed in the palette only when chrome_style is graphite.",
             ),
@@ -1811,7 +1824,7 @@ pub fn default_chords(action: Action) -> Vec<&'static str> {
         | Action::DecreaseFontSize
         | Action::ResetFontSize => vec![],
         Action::Quit => vec!["super+q"],
-        Action::OpenConfig => vec![],
+        Action::OpenConfig | Action::FullSettings => vec![],
         Action::CommandPalette => vec!["ctrl+shift+p"],
         Action::PaletteFilterNext | Action::PaletteFilterPrev => vec![],
         Action::ThemePicker => vec!["ctrl+shift+,"],

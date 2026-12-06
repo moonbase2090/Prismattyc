@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The command palette's **Layout** tab now features `chrome_layout` (`layout: bars | sidebar`) as its top option so switching between Bars and Sidebar is immediately discoverable.
+- Full Settings is out of preview, enabled by default (`settings_panel = true`), and now has its own **Settings** tab and `full_settings` action in the command palette. Set `settings_panel = false` to opt back into the compact Space settings menu.
+
+### Fixed
+
+- On macOS and Linux, a program in a pane that ignores the hangup no longer keeps running after the pmux server stops. A client still connected at that moment, such as an attached window, used to keep the server from ending its panes. Ending a pane also no longer waits 50 ms when its program exits on the hangup.
+
 ## [0.3.92] - 2026-12-06
 
 ### Changed

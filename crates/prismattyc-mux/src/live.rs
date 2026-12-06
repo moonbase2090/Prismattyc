@@ -1439,10 +1439,16 @@ fn note_spawn_failure(pane_id: u64, error: &anyhow::Error) {
 
 impl Drop for LiveRuntime {
     fn drop(&mut self) {
-        // Each adopted pane waits out its own hangup. Doing that one after
-        // another holds shutdown for the sum of the waits. Overlap them.
-        // A single pane keeps the ordinary drop.
+        self.end_panes_together();
+    }
+}
+
+impl LiveRuntime {
+    /// End every pane. Each waits out its own hangup, and doing that one
+    /// after another holds shutdown for the sum of the waits, so overlap them.
+    fn end_panes_together(&mut self) {
         if self.panes.len() <= 1 {
+            self.panes.clear();
             return;
         }
         let panes: Vec<LivePane> = self.panes.drain().map(|(_, pane)| pane).collect();
@@ -1858,14 +1864,17 @@ impl LiveRuntime {
         (runtime, failed)
     }
 
-    /// End every pane: stop its program and close its pseudoconsole, so its
-    /// console host exits with the daemon instead of outliving it.
-    #[cfg(windows)]
+    /// End every pane at daemon shutdown, so no program it started outlives
+    /// the daemon. On Windows this also closes each pseudoconsole, so its
+    /// console host exits too.
     pub(crate) fn close_all(&mut self) {
         if self.panes.is_empty() {
             return;
         }
+        #[cfg(windows)]
         self.panes.clear();
+        #[cfg(unix)]
+        self.end_panes_together();
         self.watch.note();
     }
 

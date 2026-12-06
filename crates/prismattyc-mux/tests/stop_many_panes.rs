@@ -243,6 +243,10 @@ fn stop_with_many_panes_exits_cleanly_and_marks_the_shutdown() {
     }
     wait_until_panes_report(&mut guard, &reports);
 
+    // An attached client that is idle when the stop comes. Its connection
+    // can still be open when the daemon exits, and the panes must end anyway.
+    let idle_client =
+        std::os::unix::net::UnixStream::connect(root.join("pmux.sock")).expect("connect");
     let started = Instant::now();
     let stop = pmux(&root, &["stop"]);
     let elapsed = started.elapsed();
@@ -256,6 +260,7 @@ fn stop_with_many_panes_exits_cleanly_and_marks_the_shutdown() {
         .unwrap_or_default();
     let daemon_err = std::fs::read_to_string(root.join("daemon.err")).unwrap_or_default();
     let still_alive = guard.panes.iter().filter(|pane| pane.alive()).count();
+    drop(idle_client);
 
     assert!(
         stop.status.success(),

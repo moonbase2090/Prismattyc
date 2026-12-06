@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 mod complete;
 pub use complete::{repair_monitor_launcher, Launcher};
 mod monitor_launcher;
+mod rollback_target;
+pub use rollback_target::{rollback_target, Check, RollbackTarget, TargetCheck};
 pub mod progress;
 use progress::Progress;
 
@@ -58,6 +60,10 @@ struct Receipt {
     version: String,
     target: String,
     bin_dir: PathBuf,
+    /// Each core binary's SHA-256 as installed (`sha256:<hex>`), by name.
+    /// Receipts written before digests were kept have none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    digests: std::collections::BTreeMap<String, String>,
 }
 #[derive(Default)]
 struct Options {
@@ -765,6 +771,20 @@ fn verify(path: &Path, asset: &Asset) -> Result<()> {
         "download size mismatch for {}",
         asset.name
     );
+    let actual = file_sha256(path)?;
+    ensure!(
+        asset
+            .digest
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(&actual)),
+        "download digest mismatch for {}",
+        asset.name
+    );
+    Ok(())
+}
+
+/// A file's SHA-256 as `sha256:<hex>`.
+fn file_sha256(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
@@ -775,16 +795,7 @@ fn verify(path: &Path, asset: &Asset) -> Result<()> {
         }
         hash.update(&buffer[..n]);
     }
-    let actual = format!("sha256:{:x}", hash.finalize());
-    ensure!(
-        asset
-            .digest
-            .as_deref()
-            .is_some_and(|d| d.eq_ignore_ascii_case(&actual)),
-        "download digest mismatch for {}",
-        asset.name
-    );
-    Ok(())
+    Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
 /// Bound both runtime and output, including descendants that inherit stdout.
@@ -1423,10 +1434,24 @@ fn stage_and_activate(
             version: version.to_string(),
             target: target.into(),
             bin_dir: bin_dir.to_path_buf(),
+            digests: installed_digests(assets),
         },
     )?;
     fs::rename(staging, directory)?;
     activate(root, Path::new(directory_name), bin_dir)
+}
+
+/// The verified digest of each core binary, for the install receipt, so the
+/// installation can be checked again before a live update relies on it.
+fn installed_digests(assets: &[&Asset]) -> std::collections::BTreeMap<String, String> {
+    BINARIES
+        .iter()
+        .zip(assets)
+        .filter_map(|(binary, asset)| {
+            let digest = asset.digest.as_deref()?.to_ascii_lowercase();
+            Some(((*binary).to_owned(), digest))
+        })
+        .collect()
 }
 
 /// Download each binary into `staging`, verifying size, digest, and mode.
@@ -2616,7 +2641,7 @@ mod windows_update {
     #[derive(serde::Serialize, serde::Deserialize)]
     pub(super) struct State {
         pub current: PathBuf,
-        previous: Option<PathBuf>,
+        pub(super) previous: Option<PathBuf>,
         pub(super) bin_dir: PathBuf,
     }
     fn validate_component(path: &Path) -> Result<()> {
@@ -2851,6 +2876,7 @@ mod tests {
             version: "0.2.0".into(),
             target: target().unwrap().into(),
             bin_dir: dir.join("custom-bin"),
+            digests: Default::default(),
         };
         let remembered = dir.join("legacy-bin");
         fs::write(

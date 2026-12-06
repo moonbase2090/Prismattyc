@@ -23,6 +23,7 @@ fn window_events_reach_their_handlers() {
         input_method_text(app, event_loop, id);
         wheel_scrolls_the_history(app, event_loop, id);
         mouse_buttons_over_the_pane(app, event_loop, id);
+        an_open_palette_keeps_the_pointer(app, event_loop, id);
         resizing_refits_the_grid(app, event_loop, id);
         closing_the_last_window_empties_the_app(app, event_loop, id);
     });
@@ -362,6 +363,63 @@ fn mouse_buttons_over_the_pane(app: &mut App, event_loop: &ActiveEventLoop, id: 
     );
     app.window_event(event_loop, id, button(Released, MouseButton::Left));
     let _ = host(app, id).emulator.feed(b"\x1b[?1049l");
+}
+
+fn an_open_palette_keeps_the_pointer(app: &mut App, event_loop: &ActiveEventLoop, id: WindowId) {
+    use ElementState::{Pressed, Released};
+    let h = host(app, id);
+    quiet(h);
+    let _ = h.emulator.feed(b"\x1b[?1049l");
+    h.view_scroll = 3;
+    h.left_button_down = false;
+    open_command_palette(h, keybind::Action::CommandPalette);
+    let at = pane_point(h);
+
+    app.window_event(event_loop, id, moved(at));
+    let h = host(app, id);
+    assert_eq!(
+        h.pointer_px,
+        Some(at),
+        "the pointer is tracked over the palette"
+    );
+    assert_eq!(
+        h.cursor_cell, None,
+        "no terminal cell is hovered while the palette is open"
+    );
+
+    app.window_event(
+        event_loop,
+        id,
+        WindowEvent::MouseWheel {
+            device_id: device(),
+            delta: MouseScrollDelta::LineDelta(0.0, 2.0),
+            phase: winit::event::TouchPhase::Moved,
+        },
+    );
+    assert_eq!(
+        host(app, id).view_scroll,
+        3,
+        "the wheel scrolls the palette, not the history"
+    );
+
+    app.window_event(event_loop, id, button(Pressed, MouseButton::Left));
+    assert!(
+        !host(app, id).left_button_down,
+        "a press while the palette is open does not start a selection"
+    );
+    app.window_event(event_loop, id, button(Released, MouseButton::Left));
+
+    app.window_event(
+        event_loop,
+        id,
+        WindowEvent::CursorLeft {
+            device_id: device(),
+        },
+    );
+    assert_eq!(host(app, id).pointer_px, None, "leaving clears the pointer");
+    let h = host(app, id);
+    h.view_scroll = 0;
+    quiet(h);
 }
 
 fn resizing_refits_the_grid(app: &mut App, event_loop: &ActiveEventLoop, id: WindowId) {

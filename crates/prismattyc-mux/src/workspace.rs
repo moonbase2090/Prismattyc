@@ -649,7 +649,11 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     crate::platform::set_mode(parent, 0o700)?;
     #[cfg(windows)]
     crate::platform::require_private_directory(parent)?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    // Writers in one process (the checkpointer and a save on demand) each
+    // get their own temporary file, so one rename never takes the other's.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_extension(format!("tmp-{}-{write}", std::process::id()));
     let result = (|| -> Result<()> {
         let mut file = crate::platform::private_options()
             .write(true)
@@ -856,6 +860,43 @@ impl Drop for Checkpointer {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_writers_in_one_process_both_write_the_workspace() {
+        // The checkpointer and a save on demand (an update's commit) can
+        // write the same file at once from two threads.
+        let dir = std::env::temp_dir().join(format!(
+            "pmux-write-private-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("workspace.json");
+        let writers: Vec<_> = (0..2u8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        write_private(&path, &[b'0' + writer; 4096])?;
+                    }
+                    anyhow::Ok(())
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        let written = std::fs::read(&path).unwrap();
+        assert!(written == [b'0'; 4096] || written == [b'1'; 4096]);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["workspace.json"], "temporary files were left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_fresh_start_never_restores_and_still_checkpoints() {

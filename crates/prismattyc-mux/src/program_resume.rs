@@ -1792,6 +1792,33 @@ mod tests {
     }
 
     #[test]
+    fn the_token_and_record_survive_a_live_update_so_running_programs_still_report() {
+        let lookup = FakeLookup::new(&[7]);
+        let mut before = PaneResume::new(Some(TOKEN.into()), None);
+        before.receive(&set_report(7, NOW, "nvim"), NOW, &lookup);
+        let (token, record, times) = before.handoff_parts();
+        let mut after = PaneResume::from_handoff(token, record, times);
+        assert_eq!(after.record().unwrap().argv, ["nvim"]);
+        // A program that was running before the update reports with the token it
+        // was started with, and the new server accepts it.
+        assert_eq!(
+            after.receive(&set_report(7, NOW + 1, "nvim -S"), NOW + 1, &lookup),
+            Outcome::Recorded
+        );
+        // A report made with some other token is still refused.
+        let message = format!("pid=7:time={}:argv=bnZpbQ==", NOW + 2);
+        let other = format!(
+            "{message}:mac={}",
+            mac_hex(message.as_bytes(), "not-the-token")
+        )
+        .into_bytes();
+        assert!(matches!(
+            after.receive(&other, NOW + 2, &lookup),
+            Outcome::Ignored(_)
+        ));
+    }
+
+    #[test]
     fn a_pane_without_a_token_takes_no_reports() {
         let lookup = FakeLookup::new(&[7]);
         let mut pane = PaneResume::new(None, None);

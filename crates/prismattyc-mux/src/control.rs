@@ -14851,6 +14851,57 @@ function Read-Exact([int]$Count) {
             .is_some());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_accepted_or_cleared_record_changes_the_saved_workspace_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let domain = Domain::bootstrap("resume-save").unwrap();
+        let session = domain.sessions().next().unwrap();
+        let window = session.windows[0];
+        let pane_id = domain.window(window).unwrap().layout.panes()[0].get();
+        let mut plane = ControlPlane::new_live(
+            domain,
+            [WindowBounds {
+                window_id: window.get(),
+                cols: 80,
+                rows: 24,
+            }],
+            Some(32),
+            [(pane_id, env_report_spawn())],
+            None,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("resume-save-{}", std::process::id()));
+        let socket = dir.join("run").join("pmux.sock");
+        let saved_argv = |plane: &ControlPlane| {
+            let saved = plane.saved_workspace().unwrap();
+            saved.write(&socket).unwrap();
+            let text = std::fs::read_to_string(crate::workspace::path(&socket)).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            json["sessions"][0]["windows"][0]["panes"][0]["resume_record"]["argv"].clone()
+        };
+        assert!(saved_argv(&plane).is_null());
+        let record: crate::program_resume::ResumeRecord =
+            serde_json::from_value(serde_json::json!({
+                "argv": ["nvim", "notes.md"],
+                "cwd": "/tmp",
+                "reported_at": 1,
+                "uid": crate::program_resume::server_uid().unwrap(),
+            }))
+            .unwrap();
+        plane.restore_resume(pane_id, record, None, None);
+        assert_eq!(saved_argv(&plane), serde_json::json!(["nvim", "notes.md"]));
+        let mode = std::fs::metadata(crate::workspace::path(&socket))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the saved record stays private");
+        plane.live.as_mut().unwrap().resume_failed(pane_id);
+        assert!(saved_argv(&plane).is_null(), "a cleared record is not kept");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn live_spawn_and_split_stamp_prism_guest_env() {
         let domain = Domain::bootstrap("guest").unwrap();

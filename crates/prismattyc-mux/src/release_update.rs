@@ -19,7 +19,7 @@ mod complete;
 pub use complete::{repair_monitor_launcher, Launcher};
 mod monitor_launcher;
 mod rollback_target;
-pub use rollback_target::{rollback_target, Check, RollbackTarget, TargetCheck};
+pub use rollback_target::{recheck, rollback_target, Check, RollbackTarget, TargetCheck};
 pub mod progress;
 use progress::Progress;
 
@@ -1612,6 +1612,14 @@ fn read_macos_state(root: &Path) -> Result<MacosAppState> {
 
 #[cfg(target_os = "macos")]
 fn run_macos_rollback(root: &Path) -> Result<()> {
+    println!("{}", macos_rollback(root)?);
+    Ok(())
+}
+
+/// Put the kept app back in place of the installed one, verified before and
+/// after, and return the receipt line.
+#[cfg(target_os = "macos")]
+fn macos_rollback(root: &Path) -> Result<serde_json::Value> {
     let state = read_macos_state(root).context("no macOS update state is available")?;
     let previous = state
         .previous_app
@@ -1645,11 +1653,45 @@ fn run_macos_rollback(root: &Path) -> Result<()> {
     );
     recover_or_fail(&state.app, &swap, rolled_back)?;
     let leftover = discard_displaced(swap.displaced.as_deref());
-    println!(
-        "{}",
-        serde_json::json!({"status":"rolled_back","version":previous_version.to_string(),"restart_required":true,"app":state.app,"leftover_app":leftover})
-    );
-    Ok(())
+    Ok(
+        serde_json::json!({"status":"rolled_back","version":previous_version.to_string(),"restart_required":true,"app":state.app,"leftover_app":leftover}),
+    )
+}
+
+/// Put the checked installation `target` back as the installed release, for
+/// a live update that is being rolled back, and return its `pmuxd`. Nothing
+/// changes when it already is the installed release, as after a restart onto
+/// the same version.
+#[cfg(unix)]
+pub fn reinstate(target: &RollbackTarget) -> Result<PathBuf> {
+    let root = root()?;
+    #[cfg(target_os = "macos")]
+    {
+        let state = read_macos_state(&root).context("no macOS update state is available")?;
+        if state.version != target.version {
+            ensure!(
+                state.previous_version.as_deref() == Some(target.version.as_str()),
+                "the kept app is not {}",
+                target.version
+            );
+            macos_rollback(&root)?;
+        }
+        Ok(crate::standby::target_pmuxd(&state.app))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let same =
+            |link: &Path| fs::canonicalize(link).ok() == fs::canonicalize(&target.location).ok();
+        if !same(&root.join("current")) {
+            ensure!(
+                same(&root.join("previous")),
+                "{} is no longer the kept installation",
+                target.location.display()
+            );
+            rollback(&root)?;
+        }
+        Ok(crate::standby::target_pmuxd(&target.location))
+    }
 }
 
 /// Write `bytes` to `temporary`, fsync, then rename onto `path`. Split out of

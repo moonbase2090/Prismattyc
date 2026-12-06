@@ -301,9 +301,14 @@ pub struct PreparedHandoff {
 
 /// Exec the new pmuxd in this process with every pane, the listening socket
 /// and the instance lock kept open. `args` are this server's own arguments;
-/// any earlier record argument is replaced. Returns only on failure, and by
-/// then the panes cannot come back to this server: the caller exits, the
-/// programs get a hangup, and the saved workspace restores them as after a
+/// any earlier record argument is replaced.
+///
+/// When the update is recorded in trial, a standby is started first with
+/// the same descriptors (see [`crate::standby`]): if the new server fails,
+/// it takes the panes back on this release. Returns only on failure, and by
+/// then the panes cannot come back to this server: the caller exits. With a
+/// standby the programs keep running and the standby rolls back; without
+/// one they get a hangup, and the saved workspace restores them as after a
 /// normal restart.
 #[cfg(unix)]
 pub fn exec(
@@ -315,6 +320,7 @@ pub fn exec(
 ) -> std::io::Error {
     use std::os::fd::AsRawFd;
 
+    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
     let result = (|| -> std::io::Result<std::io::Error> {
         // The fallback if the new server cannot start.
         if let Err(error) = prepared.workspace.write(socket) {
@@ -340,8 +346,17 @@ pub fn exec(
         for (_, master) in &prepared.panes {
             keep_across_exec(master.as_raw_fd())?;
         }
-        let mut command = std::process::Command::new(&prepared.binary);
-        command.args(handoff_args(args, record_fd.as_raw_fd()));
+        // Started last, so it inherits every descriptor above.
+        crate::standby::start(socket, record_fd.as_raw_fd(), &args);
+        let binary = if crate::update_fault::in_trial(socket)
+            .contains(&crate::update_fault::Fault::ExecFails)
+        {
+            std::path::PathBuf::from("/nonexistent/pmuxd")
+        } else {
+            prepared.binary.clone()
+        };
+        let mut command = std::process::Command::new(&binary);
+        command.args(handoff_args(args.iter().cloned(), record_fd.as_raw_fd()));
         Ok(prismattyc_process::exec(&mut command))
     })();
     match result {
@@ -355,7 +370,7 @@ pub fn exec(
 /// the flag must come before it. An earlier record flag, which this function
 /// always put first, is dropped.
 #[cfg(unix)]
-fn handoff_args(
+pub(crate) fn handoff_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     record_fd: i32,
 ) -> Vec<std::ffi::OsString> {
@@ -380,6 +395,8 @@ pub struct Adopted {
     pub resumes: Vec<(u64, String)>,
     /// The version of the server that handed over.
     pub from_version: String,
+    /// Panes the record named whose terminal was not kept.
+    pub missing: usize,
 }
 
 /// Read the record on `fd` and take over its panes, lock and socket.
@@ -398,10 +415,14 @@ pub fn adopt(fd: i32, socket: &std::path::Path) -> anyhow::Result<Adopted> {
         unsafe { inherit(record.listener_fd) }.context("control socket descriptor")?,
     );
     let mut panes = Vec::with_capacity(record.panes.len());
+    let mut missing = 0;
     for pane in record.panes {
         match unsafe { inherit(pane.fd) } {
             Ok(master) => panes.push((pane, master)),
-            Err(error) => eprintln!("pmuxd: pane {} PTY was not kept: {error}", pane.pane_id),
+            Err(error) => {
+                missing += 1;
+                eprintln!("pmuxd: pane {} PTY was not kept: {error}", pane.pane_id);
+            }
         }
     }
     let workspace = record.workspace;
@@ -431,6 +452,7 @@ pub fn adopt(fd: i32, socket: &std::path::Path) -> anyhow::Result<Adopted> {
         listener,
         resumes,
         from_version: record.from_version,
+        missing,
     })
 }
 

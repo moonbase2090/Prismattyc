@@ -309,7 +309,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                     let live = match live_update_binary() {
                         Ok(binary) => {
                             steps.start("Handing the sessions to the new pmux server");
-                            live_update(paths, &mut client, client_id, &binary, None)
+                            live_update(paths, &mut client, client_id, &binary, None, None)
                         }
                         Err(reason) => LiveUpdate::Off(reason),
                     };
@@ -327,6 +327,21 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                             );
                             held_back = true;
                         }
+                        // The previous release runs the same sessions: they
+                        // were kept, and nothing is started.
+                        LiveUpdate::RolledBack { from, to, reason } => {
+                            results.push(rolled_back(&from, &to, &reason));
+                            held_back = true;
+                            live_done = true;
+                            kept = Some(workspace.session_names());
+                        }
+                        // A standby keeps the sessions; nothing is stopped.
+                        LiveUpdate::Undecided(reason) => {
+                            results.push(
+                                json!({"component":"daemon","status":"undecided","detail":reason}),
+                            );
+                            held_back = true;
+                        }
                         LiveUpdate::Off(_) | LiveUpdate::Refused(_) | LiveUpdate::Lost(_)
                             if opts.live_only =>
                         {
@@ -340,7 +355,10 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                                 LiveUpdate::Lost(reason) => format!(
                                     "{reason}; the server may still hold the sessions, so it was left running"
                                 ),
-                                LiveUpdate::Done { .. } | LiveUpdate::Deferred(_) => {
+                                LiveUpdate::Done { .. }
+                                | LiveUpdate::Deferred(_)
+                                | LiveUpdate::RolledBack { .. }
+                                | LiveUpdate::Undecided(_) => {
                                     unreachable!("handled above")
                                 }
                             };
@@ -476,6 +494,16 @@ enum LiveUpdate {
     /// Not started: there is no sound installation to go back to if the
     /// update fails. The server was not touched.
     Deferred(String),
+    /// The new server failed its trial, and the standby put the sessions
+    /// back on the previous release, which runs them.
+    RolledBack {
+        from: String,
+        to: String,
+        reason: String,
+    },
+    /// A standby keeps the sessions and the trial was not decided in time.
+    /// Nothing was stopped; the standby or the next start decides.
+    Undecided(String),
 }
 
 /// The pmuxd to hand the sessions to, or why there is none: live updates are
@@ -516,6 +544,7 @@ fn live_update(
     client_id: u64,
     binary: &Path,
     workspace: Option<&Path>,
+    checked: Option<prismattyc_mux::release_update::TargetCheck>,
 ) -> LiveUpdate {
     let refused = |reason: String| {
         LiveUpdate::Refused(format!(
@@ -537,7 +566,7 @@ fn live_update(
         Err(error) => return refused(format!("{error:#}")),
     };
     use prismattyc_mux::release_update::{rollback_target, TargetCheck};
-    let rollback = match rollback_target(&from) {
+    let rollback = match checked.unwrap_or_else(|| rollback_target(&from)) {
         TargetCheck::Verified(target) => Some(target),
         // Not installed by the updater: nothing managed to go back to, so
         // the update runs with the protection it had before.
@@ -548,7 +577,7 @@ fn live_update(
             ))
         }
     };
-    let wait = live_update_wait();
+    let wait = prismattyc_mux::update_record::trial_deadline();
     if let Err(error) = begin_trial(paths, &from, &expected, workspace, rollback, wait) {
         return LiveUpdate::Refused(format!(
             "the update could not be recorded, so the server was not asked to hand over: {error:#}"
@@ -561,7 +590,7 @@ fn live_update(
         binary: binary.to_owned(),
     });
     let outcome = match accepted {
-        Ok(ControlResponseData::ShutdownAccepted) => wait_for_new_server(paths, expected),
+        Ok(ControlResponseData::ShutdownAccepted) => await_trial(paths, expected),
         Ok(other) => refused(format!("unexpected answer {other:?}")),
         Err(error) => refused(format!("{error:#}")),
     };
@@ -590,12 +619,24 @@ fn begin_trial(
     update_record::write(&paths.socket, &record)
 }
 
-/// Move the record on from `trial`: `committed` when the new server answers,
-/// gone otherwise.
+/// Move the record on from `trial` once the restart has an outcome. A
+/// trial the standby decided is already `committed` or `rolled_back`, and an
+/// undecided one is left for the standby or the next start. Without a
+/// standby, the record ends `committed` when the new server answers, and is
+/// deleted otherwise.
 fn end_trial(paths: &Paths, outcome: &LiveUpdate) {
     use prismattyc_mux::update_record::{self, Loaded, Phase};
+    if matches!(
+        outcome,
+        LiveUpdate::RolledBack { .. } | LiveUpdate::Undecided(_)
+    ) {
+        return;
+    }
     if matches!(outcome, LiveUpdate::Done { .. }) {
         if let Loaded::Record(mut record) = update_record::load(&paths.socket) {
+            if record.phase == Phase::Committed {
+                return;
+            }
             record.phase = Phase::Committed;
             match update_record::write(&paths.socket, &record) {
                 Ok(()) => return,
@@ -652,42 +693,140 @@ fn forget_reported_update(paths: &Paths) {
     }
 }
 
+/// After the old server accepted a live update, wait for its outcome.
+///
+/// With a standby keeping the panes, the record decides: `committed`, or
+/// `rolled_back` with the reason, or undecided when neither comes by the
+/// trial's deadline plus the report grace. The stop-and-restore fallback
+/// never runs over a standby. Without one (it could not be started), wait
+/// for the new server of version `expected` as before.
+fn await_trial(paths: &Paths, expected: String) -> LiveUpdate {
+    use prismattyc_mux::update_record::{self, Loaded, Phase, REPORT_GRACE};
+    let grace = u64::try_from(REPORT_GRACE.as_millis()).unwrap_or(u64::MAX);
+    let mut without_standby = NewServerWait::new(expected.clone());
+    loop {
+        // A server answering with the new version may still be the old one
+        // when both versions are the same (a restart onto the same release):
+        // it counts only once the old server marked the hand-over done.
+        let mut answer_counts = true;
+        if let Loaded::Record(record) = update_record::load(&paths.socket) {
+            answer_counts = record.handed_over || record.from_version != expected;
+            match record.phase {
+                Phase::Committed if record.standby_pid.is_some() => {
+                    return LiveUpdate::Done {
+                        version: record.to_version,
+                    }
+                }
+                Phase::RolledBack => {
+                    return LiveUpdate::RolledBack {
+                        from: record.from_version,
+                        to: record.to_version,
+                        reason: record
+                            .reason
+                            .unwrap_or_else(|| "no reason was recorded".into()),
+                    }
+                }
+                Phase::Trial if record.standby_pid.is_some() => {
+                    let decide_by = record.trial_deadline_ms.unwrap_or(0).saturating_add(grace);
+                    if update_record::now_ms() > decide_by {
+                        return LiveUpdate::Undecided(format!(
+                            "the update to {} was not decided in time; nothing was stopped, and its standby keeps the sessions until it finishes or undoes the update. Run pmux versions to see which release runs",
+                            record.to_version
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(outcome) = without_standby.poll(paths, answer_counts) {
+            return outcome;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// After the old server accepted a live update, wait for the new server of
 /// version `expected` on the same socket.
 fn wait_for_new_server(paths: &Paths, expected: String) -> LiveUpdate {
-    let wait = live_update_wait();
-    let deadline = Instant::now() + wait;
-    // On Windows the new server takes the instance lock only after the old
-    // one exits, so the lock is briefly free during a good update.
-    let mut free_since: Option<Instant> = None;
+    let mut wait = NewServerWait::new(expected);
     loop {
-        let running = Client::connect(&paths.socket).and_then(|mut client| {
-            client.request(|request_id| ControlRequest::ServerInfo {
-                version: PROTOCOL_VERSION,
-                request_id,
+        if let Some(outcome) = wait.poll(paths, true) {
+            return outcome;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waiting for the new server of a live update with no standby.
+struct NewServerWait {
+    expected: String,
+    wait: Duration,
+    deadline: Instant,
+    /// On Windows the new server takes the instance lock only after the old
+    /// one exits, so the lock is briefly free during a good update.
+    free_since: Option<Instant>,
+}
+
+impl NewServerWait {
+    fn new(expected: String) -> Self {
+        let wait = live_update_wait();
+        Self {
+            expected,
+            wait,
+            deadline: Instant::now() + wait,
+            free_since: None,
+        }
+    }
+
+    /// Look once: the outcome, or `None` to keep waiting. A server
+    /// answering with the new version ends the wait only if `answer_counts`.
+    fn poll(&mut self, paths: &Paths, answer_counts: bool) -> Option<LiveUpdate> {
+        let running = answer_counts
+            .then(|| {
+                Client::connect(&paths.socket).and_then(|mut client| {
+                    client.request(|request_id| ControlRequest::ServerInfo {
+                        version: PROTOCOL_VERSION,
+                        request_id,
+                    })
+                })
             })
-        });
-        if let Ok(ControlResponseData::ServerInfo {
+            .and_then(Result::ok);
+        if let Some(ControlResponseData::ServerInfo {
             package_version, ..
         }) = running
         {
-            if package_version == expected {
-                return LiveUpdate::Done {
+            if package_version == self.expected {
+                return Some(LiveUpdate::Done {
                     version: package_version,
-                };
+                });
             }
         }
         let held = prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket).unwrap_or(true);
         if held {
-            free_since = None;
-        } else if free_since.get_or_insert_with(Instant::now).elapsed() >= LOCK_GAP {
-            return LiveUpdate::Lost("the new pmux server did not start".into());
+            self.free_since = None;
+        } else if self.free_since.get_or_insert_with(Instant::now).elapsed() >= LOCK_GAP {
+            return Some(LiveUpdate::Lost("the new pmux server did not start".into()));
         }
-        if Instant::now() >= deadline {
-            return LiveUpdate::Lost(format!("the new pmux server did not answer in {wait:?}"));
+        if Instant::now() >= self.deadline {
+            return Some(LiveUpdate::Lost(format!(
+                "the new pmux server did not answer in {:?}",
+                self.wait
+            )));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        None
     }
+}
+
+/// The result of a live update the standby rolled back, and the one-line
+/// notice that says so.
+fn rolled_back(from: &str, to: &str, reason: &str) -> serde_json::Value {
+    let notice = format!(
+        "The update to {to} did not start ({reason}) and was rolled back. Your sessions kept running on {from}."
+    );
+    eprintln!("pmux: {notice}");
+    json!({"component":"daemon","status":"rolled_back","version":from,"attempted":to,"detail":notice})
 }
 
 /// Whether the running server speaks the protocol generation before this
@@ -821,10 +960,17 @@ fn restart_previous_generation(
             Ok((true, Some(names)))
         }
         LiveUpdate::Off(_) => unreachable!("a binary was found above"),
-        LiveUpdate::Refused(reason) | LiveUpdate::Deferred(reason) => bail!(
+        LiveUpdate::Refused(reason) => bail!(
             "the pmux server speaks an older protocol and did not hand over its sessions: \
              {reason}. Its sessions keep running; nothing was stopped."
         ),
+        LiveUpdate::Deferred(reason) | LiveUpdate::Undecided(reason) => {
+            bail!("{reason}. The sessions keep running; nothing was stopped.")
+        }
+        LiveUpdate::RolledBack { from, to, reason } => {
+            results.push(rolled_back(&from, &to, &reason));
+            Ok((true, Some(names)))
+        }
         LiveUpdate::Lost(reason) => {
             // The old server wrote its workspace before handing over, so
             // the new server restores the sessions from it.
@@ -951,21 +1097,39 @@ fn hand_off_running(paths: &Paths, opts: &Options, results: &mut Vec<serde_json:
             &prismattyc_mux::attach_tabs::layout_path_from_socket(&paths.socket),
         );
         let workspace = prismattyc_mux::workspace::Workspace::for_update(snapshot, view)?;
-        let server_pid = match client.request(|request_id| ControlRequest::ServerInfo {
-            version: PROTOCOL_VERSION,
-            request_id,
-        })? {
-            ControlResponseData::ServerInfo { pid, .. } => pid,
-            other => bail!("unexpected server info answer {other:?}"),
-        };
+        let (server_pid, running_version) =
+            match client.request(|request_id| ControlRequest::ServerInfo {
+                version: PROTOCOL_VERSION,
+                request_id,
+            })? {
+                ControlResponseData::ServerInfo {
+                    pid,
+                    package_version,
+                    ..
+                } => (pid, package_version),
+                other => bail!("unexpected server info answer {other:?}"),
+            };
+        // The way back is checked before anything is written, so an update
+        // that is deferred leaves no saved workspace behind.
+        let checked = binary
+            .is_ok()
+            .then(|| prismattyc_mux::release_update::rollback_target(&running_version));
+        if let Some(prismattyc_mux::release_update::TargetCheck::Unusable(why)) = &checked {
+            return Ok(Err(format!(
+                "the update did not start and the server was left running: {why}"
+            )));
+        }
         // Written before anything changes, so a restore is always possible.
         workspace.write(&paths.socket)?;
         let pending = pending_workspace(&paths.socket);
         prismattyc_mux::private_fs::write(&pending, serde_json::to_vec(&workspace)?)?;
-        Ok((client, client_id, workspace, pending, server_pid))
+        Ok(Ok((
+            client, client_id, workspace, pending, server_pid, checked,
+        )))
     })();
-    let (mut client, client_id, workspace, pending, server_pid) = match saved {
-        Ok(saved) => saved,
+    let (mut client, client_id, workspace, pending, server_pid, checked) = match saved {
+        Ok(Ok(saved)) => saved,
+        Ok(Err(reason)) => return deferred(results, reason),
         Err(error) => {
             return deferred(
                 results,
@@ -978,7 +1142,14 @@ fn hand_off_running(paths: &Paths, opts: &Options, results: &mut Vec<serde_json:
     let live = match &binary {
         Ok(binary) => {
             steps.start("Handing the sessions to the new pmux server");
-            live_update(paths, &mut client, client_id, binary, Some(&pending))
+            live_update(
+                paths,
+                &mut client,
+                client_id,
+                binary,
+                Some(&pending),
+                checked,
+            )
         }
         Err(reason) => LiveUpdate::Off(reason.clone()),
     };
@@ -1006,6 +1177,20 @@ fn hand_off_running(paths: &Paths, opts: &Options, results: &mut Vec<serde_json:
         LiveUpdate::Deferred(reason) => {
             let _ = std::fs::remove_file(&pending);
             return deferred(results, reason);
+        }
+        // The previous release took the same sessions back.
+        LiveUpdate::RolledBack { from, to, reason } => {
+            let _ = std::fs::remove_file(&pending);
+            results.push(rolled_back(&from, &to, &reason));
+            steps.start("Checking the sessions");
+            results.push(kept_sessions(paths, workspace.session_names()));
+            return;
+        }
+        // A standby keeps the sessions; the saved workspace stays for the
+        // next start in case the standby does not finish.
+        LiveUpdate::Undecided(reason) => {
+            results.push(json!({"component":"daemon","status":"undecided","detail":reason}));
+            return;
         }
     };
     results.push(fallback);
@@ -1056,12 +1241,24 @@ fn hand_off_previous(
             steps.start("Checking the sessions");
             results.push(kept_sessions(paths, names));
         }
-        LiveUpdate::Off(reason) | LiveUpdate::Refused(reason) | LiveUpdate::Deferred(reason) => {
+        LiveUpdate::Off(reason) | LiveUpdate::Refused(reason) => {
             deferred(
                 results,
                 format!("the pmux server speaks an older protocol and did not hand over its sessions: {reason}. Its sessions keep running; nothing was stopped."),
             );
             return Ok(());
+        }
+        LiveUpdate::Deferred(reason) | LiveUpdate::Undecided(reason) => {
+            deferred(
+                results,
+                format!("{reason}. The sessions keep running; nothing was stopped."),
+            );
+            return Ok(());
+        }
+        LiveUpdate::RolledBack { from, to, reason } => {
+            results.push(rolled_back(&from, &to, &reason));
+            steps.start("Checking the sessions");
+            results.push(kept_sessions(paths, names));
         }
         LiveUpdate::Lost(reason) => {
             results

@@ -147,6 +147,7 @@ mod status_toasts;
 mod system_fonts;
 mod theme;
 mod title_row;
+mod touch_tap;
 mod walkthrough;
 mod walkthrough_audio;
 mod walkthrough_demo;
@@ -1505,6 +1506,8 @@ struct HostState {
     layout_dirty: bool,
     tab_rename: Option<TabRename>,
     pointer_px: Option<(f64, f64)>,
+    /// A finger on a touchscreen, until it lifts: a tap becomes a left click.
+    touch_tap: touch_tap::TouchTap,
     /// Interactive chrome element under the pointer. Changes, rather than raw
     /// pointer motion, invalidate the frame (PT-96).
     hover_target: Option<HoverTarget>,
@@ -5238,6 +5241,7 @@ impl App {
                 layout_dirty: false,
                 tab_rename: None,
                 pointer_px: None,
+                touch_tap: touch_tap::TouchTap::default(),
                 hover_target: None,
                 hyperlink_hover: hyperlink::HoverPreview::default(),
                 hover_blend: self.file_config.hover_blend(),
@@ -23184,6 +23188,20 @@ impl ApplicationHandler<UserAction> for App {
             if self.windows.is_empty() {
                 self.unregister_host_pid();
                 event_loop.exit();
+            }
+            return;
+        }
+
+        // A finger tap is handled as the left click it stands for, through every click path below.
+        // On Linux (Wayland and X11) a touchscreen sends no mouse buttons of its own. Other
+        // systems keep their touch handling as it is.
+        if let (true, WindowEvent::Touch(touch)) = (cfg!(target_os = "linux"), &event) {
+            let Some(host) = self.windows.get_mut(&id) else {
+                return;
+            };
+            let slop = touch_tap::TAP_SLOP * host.window.scale_factor();
+            for click in host.touch_tap.on_touch(touch, slop) {
+                self.window_event(event_loop, id, click);
             }
             return;
         }

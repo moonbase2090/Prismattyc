@@ -153,6 +153,9 @@ mod walkthrough_demo;
 #[cfg(target_os = "linux")]
 mod wayland_shm;
 mod window_events;
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod window_events_tests;
 #[cfg(any(windows, test))]
 mod windows_scan;
 

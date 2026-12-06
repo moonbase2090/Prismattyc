@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Changed
-
-- Full Settings rows now show each setting's resolved effective value (such as `bars (default)`, active default keybinding chords, and RGB swatches with `#hex` values for theme colors) instead of repeating boilerplate timing and interaction hints in the middle column. Reload timing, interaction hints, config key, and the full untruncated description now appear in a shared detail card at the bottom of the panel.
-
 ## [0.3.91] - 2026-12-05
 
 ### Added
@@ -13,11 +9,17 @@
 - Opaque windows can use a GPU glyph atlas (`renderer = "gpu"` or `--gpu`). The CPU presenter stays the default. Opacity and blur still use the native presenter.
 - Login services on macOS and Linux set the open-file limit to 8192, or to the hard limit when that is lower. The daemon warns once when open files reach 80 percent of its soft limit. It samples when it starts, when a client connects or leaves, when a pane is created or removed, and when `pmux status` asks, and that command prints the files in use against the limit while the daemon is running. On Windows the same 8192 budget is the warning and status comparison. The installer does not change the Windows handle limit.
 
+### Changed
+
+- Full Settings rows now show each setting's resolved effective value (such as `bars (default)`, active default keybinding chords, and RGB swatches with `#hex` values for theme colors) instead of repeating boilerplate timing and interaction hints in the middle column. Reload timing, interaction hints, config key, and the full untruncated description now appear in a shared detail card at the bottom of the panel.
+
 ### Fixed
 
 - The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. For a server one protocol generation behind, a refused hand-over stops nothing, and the note says so. **Restart without saving** says the sessions are stopped without being saved, and a pmux server that is down says it starts from its saved workspace. If the app cannot read the saved session list back, the note says the restart reads it again before anything stops, and stops nothing only if that read fails too. With `live_update = false` it still says the sessions are stopped.
 - The release text check scans archives of up to 2 GiB in total instead of 512 MiB. The macOS app archive had grown past the old limit, so the check reported the artifact as unreadable and stopped the release from publishing. When it cannot read an artifact, it now names the artifact and the reason, such as the total scan budget, the per-member limit, or an archive that could not be opened. It still fails the check.
 - Ordinary mail injects no longer write a line to the daemon log. A line is written only when an inject is stuck, or skipped because it is stuck or exhausted.
+- A progress report (`OSC 9;4;state;percent`, as sent by ConEmu and Windows Terminal style tools) no longer raises an attention notice such as "4;1;50" for the pane. Other `OSC 9` messages, including ones that start with 4 such as "4 files changed", still raise attention.
+- The update check, `pmux versions`, `pmux restart --plan` and `pmux plugin pending` now stop at a deadline, together with everything they started, so a probe that hangs can no longer hang an update or its dialog.
 
 ## [0.3.90] - 2026-12-04
 

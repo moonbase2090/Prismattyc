@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use update_meter::{Meter, Sessions};
 
 /// How often a step without a fraction moves its bar.
@@ -804,8 +805,11 @@ fn reopen_views(app: &mut App) {
 }
 
 fn prepare() -> Result<Plan> {
-    let check: Value =
-        serde_json::from_str(&run(&find_mux_bin(), &["update", "--check", "--json"])?)?;
+    let check: Value = serde_json::from_str(&probe(
+        &find_mux_bin(),
+        &["update", "--check", "--json"],
+        CHECK_LIMIT,
+    )?)?;
     Ok(Plan {
         installed: check["installed"]
             .as_str()
@@ -823,7 +827,8 @@ fn prepare() -> Result<Plan> {
 }
 
 fn sessions(pmux: &Path) -> Result<Vec<(u64, String)>> {
-    let value: Value = serde_json::from_str(&run(pmux, &["restart", "--plan", "--json"])?)?;
+    let value: Value =
+        serde_json::from_str(&probe(pmux, &["restart", "--plan", "--json"], PROBE_LIMIT)?)?;
     serde_json::from_value(value["sessions"].clone()).context("read running sessions")
 }
 
@@ -1308,7 +1313,8 @@ fn complete_install(
         .unwrap_or_else(|| pmux.to_path_buf());
     let launcher = monitor_launcher(&installed, plan, report);
     report(Event::Doing("Checking the installed versions"));
-    let installed_versions: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
+    let installed_versions: Value =
+        serde_json::from_str(&probe(&installed, &["versions"], PROBE_LIMIT)?)?;
     verify_installed_versions(&installed_versions, plan.target())?;
     if consent.is_some() {
         report(Event::Doing("Checking the sessions"));
@@ -1319,7 +1325,8 @@ fn complete_install(
     // their sessions still exist: a window whose sessions were already stopped
     // cannot save its view and would defer.
     let own = std::process::id();
-    let others_before: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
+    let others_before: Value =
+        serde_json::from_str(&probe(&installed, &["versions"], PROBE_LIMIT)?)?;
     let others = other_host_pids(&others_before, own);
     let host_restart = if others.is_empty() {
         None
@@ -1344,7 +1351,8 @@ fn complete_install(
     let mcp = run(&installed, &["restart", "--mcp", "--json"])
         .context("The daemon restarted, but the MCP restart failed")?;
     report(Event::Doing("Checking the running versions"));
-    let mut versions: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
+    let mut versions: Value =
+        serde_json::from_str(&probe(&installed, &["versions"], PROBE_LIMIT)?)?;
     verify_installed_versions(&versions, plan.target())?;
     // This host is replaced next; do not present its old heartbeat as the
     // final running version in the replacement's result view.
@@ -1625,14 +1633,46 @@ fn read_progress(input: impl BufRead, on_progress: &mut dyn FnMut(Progress)) -> 
 /// inherit every inheritable handle), and then the end of output never comes,
 /// so waiting on a pipe could block until that daemon exits.
 pub(super) fn run(pmux: &Path, args: &[&str]) -> Result<String> {
+    run_limited(pmux, args, None)
+}
+
+/// The longest an update probe may run. `pmux versions` and
+/// `pmux restart --plan` answer from the local server. Tests use a short
+/// limit so a hung probe fails them quickly.
+const PROBE_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(30)
+};
+/// `pmux update --check` and `pmux plugin pending` may also reach the
+/// network.
+const CHECK_LIMIT: Duration = Duration::from_secs(120);
+
+/// Run an update probe, stopping it at `limit` so a hung probe cannot hang
+/// the update or its dialog.
+fn probe(pmux: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    run_limited(pmux, args, Some(limit))
+}
+
+fn run_limited(pmux: &Path, args: &[&str], limit: Option<Duration>) -> Result<String> {
     let capture = Capture::new()?;
-    let status = prismattyc_process::status(
-        command(pmux)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(capture.create("stdout")?)
-            .stderr(capture.create("stderr")?),
-    )
+    let mut command = command(pmux);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(capture.create("stdout")?)
+        .stderr(capture.create("stderr")?);
+    let status = match limit {
+        // A probe runs with its whole process tree under the deadline, so a
+        // transfer it started cannot outlive it.
+        Some(limit) => {
+            let what = format!("pmux {}", args.join(" "));
+            let mut running = prismattyc_mux::child_deadline::spawn(&mut command)
+                .context("run update command")?;
+            prismattyc_mux::child_deadline::wait(&mut running, limit, &what)
+        }
+        None => prismattyc_process::status(&mut command),
+    }
     .context("run update command")?;
     let stdout = capture.read("stdout")?;
     anyhow::ensure!(status.success(), "{stdout}{}", capture.read("stderr")?);
@@ -1811,7 +1851,7 @@ fn idle_consent_for(plan: &Plan) -> Result<IdleConsent> {
 }
 
 fn pending_plugins(pmux: &Path) -> Result<Vec<String>> {
-    let value: Value = serde_json::from_str(&run(pmux, &["plugin", "pending"])?)
+    let value: Value = serde_json::from_str(&probe(pmux, &["plugin", "pending"], CHECK_LIMIT)?)
         .context("the pending official plug-ins were not readable")?;
     if let Some(reason) = value["unchecked"].as_str() {
         anyhow::bail!("the pending official plug-ins could not be checked: {reason}");
@@ -2221,6 +2261,45 @@ echo note >&2"#,
         assert!(
             elapsed < std::time::Duration::from_secs(10),
             "returned when the command exited, not when its child did: {elapsed:?}"
+        );
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_update_probe_is_stopped_at_its_deadline() {
+        let _run = run_lock();
+        // The probe starts a transfer of its own, as the update check does,
+        // then hangs. The transfer holds a FIFO open for writing, so the
+        // reader sees its end only once the transfer has stopped.
+        let pmux = fake_pmux(
+            "hung-probe",
+            r#"sleep 30 > "$(dirname "$0")/transfer.fifo" &
+sleep 30"#,
+        );
+        let fifo = pmux.parent().unwrap().join("transfer.fifo");
+        let path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid C path and mode.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let transfer = std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            std::fs::File::open(&fifo)
+                .and_then(|mut file| file.read_to_end(&mut rest))
+                .map(|_| std::time::Instant::now())
+        });
+        let error = format!("{:#}", sessions(&pmux).unwrap_err());
+        let elapsed = started.elapsed();
+        assert!(error.contains("did not finish"), "{error}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(15),
+            "the probe waited for the hung command: {elapsed:?}"
+        );
+        let ended = transfer.join().unwrap().unwrap();
+        assert!(
+            ended.duration_since(started) < std::time::Duration::from_secs(15),
+            "the probe's child outlived the deadline: {:?}",
+            ended.duration_since(started)
         );
         std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
     }

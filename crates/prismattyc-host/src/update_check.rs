@@ -29,15 +29,20 @@ pub(super) fn start_check(proxy: EventLoopProxy<UserAction>) {
     });
 }
 
+/// The longest the background update check may run.
+const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 fn check_release() -> Result<ReleaseCheck> {
     let pmux = find_mux_bin();
     let args = ["update", "--check", "--json"];
-    let output = prismattyc_process::spawn(
+    // The check lists releases over the network; it never hangs the app.
+    let output = prismattyc_mux::child_deadline::output(
         prismattyc_process::capture_command(&pmux)
             .args(args)
             .stdin(Stdio::null()),
+        CHECK_LIMIT,
+        "pmux update --check",
     )
-    .and_then(std::process::Child::wait_with_output)
     .with_context(|| format!("run {} {}", pmux.display(), args.join(" ")))?;
     ensure!(output.status.success(), "{}", command_error(&output));
     parse(&output.stdout)

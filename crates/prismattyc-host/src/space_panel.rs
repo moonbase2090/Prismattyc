@@ -1692,7 +1692,7 @@ fn input_key_resolved(host: &mut HostState, logical_key: &Key, action: Option<&s
         }
         Some("select_all") => input.select_all = true,
         Some("paste") => {
-            if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            if let Ok(text) = crate::clipboard_open::open().and_then(|mut c| c.get_text()) {
                 if input.select_all {
                     input.value.clear();
                     input.select_all = false;

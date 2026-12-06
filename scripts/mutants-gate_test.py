@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for scripts/mutants-gate.py (PT-225)."""
+"""Tests for scripts/mutants-gate.py."""
 
 from __future__ import annotations
 

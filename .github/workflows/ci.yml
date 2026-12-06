@@ -18,7 +18,7 @@ concurrency:
 # Split into a few jobs so local-actions can queue/run them independently
 # (and GHA can parallelize when it is turned back on).
 # On the 32 GiB Nexus host, do not fire the full matrix in one shot.
-# Use scripts/la-staged-pr.sh (PT-305).
+# Use scripts/la-staged-pr.sh.
 env:
   RUSTUP_TOOLCHAIN: "1.90.0"
 
@@ -347,6 +347,9 @@ jobs:
 
       - name: Check release checksum generation
         run: python3 scripts/release/write_checksums_test.py
+
+      - name: Check the launch limit for release executable checks
+        run: python3 scripts/release/launch_timeout_test.py
 
       - name: Check fixed sleeps and retries in tests
         run: |
@@ -710,10 +713,10 @@ jobs:
           cargo build --manifest-path "$manifest" --release --locked
           tools/activity-monitor/target/release/pmux-activity-monitor --version
 
-  # Windows CI guard (PT-101). Cross-compile + Wine. Not a Windows container.
+  # Windows CI guard. Cross-compile + Wine. Not a Windows container.
   # Portable set (named with -p below): prismattyc-core, prismattyc-protocol,
   # prismattyc-emulator, prismattyc-render, prismattyc-labs.
-  # Excluded (lift crate-by-crate in PT-180; no stubs here):
+  # Excluded (lift crate by crate later; no stubs here):
   # - prismattyc-mux: pmux/pmuxd/pmux-attach import Unix sockets and PTY types
   # - prismattyc-host: attach_log uses UnixStream; main.rs names unix-only mux symbols
   # - prismattyc: classic expand_empty_paste is a unix-only mux export
@@ -990,7 +993,7 @@ jobs:
           fi
           # Act copies the workspace; host docker does not see overlay files.
           # Stage bins and scripts onto a host path, then run run.sh in a
-          # sidecar that bind-mounts that same path (PT-219).
+          # sidecar that bind-mounts that same path.
           host_root="/tmp/prismattyc-spaces-e2e-$$"
           trap "dkr run --rm -v /tmp:/tmp alpine:latest rm -rf '$host_root'" EXIT
           dkr run --rm -v "$host_root:$host_root" alpine:latest \
@@ -1115,11 +1118,11 @@ jobs:
         run: python3 scripts/la-heavy-serial.py --release --job walkthrough-caption-e2e
 
   spaces-e2e-wayland:
-    # PT-290: weston headless --socket=pt290-wayland.
+    # Weston headless --socket=pt290-wayland.
     # Run 1: window_opacity 0.95, native wl_shm. Fail on XWayland or
     # softbuffer. Run 2: opacity 1.0, blur off; startup line is not
     # wl_shm; dismiss splash, type, no splash pixels across two
-    # presents (PT-294). Not --privileged (PT-278). See
+    # presents. Not --privileged. See
     # docs/testing-policy.md.
     name: Spaces e2e Wayland (PT-290)
     if: ${{ github.actor == 'nektos/act' }}

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 mod complete;
 pub use complete::{repair_monitor_launcher, Launcher};
 mod monitor_launcher;
+mod rollback_target;
+pub use rollback_target::{recheck, rollback_target, Check, RollbackTarget, TargetCheck};
 pub mod progress;
 use progress::Progress;
 
@@ -58,6 +60,10 @@ struct Receipt {
     version: String,
     target: String,
     bin_dir: PathBuf,
+    /// Each core binary's SHA-256 as installed (`sha256:<hex>`), by name.
+    /// Receipts written before digests were kept have none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    digests: std::collections::BTreeMap<String, String>,
 }
 #[derive(Default)]
 struct Options {
@@ -765,6 +771,20 @@ fn verify(path: &Path, asset: &Asset) -> Result<()> {
         "download size mismatch for {}",
         asset.name
     );
+    let actual = file_sha256(path)?;
+    ensure!(
+        asset
+            .digest
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(&actual)),
+        "download digest mismatch for {}",
+        asset.name
+    );
+    Ok(())
+}
+
+/// A file's SHA-256 as `sha256:<hex>`.
+fn file_sha256(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
@@ -775,16 +795,7 @@ fn verify(path: &Path, asset: &Asset) -> Result<()> {
         }
         hash.update(&buffer[..n]);
     }
-    let actual = format!("sha256:{:x}", hash.finalize());
-    ensure!(
-        asset
-            .digest
-            .as_deref()
-            .is_some_and(|d| d.eq_ignore_ascii_case(&actual)),
-        "download digest mismatch for {}",
-        asset.name
-    );
-    Ok(())
+    Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
 /// Bound both runtime and output, including descendants that inherit stdout.
@@ -1122,10 +1133,39 @@ fn run_locked(root: &Path, options: &Options) -> Result<()> {
     if options.repair_monitor {
         return monitor_launcher::run(root, options);
     }
+    if !options.check {
+        refuse_while_on_trial()?;
+    }
     if options.rollback {
         return run_rollback(root);
     }
     run_update_flow(root, options)
+}
+
+/// A live update on trial may need the installation it came from to go
+/// back to. Installing or rolling back now would replace it, so wait until
+/// the trial is decided. Looks beside the default socket and `PMUX_SOCKET`.
+fn refuse_while_on_trial() -> Result<()> {
+    let sockets = [
+        crate::default_socket_path("default").ok(),
+        std::env::var_os("PMUX_SOCKET").map(PathBuf::from),
+    ];
+    let now = crate::update_record::now_ms();
+    for dir in sockets
+        .iter()
+        .flatten()
+        .filter_map(|socket| socket.parent())
+    {
+        if let Some(record) = crate::update_record::live_trial_in(dir, now) {
+            bail!(
+                "an update from {} to {} is still on trial, and it may need the installed {} to go back to. Nothing was installed. Try again once that update has finished.",
+                record.from_version,
+                record.to_version,
+                record.from_version
+            );
+        }
+    }
+    Ok(())
 }
 
 /// True for `--help` / `-h`.
@@ -1423,10 +1463,24 @@ fn stage_and_activate(
             version: version.to_string(),
             target: target.into(),
             bin_dir: bin_dir.to_path_buf(),
+            digests: installed_digests(assets),
         },
     )?;
     fs::rename(staging, directory)?;
     activate(root, Path::new(directory_name), bin_dir)
+}
+
+/// The verified digest of each core binary, for the install receipt, so the
+/// installation can be checked again before a live update relies on it.
+fn installed_digests(assets: &[&Asset]) -> std::collections::BTreeMap<String, String> {
+    BINARIES
+        .iter()
+        .zip(assets)
+        .filter_map(|(binary, asset)| {
+            let digest = asset.digest.as_deref()?.to_ascii_lowercase();
+            Some(((*binary).to_owned(), digest))
+        })
+        .collect()
 }
 
 /// Download each binary into `staging`, verifying size, digest, and mode.
@@ -1558,6 +1612,14 @@ fn read_macos_state(root: &Path) -> Result<MacosAppState> {
 
 #[cfg(target_os = "macos")]
 fn run_macos_rollback(root: &Path) -> Result<()> {
+    println!("{}", macos_rollback(root)?);
+    Ok(())
+}
+
+/// Put the kept app back in place of the installed one, verified before and
+/// after, and return the receipt line.
+#[cfg(target_os = "macos")]
+fn macos_rollback(root: &Path) -> Result<serde_json::Value> {
     let state = read_macos_state(root).context("no macOS update state is available")?;
     let previous = state
         .previous_app
@@ -1591,11 +1653,45 @@ fn run_macos_rollback(root: &Path) -> Result<()> {
     );
     recover_or_fail(&state.app, &swap, rolled_back)?;
     let leftover = discard_displaced(swap.displaced.as_deref());
-    println!(
-        "{}",
-        serde_json::json!({"status":"rolled_back","version":previous_version.to_string(),"restart_required":true,"app":state.app,"leftover_app":leftover})
-    );
-    Ok(())
+    Ok(
+        serde_json::json!({"status":"rolled_back","version":previous_version.to_string(),"restart_required":true,"app":state.app,"leftover_app":leftover}),
+    )
+}
+
+/// Put the checked installation `target` back as the installed release, for
+/// a live update that is being rolled back, and return its `pmuxd`. Nothing
+/// changes when it already is the installed release, as after a restart onto
+/// the same version.
+#[cfg(unix)]
+pub fn reinstate(target: &RollbackTarget) -> Result<PathBuf> {
+    let root = root()?;
+    #[cfg(target_os = "macos")]
+    {
+        let state = read_macos_state(&root).context("no macOS update state is available")?;
+        if state.version != target.version {
+            ensure!(
+                state.previous_version.as_deref() == Some(target.version.as_str()),
+                "the kept app is not {}",
+                target.version
+            );
+            macos_rollback(&root)?;
+        }
+        Ok(crate::standby::target_pmuxd(&state.app))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let same =
+            |link: &Path| fs::canonicalize(link).ok() == fs::canonicalize(&target.location).ok();
+        if !same(&root.join("current")) {
+            ensure!(
+                same(&root.join("previous")),
+                "{} is no longer the kept installation",
+                target.location.display()
+            );
+            rollback(&root)?;
+        }
+        Ok(crate::standby::target_pmuxd(&target.location))
+    }
 }
 
 /// Write `bytes` to `temporary`, fsync, then rename onto `path`. Split out of
@@ -1991,11 +2087,45 @@ fn download_asset(asset: &Asset, part: &progress::Part<'_>) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn verify_macos_trust(app: &Path, tag: &str, target: &str) -> Result<()> {
-    let codesign = prismattyc_process::status(
-        Command::new("codesign")
-            .args(["--verify", "--strict", "--verbose=2"])
-            .arg(app),
-    )
+    verify_macos_trust_within(app, tag, target, None)
+}
+
+/// [`verify_macos_trust`], finished by `deadline` when there is one. A check
+/// still running at the deadline is stopped and fails.
+#[cfg(target_os = "macos")]
+fn verify_macos_trust_within(
+    app: &Path,
+    tag: &str,
+    target: &str,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let run = |command: &mut Command, what: &str| -> std::io::Result<std::process::Output> {
+        match deadline {
+            Some(deadline) => crate::child_deadline::output(
+                command,
+                deadline.saturating_duration_since(Instant::now()),
+                what,
+            ),
+            None => {
+                prismattyc_process::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+                    .and_then(std::process::Child::wait_with_output)
+            }
+        }
+    };
+    let codesign = match deadline {
+        Some(_) => run(
+            Command::new("codesign")
+                .args(["--verify", "--strict", "--verbose=2"])
+                .arg(app),
+            "codesign --verify",
+        )
+        .map(|output| output.status),
+        None => prismattyc_process::status(
+            Command::new("codesign")
+                .args(["--verify", "--strict", "--verbose=2"])
+                .arg(app),
+        ),
+    }
     .context("codesign is required to verify Prismattyc.app")?;
     ensure!(
         codesign.success(),
@@ -2003,12 +2133,12 @@ fn verify_macos_trust(app: &Path, tag: &str, target: &str) -> Result<()> {
         app.display(),
         manual_update_instructions(tag, target)
     );
-    let identity = prismattyc_process::spawn(
+    let identity = run(
         prismattyc_process::capture_command("codesign")
             .args(["--display", "--verbose=4"])
             .arg(app),
+        "codesign --display",
     )
-    .and_then(std::process::Child::wait_with_output)
     .context("codesign is required to inspect Prismattyc.app identity")?;
     let identity_text = format!(
         "{}\n{}",
@@ -2024,12 +2154,12 @@ fn verify_macos_trust(app: &Path, tag: &str, target: &str) -> Result<()> {
         app.display(),
         manual_update_instructions(tag, target)
     );
-    let gatekeeper = prismattyc_process::spawn(
+    let gatekeeper = run(
         prismattyc_process::capture_command("spctl")
             .args(["--assess", "--verbose=4", "--type", "exec"])
             .arg(app),
+        "spctl --assess",
     )
-    .and_then(std::process::Child::wait_with_output)
     .context("spctl is required to assess Prismattyc.app")?;
     let assessment = format!(
         "{}\n{}",
@@ -2616,7 +2746,7 @@ mod windows_update {
     #[derive(serde::Serialize, serde::Deserialize)]
     pub(super) struct State {
         pub current: PathBuf,
-        previous: Option<PathBuf>,
+        pub(super) previous: Option<PathBuf>,
         pub(super) bin_dir: PathBuf,
     }
     fn validate_component(path: &Path) -> Result<()> {
@@ -2851,6 +2981,7 @@ mod tests {
             version: "0.2.0".into(),
             target: target().unwrap().into(),
             bin_dir: dir.join("custom-bin"),
+            digests: Default::default(),
         };
         let remembered = dir.join("legacy-bin");
         fs::write(

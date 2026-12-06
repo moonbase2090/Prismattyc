@@ -537,7 +537,7 @@ def main():
                 cli('space', 'create', 'polish', '--session-name', 'polish-1', '--no-attach')
                 wait(lambda: host.status()['space'] == 'polish', 'polish view')
                 cfg = host.directory / 'config.toml'
-                cfg.write_text(cfg.read_text() + '\n[keys]\nspace_settings = "ctrl+alt+p"\nundo_space_change = "ctrl+alt+u"\nsave_space = "ctrl+alt+v"\n')
+                cfg.write_text('settings_panel = false\n' + cfg.read_text() + '\n[keys]\nspace_settings = "ctrl+alt+p"\nundo_space_change = "ctrl+alt+u"\nsave_space = "ctrl+alt+v"\n')
                 time.sleep(1)
                 original = identities()['polish-1']
                 host.key('ctrl+alt+p')

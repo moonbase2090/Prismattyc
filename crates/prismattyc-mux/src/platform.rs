@@ -1357,9 +1357,21 @@ pub fn format_pane_shell_report(shell: &PaneShell, windows: bool) -> String {
     )
 }
 
-/// A private job whose drop terminates the probe and every descendant.
+/// A private job holding a probe and its descendants. Made by
+/// [`spawn_probe`], its drop terminates them all; made by [`spawn_in_job`]
+/// without kill-on-close, only [`ProbeJob::terminate`] does.
 #[cfg(windows)]
 pub struct ProbeJob(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl ProbeJob {
+    /// End every process still in the job.
+    pub fn terminate(&self) {
+        // SAFETY: the handle is this job's, open until drop.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
 #[cfg(windows)]
 impl Drop for ProbeJob {
     fn drop(&mut self) {
@@ -1371,6 +1383,20 @@ impl Drop for ProbeJob {
 #[cfg(windows)]
 pub fn spawn_probe(
     command: &mut std::process::Command,
+) -> io::Result<(std::process::Child, ProbeJob)> {
+    spawn_in_job(
+        command,
+        windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    )
+}
+
+/// Start `command` suspended in a new private job with `limit_flags`, then
+/// let it run, so everything it starts is in the job from its first
+/// instruction.
+#[cfg(windows)]
+pub fn spawn_in_job(
+    command: &mut std::process::Command,
+    limit_flags: u32,
 ) -> io::Result<(std::process::Child, ProbeJob)> {
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use windows_sys::Win32::{
@@ -1384,7 +1410,7 @@ pub fn spawn_probe(
         }
         let job = ProbeJob(job);
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags = limit_flags;
         if SetInformationJobObject(
             job.0,
             JobObjectExtendedLimitInformation,
@@ -1404,7 +1430,9 @@ pub fn spawn_probe(
         }
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            job.terminate();
+            return Err(error);
         }
         let mut entry: THREADENTRY32 = std::mem::zeroed();
         entry.dwSize = std::mem::size_of_val(&entry) as u32;
@@ -1426,6 +1454,7 @@ pub fn spawn_probe(
         }
         CloseHandle(snapshot);
         if !resumed {
+            job.terminate();
             return Err(io::Error::other("could not resume version probe"));
         }
         Ok((child, job))

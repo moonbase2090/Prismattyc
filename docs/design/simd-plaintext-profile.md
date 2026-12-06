@@ -110,10 +110,10 @@ field records only the latest drain call, not total parser time between frames;
 I did not use it to estimate parser share. `present_us` measures the presenter's
 call duration, not display or vsync latency.
 
-PT-246's `render-bench.sh` requires an X11 test environment with Xvfb and
+The render benchmark `render-bench.sh` requires an X11 test environment with Xvfb and
 `xdotool`, so I did not run that Linux harness on this Mac. The native host used
 the same per-frame `render_timer` counters. This is a macOS rendering sample,
-not a full PT-246 run or a platform comparison.
+not a full benchmark run or a platform comparison.
 
 ## Method limits and reproduction
 

@@ -1,8 +1,8 @@
 //! In-memory agent mailbox for the browser lab.
 //!
 //! Mirrors the `prismattyc-mux` mailbox lifecycle (open → held →
-//! commit/release) without SQLite or Unix sockets — pure client WASM per
-//! PT-106. The contract this file must keep true (see
+//! commit/release) without SQLite or Unix sockets — pure client WASM. The
+//! contract this file must keep true (see
 //! `prismattyc-mux/src/mailbox/store.rs`):
 //!
 //! - letters are keyed by recipient agent id, never by session;

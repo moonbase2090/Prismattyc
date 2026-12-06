@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for scripts/la-staged.py (PT-305)."""
+"""Tests for scripts/la-staged.py."""
 
 from __future__ import annotations
 

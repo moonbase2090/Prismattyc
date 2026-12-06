@@ -167,6 +167,7 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         pane_bells: _,
         bell_flash: _,
         pointer_px: _,
+        touch_tap: _,
         hover_target: _,
         hyperlink_hover: _,
         hover_blend: _,

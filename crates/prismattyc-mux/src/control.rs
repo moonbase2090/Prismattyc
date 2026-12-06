@@ -99,7 +99,7 @@ impl From<Axis> for AxisWire {
     }
 }
 
-/// Wire-safe named arrangement (PT-132).
+/// Wire-safe named arrangement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArrangementWire {
     #[serde(rename = "main-vertical")]
@@ -370,7 +370,7 @@ pub const MAIL_INJECT_HIDE_MS: u64 = 60_000;
 pub const MAIL_INJECT_VERIFY_MS: u64 = 8_000;
 /// Delay before a lit, unread mail attention retries its doorbell.
 pub const MAIL_INJECT_NUDGE_DELAY_MS: u64 = 3_000;
-/// Defer inject while a controller write landed inside this window (PT-85).
+/// Defer inject while a controller write landed inside this window.
 pub const MAIL_INJECT_INPUT_IDLE_MS: u64 = 10_000;
 /// Clear a leftover dirty composer after this long with no write and no output.
 pub const MAIL_INJECT_DIRTY_IDLE_MS: u64 = 60_000;
@@ -442,7 +442,7 @@ pub enum MailInjectOutcome {
     DeferredTyping,
     /// The pane's foreground is not a known agent CLI (a plain shell):
     /// nothing was written. Attention stays lit. The nudge does not retry
-    /// until an agent CLI is the foreground (PT-94).
+    /// until an agent CLI is the foreground.
     DeferredNoAgent,
     DeferredHide,
     SkippedNoMail,
@@ -649,7 +649,7 @@ pub enum ControlRequest {
         after_sequence: u64,
         limit: Option<usize>,
     },
-    /// Stream pane-log frames on this connection (PT-77). Served on the
+    /// Stream pane-log frames on this connection. Served on the
     /// client thread like `MailWait`. `from_seq` is "I have through this
     /// seq". Older than the ring yields a snapshot then new events.
     SubscribePane {
@@ -719,10 +719,10 @@ pub enum ControlRequest {
         #[serde(default)]
         client_id: Option<u64>,
         /// Apply this size even when the caller does not hold the lease
-        /// (PT-100 `C-\ z` / `pmux attach --fit`).
+        /// (`C-\ z` / `pmux attach --fit`).
         #[serde(default)]
         fit: bool,
-        /// True when this size is the desktop host window (PT-200).
+        /// True when this size is the desktop host window.
         #[serde(default)]
         host: bool,
     },
@@ -1127,7 +1127,7 @@ pub enum ControlRequest {
         #[serde(default)]
         client_id: Option<u64>,
     },
-    /// Rebuild the window split tree from a named arrangement (PT-132).
+    /// Rebuild the window split tree from a named arrangement.
     /// Does not spawn or close panes.
     ApplyArrangement {
         version: u16,
@@ -1167,7 +1167,7 @@ pub enum ControlRequest {
         pane_id: u64,
         text: Option<String>,
     },
-    /// Set a pane's title; an empty title clears it (PT-128). No lease:
+    /// Set a pane's title; an empty title clears it. No lease:
     /// any registered client may rename. Shown by `pmux ls`, the attach
     /// chrome, and saved into space files.
     RenamePane {
@@ -1616,8 +1616,8 @@ pub struct ControlResponse {
     pub body: ControlResponseBody,
 }
 
-/// How a queued control reply relates to the request we are waiting for
-/// (PT-286). A stale id is an earlier reply that was never consumed.
+/// How a queued control reply relates to the request we are waiting for.
+/// A stale id is an earlier reply that was never consumed.
 /// An ahead id skipped the awaited one and is a protocol error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlIdMatch {
@@ -1919,7 +1919,7 @@ pub enum ControlErrorCode {
     NotController,
     /// Lease-free write refused: the pane holds unsubmitted input (a partial
     /// line, `ledger.dirty_input`). Take the lease — `pmux send --force` —
-    /// to write over it (PT-140).
+    /// to write over it.
     InputDirty,
     /// Intentional text refused while typing or streaming output.
     InputBusy,
@@ -2036,7 +2036,7 @@ pub struct PaneSnapshot {
     pub pane_write: Option<PaneWriteReceipt>,
     pub id: u64,
     pub title: String,
-    /// True after `pmux rename-pane` with a non-empty title (PT-230).
+    /// True after `pmux rename-pane` with a non-empty title.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_pinned: bool,
     pub controller_id: Option<u64>,
@@ -2056,7 +2056,7 @@ pub struct PaneSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail_inject: Option<MailInjectDiagnostic>,
     pub ledger: PaneInputLedger,
-    /// Client that last set this window's size (PT-202). Shared by every
+    /// Client that last set this window's size. Shared by every
     /// pane in the window. Old clients ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_owner: Option<SizeOwner>,
@@ -2346,7 +2346,7 @@ pub enum Event {
         bounds: WindowBounds,
         geometry: Vec<PaneGeometry>,
     },
-    /// Who owns the window size (PT-202). Not a geometry change.
+    /// Who owns the window size. Not a geometry change.
     SizeOwnerChanged {
         window_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2461,7 +2461,7 @@ pub enum Event {
         pane_id: u64,
         status: Option<String>,
     },
-    /// A pane title changed (PT-128); empty means cleared.
+    /// A pane title changed; empty means cleared.
     PaneRenamed {
         pane_id: u64,
         title: String,
@@ -2585,7 +2585,7 @@ pub struct ControlPlane {
     /// Applied bounds live in `bounds`; do not overwrite this with a
     /// remote-applied echo.
     host_viewports: HashMap<u64, ClientViewport>,
-    /// Most recently active client per window (PT-200).
+    /// Most recently active client per window.
     latest_client: HashMap<u64, ClientId>,
     /// Clients that sent `Resize { host: true }`.
     host_clients: HashSet<ClientId>,
@@ -3515,7 +3515,6 @@ impl ControlPlane {
 
     /// End every live pane at daemon shutdown. Call after `flush_pane_logs`,
     /// which records the scrollback the next daemon restores.
-    #[cfg(windows)]
     pub(crate) fn close_live_panes(&mut self) {
         if let Some(live) = self.live.as_mut() {
             live.close_all();
@@ -4021,7 +4020,7 @@ impl ControlPlane {
 
     /// After a session is created and bound to `agent`, fire the
     /// doorbell for mail that queued while no live pane existed
-    /// (PT-68 placeholder recreate). No-op when depth is zero or
+    /// (gone-pane placeholder recreate). No-op when depth is zero or
     /// the session is headless.
     fn rearm_queued_mail_for_agent(&mut self, agent: &str) {
         let Ok((open, _)) = self.mail_depth_for(agent) else {
@@ -4310,7 +4309,7 @@ impl ControlPlane {
 
         // A plain shell has no composer to ring: keep the letter lit and let
         // the nudge retry once an agent CLI is the terminal foreground. A
-        // background job is not the foreground (PT-94).
+        // background job is not the foreground.
         let agent = self.foreground_agent_for(pane_raw);
         if agent == crate::InjectAgent::Unknown {
             return Ok(self.mail_inject_response(
@@ -4337,7 +4336,7 @@ impl ControlPlane {
         let acquired_now = !held;
 
         let before = self.pane_revision(pane_raw);
-        // The same foreground agent picks the submit chord (PT-94).
+        // The same foreground agent picks the submit chord.
         let chunks = crate::inject_submit::inject_writes_for_mode(
             agent,
             self.guest_keyboard_flags_for(pane_raw),
@@ -7100,7 +7099,7 @@ impl ControlPlane {
         self.domain
             .allow_write(pane, client)
             .map_err(control_domain_error)?;
-        // Authoritative dirty gate (PT-140): a lease-free writer must
+        // Authoritative dirty gate: a lease-free writer must
         // not land bytes in a partial line someone else is typing.
         // The holder is exempt — its own keystrokes are the dirt.
         let controller = self.domain.controller(pane).map_err(control_domain_error)?;
@@ -8232,9 +8231,9 @@ impl Drop for ControlServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         plane.flush_pane_logs();
         // A connection thread can still hold the plane after this drop, and
-        // the process exit that follows skips its destructors. On Windows a
-        // pane's console host then outlives the daemon, so close them here.
-        #[cfg(windows)]
+        // the process exit that follows skips its destructors. A program
+        // that ignores the hangup would then outlive the daemon, and on
+        // Windows so would a pane's console host, so end the panes here.
         plane.close_live_panes();
         drop(plane);
         if !self.keep_socket {
@@ -8873,7 +8872,7 @@ fn handle_client_loop(
                 // single read and lets server shutdown be observed; it is not
                 // an inactivity lease and must not clear controller identity.
                 // EINTR (a signal landed on this thread mid-read) is not a
-                // client error either: retry, do not drop the client (PT-134).
+                // client error either: retry, do not drop the client.
                 continue;
             }
             Err(error) => return Err(error),
@@ -9234,7 +9233,7 @@ fn read_frame(reader: &mut BufReader<UnixStream>, frame: &mut Vec<u8>) -> io::Re
             // `frame.clear()` would discard the bytes already consumed here,
             // corrupting the framing. Only surface the timeout when nothing is
             // buffered yet, so server shutdown can still be observed between
-            // frames. EINTR mid-frame is the same hole (PT-134): the caller
+            // frames. EINTR mid-frame is the same hole: the caller
             // retries on `Interrupted` too, so it must not see it while bytes
             // sit in `frame`.
             Err(error)
@@ -9655,7 +9654,7 @@ mod tests {
         let started = Instant::now();
         // A signal (SIGCHLD from a sibling test, a profiler tick) can land on
         // this thread mid-read and surface as EINTR; that is neither the spin
-        // nor the timeout under test, so read again (PT-134). Cap the retries
+        // nor the timeout under test, so read again. Cap the retries
         // so a signal storm fails the test instead of hanging it.
         let mut interrupted = 0;
         let result = loop {
@@ -10120,29 +10119,31 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         };
+        let pong = |stream: &mut UnixStream| {
+            assert!(matches!(
+                request(stream, &ping).body,
+                ControlResponseBody::Ok {
+                    response: ControlResponseData::Pong
+                }
+            ));
+        };
 
         let mut first = UnixStream::connect(server.path()).unwrap();
-        let first_pong = request(&mut first, &ping);
-        assert!(matches!(
-            first_pong.body,
-            ControlResponseBody::Ok {
-                response: ControlResponseData::Pong
-            }
-        ));
-        let one_client = published_fd_used(&budget);
+        pong(&mut first);
+        assert!(published_fd_used(&budget) > 0);
 
+        // The count covers the whole process, and other tests in this binary
+        // open and close files at the same time, so two samples cannot be
+        // compared. A stale marker can: nothing but this server writes this
+        // file, and the next client must replace the marker before its pong.
+        fs::write(&budget, "0 0\n").unwrap();
         let mut second = UnixStream::connect(server.path()).unwrap();
-        let second_pong = request(&mut second, &ping);
-        assert!(matches!(
-            second_pong.body,
-            ControlResponseBody::Ok {
-                response: ControlResponseData::Pong
-            }
-        ));
-        let two_clients = published_fd_used(&budget);
+        pong(&mut second);
+        let refreshed = published_fd_used(&budget);
+        // Both ends of both connections were open when it was sampled.
         assert!(
-            two_clients > one_client,
-            "one client published {one_client}, two published {two_clients}"
+            refreshed >= 4,
+            "the second client left the count at {refreshed}"
         );
         drop(second);
         drop(first);
@@ -11695,7 +11696,7 @@ function Read-Exact([int]$Count) {
         });
         std::thread::sleep(Duration::from_millis(50));
         stop.store(true, Ordering::Release);
-        // Drop the plane guard before ringing (PT-272). Chaining
+        // Drop the plane guard before ringing. Chaining
         // `lock().pane_log_watch().ring()` inverts waiter order and deadlocks.
         let watch = plane.lock().unwrap().pane_log_watch();
         watch.ring();
@@ -15594,7 +15595,7 @@ function Read-Exact([int]$Count) {
                 .pane(pane_id(pane).unwrap())
                 .unwrap()
                 .title_pinned,
-            "rename pins OSC 0/2 (PT-230)"
+            "rename pins OSC 0/2"
         );
         assert!(plane.sequence() > before, "rename is sequenced");
         let snapshot = plane.handle(ControlRequest::Snapshot {
@@ -18412,6 +18413,27 @@ function Read-Exact([int]$Count) {
 
     fn live_inject_fixture(script: &str) -> (ControlPlane, u64) {
         live_inject_plane(sh_c(script))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_server_ends_panes_while_a_connection_still_holds_the_plane() {
+        let (mut plane, pane) =
+            live_inject_fixture("trap '' HUP; printf 'READY\\n'; exec sleep 999");
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        let child = plane.live.as_ref().unwrap().child_pid(pane).unwrap() as libc::pid_t;
+        let server = ControlServer::bind(socket_path(), plane).unwrap();
+        // What a connection thread that has not yet seen the stop holds.
+        let held = server.plane();
+        drop(server);
+        // SAFETY: signal 0 only checks that the pid exists.
+        let survived = unsafe { libc::kill(child, 0) } == 0;
+        if survived {
+            // SAFETY: the pane's program is this test's child.
+            unsafe { libc::kill(child, libc::SIGKILL) };
+        }
+        drop(held);
+        assert!(!survived, "the pane's program outlived the server");
     }
 
     #[test]

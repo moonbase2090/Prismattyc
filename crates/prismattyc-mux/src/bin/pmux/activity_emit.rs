@@ -518,7 +518,7 @@ fn ticket_id(input: &Value) -> Option<String> {
         .and_then(valid_ticket)
 }
 
-/// A board ticket key such as `PT-175`, upper-cased, or nothing.
+/// A board ticket key such as `ABC-123`, upper-cased, or nothing.
 fn valid_ticket(value: &str) -> Option<String> {
     let (project, sequence) = value.split_once('-')?;
     (!project.is_empty()
@@ -583,7 +583,7 @@ pub(super) fn run_activity(socket: &Path, args: Vec<String>) -> Result<()> {
         if arg == "--seat" && seat.is_none() {
             seat = Some(AgentId::new(args.next().context("missing seat")?)?);
         } else if !arg.starts_with('-') && ticket.is_none() {
-            ticket = Some(valid_ticket(&arg).context("not a ticket key like PT-175")?);
+            ticket = Some(valid_ticket(&arg).context("not a ticket key like ABC-123")?);
         } else {
             bail!("usage:\n{TICKET_USAGE}");
         }
@@ -972,7 +972,7 @@ mod tests {
                 "tool_use_id":"call-b", "tool_name":"Bash", "cwd":"/work/project",
                 "tool_input":{"command":"curl https://example.test --api-key=private-secret -H 'Authorization: Bearer private-bearer'",
                     "file_path":"/work/project/src/main.rs"},
-                "exit_code":1, "ticket":"PT-108", "error":"private-error"}),
+                "exit_code":1, "ticket":"ABC-108", "error":"private-error"}),
             false,
         )
         .unwrap()
@@ -982,7 +982,7 @@ mod tests {
         let detail = event.detail.unwrap();
         assert_eq!(detail.tool.as_deref(), Some("Bash"));
         assert_eq!(detail.file.as_deref(), Some("src/main.rs"));
-        assert_eq!(detail.task.as_deref(), Some("PT-108"));
+        assert_eq!(detail.task.as_deref(), Some("ABC-108"));
         assert_eq!(detail.exit_code, Some(1));
         assert!(detail
             .command
@@ -1233,7 +1233,7 @@ mod tests {
         let socket = marker_socket("attach");
         run_activity(
             &socket,
-            ["ticket", "set", "--seat", "worker-m", "pt-175"]
+            ["ticket", "set", "--seat", "worker-m", "abc-175"]
                 .map(String::from)
                 .to_vec(),
         )
@@ -1242,7 +1242,7 @@ mod tests {
         let mut bare = hook_for("worker-m", json!({}));
         assert_eq!(task_of(&bare), None);
         attach_marker(&socket, &mut bare);
-        assert_eq!(task_of(&bare), Some("PT-175"));
+        assert_eq!(task_of(&bare), Some("ABC-175"));
 
         // A notify event has no detail at all; the marker still lands.
         let mut turn = ActivityInput {
@@ -1250,12 +1250,12 @@ mod tests {
             ..hook_for("worker-m", json!({}))
         };
         attach_marker(&socket, &mut turn);
-        assert_eq!(task_of(&turn), Some("PT-175"));
+        assert_eq!(task_of(&turn), Some("ABC-175"));
 
         // A producer's own explicit ticket is not overwritten.
-        let mut own = hook_for("worker-m", json!({"ticket":"WP-9"}));
+        let mut own = hook_for("worker-m", json!({"ticket":"XY-9"}));
         attach_marker(&socket, &mut own);
-        assert_eq!(task_of(&own), Some("WP-9"));
+        assert_eq!(task_of(&own), Some("XY-9"));
 
         // Another seat's events are untouched.
         let mut other = hook_for("worker-n", json!({}));
@@ -1270,15 +1270,15 @@ mod tests {
         let seat = AgentId::new("worker-c").unwrap();
         let run =
             |args: &[&str]| run_activity(&socket, args.iter().map(|a| (*a).to_owned()).collect());
-        run(&["ticket", "set", "--seat", "worker-c", "PT-175"]).unwrap();
+        run(&["ticket", "set", "--seat", "worker-c", "ABC-175"]).unwrap();
         // Clearing a different ticket leaves this seat's marker alone.
-        run(&["ticket", "clear", "--seat", "worker-c", "PT-9"]).unwrap();
-        assert_eq!(read_marker(&socket, &seat).as_deref(), Some("PT-175"));
-        run(&["ticket", "clear", "--seat", "worker-c", "PT-175"]).unwrap();
+        run(&["ticket", "clear", "--seat", "worker-c", "ABC-9"]).unwrap();
+        assert_eq!(read_marker(&socket, &seat).as_deref(), Some("ABC-175"));
+        run(&["ticket", "clear", "--seat", "worker-c", "ABC-175"]).unwrap();
         assert_eq!(read_marker(&socket, &seat), None);
         // Clearing with nothing set is fine; an unconditional clear removes.
         run(&["ticket", "clear", "--seat", "worker-c"]).unwrap();
-        run(&["ticket", "set", "--seat", "worker-c", "PT-1"]).unwrap();
+        run(&["ticket", "set", "--seat", "worker-c", "ABC-1"]).unwrap();
         run(&["ticket", "clear", "--seat", "worker-c"]).unwrap();
         assert_eq!(read_marker(&socket, &seat), None);
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());
@@ -1287,7 +1287,7 @@ mod tests {
     #[test]
     fn marker_rejects_anything_but_a_ticket_key() {
         let socket = marker_socket("reject");
-        for bad in ["fix the build", "PT-", "PT-17x", "../etc", "PT-1/2"] {
+        for bad in ["fix the build", "ABC-", "ABC-17x", "../etc", "ABC-1/2"] {
             let result = run_activity(
                 &socket,
                 ["ticket", "set", "--seat", "worker-r", bad]

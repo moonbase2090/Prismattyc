@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Daemon-side autosave of Space window layouts (PT-56).
+//! Daemon-side autosave of Space window layouts.
 //!
 //! The desktop host saves the Space it shows. Nothing saved a layout change
 //! made without a host window (pane titles, splits, closed panes), so a

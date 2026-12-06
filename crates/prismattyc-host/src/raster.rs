@@ -26,7 +26,7 @@ use crate::theme::default_theme;
 use crate::theme::Theme;
 use crate::title_row::title_row_decision;
 
-/// Extra title-row inputs for [`rasterize_tab_strip_with_theme`] (PT-190).
+/// Extra title-row inputs for [`rasterize_tab_strip_with_theme`].
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TitleRowStyle<'a> {
     pub mode: PaneTitlesMode,
@@ -45,7 +45,7 @@ const CHROME_FG: [u8; 3] = [0xe5, 0xe9, 0xf0];
 const TAB_MARKER_H: usize = 1;
 const TAB_MARKER_OPACITY: f32 = 0.7;
 pub(crate) const TAB_LABEL_INSET: usize = 4;
-/// Suffix on a tab label whose pane is zoomed (PT-57), like tmux `Z`.
+/// Suffix on a tab label whose pane is zoomed, like tmux `Z`.
 const TAB_ZOOM_MARK: &str = "[Z]";
 
 /// Chip label for a tab. A zoomed tab holding more than one pane reads
@@ -1550,8 +1550,8 @@ pub struct ScreenPaint {
     /// Blend weight of the cell background over the existing buffer.
     /// `256` is opaque. `0` leaves the backdrop. Glyphs stay opaque.
     pub bg_weight: u16,
-    /// Straight alpha written for a *default-background* cell (PT-87
-    /// `window_opacity` scaled by this pane's opacity). Cells with an explicit
+    /// Straight alpha written for a *default-background* cell
+    /// (`window_opacity` scaled by this pane's opacity). Cells with an explicit
     /// SGR background, inverse, or selection stay opaque, as in Ghostty.
     pub default_bg_alpha: u8,
 }
@@ -1957,7 +1957,7 @@ fn rasterize_unshaped_cell(
         cell.style.background == Color::Default && !cell.style.inverse && !selected;
     // The envelope keeps its theme pad over a background image
     // (never skipped) but carries the window alpha like every
-    // other default-bg cell, so it is not an opaque square (PT-206).
+    // other default-bg cell, so it is not an opaque square.
     let skip_bg = paint.skip_default_bg && default_bg_cell && ch_draw != MAIL_LETTER_GLYPH;
     paint_cell_background(
         buffer,
@@ -2242,7 +2242,7 @@ fn rasterize_ligature_rows(
                     cell.style.background == Color::Default && !cell.style.inverse && !selected;
                 // The envelope keeps its theme pad over a background image
                 // (never skipped) but carries the window alpha like every
-                // other default-bg cell, so it is not an opaque square (PT-206).
+                // other default-bg cell, so it is not an opaque square.
                 let skip_bg =
                     paint.skip_default_bg && default_bg_cell && ch_draw != MAIL_LETTER_GLYPH;
                 paint_cell_background(
@@ -2605,7 +2605,7 @@ pub fn rasterize_footer(
     }
 }
 
-/// Overlay width of the host scrollback scrollbar (PT-40).
+/// Overlay width of the host scrollback scrollbar.
 pub const SCROLLBAR_WIDTH_PX: usize = 8;
 /// Minimum thumb height so the grip stays hittable.
 pub const SCROLLBAR_MIN_THUMB_PX: usize = 16;
@@ -2771,7 +2771,7 @@ pub fn rasterize_scroll_chip(
     }
 }
 
-/// Top-right bell toast (PT-39), mirroring the pmux-attach viewport HUD:
+/// Top-right bell toast, mirroring the pmux-attach viewport HUD:
 /// one row, focus-border fill, contrast ink text.
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_bell_toast(
@@ -2843,7 +2843,7 @@ pub fn rasterize_find_prompt(
     }
 }
 
-/// Subtitle-style walkthrough caption (PT-193). Alpha-blended band; text
+/// Subtitle-style walkthrough caption. Alpha-blended band; text
 /// has a 1-px shadow. Does not change pane geometry.
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_walkthrough_caption(
@@ -2963,7 +2963,7 @@ pub fn palette_chord_fits(
             .saturating_add(chord_cells)
             <= inner_cells
 }
-/// Inner inset on each side when the panel is not compact (PT-201).
+/// Inner inset on each side when the panel is not compact.
 pub const PALETTE_INSET_CELLS: usize = 2;
 /// Extra pixels between list rows when the panel is not compact.
 pub const PALETTE_ROW_GAP_PX: usize = 6;
@@ -3793,16 +3793,29 @@ fn palette_filter_chips(
         .saturating_sub(font.cell_w.saturating_mul(geom.inset_cells));
     let hint_cells = text_cells("←/→ filter");
     let hint_x = text_right.saturating_sub(hint_cells.saturating_mul(font.cell_w));
+    let total_chips_w: usize = labels
+        .iter()
+        .map(|label| {
+            text_cells(label)
+                .saturating_add(3)
+                .saturating_mul(font.cell_w)
+        })
+        .sum();
+    let limit_x = if text_x
+        .saturating_add(font.cell_w)
+        .saturating_add(total_chips_w)
+        <= hint_x
+    {
+        hint_x
+    } else {
+        text_right
+    };
     let mut chip_x = text_x.saturating_add(font.cell_w);
     for (index, label) in labels.iter().enumerate() {
         let chip_width = text_cells(label)
             .saturating_add(2)
             .saturating_mul(font.cell_w);
-        if chip_x
-            .saturating_add(chip_width)
-            .saturating_add(font.cell_w)
-            > hint_x
-        {
+        if chip_x.saturating_add(chip_width) > limit_x {
             break;
         }
         chips.push(PaletteLaidChip {
@@ -3933,7 +3946,7 @@ fn palette_fixed_layout(
 /// rule, then its rows (name column, ellipsized description, right-aligned
 /// chords); a `▾ N more` / `▴ N more` line when the list scrolls; a blank
 /// row; the detail box (`overlay_bg`, 3 rows); the footer in the focus
-/// colour. Roomy windows add pitch, inset, and blank lines (PT-201).
+/// colour. Roomy windows add pitch, inset, and blank lines.
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_palette(
     font: &FontMetrics,
@@ -4133,12 +4146,20 @@ pub fn rasterize_palette_with_hover(
                 chip.x.saturating_add(font.cell_w),
                 chip.y,
                 ink,
-                hint_x,
+                chip.x.saturating_add(chip.width),
             );
         }
-        draw_theme_text(
-            buffer, stride_px, font, hint, hint_x, row_y, muted, text_right,
-        );
+        let show_hint = layout.filter_chips.last().is_none_or(|chip| {
+            chip.x
+                .saturating_add(chip.width)
+                .saturating_add(font.cell_w)
+                <= hint_x
+        });
+        if show_hint {
+            draw_theme_text(
+                buffer, stride_px, font, hint, hint_x, row_y, muted, text_right,
+            );
+        }
         row_y = row_y.saturating_add(font.cell_h).saturating_add(blank);
     }
 
@@ -4246,16 +4267,38 @@ pub fn rasterize_palette_with_hover(
                     ink,
                     text_right,
                 );
-                let describe = ellipsized(&row.describe, desc_max);
+                let mut desc_x = text_x.saturating_add(font.cell_w.saturating_mul(desc_c));
+                let mut desc_limit = desc_max;
+                let swatch_count = row.swatches.iter().filter(|s| s.is_some()).count();
+                if swatch_count > 0 && desc_limit > 2 {
+                    let size = font.cell_h.saturating_sub(4).clamp(6, 14);
+                    let swatch_y = text_y.saturating_add(font.cell_h.saturating_sub(size) / 2);
+                    let gap = (font.cell_w / 2).max(3);
+                    let start_x = desc_x;
+                    for rgb in row.swatches.into_iter().flatten() {
+                        if desc_x.saturating_add(size) > text_right {
+                            break;
+                        }
+                        fill_rect(buffer, stride_px, desc_x, swatch_y, size, size, muted);
+                        if size > 2 {
+                            fill_rect(
+                                buffer,
+                                stride_px,
+                                desc_x + 1,
+                                swatch_y + 1,
+                                size - 2,
+                                size - 2,
+                                rgb,
+                            );
+                        }
+                        desc_x = desc_x.saturating_add(size).saturating_add(gap);
+                    }
+                    let used_cells = desc_x.saturating_sub(start_x).div_ceil(font.cell_w.max(1));
+                    desc_limit = desc_limit.saturating_sub(used_cells);
+                }
+                let describe = ellipsized(&row.describe, desc_limit);
                 draw_theme_text(
-                    buffer,
-                    stride_px,
-                    font,
-                    &describe,
-                    text_x.saturating_add(font.cell_w.saturating_mul(desc_c)),
-                    text_y,
-                    ink,
-                    text_right,
+                    buffer, stride_px, font, &describe, desc_x, text_y, ink, text_right,
                 );
                 draw_theme_text(
                     buffer,
@@ -4360,7 +4403,22 @@ pub fn rasterize_palette_with_hover(
                 }
                 line_y = line_y.saturating_add(font.cell_h);
             }
-            if !detail.chords.is_empty() || !detail.config_key.is_empty() {
+            if let Some(meta) = detail.meta_line.as_deref() {
+                if !meta.is_empty() {
+                    let meta_y = detail_y.saturating_add(font.cell_h.saturating_mul(2));
+                    let lx = text_x.saturating_add(font.cell_w);
+                    draw_theme_text(
+                        buffer,
+                        stride_px,
+                        font,
+                        &ellipsized(meta, inner),
+                        lx,
+                        meta_y,
+                        muted,
+                        text_right,
+                    );
+                }
+            } else if !detail.chords.is_empty() || !detail.config_key.is_empty() {
                 let meta_y = detail_y.saturating_add(font.cell_h.saturating_mul(2));
                 let lx = text_x.saturating_add(font.cell_w);
                 let lead = "chords: ";
@@ -4970,7 +5028,7 @@ impl RayClip {
     /// allows none. Blocked samples near the centre do not end the walk:
     /// the lower-right star's centre sits inside the art box, and its arms
     /// that leave the box keep their full length while `draw_ray`'s
-    /// per-pixel clip hides the stretch inside it (PT-88). Arms that never
+    /// per-pixel clip hides the stretch inside it. Arms that never
     /// leave the box get no room and draw nothing.
     fn room(&self, center: (f32, f32), dx: f32, dy: f32, start: f32, max: f32) -> f32 {
         let mut last = 0.0_f32;
@@ -5226,7 +5284,7 @@ pub fn rasterize_tab_strip_with_theme(
     if tabs.is_empty() || stride_px == 0 || bar_h == 0 {
         return;
     }
-    // PT-87: the bar itself carries `chrome_opacity`; pills, markers, text and
+    // The bar itself carries `chrome_opacity`; pills, markers, text and
     // badges painted on top stay opaque. The bar ground is `pane_backdrop`,
     // matching the window frame, so the strip and the frame read as one band.
     fill_rect_argb(
@@ -5704,7 +5762,7 @@ pub fn rasterize_space_reorder_chip(
     }
 }
 
-/// Spaces rail (PT-91): label-sized chips on one window edge, the same
+/// Spaces rail: label-sized chips on one window edge, the same
 /// visual family as the tab strip. `views` is rail order with the `+` chip
 /// last; `layout` says where every chip sits. Chips that do not fit are
 /// not painted (the layout returns no box for them).
@@ -5757,7 +5815,7 @@ pub fn rasterize_space_rail(
         let slot_end = x0.saturating_add(width);
         let editing = view.editing.is_some();
         // The current chip sits on `tab_active_bg`, the same subtle lift
-        // the active tab gets (PT-95 / PT-123).
+        // the active tab gets.
         let (mut fill, ink) = if editing {
             (Some(focus_rgb), contrast_ink(focus_rgb))
         } else if view.confirm {
@@ -6064,7 +6122,7 @@ pub fn rasterize_rail_destinations(
 }
 
 /// The active tab's bottom border: a white line at half alpha over the
-/// chip colour beneath it (owner order, PT-143). The rail's current chip
+/// chip colour beneath it (owner order). The rail's current chip
 /// keeps the focus-colour marker.
 pub(crate) fn active_tab_marker_rgb(under: [u8; 3]) -> [u8; 3] {
     mix_rgb(under, [0xff, 0xff, 0xff], ACTIVE_TAB_MARKER_ALPHA)
@@ -6098,8 +6156,8 @@ pub(crate) fn tab_marker_rgb(focus_rgb: [u8; 3]) -> [u8; 3] {
     active_tab_marker_rgb(active_chip_bg(default_theme(), focus_rgb))
 }
 
-/// How much of the focus colour the active chip carries over `chrome_bg`
-/// (PT-136): enough to read as "selected" at a glance, toned so the chip
+/// How much of the focus colour the active chip carries over `chrome_bg`:
+/// Enough to read as "selected" at a glance, toned so the chip
 /// stays chrome rather than a solid swatch.
 /// Far end of the active-tab gradient: the chip colour mixed toward
 /// [`ACTIVE_TAB_GRADIENT_TOWARD`] by this weight out of 256 on the top row.
@@ -6137,8 +6195,8 @@ pub(crate) fn active_tab_gradient_rgb(base: [u8; 3], depth: u16, y: usize, h: us
 /// Background of the active tab chip and the current space chip:
 /// `chrome_bg` lifted by [`ACTIVE_CHIP_LIFT`], unless the theme file pins
 /// `tab_active_bg`. Ink is chosen for contrast — light on dark, dark on
-/// light — by [`contrast_ink`]. (PT-136 tinted this toward the focus
-/// colour; PT-143 made it neutral on the owner's order.)
+/// light — by [`contrast_ink`]. (An earlier version tinted this toward the
+/// focus colour; it is neutral on the owner's order.)
 pub fn active_chip_bg(theme: &Theme, _focus_rgb: [u8; 3]) -> [u8; 3] {
     if theme.tab_active_bg_explicit {
         return theme.tab_active_bg;
@@ -6152,7 +6210,7 @@ pub fn active_chip_bg(theme: &Theme, _focus_rgb: [u8; 3]) -> [u8; 3] {
 
 /// How far the active chip lifts off `chrome_bg` (toward white on dark
 /// themes, black on light), out of 256: 26 = 10 %. The owner dropped the
-/// PT-136 focus-colour blend (55 %) as too dark and muddy; the white bottom
+/// earlier focus-colour blend (55 %) as too dark and muddy; the white bottom
 /// line and the lift carry the selection now.
 const ACTIVE_CHIP_LIFT: u16 = 26;
 
@@ -6178,7 +6236,7 @@ pub(crate) fn blend_rgb(fg: [u8; 3], bg: [u8; 3], opacity: f32) -> [u8; 3] {
 }
 
 /// Light text on dark swatches, dark text on bright focus colors. Also the
-/// bell toast ink (PT-39) — same rule the pmux-attach toast applies.
+/// bell toast ink — same rule the pmux-attach toast applies.
 fn readable_ink(preferred: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     if contrast_ratio(preferred, background) >= 4.5 {
         preferred
@@ -7594,7 +7652,7 @@ fn blit_coverage(
                 (fg[2] as f32 * a + dest[2] as f32 * (1.0 - a)) as u8,
             ];
             // Ink is opaque: raise the pixel's alpha by the same coverage so
-            // glyphs stay readable over a translucent ground (PT-87).
+            // glyphs stay readable over a translucent ground.
             buffer[idx] = pack_argb(raise_alpha(alpha_of(buffer[idx]), cover), blended);
         }
     }
@@ -8298,7 +8356,7 @@ pub fn set_rect_alpha(
 
 /// Every frame pixel is `0xAARRGGBB` with straight (not premultiplied) RGB.
 /// Alpha is `0xff` unless a translucent ground, chrome bar, or default-bg cell
-/// wrote a lower value (PT-87). [`premultiply_in_place`] converts the finished
+/// wrote a lower value. [`premultiply_in_place`] converts the finished
 /// frame for a present path that carries alpha.
 pub const OPAQUE_ALPHA: u8 = 0xff;
 
@@ -9333,7 +9391,7 @@ mod tests {
         assert_eq!(opacity_to_weight(0.0), 0);
     }
 
-    /// PT-98: with no background image the ground behind a pane is
+    /// With no background image the ground behind a pane is
     /// `pane_backdrop`, so a dimmed pane visibly recedes even on cells that
     /// carry no SGR background.
     #[test]
@@ -9380,7 +9438,7 @@ mod tests {
         }
     }
 
-    /// PT-87: a default-background cell carries the window alpha; a cell with
+    /// A default-background cell carries the window alpha; a cell with
     /// an explicit SGR background stays opaque, as Ghostty does.
     #[test]
     fn window_alpha_reaches_default_bg_cells_only() {
@@ -9427,7 +9485,7 @@ mod tests {
         );
     }
 
-    /// PT-206: the mail envelope cell is a default-bg cell too. Under
+    /// The mail envelope cell is a default-bg cell too. Under
     /// `window_opacity < 1` it carries the window alpha instead of printing
     /// an opaque theme-bg square; over a background image it still paints
     /// its pad instead of being skipped.
@@ -9503,7 +9561,7 @@ mod tests {
         );
     }
 
-    /// PT-87: ink is opaque, so glyphs stay readable over a translucent ground.
+    /// Ink is opaque, so glyphs stay readable over a translucent ground.
     #[test]
     fn glyph_coverage_raises_alpha_to_opaque() {
         let (w, h) = (4usize, 1usize);
@@ -9563,7 +9621,7 @@ mod tests {
         assert_eq!(buffer[7], pack_argb(255, [10, 20, 30]));
     }
 
-    /// PT-87: the chrome bar carries `chrome_opacity`; its text does not.
+    /// The chrome bar carries `chrome_opacity`; its text does not.
     #[test]
     fn tab_strip_bar_carries_chrome_alpha_and_text_stays_opaque() {
         let Ok(font) = FontMetrics::load(16.0) else {
@@ -11624,7 +11682,7 @@ mod tests {
 
     #[test]
     fn splash_ray_leaves_a_star_centred_inside_the_art_box() {
-        // The lower-right star's centre lies inside the art box (PT-88):
+        // The lower-right star's centre lies inside the art box:
         // an arm that exits the box keeps its room past the edge, an arm
         // that stays inside gets none.
         let (stride, height) = (32_usize, 24_usize);
@@ -12059,6 +12117,7 @@ mod tests {
             text: "split the focused pane to the right. New pane inherits the cwd.".into(),
             chords: "C-S-\\ · C-S-E".into(),
             config_key: "split_right".into(),
+            meta_line: None,
         };
         let frame = PaletteFrame {
             layout_mode: PaletteLayoutMode::FixedHeight,
@@ -12787,12 +12846,17 @@ mod tests {
         assert_eq!(geom.chord_gap_cells, 2);
         let longest = crate::keybind::Action::all()
             .into_iter()
-            .map(|action| action.name().chars().count())
+            .flat_map(|action| {
+                [
+                    action.name().chars().count(),
+                    action.title().chars().count(),
+                ]
+            })
             .max()
             .unwrap_or(0);
         assert!(
             longest <= geom.name_cells,
-            "catalog id is {longest} cells; name column is {}",
+            "catalog id or title is {longest} cells; name column is {}",
             geom.name_cells
         );
     }
@@ -12807,12 +12871,13 @@ mod tests {
         let geom = palette_geom(width / font.cell_w, height / font.cell_h, font.cell_h);
         assert!(!geom.compact);
         for action in crate::keybind::Action::all() {
-            let name = action.name();
-            assert_eq!(
-                ellipsized(&name, geom.name_cells),
-                name,
-                "{name} must not truncate at 1920×1080"
-            );
+            for label in [action.name(), action.title()] {
+                assert_eq!(
+                    ellipsized(&label, geom.name_cells),
+                    label,
+                    "{label} must not truncate at 1920×1080"
+                );
+            }
         }
     }
 
@@ -13005,6 +13070,43 @@ mod tests {
             } else {
                 assert!(first.2 < font.cell_h * PALETTE_FIXED_HEIGHT_CELLS);
             }
+        }
+
+        // Every filter chip (including the dedicated Settings tab) must fit at
+        // both standard desktop widths and 80x24 compact windows.
+        for (cols, rows) in [(80usize, 24usize), (100, 40), (120, 48)] {
+            let width = cols * font.cell_w;
+            let height = rows * font.cell_h;
+            let palette = crate::palette::Palette::default();
+            let view = palette.view(&keymap);
+            let sections = [PaletteSection {
+                header: "MATCHES",
+                subtitle: "",
+                rows: &view.matches,
+            }];
+            let frame = PaletteFrame {
+                layout_mode: PaletteLayoutMode::FixedSize,
+                query: Some(""),
+                query_focused: true,
+                chips: Some((&chips, 0)),
+                sections: &sections,
+                selected: 0,
+                scroll: 0,
+                detail: None,
+                footer: "Enter run · Esc close",
+            };
+            let layout = palette_layout(&font, &frame, width, height)
+                .unwrap_or_else(|| panic!("{cols}x{rows}"));
+            assert_eq!(
+                layout.filter_chips.len(),
+                chips.len(),
+                "every filter chip including Settings must fit at {cols}x{rows}"
+            );
+            let last = layout.filter_chips.last().unwrap();
+            assert!(
+                last.x + last.width <= layout.panel_x + layout.panel_w,
+                "trailing chip must stay inside the panel at {cols}x{rows}"
+            );
         }
 
         let width = 140 * font.cell_w;
@@ -15125,7 +15227,7 @@ mod tests {
         let inactive_x = width / 2 + 4;
         assert_ne!(buffer[marker_y * width + inactive_x], pack_rgb(marker));
         let title_band = bar_h.saturating_sub(1);
-        // The active chip is chrome_bg lifted 10 % (PT-143) and its title
+        // The active chip is chrome_bg lifted 10 % and its title
         // paints in the contrast ink for that chip.
         let active_ink = contrast_ink(active_chip_bg(default_theme(), focus));
         let title_has_ink = (0..title_band).any(|y| {

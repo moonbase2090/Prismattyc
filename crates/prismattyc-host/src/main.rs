@@ -148,11 +148,17 @@ mod status_toasts;
 mod system_fonts;
 mod theme;
 mod title_row;
+mod touch_tap;
 mod walkthrough;
 mod walkthrough_audio;
 mod walkthrough_demo;
 #[cfg(target_os = "linux")]
 mod wayland_shm;
+mod window_events;
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod window_events_tests;
+mod window_startup;
 #[cfg(any(windows, test))]
 mod windows_scan;
 
@@ -265,7 +271,7 @@ struct PaneSpacing {
     window_padding_px: usize,
     pane_gap_px: usize,
     pane_padding_px: usize,
-    /// Spaces rail edge (PT-91); part of the geometry so a config change
+    /// Spaces rail edge; part of the geometry so a config change
     /// reflows through the same path as the paddings.
     space_rail: space_rail::RailSide,
     space_rail_chip_cols: usize,
@@ -1199,7 +1205,7 @@ struct HostState {
     render_window: RenderWindow,
     render_osd: RenderWindowSummary,
     pending_full_repaint: Option<FullRepaintReason>,
-    /// Damage taken from panes for the current raster pass (PT-243).
+    /// Damage taken from panes for the current raster pass.
     pane_damage: HashMap<PaneId, GridDamage>,
     /// When set, classic pane cells are recorded for the GPU atlas instead of
     /// painted by the CPU rasterizer. Chrome still lands in the framebuffer.
@@ -1223,9 +1229,9 @@ struct HostState {
     /// Clean pixels from before the modal scrim, so a partial update can be
     /// scrimmed again without darkening the rest of the frame.
     pre_scrim: Vec<u32>,
-    /// Last pane geometry used by the pure PT-289 damage composer.
+    /// Last pane geometry used by the pure damage composer.
     last_layout_snapshot: Option<LayoutSnapshot>,
-    /// Last known bounded chrome model used by the pure PT-289 composer.
+    /// Last known bounded chrome model used by the pure composer.
     last_chrome_snapshot: Option<ChromeSnapshot>,
     /// Which transient overlays the previous frame painted. Opening, closing,
     /// or swapping one needs a full frame to clear the old pixels.
@@ -1331,14 +1337,14 @@ struct HostState {
     palette: Option<Palette>,
     /// The go-to-directory picker, while open.
     dir_picker: Option<dir_picker::DirPicker>,
-    /// Last painted palette / space-picker list geometry (PT-201).
+    /// Last painted palette / space-picker list geometry.
     palette_layout: Option<PaletteLayout>,
-    /// RECENT section source, most recent first (PT-92).
+    /// RECENT section source, most recent first.
     palette_recent: Vec<keybind::Action>,
     /// `$XDG_DATA_HOME/prismattyc/palette-recent.json`, when resolvable.
     palette_recent_path: Option<PathBuf>,
     space_picker: Option<SpacePicker>,
-    /// Shared right-click menu overlay for spaces and panes (PT-214/PT-215).
+    /// Shared right-click menu overlay for spaces and panes.
     context_menu: Option<ContextMenu>,
     space_panel: Option<space_panel::Panel>,
     space_polish: spaces_polish::State,
@@ -1348,7 +1354,7 @@ struct HostState {
     /// The floating pane, when it had focus just before a right-click opened
     /// the pane menu on another pane: the menu then offers Dock for it.
     context_menu_float: Option<PaneId>,
-    /// Saved-spaces rail (PT-91): chip list, current space, keyboard mode.
+    /// Saved-spaces rail: chip list, current space, keyboard mode.
     space_rail: space_rail::SpaceRail,
     /// `[[remote]]` catalog state, shared by every window (issue #24).
     remote: Rc<RefCell<remote_rail::RemoteRail>>,
@@ -1356,7 +1362,7 @@ struct HostState {
     remote_open: Option<prismattyc_mux::remote_catalog::DestinationId>,
     /// Host-rendered text from the active input method. It is never sent to the PTY.
     preedit: Preedit,
-    /// Incremental find over the focused pane's history (PT-37).
+    /// Incremental find over the focused pane's history.
     find: FindMode,
     /// Launch splash overlay on the first window. While shown it owns all
     /// input and paints above everything; sessions keep running underneath,
@@ -1385,7 +1391,7 @@ struct HostState {
     dump_present_seq: u64,
     /// Job-only: one extra dirty after e2e dismiss so two post-dismiss seqs exist.
     e2e_second_dump_at: Option<Instant>,
-    /// In-memory walkthrough (PT-193). XDG progress is PT-195.
+    /// In-memory walkthrough. Progress saved under XDG is kept elsewhere.
     walkthrough: Option<walkthrough::WalkthroughLive>,
     walkthrough_demo: Option<walkthrough_demo::Job>,
     walkthrough_save_after_open: bool,
@@ -1465,7 +1471,7 @@ struct HostState {
     /// Live bell toasts, one per pane; a re-ring extends the linger.
     bell_toasts: Vec<BellToast>,
     /// Config `drag_toaster` (default true): "Moving tab NAME → …" chip
-    /// while a strip drag is in progress (PT-79).
+    /// while a strip drag is in progress.
     drag_toaster: bool,
     /// Config `toasts` (default all): which status toasts show (#171).
     toasts: config::ToastLevel,
@@ -1506,15 +1512,17 @@ struct HostState {
     layout_dirty: bool,
     tab_rename: Option<TabRename>,
     pointer_px: Option<(f64, f64)>,
+    /// A finger on a touchscreen, until it lifts: a tap becomes a left click.
+    touch_tap: touch_tap::TouchTap,
     /// Interactive chrome element under the pointer. Changes, rather than raw
-    /// pointer motion, invalidate the frame (PT-96).
+    /// pointer motion, invalidate the frame.
     hover_target: Option<HoverTarget>,
     hyperlink_hover: hyperlink::HoverPreview,
     /// Configured immediate hover blend (0.0-0.3).
     hover_blend: f32,
-    /// Drag state for the host scrollback scrollbar (PT-40).
+    /// Drag state for the host scrollback scrollbar.
     scrollbar_drag: Option<ScrollbarDrag>,
-    /// Tab-strip drag (PT-69). None when the pointer is not capturing the strip.
+    /// Tab-strip drag. None when the pointer is not capturing the strip.
     strip_drag: Option<StripDrag>,
     /// A Space chip drag in any rail or in the Graphite sidebar (#140).
     space_reorder_drag: Option<SpaceReorderDrag>,
@@ -1534,7 +1542,7 @@ struct HostState {
         Option<prismattyc_mux::SavedSpace>,
         Option<prismattyc_mux::Snapshot>,
     )>,
-    /// Divider drag (PT-133): the split whose ratio follows the pointer.
+    /// Divider drag: the split whose ratio follows the pointer.
     divider_drag: Option<mux::Divider>,
     /// A resize cursor is showing (over a divider or while dragging one).
     divider_cursor: bool,
@@ -1542,7 +1550,7 @@ struct HostState {
     attach_layout: Option<attach_tabs::AttachTabsFile>,
     attach_layout_path: Option<PathBuf>,
     /// Attach pane → mux session id, so tab membership can be re-derived
-    /// from the live tabs after a pane moves (PT-60).
+    /// from the live tabs after a pane moves.
     attach_pane_sessions: HashMap<PaneId, String>,
     /// Clean-exit Space cleanup commands that should be retried on the next pump.
     pending_exited_cleanups: Vec<(String, String)>,
@@ -1559,7 +1567,7 @@ struct HostState {
     /// A working attach on that id is left alone. A child that exits again
     /// stays a placeholder until the daemon pid changes or the user reopens it.
     attach_rebound_same_id: HashSet<(u64, PaneId)>,
-    /// Panes whose local shell runs a nested `pmux-attach` (PT-210).
+    /// Panes whose local shell runs a nested `pmux-attach`.
     adopted: attach_adopt::Adopted,
     /// Off-UI Windows process scan. The pump only reaps a finished job.
     #[cfg(windows)]
@@ -1626,7 +1634,7 @@ struct HostState {
     pending_selection_announce: Option<String>,
     pending_title_announce: Option<String>,
     last_mail_depths: BTreeMap<u64, u32>,
-    /// Previous multi-pane `handle_titles` snapshot (PT-190 notice diff).
+    /// Previous multi-pane `handle_titles` snapshot (title notice diff).
     last_handle_titles: Vec<Vec<String>>,
     /// Unfocused-pane title notice linger.
     title_notice: Option<LiveTitleNotice>,
@@ -2086,7 +2094,7 @@ fn rail_oriented_space_menu(host: &HostState) -> bool {
 /// Present path for the CPU `u32` framebuffer. macOS uses an alpha-capable
 /// Core Animation layer. Other platforms default to softbuffer;
 /// on native Wayland with transparency configured, our own `wl_shm`
-/// ARGB8888 path (PT-118) takes over because softbuffer presents XRGB
+/// ARGB8888 path takes over because softbuffer presents XRGB
 /// there. Opaque windows can opt into the glyph atlas and fall back here.
 enum PresentBackend {
     #[cfg(target_os = "macos")]
@@ -2713,7 +2721,7 @@ impl PresentBackend {
     /// softbuffer 0.4 posts `wl_shm` `Xrgb8888` on Wayland, so the alpha
     /// byte is dropped there; its X11 backend accepts depth-32 visuals, so
     /// a window created with `with_transparent(true)` under X11/XWayland
-    /// does carry premultiplied alpha. The PT-118 shm path is ARGB8888.
+    /// does carry premultiplied alpha. The native Wayland shm path is ARGB8888.
     fn carries_alpha(&self, window: &Window) -> bool {
         match self {
             #[cfg(target_os = "macos")]
@@ -2751,7 +2759,7 @@ impl PresentBackend {
 struct TabRename {
     index: usize,
     window: MuxWindowId,
-    /// `Some` when the editor renames a pane title (PT-148) instead of the
+    /// `Some` when the editor renames a pane title instead of the
     /// tab; the text still edits in the tab chip.
     pane: Option<PaneId>,
     buffer: String,
@@ -2796,7 +2804,7 @@ const PULSE_STEPS: u128 = frame_damage::PULSE_STEPS as u128;
 const DEFAULT_LIGHT_CYCLE_MS: u128 = 280;
 const LIGHT_CYCLE_STEPS: u128 = 24;
 
-/// Visual bell: full-frame invert stays lit this long (PT-39).
+/// Visual bell: full-frame invert stays lit this long.
 const BELL_FLASH_MS: u128 = 120;
 /// Minimum gap between OS bell notifications; a BEL storm (`yes $'\a'`)
 /// must not spam the notification daemon.
@@ -2822,7 +2830,7 @@ struct BellToast {
     opens_update: bool,
 }
 
-/// Writer-death chip text is not a BEL toast (PT-119).
+/// Writer-death chip text is not a BEL toast.
 fn is_write_fail_toast(label: &str) -> bool {
     label == attach_log::WRITE_FAILED_TOAST || label == attach_log::INPUT_DROPPED_TOAST
 }
@@ -3480,7 +3488,7 @@ struct App {
     /// Keeps the registration heartbeat thread running; it stops once the
     /// app is gone.
     _heartbeat: Arc<()>,
-    /// Live `{stem}.host.pid` this process registered (PT-65).
+    /// Live `{stem}.host.pid` this process registered.
     registered_host: Option<(PathBuf, u32)>,
     /// Default attach-layout path. Remembered so an idle pump does not
     /// resolve the mux socket again. On Windows that resolution used to
@@ -4002,7 +4010,7 @@ impl App {
             if host.bell_toaster != bell_toaster {
                 host.bell_toaster = bell_toaster;
                 if !bell_toaster {
-                    // BEL/paste chips go away. Write-fail chips stay (PT-119).
+                    // BEL/paste chips go away. Write-fail chips stay.
                     if settle_bell_toasts_on_toaster_off(&mut host.bell_toasts) {
                         host.dirty = true;
                     }
@@ -4142,7 +4150,7 @@ impl App {
     /// An unregistered window (`--new-window`, or a bare launch while an
     /// older host held `{stem}.host.pid`) takes the registration over once
     /// that host is gone, so its spaces rail and attach-tabs cache come
-    /// alive without a relaunch (PT-123). Once a second at most.
+    /// alive without a relaunch. Once a second at most.
     fn retry_register_host_pid(&mut self) {
         if self.windows.is_empty() {
             return;
@@ -4586,7 +4594,7 @@ impl App {
             // adoption all run from this pump. An idle host (no PTY bytes,
             // no input) sat in `Wait` forever, so `pmux space open` found
             // "host did not reload" and a rail chip looked dead until the
-            // pointer moved (PT-171). Heartbeat once a second while this
+            // pointer moved. Heartbeat once a second while this
             // window owns the cache.
             let cache_poll = host
                 .attach_layout_path
@@ -4683,35 +4691,7 @@ impl App {
         } else {
             None
         };
-        // Provisional size; cell metrics re-resolved after we know scale factor.
-        // `mut` is used only by the Wayland app-id block below (Linux/BSD).
-        #[allow(unused_mut)]
-        let os_tree = self.file_config.a11y_os_tree();
-        let mut attrs = Window::default_attributes()
-            .with_title("Prismattyc")
-            .with_window_icon(icon::load_window_icon())
-            .with_inner_size(winit::dpi::LogicalSize::new(80.0 * 9.0, 24.0 * 18.0))
-            .with_visible(!os_tree);
-        // App id / WM_CLASS so desktop files and compositors match the brand icon.
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            use winit::platform::wayland::WindowAttributesExtWayland;
-            attrs = attrs.with_name("prismattyc-host", "Prismattyc");
-        }
-        // Request alpha at creation time. Other platforms keep their opaque
-        // visual unless configured otherwise. macOS presentation remains alpha
-        // capable for hot reload, independently of the native window background.
-        let want_alpha = cfg!(target_os = "macos") || wants_alpha_visual(&self.file_config);
-        if wants_alpha_visual(&self.file_config) {
-            attrs = attrs.with_transparent(true);
-        }
-        if self.cli.gpu {
-            #[cfg(not(feature = "gpu"))]
-            bail!(
-                "prismattyc-host --gpu requires a build with --features gpu \
-                 (CPU rendering remains the default; see docs/rendering.md)"
-            );
-        }
+        let (attrs, os_tree, want_alpha) = self.window_attributes()?;
         let window = Arc::new(event_loop.create_window(attrs)?);
         let launch_window = launch_timing::next_window();
         launch_timing::mark("window_created", Some(launch_window));
@@ -4756,150 +4736,39 @@ impl App {
         let first_window = self.windows.is_empty();
         let complete_update = std::env::var_os("PRISMATTYC_COMPLETE_UPDATE").is_some();
         self.register_host_pid();
-        let mut attach_sessions = if config_editor || complete_update {
-            Vec::new()
-        } else {
-            startup_attach_targets(
-                first_window || self.restart_view.is_some(),
-                &self.cli.attach_sessions,
-            )
-            .to_vec()
-        };
-        let startup = if config_editor {
-            StartupWindowPlan {
-                attach: StartupAttachPlan::Bare,
-                cache_writer: false,
-            }
-        } else {
-            startup_window_plan(
-                first_window,
-                self.registered_host.is_some(),
-                !attach_sessions.is_empty(),
-            )
-        };
-        let explicit_view = self.restart_view.clone().or_else(|| {
-            first_window
-                .then(|| std::env::var_os("PMUX_VIEW_PATH"))
-                .flatten()
-                .map(PathBuf::from)
-        });
-        let attach_layout_path = explicit_view.clone().or_else(|| {
-            host_mux_socket().map(|socket| {
-                if startup.cache_writer {
-                    attach_tabs::layout_path_from_socket(&socket)
-                } else {
-                    attach_tabs::window_layout_path(
-                        &socket,
-                        std::process::id(),
-                        u64::from(window.id()),
-                    )
-                }
-            })
-        });
-        let stored_layout = match if explicit_view.is_some() && !attach_sessions.is_empty() {
-            StartupAttachPlan::ExplicitWithCache
-        } else {
-            startup.attach
-        } {
-            StartupAttachPlan::ExplicitWithCache => attach_layout_path
-                .as_ref()
-                .and_then(|path| attach_tabs::load(path)),
-            StartupAttachPlan::Bare | StartupAttachPlan::ExplicitOneTabPerTarget => None,
-        };
-        // An explicit session selection must not inherit another Space's
-        // global cache merely because this process becomes the registered host.
-        let stored_layout = stored_layout.filter(|layout| {
-            restore_prompt::cache_matches_space(layout, &spaces_dir())
-                && (explicit_view.is_some()
-                    || attach_sessions.iter().all(|target| {
-                        layout
-                            .tabs
-                            .iter()
-                            .any(|tab| tab.sessions.contains(&target.session))
-                    }))
-        });
-        let startup_space = if (first_window || self.restart_view.is_some()) && !config_editor {
-            stored_layout
-                .as_ref()
-                .and_then(|layout| layout.space.clone())
-                .or_else(live_env_space)
-        } else {
-            None
-        };
-        let startup_owner = startup_space
-            .as_deref()
-            .and_then(|name| load_space(&spaces_dir(), name).ok())
-            .and_then(|space| space.id);
-        if startup_space.is_some() {
-            let snapshot = attach_log::live_snapshot();
-            attach_sessions.retain(|target| {
-                startup_owner
-                    .as_ref()
-                    .zip(snapshot.as_ref())
-                    .is_some_and(|(owner, snapshot)| {
-                        snapshot.sessions.iter().any(|session| {
-                            session.id.to_string() == target.session
-                                && session.space_id.as_ref() == Some(owner)
-                        })
-                    })
-            });
-        }
+        let (mut attach_sessions, startup) =
+            self.startup_targets(first_window, config_editor, complete_update);
+        let (explicit_view, attach_layout_path) =
+            self.startup_layout_paths(first_window, startup, window.id());
+        let stored_layout = window_startup::startup_stored_layout(
+            explicit_view.as_ref(),
+            &attach_sessions,
+            startup.attach,
+            attach_layout_path.as_ref(),
+        );
+        let (startup_space, startup_owner) = self.startup_space(
+            first_window,
+            config_editor,
+            stored_layout.as_ref(),
+            &mut attach_sessions,
+        );
         let prior_cache_stamp = attach_layout_path
             .as_ref()
             .and_then(|path| cache_stamp(path));
-        let mut restore_prompt = if !complete_update
-            && startup.cache_writer
-            && startup.attach == StartupAttachPlan::Bare
-        {
-            attach_layout_path
-                .as_ref()
-                .and_then(|path| attach_tabs::load(path))
-                .or_else(|| {
-                    host_mux_socket().and_then(|socket| {
-                        prismattyc_mux::workspace::load(&socket)
-                            .ok()
-                            .flatten()
-                            .or_else(|| {
-                                prismattyc_mux::workspace::Workspace::from_saved_spaces(&socket)
-                                    .ok()
-                                    .flatten()
-                            })
-                            .and_then(|saved| saved.view)
-                    })
-                })
-                .filter(|layout| restore_prompt::cache_matches_space(layout, &spaces_dir()))
-                .and_then(restore_prompt::RestorePrompt::new)
-        } else {
-            None
-        };
-        if self
-            .file_config
-            .space_startup
-            .map(crate::config::SpaceStartup::as_str)
-            != Some("fresh")
-        {
-            if let Some(prompt) = restore_prompt.as_mut() {
-                if let Some(socket) =
-                    host_mux_socket().filter(|s| prismattyc_mux::login::enabled(s).unwrap_or(false))
-                {
-                    prompt.arm(socket, find_mux_bin(), Arc::clone(&self.wake));
-                }
-            }
-        }
+        let restore_prompt =
+            self.startup_restore_prompt(complete_update, startup, attach_layout_path.as_ref());
         // Consume this cache stamp once. While the choice is open the poll is
         // held; declining must not regroup this same cache on the next tick.
         let startup_cache_stamp = restore_prompt.as_ref().and(prior_cache_stamp);
         let grouped = attach_tabs::group_attach_targets(&attach_sessions, stored_layout.as_ref());
         let attach_groups = &grouped.groups;
-        let (boot_program, boot_args) = if complete_update {
-            (mux::EMPTY_SPACE_PROGRAM.to_string(), Vec::new())
-        } else if let Some(command) = editor_command {
-            (command.program, command.args)
-        } else if startup_space.is_some() && attach_sessions.is_empty() {
-            (mux::EMPTY_SPACE_PROGRAM.to_string(), Vec::new())
-        } else {
-            attach_boot_command(&attach_sessions, &self.cli, attach_groups)
-        };
+        let (boot_program, boot_args) = self.startup_boot_command(
+            complete_update,
+            editor_command,
+            startup_space.is_some(),
+            &attach_sessions,
+            attach_groups,
+        );
         let tab_strip_mode = self.file_config.tab_strip();
         let pane_count = if config_editor { 1 } else { self.cli.panes };
         let initial_tab_count = attach_groups.len().max(1);
@@ -4938,82 +4807,25 @@ impl App {
             e2e_initial_window_cells().unwrap_or((80, 24))
         };
         let _ = window.request_inner_size(initial_window_size(&font, geom, init_cols, init_rows));
-        #[cfg(target_os = "macos")]
-        let use_iosurface = self.macos_present == config::MacosPresent::Iosurface;
-        #[cfg(not(target_os = "macos"))]
-        let use_iosurface = false;
-        let present = open_present_backend(
-            window.clone(),
-            want_gpu_panes(
-                self.cli.gpu,
-                &self.file_config,
-                std::env::var("PRISMATTYC_RENDERER").ok().as_deref(),
-            ),
-            want_alpha,
-            self.file_config.window_blur(),
-            use_iosurface,
-        )?;
-        let alpha_visual = want_alpha && present.carries_alpha(&window);
-        if wants_alpha_visual(&self.file_config) && !alpha_visual {
-            eprintln!("prismattyc-host: {}", ALPHA_UNSUPPORTED_NOTICE);
-        }
-        #[cfg(target_os = "macos")]
-        let native_window_blur = alpha_visual
-            && self.file_config.window_blur()
-            && macos_window::set_window_blur(&window, true);
-        #[cfg(not(target_os = "macos"))]
-        let native_window_blur = false;
-        let blur_installed = native_window_blur || present.blur_active();
-        let blur_surface = if cfg!(target_os = "macos") {
-            BlurSurface::Macos
-        } else {
-            BlurSurface::Compositor
-        };
-        if blur_notice(self.file_config.window_blur(), blur_surface, blur_installed) {
-            eprintln!("prismattyc-host: {}", BLUR_UNSUPPORTED_NOTICE);
-        }
+        // Only macOS keeps the native blur flag on the window state.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let (present, alpha_visual, native_window_blur, use_iosurface) =
+            self.open_window_present(&window, want_alpha)?;
 
-        let (cols, rows) = size_to_cells(window.inner_size(), &font, geom);
-        let mut attach_pane_sessions: HashMap<PaneId, String> = HashMap::new();
-        let mut attach_bound_at: HashMap<PaneId, SystemTime> = HashMap::new();
-        let mut mux = mux::MuxRuntime::spawn_with_geom(
-            &boot_program,
-            &boot_args,
-            cols,
-            rows,
+        let window_startup::WindowMux {
+            mut mux,
+            attach_pane_sessions,
+            attach_bound_at,
+        } = self.spawn_window_mux(
+            &window,
+            &font,
             geom,
-            self.cli.experimental(),
-            self.cli.alt_screen_scrollback || self.file_config.alt_screen_scrollback(),
-            Some(self.wake.clone()),
-        )
-        .with_context(|| format!("spawn {boot_program:?}"))?;
-        mux.space_id = startup_owner;
-        if attach_sessions.is_empty() && startup_space.is_none() {
-            for index in 1..pane_count {
-                let axis = if index % 2 == 1 {
-                    prismattyc_mux::Axis::Horizontal
-                } else {
-                    prismattyc_mux::Axis::Vertical
-                };
-                mux.split_focused(&self.cli.program, &self.cli.child_args, axis, 0.5)?;
-            }
-        } else {
-            let pane_sessions = open_attach_session_tabs(&mut mux, &grouped)?;
-            seed_attach_focus(&mut mux, &grouped, &pane_sessions);
-            attach_pane_sessions = pane_sessions.into_iter().collect();
-            // Stamp at creation. An empty map would let a process-wide cache
-            // from before this window treat the new attachment as already gone.
-            let bound_at = SystemTime::now();
-            for pane in attach_pane_sessions.keys() {
-                attach_bound_at.insert(*pane, bound_at);
-            }
-        }
-        if let Ok(raw) = std::env::var("PRISMATTYC_MAIL_ATTENTION") {
-            if let Ok(depth) = raw.parse::<u32>() {
-                let pane = mux.focused_id().get();
-                let _ = mux.apply_mail_attention(pane, depth);
-            }
-        }
+            (&boot_program, &boot_args),
+            startup_owner,
+            attach_sessions.is_empty() && startup_space.is_none(),
+            pane_count,
+            &grouped,
+        )?;
         window.set_title(&window_title(
             &mux,
             tab_strip_visible(tab_strip_mode, mux.tab_count(), mux.active_pane_count() > 1),
@@ -5239,6 +5051,7 @@ impl App {
                 layout_dirty: false,
                 tab_rename: None,
                 pointer_px: None,
+                touch_tap: touch_tap::TouchTap::default(),
                 hover_target: None,
                 hyperlink_hover: hyperlink::HoverPreview::default(),
                 hover_blend: self.file_config.hover_blend(),
@@ -5316,42 +5129,7 @@ impl App {
                 title_notice: None,
             },
         );
-        if let Some(host) = self.windows.get_mut(&id) {
-            let configured = host.theme.clone();
-            apply_host_theme(host, configured);
-            host.cache_writer = !config_editor && !complete_update;
-            host.local_views.fresh = complete_update
-                || self
-                    .file_config
-                    .space_startup
-                    .map(crate::config::SpaceStartup::as_str)
-                    == Some("fresh");
-            if host.restore_prompt.is_some() {
-                match self
-                    .file_config
-                    .space_startup
-                    .map(crate::config::SpaceStartup::as_str)
-                {
-                    Some("restore") => restore_prompt::finish(host, true),
-                    Some("fresh") => restore_prompt::finish(host, false),
-                    _ => {}
-                }
-            }
-            if host.cache_writer {
-                persist_attach_layout_from_live(host);
-            }
-            if !config_editor {
-                maybe_space_rail_hint(host);
-            }
-            if config_editor {
-                host.window.focus_window();
-            }
-            #[cfg(windows)]
-            if self.pending_focus {
-                self.pending_focus = false;
-                instance::foreground(&host.window);
-            }
-        }
+        self.settle_new_window(id, config_editor, complete_update);
         Ok(id)
     }
 
@@ -7959,8 +7737,8 @@ fn rasterize_frame(
         // gaps and the padding ring around each terminal — starts as `default_bg`.
         // Each pane slot is repainted below at that pane's surface alpha, while
         // shared gaps keep `window_alpha`. `pane_backdrop` is painted again under
-        // each content rect as the blend target a dimmed pane recedes toward
-        // (PT-98). PT-87: the ground carries `window_alpha`.
+        // each content rect as the blend target a dimmed pane recedes toward.
+        // The ground carries `window_alpha`.
         let ground = if geom.chrome.graphite {
             graphite::bar_tokens(&host.theme, host.bar_color).ground
         } else {
@@ -8823,7 +8601,7 @@ fn rasterize_frame(
                     thumb,
                 );
             }
-            // Bell toast (PT-39): top-right HUD on the pane that rang, mirroring
+            // Bell toast: top-right HUD on the pane that rang, mirroring
             // the pmux-attach "session is attached" toast.
             let mut toast_rows = 0usize;
             if let Some(toast) = host.bell_toasts.iter().find(|toast| toast.pane == pane_id) {
@@ -9019,7 +8797,7 @@ fn rasterize_frame(
         }
     }
     // Chord cheat-sheet while Ctrl+Shift is held, then a short linger. It
-    // sits above a bottom spaces rail, never over it (PT-91). Graphite draws
+    // sits above a bottom spaces rail, never over it. Graphite draws
     // the same shortcuts as keycap chips; classic keeps the sentence.
     let footer_bottom = (height as usize).saturating_sub(host.mux.geom().chrome_bottom());
     if footer_visible {
@@ -9124,7 +8902,7 @@ fn rasterize_frame(
             );
         }
     }
-    // Drag toast (PT-79): "Moving tab NAME → tab OTHER" at the bottom-right,
+    // Drag toast: "Moving tab NAME → tab OTHER" at the bottom-right,
     // above a bottom rail, so it never covers the strip or the drop target.
     if host.drag_toaster {
         if let Some(label) = drag_toast_label(host, width as usize) {
@@ -9259,11 +9037,7 @@ fn rasterize_frame(
                 rows: &view.matches,
             },
         ];
-        let footer = match palette.awaiting_digit {
-            Some(palette::PaletteEntry::SelectTabFamily) => "press the tab digit 1–9 · Esc back",
-            Some(palette::PaletteEntry::LayoutFamily) => "press the column count 2–9 · Esc back",
-            _ => "Enter run · Esc close · ↑↓/wheel move · C-←/→ filter",
-        };
+        let footer = palette.footer();
         let frame = PaletteFrame {
             layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&palette.query),
@@ -9459,6 +9233,7 @@ fn rasterize_frame(
                     _ => "Enter open here · Shift+Enter new Space".into(),
                 },
                 config_key: format!("session {}", entry.session),
+                meta_line: None,
             });
         let detail = attach_detail.or_else(|| {
             host.terminal_targets
@@ -9473,6 +9248,7 @@ fn rasterize_frame(
                     text: entry.detail.clone(),
                     chords: String::new(),
                     config_key: String::new(),
+                    meta_line: None,
                 })
         });
         let frame = PaletteFrame {
@@ -9608,6 +9384,7 @@ fn rasterize_frame(
             } else {
                 PaletteLayoutMode::ContentFit
             };
+            let settings_detail = host.settings.as_ref().and_then(settings::Panel::detail);
             let frame = PaletteFrame {
                 layout_mode,
                 query: None,
@@ -9619,12 +9396,11 @@ fn rasterize_frame(
                     || host.space_panel.as_ref().map_or(0, |panel| panel.scroll),
                     |panel| panel.scroll,
                 ),
-                detail: None,
-                footer: if host.settings.is_some() {
-                    "↑/↓ rows · ←/→ section or value · Enter edit/reset · Escape back"
-                } else {
-                    "Enter select · Esc close · ↑↓ move"
-                },
+                detail: settings_detail.as_ref(),
+                footer: host.settings.as_ref().map_or(
+                    "Enter select · Esc close · ↑↓ move",
+                    settings::Panel::footer,
+                ),
             };
             paint_palette_overlay(
                 &host.font,
@@ -9650,7 +9426,7 @@ fn rasterize_frame(
         }
         host.palette_layout = Some(layout);
     }
-    // `+` / save_space: modal name prompt over the panes (PT-123). The
+    // `+` / save_space: modal name prompt over the panes. The
     // rail's inline editor is for renames; a new space asks first.
     let painted_save = if let Some(edit) = host
         .space_rail
@@ -9762,7 +9538,7 @@ fn rasterize_frame(
             &laid,
         );
     }
-    // Visual bell (PT-39): invert the whole frame while the flash is lit.
+    // Visual bell: invert the whole frame while the flash is lit.
     // A post-pass keeps every painter above unaware of the flash, and works
     // identically on the softbuffer and wgpu present paths.
     if host
@@ -9800,7 +9576,7 @@ impl App {
         Self::refit_geom(host, physical, None);
     }
 
-    /// PT-124: queue a font reload at a new compositor scale factor. The
+    /// Queue a font reload at a new compositor scale factor. The
     /// current font remains active until the loaded metrics and grid can swap
     /// together; the following `Resized` event still refits the current font.
     fn refit_font_for_scale(host: &mut HostState, scale_factor: f64) {
@@ -9981,7 +9757,7 @@ impl App {
         }
         let toasts = host.mux.take_pending_toasts();
         // Writer-death chips are not BEL. Show them even when bell_toaster is
-        // off (PT-119). Linger still uses bell_toaster_ms.
+        // off. Linger still uses bell_toaster_ms.
         if apply_write_fail_toasts(
             &mut host.bell_toasts,
             toasts,
@@ -10055,7 +9831,7 @@ impl App {
         }
         let active = host.mux.active_count();
         if prior_panes != host.mux.pane_count() || prior_tabs != host.mux.tab_count() {
-            // Tab records stay (PT-68). Persist only the new selection.
+            // Tab records stay. Persist only the new selection.
             persist_attach_selection(host);
             Self::refit_geom(host, host.window.inner_size(), Some("pane exit"));
         }
@@ -10233,7 +10009,7 @@ fn begin_tab_rename(host: &mut HostState, index: Option<usize>) {
     session_prompt::rename_local_tab(host, window, title);
 }
 
-/// Edit the focused pane's title in the tab chip (PT-148). Commit stores it
+/// Edit the focused pane's title in the tab chip. Commit stores it
 /// locally and, for an attach pane, runs `pmux rename-pane SESSION TITLE`.
 fn begin_pane_rename(host: &mut HostState) {
     let index = host
@@ -10660,8 +10436,8 @@ fn apply_windows_adoptions(host: &mut HostState, adoptions: &[attach_adopt::Adop
 }
 
 /// Once a second: mark panes whose shell runs a nested `pmux-attach` on
-/// this host's socket, and unmark adopted panes whose attach exited
-/// (PT-210). Without the mark, `pmux new` / `pmux attach` typed into a
+/// this host's socket, and unmark adopted panes whose attach exited.
+/// Without the mark, `pmux new` / `pmux attach` typed into a
 /// pane left the tab cache empty, `pmux space save` recorded no tabs, and
 /// `space open` fanned the sessions out one tab per session.
 ///
@@ -10902,7 +10678,7 @@ const fn may_write_shared_cache(cache_writer: bool) -> bool {
     cache_writer
 }
 
-/// Idle wake cadence for the registered host's cache poll (PT-171).
+/// Idle wake cadence for the registered host's cache poll.
 const CACHE_POLL_HEARTBEAT: Duration = Duration::from_secs(1);
 
 fn cache_stamp(path: &Path) -> Option<(SystemTime, u64)> {
@@ -10910,7 +10686,7 @@ fn cache_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// Child-exit must not drop tab records (PT-68). Update only the selection.
+/// Child-exit must not drop tab records. Update only the selection.
 fn persist_attach_selection(host: &mut HostState) {
     if host.restore_prompt.is_some() || host.space_opens.blocks_persist() {
         return;
@@ -11387,7 +11163,7 @@ fn pmux_capture_command() -> std::process::Command {
 /// picks. A bare launch (Dock, Finder, a recorder, `prismattyc-host` from a
 /// shell) therefore registers, acks, and opens spaces on the default
 /// instance instead of silently doing nothing, which let `pmux space open`
-/// spawn a second host beside a live one (PT-171).
+/// spawn a second host beside a live one.
 fn host_mux_socket() -> Option<PathBuf> {
     resolve_host_socket(std::env::var_os("PMUX_SOCKET"), || {
         prismattyc_mux::default_socket_path("default")
@@ -11466,7 +11242,7 @@ fn space_open_cli_args(name: &str, mode: SpaceOpenMode) -> Vec<String> {
 }
 
 /// Open a saved space in THIS host: `pmux space open NAME --no-attach`
-/// regroups the live tabs through the attach-tabs cache (PT-65) and the
+/// regroups the live tabs through the attach-tabs cache and the
 /// poll picks the new arrangement up. Only an applied layout sets the chip.
 fn open_space_from_host(host: &mut HostState, name: &str, mode: SpaceOpenMode) {
     if !host.space_opens.blocks_persist()
@@ -15462,7 +15238,7 @@ fn tab_strip_visible(mode: config::TabStripMode, tab_count: usize, multi_pane: b
     }
 }
 
-/// What a strip drag is holding (PT-79).
+/// What a strip drag is holding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DragSubject<'a> {
     Tab(&'a str),
@@ -15499,9 +15275,10 @@ fn drag_toast_target(hit: Option<mux::StripHit>, titles: &[String]) -> String {
             }
         }
         Some(mux::StripHit::EmptyEnd) | Some(mux::StripHit::NewTab) => "→ new tab".to_string(),
-        Some(mux::StripHit::SpaceMenu) | Some(mux::StripHit::Command) | None => {
-            "→ (no target)".to_string()
-        }
+        Some(mux::StripHit::SpaceMenu)
+        | Some(mux::StripHit::Command)
+        | Some(mux::StripHit::Settings)
+        | None => "→ (no target)".to_string(),
     }
 }
 
@@ -15539,7 +15316,7 @@ fn drag_toast_label(host: &HostState, stride: usize) -> Option<String> {
     Some(format!(" {subject} {} ", drag_toast_target(hit, &titles)))
 }
 
-/// Pixels on each side of a pane gap that still grab the divider (PT-133).
+/// Pixels on each side of a pane gap that still grab the divider.
 const DIVIDER_SLOP_PX: usize = 3;
 
 fn pointer_cells(host: &HostState) -> Option<(usize, usize)> {
@@ -17001,6 +16778,8 @@ enum StripClickHit {
     EmptyEnd,
     /// A Graphite bar button that runs an action.
     Button(keybind::Action),
+    /// Graphite Settings gear button: opens Full Settings directly.
+    OpenSettings,
 }
 
 fn strip_click_hit(hit: mux::StripHit) -> StripClickHit {
@@ -17011,6 +16790,7 @@ fn strip_click_hit(hit: mux::StripHit) -> StripClickHit {
         mux::StripHit::SpaceMenu => StripClickHit::Button(keybind::Action::OpenSpace),
         mux::StripHit::NewTab => StripClickHit::Button(keybind::Action::NewTab),
         mux::StripHit::Command => StripClickHit::Button(keybind::Action::CommandPalette),
+        mux::StripHit::Settings => StripClickHit::OpenSettings,
     }
 }
 
@@ -17025,6 +16805,7 @@ enum StripClickDecision {
     RenameTab(usize),
     RenamePane { tab: usize },
     Run(keybind::Action),
+    OpenSettings,
 }
 
 fn strip_click_decision(
@@ -17053,14 +16834,16 @@ fn strip_click_decision(
             } => StripClickDecision::StartTabDrag { index, x, y },
             StripClickHit::Pane { tab } => StripClickDecision::StartPaneDrag { tab, x, y },
             StripClickHit::Button(action) => StripClickDecision::Run(action),
+            StripClickHit::OpenSettings => StripClickDecision::OpenSettings,
             StripClickHit::EmptyEnd | StripClickHit::Tab { .. } => StripClickDecision::Handled,
         },
         MouseButton::Right => match hit {
             StripClickHit::Tab { index, .. } if title_row => StripClickDecision::RenameTab(index),
             StripClickHit::Pane { tab } => StripClickDecision::RenamePane { tab },
-            StripClickHit::Tab { .. } | StripClickHit::EmptyEnd | StripClickHit::Button(_) => {
-                StripClickDecision::Handled
-            }
+            StripClickHit::Tab { .. }
+            | StripClickHit::EmptyEnd
+            | StripClickHit::Button(_)
+            | StripClickHit::OpenSettings => StripClickDecision::Handled,
         },
         MouseButton::Middle => {
             if tab_rename_active && matches!(hit, StripClickHit::EmptyEnd) {
@@ -17069,7 +16852,9 @@ fn strip_click_decision(
             let tab = match hit {
                 StripClickHit::Tab { index, .. } => Some(index),
                 StripClickHit::Pane { tab } => Some(tab),
-                StripClickHit::EmptyEnd | StripClickHit::Button(_) => None,
+                StripClickHit::EmptyEnd
+                | StripClickHit::Button(_)
+                | StripClickHit::OpenSettings => None,
             };
             tab.map_or(StripClickDecision::Handled, StripClickDecision::CloseTab)
         }
@@ -17146,6 +16931,11 @@ fn handle_strip_click(host: &mut HostState, button: MouseButton) -> StripClickRe
         StripClickDecision::Run(action) => {
             cancel_tab_rename(host);
             StripClickResult::Action(action)
+        }
+        StripClickDecision::OpenSettings => {
+            cancel_tab_rename(host);
+            settings::open(host);
+            StripClickResult::Handled
         }
         StripClickDecision::RenamePane { tab } => {
             let Some(mux::StripHit::Pane { pane, .. }) = hit else {
@@ -19046,7 +18836,7 @@ fn window_title(mux: &mux::MuxRuntime, show_tabs: bool) -> String {
 }
 
 /// `rail_longest_cells` is the longest saved space name; it sizes the chips
-/// when `space_rail_chip_cols` is 0 (auto, PT-123).
+/// when `space_rail_chip_cols` is 0 (auto).
 fn host_geom(
     font: &FontMetrics,
     multi_pane: bool,
@@ -19297,13 +19087,13 @@ enum MuxCommand {
     Split(prismattyc_mux::Axis),
     Close,
     Focus(mux::FocusDirection),
-    /// tmux `swap-pane` with the neighbour `delta` slots away (PT-125).
+    /// tmux `swap-pane` with the neighbour `delta` slots away.
     SwapPane(i32),
-    /// tmux `rotate-window` by `delta` slots (PT-125).
+    /// tmux `rotate-window` by `delta` slots.
     RotatePanes(i32),
-    /// tmux `last-pane` (PT-127).
+    /// tmux `last-pane`.
     FocusLastPane,
-    /// tmux `last-window` (PT-127).
+    /// tmux `last-window`.
     LastTab,
     /// Cycle focused-pane border through brand spectrum colors.
     CycleFocusBorder,
@@ -19316,9 +19106,9 @@ enum MuxCommand {
     /// Arrange single/split/2×2 (issue #107): grow spawns empty shells,
     /// shrink zooms the focused pane and never closes one.
     Arrange(mux::ArrangeTarget),
-    /// Retile existing panes (PT-70). Does not spawn or close.
+    /// Retile existing panes. Does not spawn or close.
     Preset(mux::LayoutPreset),
-    /// Toggle the focused pane's client-local zoom (PT-57).
+    /// Toggle the focused pane's client-local zoom.
     ZoomPane,
     /// Float the focused pane, or dock the floating one.
     FloatPane,
@@ -19333,13 +19123,13 @@ enum MuxCommand {
     PrevTab,
     SelectTab(usize),
     MovePaneToTab(i32),
-    /// Extract the focused pane into a new tab (PT-131).
+    /// Extract the focused pane into a new tab.
     BreakPane,
-    /// Join the focused pane into the previous tab (PT-131).
+    /// Join the focused pane into the previous tab.
     JoinPane,
     MoveTab(i32),
     RenameTab,
-    /// Edit the focused pane title (PT-148).
+    /// Edit the focused pane title.
     RenamePane,
     /// Leave the current mux session view. Last tab exits the host.
     Detach,
@@ -19505,6 +19295,7 @@ fn mux_command_for(action: keybind::Action) -> Option<MuxCommand> {
         | Action::BarColorNext
         | Action::BarColorPrev
         | Action::OpenConfig
+        | Action::FullSettings
         | Action::CommandPalette
         | Action::PaletteFilterNext
         | Action::PaletteFilterPrev
@@ -20888,7 +20679,7 @@ fn walkthrough_band(host: &HostState) -> Option<walkthrough::CaptionBand> {
     Some(band)
 }
 
-/// Box step (PT-295): write caption index and control rects when
+/// Box step: write caption index and control rects when
 /// `PRISMATTYC_WALKTHROUGH_DUMP` is set. Overwritten each layout.
 fn dump_walkthrough_caption(host: &HostState, band: &walkthrough::CaptionBand) {
     let Some(path) = std::env::var_os("PRISMATTYC_WALKTHROUGH_DUMP") else {
@@ -21660,7 +21451,7 @@ fn space_json_exists_in(dir: &Path, name: &str) -> bool {
 }
 
 /// `$PMUX_SPACE` when that space file still exists. A deleted name is
-/// dropped so attach children do not inherit a zombie label (PT-205).
+/// dropped so attach children do not inherit a zombie label.
 fn live_env_space() -> Option<String> {
     let name = std::env::var("PMUX_SPACE")
         .ok()
@@ -21948,7 +21739,7 @@ fn clear_guest_alt_selection_for_key(
     had
 }
 
-/// PT-124: effective font pixel size at a compositor scale factor, clamped
+/// Effective font pixel size at a compositor scale factor, clamped
 /// to the same floor used at window open and config reload.
 fn scaled_font_px(base_px: f32, scale_factor: f64) -> f32 {
     (base_px * scale_factor as f32).max(10.0)
@@ -22171,7 +21962,7 @@ fn palette_recent_path() -> Option<PathBuf> {
 }
 
 /// Remember an action for the palette's RECENT section and persist it.
-/// Called for every dispatched action, palette or chord (PT-92).
+/// Called for every dispatched action, palette or chord.
 fn record_recent(host: &mut HostState, action: keybind::Action) {
     if !palette::push_recent(&mut host.palette_recent, action) {
         return;
@@ -22204,6 +21995,7 @@ enum ActionRoute {
     SpaceRailFocus,
     SpaceRailContextMenu,
     SpaceSettings,
+    FullSettings,
     UndoSpaceChange,
     SpaceRailMove(i32),
     SaveSpace,
@@ -22241,6 +22033,7 @@ fn action_route(action: keybind::Action) -> ActionRoute {
         Action::SpaceRailFocus => ActionRoute::SpaceRailFocus,
         Action::SpaceRailContextMenu => ActionRoute::SpaceRailContextMenu,
         Action::SpaceSettings => ActionRoute::SpaceSettings,
+        Action::FullSettings => ActionRoute::FullSettings,
         Action::UndoSpaceChange => ActionRoute::UndoSpaceChange,
         Action::SpaceRailNext => ActionRoute::SpaceRailMove(1),
         Action::SpaceRailPrev => ActionRoute::SpaceRailMove(-1),
@@ -22491,6 +22284,10 @@ fn dispatch_action(
         ActionRoute::Noop => Dispatch::Handled,
         ActionRoute::SpaceSettings => {
             space_panel::settings(host);
+            Dispatch::Handled
+        }
+        ActionRoute::FullSettings => {
+            settings::open(host);
             Dispatch::Handled
         }
         ActionRoute::UndoSpaceChange => {
@@ -23115,1318 +22912,44 @@ impl ApplicationHandler<UserAction> for App {
             }
         }
         if matches!(event, WindowEvent::RedrawRequested) {
-            // Drain on the paint path so a child-EOF wake that only
-            // produced a redraw still runs the exit cascade.
-            self.pump(event_loop, None, Some(id));
-            if let Some(host) = self.windows.get_mut(&id) {
-                // Output and scrollback can change the link under a stationary pointer.
-                sync_chrome_hover(host);
-                let pacing = host.arm_pace_callback;
-                host.arm_pace_callback = false;
-                let dirty = host.dirty;
-                let skip = pacing && !dirty;
-                if !skip {
-                    if let Err(e) = Self::paint(host) {
-                        eprintln!("prismattyc-host: paint error: {e:#}");
-                    } else if dirty && host.a11y.is_some() {
-                        // D-A3: focus and chrome names follow the host. A
-                        // compositor expose with dirty=false does not rebuild
-                        // the tree. update_if_active is a no-op without an AT.
-                        publish_a11y(host);
-                    }
-                }
-                // Paint may overrun the splash deadline armed in pump().
-                // A past WaitUntil can be missed, so request the already-due
-                // frame here instead of waiting for a timer that will not fire.
-                let splash_due = splash_overran_frame_deadline(
-                    host.splash
-                        .as_ref()
-                        .filter(|_| !host.window_occluded)
-                        .and_then(splash::Splash::next_frame_at),
-                    Instant::now(),
-                );
-                if splash_due {
-                    host.dirty = true;
-                }
-                if wayland_surface(&host.window) {
-                    let still = host.dirty || self.drain_backlog;
-                    host.frame_pace = host.frame_pace.on_callback(still);
-                    if still {
-                        host.arm_pace_callback = true;
-                        host.window.request_redraw();
-                    }
-                } else if splash_due {
-                    host.window.request_redraw();
-                }
-            }
-            ui_events::flush(self);
+            self.on_redraw_requested(event_loop, id);
             return;
         }
 
         if let WindowEvent::CloseRequested = event {
-            if let Some(host) = self.windows.get_mut(&id) {
-                local_views::persist_and_restore(host, true);
-                #[cfg(target_os = "macos")]
-                macos_window::forget_window(&host.window);
-            }
-            self.windows.remove(&id);
-            if self.windows.is_empty() {
-                self.unregister_host_pid();
-                event_loop.exit();
-            }
+            self.on_close_requested(event_loop, id);
             return;
         }
 
-        let Some(host) = self.windows.get_mut(&id) else {
-            return;
-        };
-
-        if matches!(
-            &event,
-            WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. }
-        ) {
-            drag_trace(|| format!("{event:?} at_px={:?}", host.pointer_px));
-        }
-        if session_prompt::handle_pointer(host, &event) {
+        if self.touch_as_click(event_loop, id, &event) {
             return;
         }
-        if restore_prompt::handle_pointer(host, &event) {
+        if self.route_pointer_to_overlays(event_loop, id, &event) {
             return;
         }
-        if restart_modal::handle_pointer(host, &event) {
-            return;
-        }
-        if tab_overview::handle_pointer(host, &event) {
-            return;
-        }
-        if server_card_accepts_input(host) {
-            if let WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } = &event
-            {
-                if let Some(action) = host.pointer_px.and_then(|(x, y)| {
-                    server_state::hit(&host.server_card_buttons, x as usize, y as usize)
-                }) {
-                    host.server_card_request = Some(action);
-                    host.dirty = true;
-                    host.window.request_redraw();
-                    return;
-                }
-            }
-        }
-        if host.transparency.is_some()
-            && matches!(
-                &event,
-                WindowEvent::CursorMoved { .. }
-                    | WindowEvent::CursorLeft { .. }
-                    | WindowEvent::MouseWheel { .. }
-                    | WindowEvent::MouseInput { .. }
-            )
-        {
-            handle_transparency_pointer(host, &event);
-            sync_chrome_hover(host);
-            host.window.request_redraw();
-            return;
-        }
-
-        if (host.theme_picker.is_some()
-            || host.palette.is_some()
-            || host.space_picker.is_some()
-            || host.context_menu.is_some()
-            || host.splash.is_some())
-            && matches!(
-                &event,
-                WindowEvent::CursorMoved { .. }
-                    | WindowEvent::CursorLeft { .. }
-                    | WindowEvent::MouseWheel { .. }
-                    | WindowEvent::MouseInput { .. }
-            )
-        {
-            match &event {
-                WindowEvent::CursorMoved { position, .. } => {
-                    host.pointer_px = Some((position.x, position.y));
-                    host.cursor_cell = None;
-                    apply_palette_pointer(host);
-                    if sync_chrome_hover(host) {
-                        host.window.request_redraw();
-                    }
-                }
-                WindowEvent::CursorLeft { .. } => {
-                    host.pointer_px = None;
-                    host.cursor_cell = None;
-                    host.last_app_mouse_cell = None;
-                }
-                WindowEvent::MouseWheel { delta, .. } => {
-                    if let Some(panel) = host.settings.as_mut() {
-                        let rows = match delta {
-                            MouseScrollDelta::LineDelta(_, y) => (-*y * 3.0).round() as i32,
-                            MouseScrollDelta::PixelDelta(position) => {
-                                (-position.y / host.font.cell_h.max(1) as f64).round() as i32
-                            }
-                        };
-                        panel.scroll_rows(rows);
-                        if let Some(menu) = host.context_menu.as_mut() {
-                            menu.selected = panel.selected();
-                        }
-                        host.dirty = true;
-                    } else if host.palette.is_some() {
-                        scroll_palette_with_wheel(host, delta);
-                    } else if host.theme_picker.is_some() {
-                        scroll_theme_picker_with_wheel(host, delta);
-                    } else if host.space_picker.is_some() {
-                        scroll_space_picker_with_wheel(host, delta);
-                    } else {
-                        apply_palette_pointer(host);
-                    }
-                }
-                WindowEvent::MouseInput { state, button, .. } => {
-                    if sidebar_resize::button(host, *state, *button) {
-                        return;
-                    }
-                    if rail_resize::button(host, *state, *button) {
-                        return;
-                    }
-                    apply_palette_pointer(host);
-                    if host.dir_picker.is_some() {
-                        if *state == ElementState::Pressed && *button == MouseButton::Left {
-                            if let Some((x, y)) = host.pointer_px.filter(|(x, y)| {
-                                x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0
-                            }) {
-                                dir_picker::click(host, x as usize, y as usize);
-                            }
-                        }
-                        return;
-                    }
-                    if host.palette.is_some()
-                        && *state == ElementState::Pressed
-                        && *button == MouseButton::Left
-                    {
-                        let action = host.pointer_px.and_then(|(x, y)| {
-                            (x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0)
-                                .then(|| activate_palette_at_pointer(host, x as usize, y as usize))
-                                .flatten()
-                        });
-                        if let Some(action) = action {
-                            match dispatch_palette_mouse_action(
-                                host,
-                                action,
-                                &self.cli.program,
-                                &self.cli.child_args,
-                            ) {
-                                Dispatch::Exit => {
-                                    event_loop.exit();
-                                    return;
-                                }
-                                Dispatch::OpenWindow => {
-                                    let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                                    return;
-                                }
-                                Dispatch::OpenConfig => {
-                                    let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                                    return;
-                                }
-                                Dispatch::Handled => {}
-                            }
-                        }
-                    }
-                    if host.theme_picker.is_some()
-                        && host.mux.geom().chrome.graphite
-                        && *state == ElementState::Pressed
-                        && *button == MouseButton::Left
-                    {
-                        if let Some((x, y)) = host.pointer_px.filter(|(x, y)| {
-                            x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0
-                        }) {
-                            activate_theme_picker_at_pointer(host, x as usize, y as usize);
-                        }
-                    }
-                    if host.space_picker.is_some()
-                        && host.palette.is_none()
-                        && *state == ElementState::Pressed
-                        && *button == MouseButton::Left
-                    {
-                        if let Some((x, y)) = host.pointer_px.filter(|(x, y)| {
-                            x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0
-                        }) {
-                            activate_space_menu_at_pointer(host, x as usize, y as usize);
-                        }
-                    }
-                    if host.context_menu.is_some()
-                        && *state == ElementState::Pressed
-                        && *button == MouseButton::Left
-                    {
-                        let row = host.pointer_px.and_then(|(x, y)| {
-                            (x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0)
-                                .then(|| {
-                                    host.palette_layout.as_ref().and_then(|layout| {
-                                        palette_hit(layout, x as usize, y as usize)
-                                    })
-                                })
-                                .flatten()
-                        });
-                        if let Some(row) = row {
-                            match activate_context_menu(
-                                host,
-                                row,
-                                &self.cli.program,
-                                &self.cli.child_args,
-                            ) {
-                                Dispatch::Exit => {
-                                    event_loop.exit();
-                                    return;
-                                }
-                                Dispatch::OpenWindow => {
-                                    let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                                    return;
-                                }
-                                Dispatch::OpenConfig => {
-                                    let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                                    return;
-                                }
-                                Dispatch::Handled => {}
-                            }
-                        }
-                    }
-                }
-                _ => unreachable!("modal pointer filter only admits pointer events"),
-            }
-            sync_chrome_hover(host);
-            host.window.request_redraw();
+        if !self.windows.contains_key(&id) {
             return;
         }
 
         match event {
             WindowEvent::CloseRequested => unreachable!("handled above"),
-            WindowEvent::Resized(size) => {
-                Self::resize_grid(host, size);
-                host.window.request_redraw();
-            }
-            // PT-124: Wayland compositors (Hyprland fractional scaling, KWin)
-            // change scale without a logical resize. winit guarantees a
-            // `Resized` after this event, so here we only swap in a font
-            // rasterized at the new scale; the `Resized` arm refits the grid
-            // with the new cell metrics.
-            WindowEvent::ThemeChanged(_) => {
-                // Only the follow-OS Prismattyc theme reacts (#145).
-                if theme::follows_os(&host.theme) {
-                    let current = host.theme.clone();
-                    apply_host_theme(host, current);
-                    host.window.request_redraw();
-                }
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                Self::refit_font_for_scale(host, scale_factor);
-                host.window.request_redraw();
-            }
+            WindowEvent::Resized(_)
+            | WindowEvent::ThemeChanged(_)
+            | WindowEvent::ScaleFactorChanged { .. } => self.on_window_metrics(id, event),
             WindowEvent::RedrawRequested => unreachable!("handled above"),
-            WindowEvent::Ime(ime) => {
-                if let Some(panel) = host.settings.as_mut() {
-                    if let Ime::Commit(text) = &ime {
-                        panel.paste(text);
-                    }
-                    host.dirty = true;
-                    host.window.request_redraw();
-                    return;
-                }
-                let route = ime_text_route(inline_editor(host), &ime, &mut host.preedit);
-                apply_ime_text_route(host, route);
-                host.dirty = true;
-                host.window.request_redraw();
-            }
-            WindowEvent::ModifiersChanged(m) => {
-                let prior_chord = host.modifiers.control_key() && host.modifiers.shift_key();
-                host.modifiers = m.state();
-                let now_chord = host.modifiers.control_key() && host.modifiers.shift_key();
-                if now_chord {
-                    host.footer_until = Some(Instant::now() + FOOTER_LINGER);
-                }
-                // Show/hide bottom chord strip without resizing the PTY.
-                if prior_chord != now_chord {
-                    host.dirty = true;
-                    host.window.request_redraw();
-                }
-            }
+            WindowEvent::Ime(ime) => self.on_ime(id, ime),
+            WindowEvent::ModifiersChanged(m) => self.on_modifiers_changed(id, m),
             WindowEvent::KeyboardInput {
-                mut event,
+                event,
                 is_synthetic,
                 ..
-            } => {
-                // Wayland can deliver KeyboardInput before ModifiersChanged for the
-                // same physical chord. Fold modifier keys from this event into state.
-                let prior_chord = host.modifiers.control_key() && host.modifiers.shift_key();
-                apply_modifier_key_event(&mut host.modifiers, &event.logical_key, event.state);
-                apply_modifier_physical(&mut host.modifiers, event.physical_key, event.state);
-                let now_chord = host.modifiers.control_key() && host.modifiers.shift_key();
-                if now_chord {
-                    host.footer_until = Some(Instant::now() + FOOTER_LINGER);
-                }
-                if prior_chord != now_chord {
-                    host.dirty = true;
-                    host.window.request_redraw();
-                }
-
-                if event.state != ElementState::Pressed {
-                    return;
-                }
-                // A window that gains focus while a key is held gets a
-                // synthetic press for it (X11, Windows), then the real press
-                // when it arrives. Acting on both would apply one key twice:
-                // one Escape would close a dialog and the panel under it.
-                // Modifier state above still follows synthetic events.
-                if is_synthetic {
-                    return;
-                }
-                // Every dialog, menu and overlay below matches Escape by its
-                // logical key. Name it one way however the platform reports it.
-                if is_escape_event(&event) {
-                    event.logical_key = Key::Named(NamedKey::Escape);
-                }
-                if host.session_prompt.is_some() {
-                    let overlay = overlay_action(host, keybind::Context::Prompt, &event)
-                        .or_else(|| text_action(host, &event));
-                    session_prompt::dispatch_resolved(
-                        host,
-                        &event.logical_key,
-                        overlay,
-                        event.repeat,
-                    );
-                    return;
-                }
-                // The splash owns all input while it is up, including when a
-                // restore choice is waiting underneath. Nothing reaches the
-                // session, the mux chords, or the new-window chord.
-                if host.splash.is_some() {
-                    // Digits and letters match the character typed, so they
-                    // work on layouts where digits need Shift.
-                    let overlay = keybind::overlay_action(
-                        &host.keymap,
-                        keybind::Context::Splash,
-                        &event.logical_key,
-                        event.physical_key,
-                        host.modifiers,
-                        keybind::Facts::default(),
-                    );
-                    let quit = host.splash.is_some_and(|splash_state| {
-                        splash_key_plan(splash::action_for(splash_state.page, overlay))
-                            == SplashKeyPlan::Quit
-                    });
-                    dispatch_splash_action(host, overlay);
-                    if quit {
-                        self.exit_code = 0;
-                        event_loop.exit();
-                        return;
-                    }
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if host.restore_prompt.is_some() {
-                    let overlay = overlay_action(host, keybind::Context::Restore, &event);
-                    restore_prompt::dispatch_action(host, overlay, event.repeat);
-                    return;
-                }
-                if host.restart_modal.is_some() {
-                    let overlay = overlay_action(host, keybind::Context::Dialog, &event);
-                    restart_modal::dispatch_action(host, overlay);
-                    return;
-                }
-                if tab_overview::is_open(host) {
-                    tab_overview::dispatch_key(host, &event);
-                    return;
-                }
-                if server_card_accepts_input(host) {
-                    let overlay = overlay_action(host, keybind::Context::Card, &event);
-                    match server_state::card_key(&host.server, overlay) {
-                        server_state::CardKey::Act(action) => {
-                            host.server_card_request = Some(action);
-                            host.dirty = true;
-                            host.window.request_redraw();
-                            return;
-                        }
-                        server_state::CardKey::Swallow => return,
-                        server_state::CardKey::Pass => {}
-                    }
-                }
-                if host.space_rail.edit.is_some() {
-                    handle_space_name_key(host, &event);
-                    return;
-                }
-                if settings::handle_key(host, &event) {
-                    return;
-                }
-                if ime_blocks_host_keyboard(&host.preedit) {
-                    return;
-                }
-                // One key-table lookup per event (keybindings). Repeats never
-                // fire one-shot actions; history scroll may repeat.
-                let keymap = self.keymap.clone();
-                let guest_alt =
-                    guest_alt_blocks_host_select(&host.emulator, host.mux.focused().content());
-                let action_any = event_action(
-                    &keymap,
-                    &event,
-                    host.modifiers,
-                    terminal_facts(host, guest_alt),
-                );
-                let action = if event.repeat { None } else { action_any };
-                if handle_transparency_key(host, &event, action) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if dir_picker::handle_key(host, &event) {
-                    return;
-                }
-                match handle_palette_key(host, &event, action) {
-                    PaletteVerdict::NotHandled => {}
-                    PaletteVerdict::Consumed | PaletteVerdict::Close => {
-                        host.window.request_redraw();
-                        return;
-                    }
-                    PaletteVerdict::Run(selected) => {
-                        let modal = handle_transparency_key(host, &event, Some(selected))
-                            || handle_theme_picker_key(host, &event, Some(selected))
-                            || handle_space_picker_key(host, &event, Some(selected))
-                            || handle_find_key(host, &event, Some(selected));
-                        if !modal {
-                            match dispatch_action(
-                                host,
-                                selected,
-                                &self.cli.program,
-                                &self.cli.child_args,
-                            ) {
-                                Dispatch::Exit => {
-                                    event_loop.exit();
-                                    return;
-                                }
-                                Dispatch::OpenWindow => {
-                                    let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                                    return;
-                                }
-                                Dispatch::OpenConfig => {
-                                    let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                                    return;
-                                }
-                                Dispatch::Handled => {}
-                            }
-                        }
-                        host.window.request_redraw();
-                        return;
-                    }
-                }
-                if let Some(menu_dispatch) =
-                    handle_context_menu_key(host, &event, &self.cli.program, &self.cli.child_args)
-                {
-                    match menu_dispatch {
-                        Dispatch::Exit => {
-                            event_loop.exit();
-                            return;
-                        }
-                        Dispatch::OpenWindow => {
-                            let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                            return;
-                        }
-                        Dispatch::OpenConfig => {
-                            let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                            return;
-                        }
-                        Dispatch::Handled => {}
-                    }
-                    host.window.request_redraw();
-                    return;
-                }
-                let rename_key =
-                    overlay_action(host, keybind::Context::Rail, &event) == Some("rename");
-                if sidebar_f2_rename(host, rename_key, event.repeat) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_space_rail_key(host, &event) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_theme_picker_key(host, &event, action) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_space_picker_key(host, &event, action) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_rename_key(host, &event) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_find_key(host, &event, action) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if overlay_action(host, keybind::Context::Caption, &event) == Some("dismiss")
-                    && handle_caption_escape(host)
-                {
-                    host.window.request_redraw();
-                    return;
-                }
-                // Host selection actions yield inside a guest alt screen
-                // (vim/less) exactly like the fixed selection keys do.
-                let host_select =
-                    !guest_alt_blocks_host_select(&host.emulator, host.mux.focused().content());
-                match action_any {
-                    Some(keybind::Action::ScrollLineUp) if host_select => {
-                        match dispatch_action(
-                            host,
-                            keybind::Action::ScrollLineUp,
-                            &self.cli.program,
-                            &self.cli.child_args,
-                        ) {
-                            Dispatch::Exit => {
-                                event_loop.exit();
-                                return;
-                            }
-                            Dispatch::OpenWindow => {
-                                let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                                return;
-                            }
-                            Dispatch::OpenConfig => {
-                                let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                                return;
-                            }
-                            Dispatch::Handled => {}
-                        }
-                        host.window.request_redraw();
-                        return;
-                    }
-                    Some(keybind::Action::ScrollLineDown) if host_select => {
-                        match dispatch_action(
-                            host,
-                            keybind::Action::ScrollLineDown,
-                            &self.cli.program,
-                            &self.cli.child_args,
-                        ) {
-                            Dispatch::Exit => {
-                                event_loop.exit();
-                                return;
-                            }
-                            Dispatch::OpenWindow => {
-                                let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                                return;
-                            }
-                            Dispatch::OpenConfig => {
-                                let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                                return;
-                            }
-                            Dispatch::Handled => {}
-                        }
-                        host.window.request_redraw();
-                        return;
-                    }
-                    _ => {}
-                }
-                if repeated_copy_action_is_consumed(action_any, event.repeat) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if let Some(action) = action {
-                    {
-                        match dispatch_action(host, action, &self.cli.program, &self.cli.child_args)
-                        {
-                            Dispatch::Exit => {
-                                event_loop.exit();
-                                return;
-                            }
-                            Dispatch::OpenWindow => {
-                                let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                                return;
-                            }
-                            Dispatch::OpenConfig => {
-                                let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                                return;
-                            }
-                            Dispatch::Handled => {}
-                        }
-                        host.window.request_redraw();
-                        return;
-                    }
-                }
-                if !event.repeat
-                    && terminal_action(
-                        &host.keymap,
-                        &event.logical_key,
-                        event.physical_key,
-                        host.modifiers,
-                        terminal_facts(host, false),
-                    ) == Some("paste_fallback")
-                {
-                    let _ = paste_clipboard_native(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_selection_key(host, &event.logical_key, event.physical_key) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_placeholder_key(host, &event) {
-                    host.window.request_redraw();
-                    return;
-                }
-                // A [[key_sends]] chord sends its bytes in place of the key.
-                if let Some(bytes) = host.keymap.send_for_key(
-                    &keybind::logical(&event.logical_key),
-                    keybind::physical(event.physical_key),
-                    keybind::mods(host.modifiers),
-                ) {
-                    let _ = host.try_send_bytes(bytes.to_vec());
-                    return;
-                }
-                // The macOS line-edit keys send the shell's own bytes.
-                let edit = terminal_action(
-                    &host.keymap,
-                    &event.logical_key,
-                    event.physical_key,
-                    host.modifiers,
-                    terminal_facts(host, guest_alt),
-                );
-                if let Some(bytes) = edit.and_then(line_edit_bytes) {
-                    let _ = host.try_send_bytes(bytes.to_vec());
-                    return;
-                }
-                // Named + Character + text + physical fallbacks (see keys.rs).
-                // Space is NamedKey::Space; do not rely on Character(" ") alone.
-                let text = event.text.as_ref().map(|s| s.as_str());
-                if let Some(bytes) = keys::encode_key_event_with_modes(
-                    &event.logical_key,
-                    event.physical_key,
-                    text,
-                    host.modifiers,
-                    keys::KeyModes {
-                        kitty_flags: host.emulator.keyboard_flags(),
-                        modify_other_keys: host.emulator.modify_other_keys(),
-                        cursor_keys_app: host.emulator.cursor_keys_app(),
-                    },
-                ) {
-                    let _ = host.try_send_bytes(bytes);
-                }
-                // The echo wakes the event loop. On Wayland an idle frame
-                // commits in that turn instead of waiting for a callback.
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                if sidebar_resize::motion(host, position.x, position.y) {
-                    return;
-                }
-                if rail_resize::motion(host, position.x, position.y) {
-                    return;
-                }
-                host.pointer_px = Some((position.x, position.y));
-                host.cursor_cell = cell_at_position(position, &host.font, &host.mux);
-                if let Some(anchor) = host.link_click_gesture.moved(position.x, position.y) {
-                    begin_pointer_selection_with_clicks(
-                        host,
-                        anchor.pane,
-                        anchor.row,
-                        anchor.col,
-                        1,
-                    );
-                }
-                if host.link_click_gesture.owns_pointer()
-                    && !host.link_click_gesture.selecting_drag()
-                {
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_space_reorder_drag_move(host) {
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if drag_graphite_side_thumb(host) {
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if drag_graphite_sidebar_thumb(host) {
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_divider_drag_move(host) {
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_float_drag_move(host) {
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                let hover_changed = sync_chrome_hover(host);
-                if handle_strip_drag_move(host) {
-                    if host.strip_drag.as_ref().is_some_and(|drag| drag.active) {
-                        App::refit_geom(host, host.window.inner_size(), Some("tab drag"));
-                    }
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if handle_scrollbar_drag(host) {
-                    host.window.request_redraw();
-                    return;
-                }
-                let focused = host.mux.focused_id();
-                let app_owns_mouse = host.emulator.mouse_tracking().is_on()
-                    && !takes_mouse(host)
-                    && !host.link_click_gesture.selecting_drag();
-                if app_owns_mouse {
-                    if let Some((pane, row, col)) =
-                        host.cursor_cell.filter(|(pane, _, _)| *pane == focused)
-                    {
-                        let cell = (pane, row, col);
-                        if host.last_app_mouse_cell != Some(cell) {
-                            let button = host.app_mouse_button.unwrap_or(3);
-                            if let Some(report) = encode_app_mouse_report(
-                                &host.emulator,
-                                col,
-                                row,
-                                button,
-                                false,
-                                true,
-                                host.modifiers.alt_key(),
-                                host.modifiers.control_key(),
-                            ) {
-                                let _ = host.try_send_bytes(report);
-                            }
-                            host.last_app_mouse_cell = Some(cell);
-                        }
-                    }
-                } else if host.left_button_down && host.selection.active {
-                    if let Some((_, row, col)) =
-                        host.cursor_cell.filter(|(pane, _, _)| *pane == focused)
-                    {
-                        let abs = host.mux.focused().content().abs_row_at_view(row);
-                        host.selection.update(abs, col);
-                        host.dirty = true;
-                        host.window.request_redraw();
-                    }
-                }
-                if hover_changed {
-                    host.window.request_redraw();
-                }
-            }
-            WindowEvent::CursorLeft { .. } => {
-                host.pointer_px = None;
-                host.cursor_cell = None;
-                host.last_app_mouse_cell = None;
-                if let Some(anchor) = host.link_click_gesture.cancel_press_for_drag() {
-                    begin_pointer_selection_with_clicks(
-                        host,
-                        anchor.pane,
-                        anchor.row,
-                        anchor.col,
-                        1,
-                    );
-                }
-                if sync_chrome_hover(host) {
-                    host.window.request_redraw();
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                if scroll_graphite_sidebar(host, &delta) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if scroll_graphite_side_rail(host, &delta) {
-                    host.window.request_redraw();
-                    return;
-                }
-                let shift = takes_mouse(host);
-                let focused_pane = host.mux.focused_id();
-                let pane_id = wheel_target_pane(
-                    focused_pane,
-                    host.cursor_cell.map(|(pane_id, _, _)| pane_id),
-                );
-                if pane_id != focused_pane {
-                    if let Some(pane) = host.mux.pane(pane_id) {
-                        let decision = wheel_decision(
-                            wheel_input(&delta, host.font.cell_h),
-                            pane_wheel_context(pane, shift, true),
-                        );
-                        match decision {
-                            WheelDecision::App { button } => {
-                                if let Some((_, row, col)) = host
-                                    .cursor_cell
-                                    .filter(|(hovered, _, _)| *hovered == pane_id)
-                                {
-                                    let report = host.mux.pane(pane_id).and_then(|pane| {
-                                        encode_app_mouse_report(
-                                            &pane.emulator,
-                                            col,
-                                            row,
-                                            button,
-                                            false,
-                                            false,
-                                            host.modifiers.alt_key(),
-                                            host.modifiers.control_key(),
-                                        )
-                                    });
-                                    if let Some(report) = report {
-                                        if let Some(pane) = host.mux.pane(pane_id) {
-                                            let _ = pane.try_send_bytes(report);
-                                        }
-                                    }
-                                }
-                            }
-                            WheelDecision::Host { rows } => {
-                                pan_pane_view_scroll(host, pane_id, rows);
-                            }
-                            WheelDecision::Consume => {}
-                        }
-                    }
-                    host.window.request_redraw();
-                    return;
-                }
-                let app_cursor_over_pane = host
-                    .cursor_cell
-                    .is_some_and(|(pane, _, _)| pane == host.mux.focused_id());
-                let decision = wheel_decision(
-                    wheel_input(&delta, host.font.cell_h),
-                    WheelContext {
-                        shift,
-                        app_wheel: host.emulator.reports_app_wheel(),
-                        app_cursor_over_pane,
-                        alt_active: host.emulator.screen().alt_active(),
-                        page_rows: host.rows,
-                    },
-                );
-                match decision {
-                    WheelDecision::App { button } => {
-                        if let Some((_, row, col)) = host
-                            .cursor_cell
-                            .filter(|(pane, _, _)| *pane == host.mux.focused_id())
-                        {
-                            if let Some(report) = encode_app_mouse_report(
-                                &host.emulator,
-                                col,
-                                row,
-                                button,
-                                false,
-                                false,
-                                host.modifiers.alt_key(),
-                                host.modifiers.control_key(),
-                            ) {
-                                let _ = host.try_send_bytes(report);
-                            }
-                        }
-                    }
-                    WheelDecision::Host { rows } => pan_view_scroll(host, rows),
-                    WheelDecision::Consume => {}
-                }
-                host.window.request_redraw();
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                if state == ElementState::Released && button == MouseButton::Left {
-                    host.rail_thumb_drag = None;
-                    host.sidebar_thumb_drag = None;
-                }
-                if sidebar_resize::button(host, state, button) {
-                    return;
-                }
-                if rail_resize::button(host, state, button) {
-                    return;
-                }
-                if state == ElementState::Pressed
-                    && button == MouseButton::Right
-                    && pointer_gesture(host, keybind::KeyName::MouseRight) == Some("pane_menu")
-                {
-                    match right_click_route(sidebar_pointer_hit(host), host.cursor_cell.is_some()) {
-                        RightClickRoute::Sidebar | RightClickRoute::FallThrough => {}
-                        RightClickRoute::Pane => {
-                            if let Some((pane, _, _)) = host.cursor_cell {
-                                let float_had_focus = host
-                                    .mux
-                                    .floated_pane()
-                                    .filter(|floated| *floated == host.mux.focused_id());
-                                if host.mux.focus(pane) {
-                                    mark_layout_dirty(host);
-                                    host.window
-                                        .set_title(&window_title(&host.mux, show_tab_strip(host)));
-                                }
-                                host.left_button_down = false;
-                                host.app_mouse_button = None;
-                                open_context_menu(host, ContextMenuTarget::Pane(pane));
-                                host.context_menu_float = float_had_focus;
-                                host.window.request_redraw();
-                                return;
-                            }
-                        }
-                    }
-                }
-                if state == ElementState::Pressed && handle_space_reorder_press(host, button) {
-                    host.left_button_down = false;
-                    host.app_mouse_button = None;
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Pressed && handle_rail_click(host, button) {
-                    host.left_button_down = false;
-                    host.app_mouse_button = None;
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Pressed
-                    && !(button == MouseButton::Right
-                        && pointer_gesture(host, keybind::KeyName::MouseRight) != Some("pane_menu"))
-                {
-                    // Sidebar mode routes presses through the tree instead
-                    // of the (unpainted, possibly stale) tab strip.
-                    let sidebar = sidebar_mode(host);
-                    let click = if sidebar
-                        || pointer_cells(host)
-                            .and_then(|(x, y)| arrange_hit_at(host, x, y))
-                            .is_some()
-                    {
-                        handle_sidebar_click(host, button)
-                    } else {
-                        handle_strip_click(host, button)
-                    };
-                    match click {
-                        StripClickResult::Exit => {
-                            event_loop.exit();
-                            return;
-                        }
-                        StripClickResult::Handled => {
-                            host.left_button_down = false;
-                            host.app_mouse_button = None;
-                            sync_chrome_hover(host);
-                            host.window.request_redraw();
-                            return;
-                        }
-                        StripClickResult::Action(action) => {
-                            host.left_button_down = false;
-                            host.app_mouse_button = None;
-                            match dispatch_strip_action(
-                                host,
-                                action,
-                                &self.cli.program,
-                                &self.cli.child_args,
-                            ) {
-                                Dispatch::Exit => {
-                                    event_loop.exit();
-                                    return;
-                                }
-                                Dispatch::OpenWindow => {
-                                    let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                                }
-                                Dispatch::OpenConfig => {
-                                    let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                                }
-                                Dispatch::Handled => {}
-                            }
-                            sync_chrome_hover(host);
-                            host.window.request_redraw();
-                            return;
-                        }
-                        StripClickResult::NotHandled => {}
-                    }
-                }
-                if state == ElementState::Pressed
-                    && handle_caption_click(host, button, &self.cli.program, &self.cli.child_args)
-                {
-                    host.left_button_down = false;
-                    host.app_mouse_button = None;
-                    host.suppress_left_release = true;
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Pressed && handle_bell_toast_click(host, button) {
-                    host.left_button_down = false;
-                    host.app_mouse_button = None;
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Pressed && handle_divider_press(host, button) {
-                    host.left_button_down = false;
-                    host.app_mouse_button = None;
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Pressed && handle_dock_button_press(host, button) {
-                    host.left_button_down = false;
-                    host.app_mouse_button = None;
-                    host.suppress_left_release = true;
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Pressed && handle_float_drag_press(host, button) {
-                    host.left_button_down = false;
-                    host.app_mouse_button = None;
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Released && host.divider_drag.take().is_some() {
-                    update_divider_cursor(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Released && host.mux.end_float_drag() {
-                    store_current_float(host);
-                    host.cursor_cell = None;
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Pressed && handle_scrollbar_press(host, button) {
-                    host.app_mouse_button = None;
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Pressed && handle_pane_handle_press(host, button) {
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Released && finish_space_reorder_drag(host) {
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Released && finish_strip_drag(host) {
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if state == ElementState::Released && host.scrollbar_drag.take().is_some() {
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return;
-                }
-                if button == MouseButton::Left && state == ElementState::Released {
-                    if host.link_click_gesture.selecting_drag() {
-                        host.link_click_gesture.finish_drag();
-                        finish_pointer_selection(host);
-                        host.window.request_redraw();
-                        return;
-                    }
-                    let (x, y) = host.pointer_px.unwrap_or((f64::NAN, f64::NAN));
-                    let target = link_target_at_cursor(host);
-                    match host.link_click_gesture.release(
-                        host.mux.focused_id(),
-                        target.as_ref(),
-                        x,
-                        y,
-                        Instant::now(),
-                    ) {
-                        link_click::Release::Deferred => {
-                            host.left_button_down = false;
-                            host.window.request_redraw();
-                            return;
-                        }
-                        link_click::Release::Select(anchor) => {
-                            begin_pointer_selection_with_clicks(
-                                host,
-                                anchor.pane,
-                                anchor.row,
-                                anchor.col,
-                                1,
-                            );
-                            finish_pointer_selection(host);
-                            host.link_click_gesture.finish_drag();
-                            host.window.request_redraw();
-                            return;
-                        }
-                        link_click::Release::Ignore => {}
-                    }
-                }
-                let shift = takes_mouse(host);
-                if state == ElementState::Pressed {
-                    if let Some(pane) = host.cursor_cell.map(|(pane, _, _)| pane) {
-                        if host.mux.focus(pane) {
-                            mark_layout_dirty(host);
-                            host.last_app_mouse_cell = None;
-                            host.window
-                                .set_title(&window_title(&host.mux, show_tab_strip(host)));
-                        }
-                    }
-                }
-                let focused = host.mux.focused_id();
-                let link_target = if button == MouseButton::Left
-                    && state == ElementState::Pressed
-                    && host.cursor_cell.is_some_and(|(pane, _, _)| pane == focused)
-                {
-                    link_target_at_cursor(host)
-                } else {
-                    None
-                };
-                let open_gesture =
-                    pointer_gesture(host, keybind::KeyName::MouseLeft) == Some("open_link");
-                let link_click_allowed = link_click::open_allowed(
-                    host.link_click_mode,
-                    host.modifiers.is_empty(),
-                    open_gesture,
-                    shift,
-                    host.emulator.mouse_tracking().is_on(),
-                );
-                let url_openable =
-                    hyperlink::click_owns_url(link_click_allowed, link_target.is_some());
-                let decision = mouse_input_decision(MouseInputContext {
-                    state,
-                    button,
-                    shift,
-                    url_openable,
-                    suppress_left_release: host.suppress_left_release,
-                    tracking: host.emulator.mouse_tracking(),
-                    guest_alt_blocks: guest_alt_blocks_host_select(
-                        &host.emulator,
-                        host.mux.focused().content(),
-                    ),
-                    cursor_cell: host.cursor_cell,
-                    left_button_down: host.left_button_down,
-                });
-                match decision {
-                    MouseInputDecision::OpenUrl => {
-                        let (pane, row, col) = host.cursor_cell.expect("openable link hit");
-                        let target = link_target.expect("openable link target");
-                        let clicks = host.multi_click.on_left_down(pane, row, col);
-                        if clicks > 1 {
-                            host.link_click_gesture
-                                .on_multi_click(pane, row, col, clicks);
-                            begin_pointer_selection_with_clicks(host, pane, row, col, clicks);
-                        } else {
-                            let (x, y) = host.pointer_px.unwrap_or((0.0, 0.0));
-                            host.link_click_gesture.start(
-                                &target,
-                                link_click::Anchor {
-                                    pane,
-                                    row,
-                                    col,
-                                    x,
-                                    y,
-                                    threshold: link_click::drag_threshold(
-                                        host.font.cell_w,
-                                        host.font.cell_h,
-                                    ),
-                                },
-                                Instant::now(),
-                            );
-                            host.selection.clear();
-                            host.keyboard_select_mode = false;
-                            host.left_button_down = true;
-                            host.dirty = true;
-                        }
-                        host.window.request_redraw();
-                    }
-                    MouseInputDecision::SuppressLeftRelease => {
-                        let _ = take_suppressed_left_release(
-                            button,
-                            state,
-                            &mut host.suppress_left_release,
-                        );
-                        host.window.request_redraw();
-                    }
-                    MouseInputDecision::App { button: app_button } => {
-                        if let Some(code) = app_button {
-                            match state {
-                                ElementState::Pressed => host.app_mouse_button = Some(code),
-                                ElementState::Released => host.app_mouse_button = None,
-                            }
-                            if let Some((pane, row, col)) =
-                                host.cursor_cell.filter(|(pane, _, _)| *pane == focused)
-                            {
-                                let (is_release, is_motion) = match state {
-                                    ElementState::Pressed => (false, false),
-                                    ElementState::Released => (true, false),
-                                };
-                                if let Some(report) = encode_app_mouse_report(
-                                    &host.emulator,
-                                    col,
-                                    row,
-                                    code,
-                                    is_release,
-                                    is_motion,
-                                    host.modifiers.alt_key(),
-                                    host.modifiers.control_key(),
-                                ) {
-                                    host.last_app_mouse_cell = Some((pane, row, col));
-                                    host.selection.clear();
-                                    host.keyboard_select_mode = false;
-                                    host.left_button_down = false;
-                                    let _ = host.try_send_bytes(report);
-                                    host.dirty = true;
-                                }
-                            }
-                        }
-                        host.window.request_redraw();
-                    }
-                    MouseInputDecision::GuestAltBlock => {
-                        host.selection.clear();
-                        host.left_button_down = false;
-                        host.view_scroll = 0;
-                        host.dirty = true;
-                        host.window.request_redraw();
-                    }
-                    MouseInputDecision::BeginSelection { pane, row, col } => {
-                        begin_pointer_selection(host, pane, row, col);
-                        host.window.request_redraw();
-                    }
-                    MouseInputDecision::FinishSelection => {
-                        finish_pointer_selection(host);
-                        host.window.request_redraw();
-                    }
-                    MouseInputDecision::Ignore { clear_app_button } => {
-                        if clear_app_button {
-                            host.app_mouse_button = None;
-                        }
-                        if button == MouseButton::Left {
-                            host.window.request_redraw();
-                        }
-                    }
-                }
-            }
-            WindowEvent::Focused(focused) => {
-                host.window_focused = focused;
-                if !focused {
-                    // The release of a modifier pressed while another window
-                    // had focus is never delivered here; a stale modifier
-                    // would make menus ignore keys.
-                    host.modifiers = ModifiersState::empty();
-                    if host.palette.take().is_some() {
-                        host.palette_layout = None;
-                        host.window
-                            .set_title(&window_title(&host.mux, show_tab_strip(host)));
-                        host.dirty = true;
-                    }
-                    if host.context_menu.is_some() && !space_panel::keeps_on_focus_loss(host) {
-                        close_context_menu(host);
-                    }
-                    host.left_button_down = false;
-                    host.link_click_gesture.cancel_press();
-                    host.suppress_left_release = false;
-                    host.scrollbar_drag = None;
-                    if host.selection.active {
-                        host.selection.finish();
-                        queue_selection_announce(host);
-                    }
-                } else {
-                    // The pulse was frozen while unfocused; repaint so the dot
-                    // resumes from the current phase instead of a stale step.
-                    host.dirty = true;
-                }
-                host.window.request_redraw();
-            }
-            WindowEvent::Occluded(occluded) => {
-                host.window_occluded = occluded;
-                if occluded {
-                    host.dirty |= host.pane_bells.cancel();
-                }
-                // Publish the occlusion state even when the status throttle
-                // would otherwise defer this event.
-                self.last_render_status = None;
-                if !occluded {
-                    host.dirty = true;
-                    host.window.request_redraw();
-                }
-            }
+            } => self.on_keyboard_input(event_loop, id, event, is_synthetic),
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::MouseInput { .. } => self.on_pointer(event_loop, id, event),
+            WindowEvent::Focused(focused) => self.on_focus_changed(id, focused),
+            WindowEvent::Occluded(occluded) => self.on_occluded(id, occluded),
             _ => {}
         }
     }
@@ -24728,7 +23251,7 @@ fn main() -> Result<()> {
     #[cfg(unix)]
     prismattyc_mux::release_update::forward_installed("prismattyc-host")?;
     // Parse first so --help / --version / --write-config never create
-    // the default config path (PT-84 review).
+    // the default config path.
     let mut cli = Cli::parse(std::env::args().skip(1))?;
     if let Some(notice) = cli.removed_rich_notice() {
         eprintln!("{notice}");
@@ -25128,6 +23651,7 @@ mod tests {
             (Action::NewWindow, ActionRoute::OpenWindow),
             (Action::Quit, ActionRoute::Quit),
             (Action::OpenConfig, ActionRoute::OpenConfig),
+            (Action::FullSettings, ActionRoute::FullSettings),
             (Action::ScrollLineUp, ActionRoute::Scroll(1)),
             (Action::ScrollLineDown, ActionRoute::Scroll(-1)),
             (Action::Paste, ActionRoute::Paste),
@@ -25755,6 +24279,34 @@ mod tests {
                 CursorIcon::Pointer
             );
         }
+        let gear = graphite::bar_settings_rect(&layout).expect("wide bar keeps the settings gear");
+        let (gx, gy) = mid(gear);
+        assert_eq!(
+            graphite::bar_hit(&layout, gx, gy, false),
+            Some(mux::StripHit::Settings)
+        );
+        assert_eq!(
+            strip_click_decision(
+                MouseButton::Left,
+                Some(strip_click_hit(mux::StripHit::Settings)),
+                true,
+                false,
+                gx as f64,
+                gy as f64,
+            ),
+            StripClickDecision::OpenSettings
+        );
+        assert_eq!(
+            cursor_for_hover(
+                Some(HoverTarget::Strip(mux::StripHit::Settings)),
+                false,
+                false,
+                false,
+                None,
+                false,
+            ),
+            CursorIcon::Pointer
+        );
     }
 
     #[test]
@@ -27391,7 +25943,7 @@ mod tests {
         );
     }
 
-    /// PT-87/PT-203: request an alpha visual for transparency or native blur,
+    /// Request an alpha visual for transparency or native blur,
     /// so the default opaque path remains untouched.
     #[test]
     fn alpha_visual_is_requested_only_below_full_opacity() {
@@ -27429,7 +25981,7 @@ mod tests {
         }
     }
 
-    /// PT-124: font pixel size tracks the compositor scale factor and keeps
+    /// Font pixel size tracks the compositor scale factor and keeps
     /// the 10px floor shared with window open / config reload.
     #[test]
     fn scaled_font_px_tracks_scale_with_floor() {
@@ -27455,7 +26007,7 @@ mod tests {
         );
     }
 
-    /// PT-87: a dimmed pane's default background is more translucent than the
+    /// A dimmed pane's default background is more translucent than the
     /// focused pane's, so more desktop shows through it.
     #[test]
     fn pane_opacity_scales_the_window_alpha() {
@@ -28476,7 +27028,7 @@ mod tests {
             "remote chip is top-right; mail letter is top-left"
         );
 
-        // PT-190 title notice and attention badges live in the tab strip.
+        // The title notice and attention badges live in the tab strip.
         let title_notice = (content_x, 0, content_w, tab_h);
         let attention = (content_w.saturating_sub(12), 2, 6, 6);
         assert!(chip.1 >= guest_y);
@@ -32080,7 +30632,7 @@ session mail (id 15)
         );
     }
 
-    /// PT-171: a bare launch resolves the default instance instead of
+    /// A bare launch resolves the default instance instead of
     /// giving up; a set `PMUX_SOCKET` wins; an empty one is ignored.
     #[test]
     fn host_socket_resolves_env_then_default() {

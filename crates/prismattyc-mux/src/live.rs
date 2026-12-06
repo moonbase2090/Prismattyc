@@ -202,7 +202,7 @@ struct LivePane {
     /// Last OSC 7 path already written to `log`.
     logged_cwd: Option<PathBuf>,
     watch: std::sync::Arc<PaneLogWatch>,
-    /// Copied onto the next logged Resize (PT-202).
+    /// Which client sized the pane, copied onto the next logged Resize.
     size_owner: Option<crate::remote_size::SizeOwner>,
     /// OSC 7577 token and record for this pane.
     resume: crate::program_resume::PaneResume,
@@ -1437,6 +1437,36 @@ fn note_spawn_failure(pane_id: u64, error: &anyhow::Error) {
     eprintln!("pmuxd: pane {pane_id} did not start ({error:#}); the server keeps running");
 }
 
+impl Drop for LiveRuntime {
+    fn drop(&mut self) {
+        self.end_panes_together();
+    }
+}
+
+impl LiveRuntime {
+    /// End every pane. Each waits out its own hangup, and doing that one
+    /// after another holds shutdown for the sum of the waits, so overlap them.
+    fn end_panes_together(&mut self) {
+        if self.panes.len() <= 1 {
+            self.panes.clear();
+            return;
+        }
+        let panes: Vec<LivePane> = self.panes.drain().map(|(_, pane)| pane).collect();
+        let mut joins = Vec::with_capacity(panes.len());
+        for pane in panes {
+            if let Ok(handle) = thread::Builder::new()
+                .name("prism-server-pane-end".into())
+                .spawn(move || drop(pane))
+            {
+                joins.push(handle);
+            }
+        }
+        for handle in joins {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub(crate) struct LiveRuntime {
     panes: HashMap<u64, LivePane>,
     /// Panes whose spawn failed. They stay in the topology and show `message`.
@@ -1834,14 +1864,17 @@ impl LiveRuntime {
         (runtime, failed)
     }
 
-    /// End every pane: stop its program and close its pseudoconsole, so its
-    /// console host exits with the daemon instead of outliving it.
-    #[cfg(windows)]
+    /// End every pane at daemon shutdown, so no program it started outlives
+    /// the daemon. On Windows this also closes each pseudoconsole, so its
+    /// console host exits too.
     pub(crate) fn close_all(&mut self) {
         if self.panes.is_empty() {
             return;
         }
+        #[cfg(windows)]
         self.panes.clear();
+        #[cfg(unix)]
+        self.end_panes_together();
         self.watch.note();
     }
 
@@ -3384,16 +3417,20 @@ mod handoff_tests {
     }
 
     fn wait_for(runtime: &mut LiveRuntime, needle: &str) -> String {
+        wait_for_pane(runtime, 1, needle)
+    }
+
+    fn wait_for_pane(runtime: &mut LiveRuntime, id: u64, needle: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let _ = runtime.drain();
-            let text = text(runtime);
+            let text = runtime.content(id).expect("pane").lines.join("\n");
             if text.contains(needle) {
                 return text;
             }
             assert!(
-                await_output(runtime, 1, deadline),
-                "never saw {needle:?} in {text:?}"
+                await_output(runtime, id, deadline),
+                "pane {id} never showed {needle:?} in {text:?}"
             );
         }
     }
@@ -3481,6 +3518,45 @@ mod handoff_tests {
             !alive(pid),
             "closing the adopted pane did not end its program"
         );
+    }
+
+    /// Adopted panes each wait out a hangup. Dropping them one after another
+    /// takes longer than that one wait. Shutdown has to overlap the waits.
+    #[test]
+    fn many_adopted_panes_hang_up_together() {
+        const COUNT: u64 = 8;
+        let geometry: Vec<PaneGeometry> = (1..=COUNT)
+            .map(|pane_id| PaneGeometry {
+                pane_id,
+                col: 0,
+                row: 0,
+                cols: 40,
+                rows: 8,
+            })
+            .collect();
+        // Each program says when it ignores hangup, so the handoff never
+        // races a shell that has not set its trap yet.
+        let spawns = (1..=COUNT)
+            .map(|pane_id| (pane_id, sh("trap '' HUP; echo hup-ignored; exec sleep 30")))
+            .collect();
+        let mut old = LiveRuntime::spawn(&geometry, &spawns, None).expect("spawn");
+        for id in 1..=COUNT {
+            wait_for_pane(&mut old, id, "hup-ignored");
+        }
+        let adopted = hand_over(old);
+        let pids: Vec<u32> = (1..=COUNT)
+            .map(|id| adopted.child_pid(id).expect("adopted pid"))
+            .collect();
+        let started = Instant::now();
+        drop(adopted);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hanging up {COUNT} adopted panes took {elapsed:?}; one after another took about 7s"
+        );
+        for pid in pids {
+            assert!(!alive(pid), "pid {pid} still running");
+        }
     }
 
     /// Output the program writes while no server is reading waits in the PTY

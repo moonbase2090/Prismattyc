@@ -448,7 +448,7 @@ impl Panel {
                 self.layout_rows();
                 let config = config::load(&config::config_path()).unwrap_or_default();
                 self.row(
-                    "Enable full settings (preview)",
+                    "Full settings",
                     "Configure all preferences with arrow keys",
                     Choice::Preference("settings_panel".into(), "true".into()),
                 );
@@ -980,8 +980,12 @@ fn show_messages(host: &mut HostState) {
 }
 
 pub(super) fn settings(host: &mut HostState) {
-    if config::load(&config::config_path()).is_ok_and(|file| file.settings_panel.unwrap_or(false)) {
-        crate::settings::open(host);
+    if config::load(&config::config_path())
+        .ok()
+        .and_then(|file| file.settings_panel)
+        .unwrap_or(true)
+    {
+        crate::settings::open_spaces(host);
         return;
     }
     open_settings_menu(host);
@@ -2591,14 +2595,18 @@ mod layout_tests {
         assert_eq!(graphite.rows[0].label, "Layout: Bars");
         assert_eq!(graphite.rows[1].label, "Layout: Sidebar");
         assert_eq!(graphite.rows[1].detail, "Selected");
-        assert_eq!(graphite.rows[2].label, "Enable full settings (preview)");
+        assert_eq!(graphite.rows[2].label, "Full settings");
         assert!(
             matches!(&graphite.rows[2].choice,Choice::Preference(key,value)if key=="settings_panel"&&value=="true")
         );
+        assert!(graphite
+            .rows
+            .iter()
+            .all(|row| !row.label.to_ascii_lowercase().contains("preview")));
         assert_eq!(graphite.rows[3].label, "Plug-ins");
         assert!(graphite.rows[4].label.starts_with("Rail: "));
         let classic = panel(Page::Settings, None);
-        assert_eq!(classic.rows[0].label, "Enable full settings (preview)");
+        assert_eq!(classic.rows[0].label, "Full settings");
         assert!(
             matches!(&classic.rows[0].choice,Choice::Preference(key,value)if key=="settings_panel"&&value=="true")
         );

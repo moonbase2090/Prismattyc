@@ -225,11 +225,36 @@ fn main() -> Result<()> {
     if internal.as_deref() == Some(prismattyc_mux::supervisor::INTERNAL_SEND_ARG) {
         return prismattyc_mux::supervisor::run_internal_send().map_err(anyhow::Error::msg);
     }
-    prismattyc_mux::release_update::forward_installed("pmuxd")?;
+    // A live update's standby: keep the panes through the trial, and take
+    // them back here if the previous release cannot be started.
+    #[cfg(unix)]
+    let standby = if internal.as_deref() == Some(prismattyc_mux::standby::ARG) {
+        match prismattyc_mux::standby::run(argv)? {
+            prismattyc_mux::standby::Standby::StoodDown => return Ok(()),
+            prismattyc_mux::standby::Standby::Adopt {
+                record_fd,
+                server_args,
+            } => Some((record_fd, server_args)),
+        }
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let standby: Option<(i32, Vec<String>)> = None;
+    // A standby that adopts the panes is the previous release on purpose.
+    if standby.is_none() {
+        prismattyc_mux::release_update::forward_installed("pmuxd")?;
+    }
     // Before any pane is spawned, so no program inherits the mark.
     let supervised = prismattyc_mux::workspace::take_supervised_mark();
 
-    let cli = Cli::parse(std::env::args().skip(1))?;
+    let cli = match standby {
+        Some((record_fd, server_args)) => Cli {
+            handoff_fd: Some(record_fd),
+            ..Cli::parse(server_args.into_iter())?
+        },
+        None => Cli::parse(std::env::args().skip(1))?,
+    };
     let home = prismattyc_mux::platform::home_dir().map(PathBuf::from);
     let first_pane_dir = prismattyc_mux::platform::first_pane_dir(
         std::env::current_dir().context("current directory")?,
@@ -251,12 +276,31 @@ fn main() -> Result<()> {
     // A live update hands over the lock, the socket and every running pane.
     #[cfg(unix)]
     let adopted = match cli.handoff_fd {
-        Some(fd) => Some(
-            prismattyc_mux::handoff::adopt(fd, &cli.socket)
-                .context("take over from the previous pmux server")?,
-        ),
+        Some(fd) => {
+            use prismattyc_mux::update_fault::{crash, in_trial, Fault};
+            let faults = in_trial(&cli.socket);
+            if faults.contains(&Fault::KillAtStart) {
+                crash();
+            }
+            if faults.contains(&Fault::RefuseRecord) {
+                bail!("the live-update record was refused (test fault)");
+            }
+            let adopted = prismattyc_mux::handoff::adopt(fd, &cli.socket)
+                .context("take over from the previous pmux server")?;
+            if faults.contains(&Fault::KillAfterAdopt) {
+                crash();
+            }
+            if faults.contains(&Fault::HangAfterAdopt) {
+                loop {
+                    std::thread::park();
+                }
+            }
+            Some(adopted)
+        }
         None => None,
     };
+    #[cfg(unix)]
+    let all_panes_kept = adopted.as_ref().is_none_or(|adopted| adopted.missing == 0);
     #[cfg(not(unix))]
     if cli.handoff_fd.is_some() {
         bail!("live updates by descriptor are only available on unix");
@@ -289,11 +333,10 @@ fn main() -> Result<()> {
                 Some((adopted.plane, adopted.listener, adopted.resumes)),
             )
         }
-        None => (
-            prismattyc_mux::daemon_lock::DaemonLock::acquire(&cli.socket)
-                .context("acquire pmuxd instance lock")?,
-            None,
-        ),
+        None => match acquire_for_start(&cli.socket)? {
+            Some(lock) => (lock, None),
+            None => return Ok(()),
+        },
     };
     #[cfg(windows)]
     let (instance, adopted) = match adopted {
@@ -307,18 +350,59 @@ fn main() -> Result<()> {
                 Some((adopted.plane, adopted.resumes)),
             )
         }
-        None => (
-            prismattyc_mux::daemon_lock::DaemonLock::acquire(&cli.socket)
-                .context("acquire pmuxd instance lock")?,
-            None,
-        ),
+        None => match acquire_for_start(&cli.socket)? {
+            Some(lock) => (lock, None),
+            None => return Ok(()),
+        },
     };
     #[cfg(not(any(unix, windows)))]
-    let (instance, adopted) = (
-        prismattyc_mux::daemon_lock::DaemonLock::acquire(&cli.socket)
-            .context("acquire pmuxd instance lock")?,
-        adopted.map(|never| match never {}),
-    );
+    let (instance, adopted) = match acquire_for_start(&cli.socket)? {
+        Some(lock) => (lock, adopted.map(|never| match never {})),
+        None => return Ok(()),
+    };
+    // An update cut off halfway left its record: finish or undo what this
+    // release can, and say what was found. The lock is held, so no other
+    // server reads it at the same time.
+    let update_decision = match prismattyc_mux::update_record::on_start(
+        &cli.socket,
+        prismattyc_mux::update_record::Start {
+            version: env!("CARGO_PKG_VERSION"),
+            adopted: adopted.is_some(),
+            now_ms: prismattyc_mux::update_record::now_ms(),
+        },
+    ) {
+        Ok(decision) => {
+            use prismattyc_mux::update_record::{self, Decision, Loaded};
+            match (&decision, update_record::load(&cli.socket)) {
+                (Decision::Normal, _) => {}
+                (Decision::Trial, Loaded::Record(record)) => eprintln!(
+                    "pmuxd: pending update: {decision}; {}",
+                    update_record::protection(&record)
+                ),
+                _ => eprintln!("pmuxd: pending update: {decision}"),
+            }
+            decision
+        }
+        Err(error) => {
+            eprintln!("pmuxd: could not act on the pending update record: {error:#}");
+            prismattyc_mux::update_record::Decision::Normal
+        }
+    };
+    // The retry of a cut-off trial starts from the workspace frozen before
+    // the hand-over, not from a later checkpoint.
+    let frozen = if update_decision == prismattyc_mux::update_record::Decision::Retry {
+        match prismattyc_mux::update_record::frozen_workspace(&cli.socket) {
+            Ok(frozen) => frozen,
+            Err(error) => {
+                eprintln!(
+                    "pmuxd: the workspace saved before the update could not be read: {error:#}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     prismattyc_mux::mailbox::agents::repair_permissions()
         .context("repair session agent file permissions")?;
     let stopped_path = cli.socket.with_extension("stopped");
@@ -331,7 +415,13 @@ fn main() -> Result<()> {
     // plain start must never overwrite a saved workspace it did not restore.
     let restore = supervised.restores(cli.restore_workspace, login_enabled) && adopted.is_none();
     let handed_off = adopted.is_some();
-    let saved = if restore {
+    let saved = if let Some(frozen) = frozen {
+        eprintln!(
+            "pmuxd: pending update: restoring the {} sessions saved before the update",
+            frozen.session_count()
+        );
+        Some(frozen)
+    } else if restore {
         match prismattyc_mux::workspace::load(&cli.socket)? {
             Some(saved) => Some(saved),
             None => prismattyc_mux::workspace::Workspace::migrate_saved_spaces(&cli.socket)?,
@@ -468,6 +558,18 @@ fn main() -> Result<()> {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{}", server.path().display());
     }
+    // A live update in trial: commit once this server is healthy, so the
+    // standby keeping the panes stands down.
+    #[cfg(unix)]
+    if update_decision == prismattyc_mux::update_record::Decision::Trial {
+        let plane = server.plane();
+        let socket = cli.socket.clone();
+        prismattyc_mux::standby::commit_when_healthy(
+            cli.socket.clone(),
+            all_panes_kept,
+            move || prismattyc_mux::workspace::save_now(&plane, &socket),
+        );
+    }
     // The system's way of ending the daemon (logout, power-off, a service
     // stop, a plain kill) is an orderly stop that saves first.
     let ended_by = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
@@ -570,6 +672,51 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     prismattyc_mux::session_end::saved();
     Ok(())
+}
+
+/// Take the instance lock for a start that was handed nothing, or `None`
+/// when this start is not needed.
+///
+/// During a live update's trial the standby holds the lock. A start then,
+/// such as the login service starting the server again after it ended,
+/// waits for the trial to end instead of failing, and stands aside for the
+/// server the update left. Without an update in flight, a held lock is
+/// waited on and reported as before.
+fn acquire_for_start(
+    socket: &std::path::Path,
+) -> Result<Option<prismattyc_mux::daemon_lock::DaemonLock>> {
+    use prismattyc_mux::update_record::{self, WhileHeld};
+    let mut waited = false;
+    while prismattyc_mux::daemon_lock::DaemonLock::is_held(socket).unwrap_or(false) {
+        match update_record::while_held(&update_record::load(socket), update_record::now_ms()) {
+            WhileHeld::WaitForTrial => {}
+            // The restart that started the update removes the record once it
+            // has reported the outcome, so a start that waited may find none.
+            held => {
+                let finished = held == WhileHeld::StandAside || waited;
+                if finished
+                    && prismattyc_mux::probe_socket_liveness(socket)
+                        == prismattyc_mux::SocketLiveness::Live
+                {
+                    eprintln!(
+                        "pmuxd: the live update finished and its server is running; this start is not needed"
+                    );
+                    return Ok(None);
+                }
+                if held == WhileHeld::NoUpdate {
+                    break;
+                }
+            }
+        }
+        if !waited {
+            eprintln!("pmuxd: a live update is in its trial; waiting for it to finish");
+            waited = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    prismattyc_mux::daemon_lock::DaemonLock::acquire(socket)
+        .map(Some)
+        .context("acquire pmuxd instance lock")
 }
 
 /// The instance lock after a Windows live update: the old server holds it

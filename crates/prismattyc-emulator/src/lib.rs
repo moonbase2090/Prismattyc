@@ -979,6 +979,12 @@ impl Perform for ScreenPerformer<'_> {
         }
         // OSC 9 ; body — agent attention (iTerm2-compatible producer path).
         if params.first().is_some_and(|p| *p == b"9") {
+            // OSC 9 ; 4 ; state ; percent is a progress report (ConEmu,
+            // Windows Terminal), not a message: a first field of exactly
+            // `4`. Text that only starts with 4 is still a message.
+            if params.get(1).is_some_and(|p| *p == b"4") {
+                return;
+            }
             if let Some(message) = join_attention_parts(params.get(1..).unwrap_or_default()) {
                 *self.pending_attention = Some(message);
             }
@@ -2164,6 +2170,11 @@ pub struct PtySession {
     reaped: bool,
     /// The program was given to another process. Distinct from `reaped`.
     handed_off: bool,
+    /// The program is a child of this process, so it may be signalled by
+    /// pid. False for a program that lives elsewhere ([`Self::from_parts`]),
+    /// whose pid means nothing here.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    own_child: bool,
 }
 
 /// Parse OSC 0/2 title params. Semicolons in the title are rejoined.
@@ -2382,6 +2393,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: false,
             handed_off: false,
+            own_child: true,
         })
     }
 
@@ -2400,6 +2412,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: false,
             handed_off: false,
+            own_child: false,
         })
     }
 
@@ -2421,6 +2434,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: exited,
             handed_off: false,
+            own_child: true,
         })
     }
 
@@ -2607,11 +2621,64 @@ impl PtySession {
             self.reaped = true;
             return;
         }
+        #[cfg(unix)]
+        if self.own_child && self.hang_up_then_kill() {
+            self.reaped = true;
+            return;
+        }
+        #[cfg(unix)]
+        if !self.own_child {
+            let _ = self.child.kill();
+        }
+        #[cfg(not(unix))]
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.reaped = true;
     }
+
+    /// Hang up on the child, give it [`HANGUP_GRACE`] to exit, then kill it.
+    /// True when it exited within the grace and has been reaped. Only for a
+    /// program that is a child of this process.
+    ///
+    /// The PTY library's own kill checks only every 50 ms, so even a shell
+    /// that exits on the hangup held a shutdown for 50 ms. These checks start
+    /// a tenth of a millisecond apart and back off.
+    #[cfg(unix)]
+    fn hang_up_then_kill(&mut self) -> bool {
+        let Some(pid) = self
+            .child
+            .process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        else {
+            let _ = self.child.kill();
+            return false;
+        };
+        // SAFETY: plain signal sends. The child is not reaped yet, so the pid
+        // is still this process's child.
+        unsafe { libc::kill(pid, libc::SIGHUP) };
+        let deadline = std::time::Instant::now() + HANGUP_GRACE;
+        let mut pause = std::time::Duration::from_micros(100);
+        loop {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: as above; the child is still unreaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        false
+    }
 }
+
+/// How long a hung-up child may take to exit before it is killed: the grace
+/// the PTY library's kill gave it.
+#[cfg(all(unix, feature = "pty"))]
+const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Drop a PTY input writer without its end-of-file.
 ///
@@ -2792,6 +2859,8 @@ mod from_parts_tests {
         input: Vec<u8>,
         size: Option<PtySize>,
         kills: u32,
+        /// The pid the program reports; 4242 when unset.
+        pid: Option<u32>,
     }
 
     struct FakeMaster(Arc<Mutex<Shared>>);
@@ -2862,7 +2931,7 @@ mod from_parts_tests {
             Ok(ExitStatus::with_exit_code(1))
         }
         fn process_id(&self) -> Option<u32> {
-            Some(4242)
+            Some(self.0.lock().unwrap().pid.unwrap_or(4242))
         }
         #[cfg(windows)]
         fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
@@ -2899,6 +2968,30 @@ mod from_parts_tests {
         pty.resize(size).unwrap();
         assert_eq!(shared.lock().unwrap().size, Some(size));
         assert_eq!(pty.process_id(), Some(4242));
+    }
+
+    /// The pid of a program that lives elsewhere means nothing here and may be
+    /// any local process. Ending the session must go through the program's own
+    /// kill, never a signal to that pid.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_session_from_parts_never_signals_the_pid_it_reports() {
+        let mut bystander =
+            prismattyc_process::spawn(std::process::Command::new("sleep").arg("30"))
+                .expect("start a bystander");
+        let shared = Arc::new(Mutex::new(Shared {
+            pid: Some(bystander.id()),
+            ..Shared::default()
+        }));
+        drop(session(&shared));
+        let survived = bystander.try_wait().unwrap().is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(
+            survived,
+            "the session signalled the pid its program reported"
+        );
+        assert_eq!(shared.lock().unwrap().kills, 1);
     }
 
     #[test]
@@ -4907,6 +5000,105 @@ mod tests {
         let _ = emulator.feed(b"\x07");
         assert!(emulator.take_pending_attention().is_none());
         assert!(emulator.take_pending_bell());
+    }
+
+    /// Progress reports share OSC 9 with attention messages. None of them,
+    /// well formed or not, becomes attention or reaches the screen.
+    #[test]
+    fn osc9_progress_is_neither_attention_nor_painted() {
+        let bodies: [&[u8]; 14] = [
+            b"4;1;50",
+            b"4;0",
+            b"4;0;0",
+            b"4;2;10",
+            b"4;3",
+            b"4;4;75",
+            b"4",
+            b"4;",
+            b"4;1",
+            b"4;1;99999999999999999999",
+            b"4;-1;-5",
+            b"4;x;y;z",
+            b"4;\xff;\x01",
+            b"4;1;50;extra",
+        ];
+        for body in bodies {
+            for terminator in [&b"\x07"[..], b"\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                let mut bytes = b"a\x1b]9;".to_vec();
+                bytes.extend_from_slice(body);
+                bytes.extend_from_slice(terminator);
+                bytes.push(b'b');
+                emulator.feed(&bytes);
+                let case = String::from_utf8_lossy(&bytes).into_owned();
+                assert_eq!(emulator.take_pending_attention(), None, "{case:?}");
+                assert!(!emulator.take_pending_bell(), "{case:?}");
+                assert_eq!(row_text(&emulator, 0).trim_end(), "ab", "{case:?}");
+            }
+        }
+        let long = format!("\x1b]9;4;1;{}\x07", "9".repeat(MAX_ATTENTION_BYTES * 2));
+        let mut emulator = Emulator::new(20, 2, 10);
+        emulator.feed(long.as_bytes());
+        assert_eq!(emulator.take_pending_attention(), None);
+    }
+
+    /// Only a first field of exactly `4` is progress. A message that starts
+    /// with 4, or any other OSC 9 text, is still attention.
+    #[test]
+    fn osc9_messages_that_start_with_4_are_still_attention() {
+        for (body, message) in [
+            ("4 files changed", "4 files changed"),
+            ("42", "42"),
+            ("4x;1;50", "4x;1;50"),
+            (" 4;1;50", " 4;1;50"),
+            ("needs input", "needs input"),
+        ] {
+            for terminator in ["\x07", "\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(format!("\x1b]9;{body}{terminator}").as_bytes());
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    Some(message),
+                    "{body:?}"
+                );
+            }
+        }
+    }
+
+    /// The same holds when the sequence arrives over several reads.
+    #[test]
+    fn osc9_progress_and_messages_split_across_reads() {
+        let cases: [(&[u8], Option<&str>); 4] = [
+            (b"\x1b]9;4;1;50\x07", None),
+            (b"\x1b]9;4;3\x1b\\", None),
+            (b"\x1b]9;4 files changed\x1b\\", Some("4 files changed")),
+            (b"\x1b]9;needs input\x07", Some("needs input")),
+        ];
+        for (sequence, message) in cases {
+            for split in 1..sequence.len() {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(&sequence[..split]);
+                emulator.feed(&sequence[split..]);
+                emulator.feed(b"z");
+                let case = String::from_utf8_lossy(sequence).into_owned();
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    message,
+                    "{case:?} split at {split}"
+                );
+                assert_eq!(
+                    row_text(&emulator, 0).trim_end(),
+                    "z",
+                    "{case:?} split at {split}"
+                );
+            }
+            // One byte at a time.
+            let mut emulator = Emulator::new(20, 2, 10);
+            for byte in sequence {
+                emulator.feed(std::slice::from_ref(byte));
+            }
+            assert_eq!(emulator.take_pending_attention().as_deref(), message);
+        }
     }
 
     #[test]

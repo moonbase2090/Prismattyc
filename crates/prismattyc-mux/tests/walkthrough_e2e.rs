@@ -1,4 +1,4 @@
-//! Catalog walk with scripted facts (PT-198).
+//! Catalog walk with scripted facts.
 
 use std::time::UNIX_EPOCH;
 
@@ -27,7 +27,7 @@ fn scripted_facts_finish_the_catalog_and_progress_round_trips() {
     let saved = cursor.snapshot(UNIX_EPOCH).expect("progress");
     assert!(resume_index(&catalog, &saved).is_none());
     let dir = std::env::temp_dir().join(format!(
-        "pt-198-e2e-{}-{}",
+        "walkthrough-e2e-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)

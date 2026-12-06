@@ -538,6 +538,94 @@ fn session_configuration_restores_names_directories_and_commands_without_replay(
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A saved command with a line break would run more than one command when
+/// typed into a pane. Restore must refuse the whole file before creating any
+/// session, for both `\n` and `\r`, and still restore the same file once the
+/// command is clean.
+#[test]
+fn session_configuration_restore_rejects_commands_with_line_breaks() {
+    let root = temp_root("cfg-line-break");
+    let socket = socket_path(&root);
+    let server = start_server(&socket, &root);
+    let cwd = root.join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let mut create = Command::new(env!("CARGO_BIN_EXE_pmux"));
+    clear_command_env(&mut create);
+    apply_isolation(&mut create, &root);
+    ok(&create
+        .current_dir(&cwd)
+        .arg("--socket")
+        .arg(&socket)
+        .args(["new", "--no-attach", "work"])
+        .output()
+        .unwrap());
+    let file = root.join("configuration.json");
+    ok(&pmux(
+        &socket,
+        &root,
+        &[(
+            prismattyc_mux::procinfo::TEST_FOREGROUND_COMMAND_ENV,
+            "printf first >> launches",
+        )],
+        &["session-config", "save", file.to_str().unwrap()],
+    ));
+    ok(&pmux(&socket, &root, &[], &["stop", "work"]));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let with_command = |command: &str| {
+        let mut config = saved.clone();
+        let sessions = config["space"]["sessions"].as_array_mut().unwrap();
+        let work = sessions.iter_mut().find(|s| s["name"] == "work").unwrap();
+        work["windows"][0]["root"]["command"] = serde_json::Value::String(command.into());
+        config
+    };
+    for (label, command) in [
+        (
+            "newline",
+            "printf first >> launches\nprintf second >> launches",
+        ),
+        (
+            "carriage return",
+            "printf first >> launches\rprintf second >> launches",
+        ),
+    ] {
+        let bad = root.join(format!("bad-{}.json", label.replace(' ', "-")));
+        std::fs::write(
+            &bad,
+            serde_json::to_vec_pretty(&with_command(command)).unwrap(),
+        )
+        .unwrap();
+        fail(
+            &pmux(
+                &socket,
+                &root,
+                &[],
+                &["session-config", "restore", bad.to_str().unwrap()],
+            ),
+            "line break",
+        );
+        let listing = ok(&pmux(&socket, &root, &[], &["ls"]));
+        assert!(
+            !listing.contains("work"),
+            "{label}: a rejected file must not create sessions: {listing}"
+        );
+        assert!(
+            !cwd.join("launches").exists(),
+            "{label}: a rejected file must not run its commands"
+        );
+    }
+    ok(&pmux(
+        &socket,
+        &root,
+        &[],
+        &["session-config", "restore", file.to_str().unwrap()],
+    ));
+    let listing = ok(&pmux(&socket, &root, &[], &["ls"]));
+    assert!(listing.contains("work"), "{listing}");
+    drop(server);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A new pane can read as busy at the moment the saved command is written
 /// (a slow shell start, or on Windows a process tree that cannot be read).
 /// Restore must still replay the command into the pane it just created.

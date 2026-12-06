@@ -174,6 +174,11 @@ fn verify_full_settings_menus(host: &mut HostState) {
         host.settings.is_some(),
         "Settings must retain its full editor"
     );
+    assert_eq!(
+        host.settings.as_ref().unwrap().rows().0,
+        "SETTINGS — Spaces",
+        "space_settings must deep-link directly to the Spaces section"
+    );
     assert!(host.space_panel.is_none());
 
     // Restart now asks for one confirm. It does not open the full review.

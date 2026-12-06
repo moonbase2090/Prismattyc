@@ -2121,6 +2121,20 @@ pub(super) fn open_plugins(host: &mut crate::HostState) {
     }
 }
 
+pub(super) fn open_spaces(host: &mut crate::HostState) {
+    open(host);
+    if let Some(panel) = host.settings.as_mut() {
+        panel.section = Section::ALL
+            .iter()
+            .position(|section| *section == Section::Spaces)
+            .expect("spaces section");
+        panel.focus = Focus::Sections;
+        if let Some(menu) = host.context_menu.as_mut() {
+            menu.selected = panel.selected();
+        }
+    }
+}
+
 pub(super) fn activate(host: &mut crate::HostState, index: usize) -> bool {
     let Some(panel) = host.settings.as_mut() else {
         return false;

@@ -404,6 +404,18 @@ mod tests {
     use prismattyc_gpu::{CellPaint, Decoration, FramePaint, Renderer};
     use std::sync::Arc;
 
+    /// Tests that open a graphics device take this lock first, so the process
+    /// never holds two devices at once. The software Vulkan driver on newer
+    /// Mesa can crash the whole test binary when parallel tests each open one.
+    /// Keep the guard alive until the renderer is dropped.
+    static GPU_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn gpu_device_lock() -> std::sync::MutexGuard<'static, ()> {
+        GPU_DEVICE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn load_font() -> FontMetrics {
         FontMetrics::load(16.0).unwrap_or_else(|_| FontMetrics::load_baked(16.0).expect("font"))
     }
@@ -554,6 +566,7 @@ mod tests {
 
     #[test]
     fn gpu_panes_match_the_cpu_rasterizer() {
+        let _device = gpu_device_lock();
         if Renderer::open_headless().is_err() {
             eprintln!("no graphics adapter; this check stays on the cpu rasterizer");
             return;
@@ -725,6 +738,7 @@ mod tests {
         put_line(&mut screen, "cccc");
         let width = screen.columns() * font.cell_w;
         let height = screen.rows() * font.cell_h;
+        let _device = gpu_device_lock();
         let Ok(mut renderer) = Renderer::open_headless() else {
             eprintln!("no graphics adapter; this check stays on the cpu rasterizer");
             return;
@@ -829,6 +843,7 @@ mod tests {
 
     #[test]
     fn strike_paints_a_midline_the_cell_background_does_not() {
+        let _device = gpu_device_lock();
         let Ok(mut renderer) = Renderer::open_headless() else {
             eprintln!("no graphics adapter; this check stays on the cpu rasterizer");
             return;
@@ -919,6 +934,7 @@ mod tests {
             paint(&screen, &mut cpu_px);
         }
         let cpu_wall = cpu_start.elapsed().as_micros();
+        let _device = gpu_device_lock();
         let Ok(mut renderer) = Renderer::open_headless() else {
             let report = format!(
                 "platform fallback cpu-only\nfull frame cpu wall us {}\n",

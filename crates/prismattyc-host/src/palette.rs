@@ -165,6 +165,9 @@ pub struct PaletteRow {
     /// Actions are focusable. Detail and status lines are information only:
     /// they are painted but never selected, hovered or chosen.
     pub kind: RowKind,
+    /// Optional color swatches (1 for a single color, 2 for a fg/bg pair)
+    /// painted at the start of the middle value column.
+    pub swatches: [Option<[u8; 3]>; 2],
 }
 
 /// What a palette row is. Only [`RowKind::Action`] takes focus.
@@ -206,6 +209,7 @@ impl PaletteRow {
             chord_label: entry.chord_label(keymap),
             full_width: false,
             kind: RowKind::Action,
+            swatches: [None, None],
         }
     }
 
@@ -219,7 +223,15 @@ impl PaletteRow {
             chord_label,
             full_width: false,
             kind: RowKind::Action,
+            swatches: [None, None],
         }
+    }
+
+    /// Attach one or two RGB swatches painted ahead of the value column.
+    #[must_use]
+    pub fn with_swatches(mut self, swatches: [Option<[u8; 3]>; 2]) -> Self {
+        self.swatches = swatches;
+        self
     }
 
     /// A non-focusable detail line: `label` muted, `value` beside it.
@@ -249,6 +261,9 @@ pub struct PaletteDetail {
     pub text: String,
     pub chords: String,
     pub config_key: String,
+    /// When set, painted directly as the metadata line in the detail card
+    /// instead of formatting `chords` and `config_key` as a keybinding line.
+    pub meta_line: Option<String>,
 }
 
 /// What the palette shows for the current query, chip, and recents.
@@ -290,6 +305,7 @@ impl PaletteView {
             text: row.entry.detail_text(),
             chords: row.chord_label.clone(),
             config_key: row.entry.config_key(),
+            meta_line: None,
         })
     }
 }
@@ -330,6 +346,16 @@ impl Palette {
         let mut labels = vec!["All"];
         labels.extend(ActionGroup::ALL.iter().map(|group| group.label()));
         labels
+    }
+
+    /// Context-aware footer hint. Filter keys are shown once on the chip bar.
+    #[must_use]
+    pub fn footer(&self) -> &'static str {
+        match self.awaiting_digit {
+            Some(PaletteEntry::SelectTabFamily) => "press the tab digit 1–9 · Esc back",
+            Some(PaletteEntry::LayoutFamily) => "press the column count 2–9 · Esc back",
+            _ => "Enter run · Esc close · ↑↓/wheel move",
+        }
     }
 
     /// Index of the selected chip (0 = All).
@@ -2251,5 +2277,17 @@ mod tests {
         ] {
             assert!(!is_escape(&other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn palette_footer_omits_conflicting_filter_hint() {
+        let palette = Palette::default();
+        assert!(!palette.footer().contains("filter"));
+        assert!(!palette.footer().contains("C-←/→"));
+        let waiting = Palette {
+            awaiting_digit: Some(PaletteEntry::SelectTabFamily),
+            ..Palette::default()
+        };
+        assert!(waiting.footer().contains("1–9"));
     }
 }

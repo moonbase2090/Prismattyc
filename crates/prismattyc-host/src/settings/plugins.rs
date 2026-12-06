@@ -524,22 +524,31 @@ impl Page {
                 row(id.clone(), detail, Action::Open(id));
             }
         }
-        row(
-            "Daemon target".into(),
-            self.socket
-                .as_ref()
-                .map(|socket| socket.display().to_string())
-                .unwrap_or_else(|| "Unavailable".into()),
-            Action::None,
-        );
         rows
     }
 
+    pub fn action_count(&self) -> usize {
+        self.items().len()
+    }
+
     pub fn rows(&self) -> Vec<PaletteRow> {
-        self.items()
+        let mut rows: Vec<PaletteRow> = self
+            .items()
             .into_iter()
             .map(|row| PaletteRow::plain(row.label, row.detail, String::new()))
-            .collect()
+            .collect();
+        if self.draft.is_some() {
+            let target = self
+                .socket
+                .as_ref()
+                .map(|socket| socket.display().to_string())
+                .unwrap_or_else(|| "Unavailable".into());
+            rows.push(PaletteRow::detail(
+                format!("Daemon target: {target}"),
+                String::new(),
+            ));
+        }
+        rows
     }
 
     fn selected_installed(&self) -> Option<Installed> {
@@ -1206,5 +1215,48 @@ mod tests {
         fail_load(&mut other, "Plug-in panel closed");
         assert!(!other.notice().contains("No network"), "{}", other.notice());
         assert!(!other.snapshot.as_ref().unwrap().stale);
+    }
+
+    #[test]
+    fn daemon_socket_path_is_a_secondary_detail_line_not_a_top_level_row() {
+        let mut page = loaded(vec![], None);
+        page.bind(
+            Some(PathBuf::from("/tmp/sample-pmux.sock")),
+            Arc::new(|| {}),
+        );
+        page.snapshot
+            .as_mut()
+            .unwrap()
+            .states
+            .push(state(true, Observed::Running, None));
+
+        // Top-level Plug-ins list omits the raw Unix socket path.
+        let top_rows = page.rows();
+        assert!(
+            top_rows
+                .iter()
+                .all(|row| !row.name.contains("sample-pmux.sock")
+                    && !row.describe.contains("sample-pmux.sock")),
+            "top-level rows should not show raw socket path: {top_rows:?}"
+        );
+
+        // Opening a plug-in puts the daemon target on a non-focusable secondary detail line.
+        let open_index = page
+            .items()
+            .iter()
+            .position(|row| row.label == "org.example.reader")
+            .expect("plug-in row");
+        assert!(page.activate(open_index));
+        let detail_rows = page.rows();
+        let socket_row = detail_rows
+            .iter()
+            .find(|row| row.name.contains("sample-pmux.sock"))
+            .expect("secondary detail line with socket path");
+        assert_eq!(socket_row.kind, crate::palette::RowKind::Detail);
+        assert_eq!(
+            page.action_count(),
+            detail_rows.len() - 1,
+            "non-focusable detail row does not inflate focusable action count"
+        );
     }
 }

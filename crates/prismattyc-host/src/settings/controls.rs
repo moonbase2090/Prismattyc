@@ -284,7 +284,7 @@ pub(super) fn catalog() -> Vec<Control> {
         row(Section::Spaces, "restore_blank_terminals", Kind::Bool),
         row(Section::Input, "alt_screen_scrollback", Kind::Bool),
         row(Section::Spaces, "space_rail_pane_names", Kind::Bool),
-        row(Section::Spaces, "space_autosave", Kind::Bool),
+        row(Section::Advanced, "space_autosave", Kind::Bool),
         row(Section::Spaces, "session_naming", choice("session_naming")),
         row(Section::Spaces, "space_startup", choice("space_startup")),
         row(Section::Notifications, "visual_bell", Kind::Bool),

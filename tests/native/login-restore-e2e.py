@@ -1158,6 +1158,9 @@ def restart_hand_off_timeout(f):
                      'exec "$REAL" "$@"\n')
     f.env["PMUX_SERVER"] = str(hangs)
     f.env["PMUX_HANDOFF_WAIT_MS"] = "2000"
+    # As a server from before the update standby: with one, the standby stops
+    # a hung new server at the trial's deadline and rolls back instead.
+    f.env["PMUX_TEST_UPDATE_FAULT"] = "no-standby"
     server = f.daemon()
     pane_id, pid = live_session(f)
     server_pid = int(wait_for(lambda: f.socket.with_suffix(".pid").read_text(), "pid file"))

@@ -225,11 +225,36 @@ fn main() -> Result<()> {
     if internal.as_deref() == Some(prismattyc_mux::supervisor::INTERNAL_SEND_ARG) {
         return prismattyc_mux::supervisor::run_internal_send().map_err(anyhow::Error::msg);
     }
-    prismattyc_mux::release_update::forward_installed("pmuxd")?;
+    // A live update's standby: keep the panes through the trial, and take
+    // them back here if the previous release cannot be started.
+    #[cfg(unix)]
+    let standby = if internal.as_deref() == Some(prismattyc_mux::standby::ARG) {
+        match prismattyc_mux::standby::run(argv)? {
+            prismattyc_mux::standby::Standby::StoodDown => return Ok(()),
+            prismattyc_mux::standby::Standby::Adopt {
+                record_fd,
+                server_args,
+            } => Some((record_fd, server_args)),
+        }
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let standby: Option<(i32, Vec<String>)> = None;
+    // A standby that adopts the panes is the previous release on purpose.
+    if standby.is_none() {
+        prismattyc_mux::release_update::forward_installed("pmuxd")?;
+    }
     // Before any pane is spawned, so no program inherits the mark.
     let supervised = prismattyc_mux::workspace::take_supervised_mark();
 
-    let cli = Cli::parse(std::env::args().skip(1))?;
+    let cli = match standby {
+        Some((record_fd, server_args)) => Cli {
+            handoff_fd: Some(record_fd),
+            ..Cli::parse(server_args.into_iter())?
+        },
+        None => Cli::parse(std::env::args().skip(1))?,
+    };
     let home = prismattyc_mux::platform::home_dir().map(PathBuf::from);
     let first_pane_dir = prismattyc_mux::platform::first_pane_dir(
         std::env::current_dir().context("current directory")?,
@@ -251,12 +276,31 @@ fn main() -> Result<()> {
     // A live update hands over the lock, the socket and every running pane.
     #[cfg(unix)]
     let adopted = match cli.handoff_fd {
-        Some(fd) => Some(
-            prismattyc_mux::handoff::adopt(fd, &cli.socket)
-                .context("take over from the previous pmux server")?,
-        ),
+        Some(fd) => {
+            use prismattyc_mux::update_fault::{crash, in_trial, Fault};
+            let faults = in_trial(&cli.socket);
+            if faults.contains(&Fault::KillAtStart) {
+                crash();
+            }
+            if faults.contains(&Fault::RefuseRecord) {
+                bail!("the live-update record was refused (test fault)");
+            }
+            let adopted = prismattyc_mux::handoff::adopt(fd, &cli.socket)
+                .context("take over from the previous pmux server")?;
+            if faults.contains(&Fault::KillAfterAdopt) {
+                crash();
+            }
+            if faults.contains(&Fault::HangAfterAdopt) {
+                loop {
+                    std::thread::park();
+                }
+            }
+            Some(adopted)
+        }
         None => None,
     };
+    #[cfg(unix)]
+    let all_panes_kept = adopted.as_ref().is_none_or(|adopted| adopted.missing == 0);
     #[cfg(not(unix))]
     if cli.handoff_fd.is_some() {
         bail!("live updates by descriptor are only available on unix");
@@ -327,6 +371,7 @@ fn main() -> Result<()> {
         prismattyc_mux::update_record::Start {
             version: env!("CARGO_PKG_VERSION"),
             adopted: adopted.is_some(),
+            now_ms: prismattyc_mux::update_record::now_ms(),
         },
     ) {
         Ok(decision) => {
@@ -515,6 +560,18 @@ fn main() -> Result<()> {
     {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{}", server.path().display());
+    }
+    // A live update in trial: commit once this server is healthy, so the
+    // standby keeping the panes stands down.
+    #[cfg(unix)]
+    if update_decision == prismattyc_mux::update_record::Decision::Trial {
+        let plane = server.plane();
+        let socket = cli.socket.clone();
+        prismattyc_mux::standby::commit_when_healthy(
+            cli.socket.clone(),
+            all_panes_kept,
+            move || prismattyc_mux::workspace::save_now(&plane, &socket),
+        );
     }
     // The system's way of ending the daemon (logout, power-off, a service
     // stop, a plain kill) is an orderly stop that saves first.

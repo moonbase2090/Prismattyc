@@ -88,10 +88,13 @@ pub mod shutdown_signals;
 pub mod space_autosave;
 pub mod space_team;
 pub mod space_template;
+#[cfg(unix)]
+pub mod standby;
 pub mod supervisor;
 pub mod team_attention;
 pub mod uninstall;
 pub mod update;
+pub mod update_fault;
 pub mod update_record;
 pub mod walkthrough;
 pub mod workspace;

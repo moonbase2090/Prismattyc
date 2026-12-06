@@ -58,6 +58,11 @@ impl Root {
     /// Start pmuxd on the socket and wait until it says it is ready. Its
     /// stderr is appended to one file across starts.
     fn start(&self) -> Child {
+        self.start_with(&[])
+    }
+
+    /// [`Root::start`] with extra server arguments.
+    fn start_with(&self, args: &[&str]) -> Child {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pmuxd"));
         self.isolate(&mut command);
         let stderr = std::fs::OpenOptions::new()
@@ -69,6 +74,7 @@ impl Root {
             command
                 .arg("--socket")
                 .arg(self.socket())
+                .args(args)
                 .args(["--", "/bin/sh", "-c", "exec sleep 999"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -264,4 +270,78 @@ fn a_failed_install_leaves_the_server_running_and_no_record() {
     // The same server still runs the session.
     assert!(root.ok(&["ls"]).contains("work"));
     root.stop(server);
+}
+
+/// The one saved workspace file under the isolated data directory.
+fn saved_workspace(root: &Root) -> PathBuf {
+    fn find(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                find(&path, found);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "workspace.json")
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    find(&root.0.join("data"), &mut found);
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.remove(0)
+}
+
+/// Run a server with one session named `name`, then stop it saving the
+/// workspace.
+fn save_session(root: &Root, name: &str) {
+    let mut server = root.start();
+    root.ok(&[
+        "new",
+        "--no-attach",
+        name,
+        "/bin/sh",
+        "-c",
+        "exec sleep 999",
+    ]);
+    root.ok(&["stop", "--save"]);
+    server.wait().unwrap();
+}
+
+#[test]
+fn a_retried_trial_restores_the_workspace_saved_before_the_hand_over() {
+    let root = Root::new("frozen");
+    let socket = root.socket();
+    // The workspace the updater froze before the hand-over.
+    save_session(&root, "frozen");
+    let frozen = root.0.join("update-workspace.json");
+    std::fs::copy(saved_workspace(&root), &frozen).unwrap();
+    // A later checkpoint with other sessions, which an ordinary restore
+    // would use.
+    save_session(&root, "later");
+    assert!(std::fs::read_to_string(saved_workspace(&root))
+        .unwrap()
+        .contains("\"later\""));
+    // The trial was cut off with no server left.
+    let cut_off = Record {
+        phase: Phase::Trial,
+        trial_deadline_ms: Some(update_record::now_ms()),
+        ..Record::new("0.0.1", env!("CARGO_PKG_VERSION"), Some(frozen))
+    };
+    update_record::write(&socket, &cut_off).unwrap();
+
+    // Started as a restoring server would be: the retry restores the frozen
+    // workspace, not the later checkpoint.
+    let server = root.start_with(&["--restore-workspace"]);
+    let sessions = root.ok(&["ls"]);
+    assert!(sessions.contains("frozen"), "{sessions}\n{}", root.log());
+    assert!(!sessions.contains("later"), "{sessions}");
+    assert_eq!(record(&socket).attempts, 1);
+    root.stop(server);
+    assert!(
+        root.log().contains("sessions saved before the update"),
+        "{}",
+        root.log()
+    );
 }

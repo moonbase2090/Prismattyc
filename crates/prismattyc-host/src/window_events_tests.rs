@@ -350,6 +350,17 @@ fn mouse_buttons_over_the_pane(app: &mut App, event_loop: &ActiveEventLoop, id: 
     assert!(!h.left_button_down, "the app's click does not select");
     app.window_event(event_loop, id, button(Released, MouseButton::Left));
     assert_eq!(host(app, id).app_mouse_button, None, "and that it came up");
+
+    // Motion to the next cell is reported for that cell.
+    let (pane, row, col) = host(app, id).last_app_mouse_cell.unwrap();
+    let cell_w = host(app, id).font.cell_w as f64;
+    app.window_event(event_loop, id, moved((at.0 + cell_w, at.1)));
+    assert_eq!(
+        host(app, id).last_app_mouse_cell,
+        Some((pane, row, col + 1)),
+        "the app is told about motion into the next cell"
+    );
+    app.window_event(event_loop, id, moved(at));
     let _ = host(app, id).emulator.feed(b"\x1b[?1000l");
 
     // In a full-screen program that does not track the mouse, a press does not select.

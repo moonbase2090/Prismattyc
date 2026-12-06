@@ -1895,9 +1895,34 @@ fn remapped_settings_keys_act_and_the_old_keys_do_not() {
 fn detail_editor_header_and_footer_are_context_aware_and_plugins_keeps_section_hint() {
     let mut fixture = Fixture::new("font_px = 16.0\n");
 
-    // Root view mentions sections in footer.
+    // Section focus mentions sections in footer.
     let root_footer = fixture.panel.footer();
     assert!(root_footer.contains("sections"), "{root_footer}");
+
+    // Row focus on a steppable setting omits sections and describes value adjustment.
+    let none = ModifiersState::empty();
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::ArrowDown), none, false));
+    assert!(matches!(fixture.panel.focus, Focus::Rows(0)));
+    let row_footer = fixture.panel.footer();
+    assert!(!row_footer.contains("section"), "{row_footer}");
+    assert!(row_footer.contains("←/→ value"), "{row_footer}");
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+    assert!(matches!(fixture.panel.focus, Focus::Sections));
+
+    // Row focus on a non-steppable setting (e.g. Keybindings) omits sections and Left/Right.
+    let keys_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Keybindings)
+        .expect("Keybindings section");
+    fixture.panel.section = keys_idx;
+    fixture.panel.focus = Focus::Rows(0);
+    let key_row_footer = fixture.panel.footer();
+    assert!(!key_row_footer.contains("section"), "{key_row_footer}");
+    assert!(!key_row_footer.contains("←/→"), "{key_row_footer}");
 
     // Detail editor header does not repeat nav hints, and footer omits sections.
     fixture.open_key("font_px");
@@ -1908,7 +1933,6 @@ fn detail_editor_header_and_footer_are_context_aware_and_plugins_keeps_section_h
     assert!(editor_footer.contains("value"), "{editor_footer}");
 
     // Text-field editing mode has its own context-aware footer.
-    let none = ModifiersState::empty();
     assert!(!fixture.panel.key(&Key::Named(NamedKey::Enter), none, false));
     let text_footer = fixture.panel.footer();
     assert!(!text_footer.contains("section"), "{text_footer}");
@@ -1957,6 +1981,14 @@ fn detail_editor_header_and_footer_are_context_aware_and_plugins_keeps_section_h
                 && !row.name.contains("test-pmux.sock")),
         "raw Unix socket path must not appear at top level of Plug-ins: {plugin_rows:?}"
     );
+    // Row focus inside Plug-ins omits both section navigation and Left/Right hints.
+    fixture.panel.focus = Focus::Rows(0);
+    let plugin_row_footer = fixture.panel.footer();
+    assert!(
+        !plugin_row_footer.contains("section"),
+        "{plugin_row_footer}"
+    );
+    assert!(!plugin_row_footer.contains("←/→"), "{plugin_row_footer}");
 }
 
 #[test]

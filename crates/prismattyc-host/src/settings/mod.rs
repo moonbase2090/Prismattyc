@@ -721,9 +721,27 @@ impl Panel {
     #[must_use]
     pub fn footer(&self) -> &'static str {
         match &self.focus {
-            Focus::Sections | Focus::Rows(_) => {
-                "↑/↓ rows · ←/→ sections · Enter edit/cycle · Escape close"
+            Focus::Sections => "←/→ sections · ↓/Enter settings · Escape close",
+            Focus::Rows(_) if Section::ALL[self.section] == Section::Plugins => {
+                "↑/↓ rows · Enter select · Escape back"
             }
+            Focus::Rows(row) => match self.control_at(*row) {
+                Some(index)
+                    if matches!(
+                        self.controls[index].kind,
+                        Kind::Bool
+                            | Kind::Integer { .. }
+                            | Kind::Float { .. }
+                            | Kind::ChipWidth
+                            | Kind::Choice(_)
+                            | Kind::BorderColor
+                    ) =>
+                {
+                    "↑/↓ rows · ←/→ value · Enter edit/cycle · Escape back"
+                }
+                Some(_) => "↑/↓ rows · Enter edit · Escape back",
+                None => "↑/↓ rows · Enter select · Escape back",
+            },
             Focus::Editing(editor) => match &editor.cursor {
                 EditorFocus::Row(_) => "↑/↓ rows · ←/→ value · Enter select · Escape back",
                 EditorFocus::Text { .. } => "Type value · ←/→ caret · Enter apply · Escape cancel",

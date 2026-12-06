@@ -7,6 +7,7 @@
 ### Changed
 
 - A live update of the pmux server now keeps a durable record of how far it got, beside the control socket, and every server start reads it. An update cut off during the hand-over, for example by the machine stopping, is no longer forgotten: the new release's first fresh start restores the workspace saved just before the hand-over, and a second failed start is logged for rollback.
+- A live update of the pmux server now starts only when the installation it would go back to checks out. Installs record the digest of each core binary, and before the hand-over the updater checks the installed version the running server came from (on macOS, the app's signature, notarization and version). If that installation is missing or changed, the update is deferred with the reason and the server is left alone. A pmux not installed by the updater still updates live, and the result reports `"protection": "limited"`. While an update is on trial, installing a release or rolling back is refused.
 
 ### Fixed
 

@@ -168,7 +168,8 @@ impl Root {
     }
 
     /// Start `session` running a program that prints `marker`, says it did
-    /// through a FIFO, and then sleeps. Returns once the marker is printed.
+    /// through a FIFO, and then echoes each line it reads to a second FIFO
+    /// (see [`Root::takes_input`]). Returns once the marker is printed.
     fn session_with_marker(&self, session: &str, marker: &str) {
         let fifo = self.0.join(format!("{session}.ready"));
         let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
@@ -183,15 +184,48 @@ impl Root {
             }
             let _ = sent.send(line);
         });
+        let input = self.0.join(format!("{session}.input"));
+        let input_path = std::ffi::CString::new(input.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads the path only.
+        assert_eq!(unsafe { libc::mkfifo(input_path.as_ptr(), 0o600) }, 0);
         let script = format!(
-            "printf '%s\\n' {marker}; printf 'ready\\n' > '{}'; exec sleep 6000",
-            fifo.display()
+            "printf '%s\\n' {marker}; printf 'ready\\n' > '{}'; \
+             while read -r line; do printf 'got %s\\n' \"$line\" > '{}'; done",
+            fifo.display(),
+            input.display()
         );
         self.ok(&["new", "--no-attach", session, "/bin/sh", "-c", &script]);
         let line = ready
             .recv_timeout(Duration::from_secs(10))
             .unwrap_or_else(|_| panic!("{session} never printed its marker"));
         assert_eq!(line.trim(), "ready");
+    }
+}
+
+impl Root {
+    /// Type `text` into `session` and wait for its program to read it.
+    fn takes_input(&self, session: &str, text: &str) {
+        let input = self.0.join(format!("{session}.input"));
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if let Ok(file) = std::fs::File::open(&input) {
+                let _ = std::io::BufReader::new(file).read_line(&mut line);
+            }
+            let _ = sent.send(line);
+        });
+        let listing = self.ok(&["ls"]);
+        let pane = listing
+            .lines()
+            .skip_while(|line| !line.starts_with(&format!("session {session} ")))
+            .find_map(|line| line.trim_start().strip_prefix("pane ")?.split(' ').next())
+            .unwrap_or_else(|| panic!("no pane for {session}:\n{listing}"))
+            .to_owned();
+        self.ok(&["send", &pane, text, "--enter", "--force"]);
+        let line = got
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{session} never read its input\n{}", self.log()));
+        assert_eq!(line.trim(), format!("got {text}"));
     }
 }
 
@@ -270,6 +304,7 @@ fn rolled_back_with_the_panes_kept(root: &Root, before: Serving, reason: &str) {
         "{}",
         root.screen("work")
     );
+    root.takes_input("work", "after-rollback");
     let log = root.log();
     assert!(log.contains("started the update standby"), "{log}");
     assert!(
@@ -295,6 +330,8 @@ fn a_healthy_new_server_commits_and_the_standby_stands_down() {
     let (result, _) = root.restart();
     assert_eq!(result["status"], "updated_live", "{result}\n{}", root.log());
     assert_eq!(root.program_pid("work"), work_pid);
+    assert!(root.screen("work").contains("MARK-BEFORE-UPDATE"));
+    root.takes_input("work", "after-commit");
     let log = root.log();
     assert!(log.contains("started the update standby"), "{log}");
     assert!(

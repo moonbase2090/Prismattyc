@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.3.93] - 2026-12-06
+
+This release also carries every change listed under 0.3.92, which was tagged but not published.
+
 ### Changed
 
 - The command palette's **Layout** tab now features `chrome_layout` (`layout: bars | sidebar`) as its top option so switching between Bars and Sidebar is immediately discoverable.

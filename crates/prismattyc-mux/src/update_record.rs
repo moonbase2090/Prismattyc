@@ -335,6 +335,19 @@ pub fn protection(record: &Record) -> String {
     }
 }
 
+/// The workspace the updater saved before the hand-over, named by the
+/// record for the server on `socket`: what a [`Decision::Retry`] restores.
+pub fn frozen_workspace(socket: &Path) -> Result<Option<crate::workspace::Workspace>> {
+    let Loaded::Record(record) = load(socket) else {
+        return Ok(None);
+    };
+    let Some(path) = record.workspace else {
+        return Ok(None);
+    };
+    crate::workspace::load_from(&path)
+        .with_context(|| format!("read the saved workspace {}", path.display()))
+}
+
 /// Read the record at a server start, act on what this release acts on, and
 /// return what was decided.
 ///

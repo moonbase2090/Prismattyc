@@ -547,7 +547,7 @@ fn a_program_that_ends_after_a_rollback_is_seen_to_end() {
 /// The login service starts pmuxd again when the server it started ends. If
 /// the new release ends during its trial, that start finds the standby
 /// holding the instance lock: it waits for the rollback and stands aside for
-/// the previous release.
+/// the previous release, which owns the lock from then on.
 #[test]
 fn a_start_during_the_trial_waits_for_the_rollback_and_stands_aside() {
     let root = Root::new("start-in-trial");
@@ -558,7 +558,12 @@ fn a_start_during_the_trial_waits_for_the_rollback_and_stands_aside() {
         // A deadline far off: the rollback below comes from the new server
         // ending, not from the deadline.
         let restart = scope.spawn(|| root.restart_with_deadline("30000"));
-        said(&log, "started the update standby");
+        let standby: u32 = said(&log, "started the update standby (pid ")
+            .split("(pid ")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|pid| pid.parse().ok())
+            .expect("the standby's pid");
         let (mut again, again_said) = root.start_again();
         said(&again_said, "waiting for it to finish");
         // The new server ends, as a crash or the service stopping it would.
@@ -574,9 +579,16 @@ fn a_start_during_the_trial_waits_for_the_rollback_and_stands_aside() {
         assert!(status.success(), "{status}\n{}", root.log());
         let (result, _) = restart.join().unwrap();
         assert_eq!(result["status"], "rolled_back", "{result}\n{}", root.log());
-        // The previous release serves the same program.
+        // The previous release serves the same program, in the standby's
+        // process, and is recorded as the lock's owner there.
         assert_eq!(root.program_pid("work"), work_pid, "{}", root.log());
         root.takes_input("work", "after-rollback");
+        assert_eq!(
+            prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&root.socket()),
+            Some(standby),
+            "{}",
+            root.log()
+        );
     });
     root.ok(&["stop"]);
 }

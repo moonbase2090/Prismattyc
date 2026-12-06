@@ -981,7 +981,7 @@ fn show_messages(host: &mut HostState) {
 
 pub(super) fn settings(host: &mut HostState) {
     if config::load(&config::config_path()).is_ok_and(|file| file.settings_panel.unwrap_or(false)) {
-        crate::settings::open(host);
+        crate::settings::open_spaces(host);
         return;
     }
     open_settings_menu(host);

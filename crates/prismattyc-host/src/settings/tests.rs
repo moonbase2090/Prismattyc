@@ -1892,6 +1892,41 @@ fn remapped_settings_keys_act_and_the_old_keys_do_not() {
 }
 
 #[test]
+fn legacy_autosave_override_is_under_advanced_not_spaces() {
+    let mut fixture = Fixture::new("");
+    let spaces_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Spaces)
+        .expect("Spaces section");
+    let advanced_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Advanced)
+        .expect("Advanced section");
+
+    fixture.panel.section = spaces_idx;
+    let (_, spaces_rows) = fixture.panel.rows();
+    assert!(
+        spaces_rows
+            .iter()
+            .all(|row| row.name != "Legacy autosave override"),
+        "Spaces section should not list Legacy autosave override: {spaces_rows:?}"
+    );
+    assert!(
+        spaces_rows.iter().any(|row| row.name == "Spaces autosave"),
+        "Spaces section keeps primary Spaces autosave control"
+    );
+
+    fixture.panel.section = advanced_idx;
+    let (_, advanced_rows) = fixture.panel.rows();
+    assert!(
+        advanced_rows
+            .iter()
+            .any(|row| row.name == "Legacy autosave override"),
+        "Advanced section owns Legacy autosave override"
+    );
+}
+
+#[test]
 fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate() {
     use crate::raster::{FontMetrics, OverlaySurface, PaletteFrame, PaletteSection};
 

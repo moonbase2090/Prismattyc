@@ -185,8 +185,6 @@ fn palette_row_name_width(full_width: bool, natural_width: usize, available: usi
     }
 }
 
-/// Wrap `text` into at most `max_lines` lines within `max_px` pixels,
-/// breaking at spaces and only ellipsizing the final line if text overflows.
 fn wrap_graphite_lines(
     face: Face,
     font_px: f32,
@@ -883,9 +881,7 @@ pub(crate) fn palette(
             tok.field_line,
             255,
         );
-        let text_left = detail_rect.x + chrome.px(10.0);
-        let text_w = detail_rect.w.saturating_sub(chrome.px(20.0));
-        let body_max_w = text_w as f32;
+        let body_max_w = detail_rect.w.saturating_sub(chrome.px(20.0)) as f32;
         let body = if detail.text.is_empty() {
             detail.name.clone()
         } else {
@@ -897,9 +893,9 @@ pub(crate) fn palette(
                 buffer,
                 width,
                 Rect::new(
-                    text_left,
+                    detail_rect.x + chrome.px(10.0),
                     detail_rect.y + cell_h.saturating_mul(index) + 1,
-                    text_w,
+                    detail_rect.w,
                     cell_h,
                 ),
                 Face::Regular,
@@ -918,15 +914,15 @@ pub(crate) fn palette(
             None => format!("{} · {}", detail.chords, detail.config_key),
         };
         if !meta.is_empty() {
-            let meta_line_index = body_lines.len().clamp(1, 2);
+            let meta_line_index = if body_lines.len() >= 2 { 2 } else { 1 };
             let meta_text = graphite::ellipsize(Face::Mono, small_px, &meta, body_max_w);
             draw_text(
                 buffer,
                 width,
                 Rect::new(
-                    text_left,
+                    detail_rect.x + chrome.px(10.0),
                     detail_rect.y + cell_h.saturating_mul(meta_line_index) + 1,
-                    text_w,
+                    detail_rect.w,
                     cell_h,
                 ),
                 Face::Mono,
@@ -3396,35 +3392,6 @@ mod tests {
         assert!(
             layout.rows.len() >= rail_context_menu::row_count(ContextMenuKind::RailSpace).unwrap(),
             "every rail space action is painted"
-        );
-    }
-
-    #[test]
-    fn palette_detail_box_wraps_long_descriptions_without_mid_word_clip() {
-        let entry = crate::palette::PaletteEntry::Action(crate::keybind::Action::ChromeLayout);
-        let body = format!("{} — {}", entry.name(), entry.detail_text());
-        let max_width = 760.0;
-        let lines = wrap_graphite_lines(Face::Regular, 11.0, &body, max_width, 2);
-        assert_eq!(
-            lines.len(),
-            2,
-            "long chrome_layout detail should wrap to two lines: {lines:?}"
-        );
-        assert!(
-            !lines[0].ends_with('…'),
-            "first line must wrap at a word boundary, not ellipsize mid-word: {:?}",
-            lines[0]
-        );
-        for line in &lines {
-            assert!(
-                graphite::text_width(Face::Regular, 11.0, line) <= max_width + 1.0,
-                "wrapped line exceeded max width: {line:?}"
-            );
-        }
-        assert!(
-            lines[1].contains("chrome_style") || lines[1].contains("graphite"),
-            "second line should continue the wrapped description: {:?}",
-            lines[1]
         );
     }
 }

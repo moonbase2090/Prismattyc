@@ -1957,11 +1957,21 @@ fn detail_editor_header_and_footer_are_context_aware_and_plugins_keeps_section_h
         .panel
         .key(&Key::Named(NamedKey::Escape), none, false));
 
-    // Plug-ins row 0 keeps the section hint and omits raw Unix socket paths at top level.
+    // Plug-ins row 0 keeps the section + plug-ins hint when idle, and omits raw Unix socket paths.
     let plugins_idx = controls::Section::ALL
         .iter()
         .position(|section| *section == controls::Section::Plugins)
         .expect("Plugins section");
+    let mut idle_fixture = Fixture::new("");
+    idle_fixture.panel.section = plugins_idx;
+    idle_fixture.panel.focus = Focus::Sections;
+    let (_, idle_plugin_rows) = idle_fixture.panel.rows();
+    assert!(
+        idle_plugin_rows[0].describe.contains("←/→ sections")
+            && idle_plugin_rows[0].describe.contains("↓ plug-ins"),
+        "Plug-ins row 0 must keep section and plug-ins hints: {:?}",
+        idle_plugin_rows[0].describe
+    );
     fixture.panel.section = plugins_idx;
     fixture.panel.focus = Focus::Sections;
     fixture.panel.plugins.bind(

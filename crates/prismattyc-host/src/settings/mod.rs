@@ -639,7 +639,7 @@ impl Panel {
         if Section::ALL[self.section] == Section::Plugins {
             let notice = self.plugins.notice();
             let detail = if notice.is_empty() {
-                "←/→ sections · ↓ settings · Escape close".into()
+                "←/→ sections · ↓ plug-ins · Escape close".into()
             } else {
                 format!("←/→ sections · {notice}")
             };

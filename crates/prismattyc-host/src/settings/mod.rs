@@ -227,7 +227,7 @@ impl Panel {
 
     fn row_count(&self) -> usize {
         if Section::ALL[self.section] == Section::Plugins {
-            self.plugins.rows().len()
+            self.plugins.action_count()
         } else {
             self.indices().len() + self.control_offset()
         }
@@ -637,11 +637,13 @@ impl Panel {
 
     fn root_rows(&self) -> Vec<PaletteRow> {
         if Section::ALL[self.section] == Section::Plugins {
-            let mut rows = vec![PaletteRow::plain(
-                "Plug-ins".into(),
-                self.plugins.notice().into(),
-                String::new(),
-            )];
+            let notice = self.plugins.notice();
+            let detail = if notice.is_empty() {
+                "←/→ sections · ↓ plug-ins · Escape close".into()
+            } else {
+                format!("←/→ sections · {notice}")
+            };
+            let mut rows = vec![PaletteRow::plain("Plug-ins".into(), detail, String::new())];
             rows.extend(self.plugins.rows());
             return rows;
         }
@@ -701,20 +703,50 @@ impl Panel {
                 };
                 PaletteRow::plain(label,detail,if active {"Editing"}else{"Enter"}.into())
             }).collect();
-            let notice = if self.notice.is_empty() {
-                "↑/↓ rows · ←/→ value · Enter edit · Escape cancel"
+            let header = if self.notice.is_empty() {
+                self.controls[editor.control].label.clone()
             } else {
-                &self.notice
+                format!("{} — {}", self.controls[editor.control].label, self.notice)
             };
-            (
-                format!("{} — {}", self.controls[editor.control].label, notice),
-                rows,
-            )
+            (header, rows)
         } else {
             (
                 format!("SETTINGS — {}", Section::ALL[self.section].label()),
                 self.root_rows(),
             )
+        }
+    }
+
+    /// Context-aware footer hint for the active settings view and input mode.
+    #[must_use]
+    pub fn footer(&self) -> &'static str {
+        match &self.focus {
+            Focus::Sections => "←/→ sections · ↓/Enter settings · Escape close",
+            Focus::Rows(_) if Section::ALL[self.section] == Section::Plugins => {
+                "↑/↓ rows · Enter select · Escape back"
+            }
+            Focus::Rows(row) => match self.control_at(*row) {
+                Some(index)
+                    if matches!(
+                        self.controls[index].kind,
+                        Kind::Bool
+                            | Kind::Integer { .. }
+                            | Kind::Float { .. }
+                            | Kind::ChipWidth
+                            | Kind::Choice(_)
+                            | Kind::BorderColor
+                    ) =>
+                {
+                    "↑/↓ rows · ←/→ value · Enter edit/cycle · Escape back"
+                }
+                Some(_) => "↑/↓ rows · Enter edit · Escape back",
+                None => "↑/↓ rows · Enter select · Escape back",
+            },
+            Focus::Editing(editor) => match &editor.cursor {
+                EditorFocus::Row(_) => "↑/↓ rows · ←/→ value · Enter select · Escape back",
+                EditorFocus::Text { .. } => "Type value · ←/→ caret · Enter apply · Escape cancel",
+                EditorFocus::Capture { .. } => "Press a key chord · Escape cancel",
+            },
         }
     }
 

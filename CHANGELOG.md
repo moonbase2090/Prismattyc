@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- On macOS, `Cmd+,` and **Prismattyc → Settings…** now open Full Settings instead of spawning an external editor on `config.toml`. **Open config.toml in editor** is available inside Full Settings and via `open_config` in the command palette's **Settings** tab.
+
 ## [0.3.93] - 2026-12-06
 
 This release also carries every change listed under 0.3.92, which was tagged but not published.

@@ -2253,3 +2253,120 @@ fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate(
         );
     }
 }
+
+#[test]
+fn open_config_action_row_appears_in_full_settings_and_dispatches_open_config() {
+    let mut fixture = Fixture::new("");
+    let (_, rows) = fixture.panel.rows();
+    let index = rows
+        .iter()
+        .position(|row| row.name == "Open config.toml in editor")
+        .expect("Open config.toml in editor row in Full Settings");
+    assert_eq!(rows[index].chord_label, "Open");
+
+    fixture.panel.select(index);
+    let detail = fixture.panel.detail().expect("Open config detail card");
+    assert_eq!(detail.name, "Open config.toml in editor");
+    assert_eq!(detail.config_key, "open_config");
+
+    let (header, rows) = fixture.panel.rows();
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let sections = [crate::PaletteSection {
+        header: &header,
+        subtitle: "",
+        rows: &rows,
+    }];
+    let frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&detail),
+        footer: fixture.panel.footer(),
+    };
+    let (width, height) = (1280usize, 800usize);
+    let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    let layout = crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &frame,
+        crate::OverlaySurface::default(),
+        &mut pixels,
+        width,
+        height,
+    )
+    .expect("Full Settings paints Open config row");
+    assert!(layout.detail_y.is_some() && !layout.detail_hidden);
+    crate::overlay_fit_tests::write_png("after-full-settings-open-config", &pixels, width, height);
+
+    let mac_keymap = crate::keybind::KeyMap::from_config_with_platform(None, false, true).unwrap();
+    let mut palette = crate::palette::Palette::default();
+    palette.filter = Some(crate::keybind::ActionGroup::Settings);
+    let view = palette.view(&mac_keymap);
+    assert_eq!(
+        view.matches[0].entry,
+        crate::palette::PaletteEntry::Action(crate::keybind::Action::FullSettings)
+    );
+    assert_eq!(view.matches[0].chord_label, "Su-,");
+    let pal_detail = view.detail(0);
+    let pal_sections = [crate::PaletteSection {
+        header: "SETTINGS",
+        subtitle: "",
+        rows: &view.matches,
+    }];
+    let chips = crate::palette::Palette::chip_labels();
+    let pal_frame = crate::PaletteFrame {
+        layout_mode: crate::raster::PaletteLayoutMode::FixedSize,
+        query: Some(""),
+        query_focused: true,
+        chips: Some((&chips, palette.chip_index())),
+        sections: &pal_sections,
+        selected: 0,
+        scroll: 0,
+        detail: pal_detail.as_ref(),
+        footer: palette.footer(),
+    };
+    let mut pal_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &pal_frame,
+        crate::OverlaySurface::default(),
+        &mut pal_pixels,
+        width,
+        height,
+    )
+    .expect("Settings tab paints with Cmd+, on Full settings");
+    crate::overlay_fit_tests::write_png("after-settings-tab", &pal_pixels, width, height);
+
+    let result =
+        fixture
+            .panel
+            .input_key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    assert_eq!(result, InputResult::OpenConfig);
+
+    // Mouse activation sets the open_config request flag cleanly.
+    let mut mouse_fixture = Fixture::new("");
+    let (_, mouse_rows) = mouse_fixture.panel.rows();
+    let mouse_index = mouse_rows
+        .iter()
+        .position(|row| row.name == "Open config.toml in editor")
+        .expect("Open config.toml in editor row");
+    mouse_fixture.panel.activate(mouse_index);
+    assert!(mouse_fixture.panel.take_open_config_request());
+    assert!(!mouse_fixture.panel.take_open_config_request());
+}

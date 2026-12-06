@@ -5889,8 +5889,8 @@ fn dispatch_overlay_activate(
         apply_transparency_input(host, transparency::Input::Enter);
         return Dispatch::Handled;
     }
-    if settings::activate(host, index) {
-        return Dispatch::Handled;
+    if let Some(dispatch) = settings::activate(host, index) {
+        return dispatch;
     }
     if host.space_panel.is_some() {
         space_panel::activate(host, index);
@@ -12882,8 +12882,8 @@ fn activate_context_menu(
     program: &str,
     child_args: &[String],
 ) -> Dispatch {
-    if settings::activate(host, index) {
-        return Dispatch::Handled;
+    if let Some(dispatch) = settings::activate(host, index) {
+        return dispatch;
     }
     if host.space_panel.is_some() {
         space_panel::activate(host, index);

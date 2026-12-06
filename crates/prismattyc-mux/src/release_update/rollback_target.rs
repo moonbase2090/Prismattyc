@@ -28,6 +28,16 @@ pub enum Check {
     Receipt,
 }
 
+impl std::fmt::Display for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Digests => "checked by digest",
+            Self::Signature => "checked by signature",
+            Self::Receipt => "checked by receipt only; no digests were recorded",
+        })
+    }
+}
+
 /// A verified installation of the running version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackTarget {
@@ -156,6 +166,11 @@ fn check_directory(directory: &Path, installed: &Receipt) -> Result<RollbackTarg
     })
 }
 
+/// How long the signature and notarization check of the kept app may take.
+/// A check that does not finish counts as failed: the update is deferred.
+#[cfg(target_os = "macos")]
+const MACOS_TRUST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The app bundle of `running`: the installed app, or the one kept after an
 /// update.
 #[cfg(target_os = "macos")]
@@ -182,7 +197,12 @@ fn app_target(root: &Path, running: &str) -> TargetCheck {
     let checked = semver::Version::parse(running)
         .map_err(anyhow::Error::from)
         .and_then(|version| {
-            super::verify_macos_trust(&app, &format!("v{version}"), super::MACOS_BUNDLE_TARGET)?;
+            super::verify_macos_trust_within(
+                &app,
+                &format!("v{version}"),
+                super::MACOS_BUNDLE_TARGET,
+                Some(std::time::Instant::now() + MACOS_TRUST_LIMIT),
+            )?;
             super::reported_release_version(&app.join("Contents/MacOS/pmux"), &version)
         });
     match checked {

@@ -330,6 +330,15 @@ fn main() -> Result<()> {
         },
     ) {
         Ok(prismattyc_mux::update_record::Decision::Normal) => {}
+        Ok(decision @ prismattyc_mux::update_record::Decision::Trial) => {
+            match prismattyc_mux::update_record::load(&cli.socket) {
+                prismattyc_mux::update_record::Loaded::Record(record) => eprintln!(
+                    "pmuxd: pending update: {decision}; {}",
+                    prismattyc_mux::update_record::protection(&record)
+                ),
+                _ => eprintln!("pmuxd: pending update: {decision}"),
+            }
+        }
         Ok(decision) => eprintln!("pmuxd: pending update: {decision}"),
         Err(error) => eprintln!("pmuxd: could not act on the pending update record: {error:#}"),
     }

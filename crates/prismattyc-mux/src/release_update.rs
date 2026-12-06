@@ -1133,10 +1133,39 @@ fn run_locked(root: &Path, options: &Options) -> Result<()> {
     if options.repair_monitor {
         return monitor_launcher::run(root, options);
     }
+    if !options.check {
+        refuse_while_on_trial()?;
+    }
     if options.rollback {
         return run_rollback(root);
     }
     run_update_flow(root, options)
+}
+
+/// A live update on trial may need the installation it came from to go
+/// back to. Installing or rolling back now would replace it, so wait until
+/// the trial is decided. Looks beside the default socket and `PMUX_SOCKET`.
+fn refuse_while_on_trial() -> Result<()> {
+    let sockets = [
+        crate::default_socket_path("default").ok(),
+        std::env::var_os("PMUX_SOCKET").map(PathBuf::from),
+    ];
+    let now = crate::update_record::now_ms();
+    for dir in sockets
+        .iter()
+        .flatten()
+        .filter_map(|socket| socket.parent())
+    {
+        if let Some(record) = crate::update_record::live_trial_in(dir, now) {
+            bail!(
+                "an update from {} to {} is still on trial, and it may need the installed {} to go back to. Nothing was installed. Try again once that update has finished.",
+                record.from_version,
+                record.to_version,
+                record.from_version
+            );
+        }
+    }
+    Ok(())
 }
 
 /// True for `--help` / `-h`.
@@ -2016,11 +2045,45 @@ fn download_asset(asset: &Asset, part: &progress::Part<'_>) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn verify_macos_trust(app: &Path, tag: &str, target: &str) -> Result<()> {
-    let codesign = prismattyc_process::status(
-        Command::new("codesign")
-            .args(["--verify", "--strict", "--verbose=2"])
-            .arg(app),
-    )
+    verify_macos_trust_within(app, tag, target, None)
+}
+
+/// [`verify_macos_trust`], finished by `deadline` when there is one. A check
+/// still running at the deadline is stopped and fails.
+#[cfg(target_os = "macos")]
+fn verify_macos_trust_within(
+    app: &Path,
+    tag: &str,
+    target: &str,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let run = |command: &mut Command, what: &str| -> std::io::Result<std::process::Output> {
+        match deadline {
+            Some(deadline) => crate::child_deadline::output(
+                command,
+                deadline.saturating_duration_since(Instant::now()),
+                what,
+            ),
+            None => {
+                prismattyc_process::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+                    .and_then(std::process::Child::wait_with_output)
+            }
+        }
+    };
+    let codesign = match deadline {
+        Some(_) => run(
+            Command::new("codesign")
+                .args(["--verify", "--strict", "--verbose=2"])
+                .arg(app),
+            "codesign --verify",
+        )
+        .map(|output| output.status),
+        None => prismattyc_process::status(
+            Command::new("codesign")
+                .args(["--verify", "--strict", "--verbose=2"])
+                .arg(app),
+        ),
+    }
     .context("codesign is required to verify Prismattyc.app")?;
     ensure!(
         codesign.success(),
@@ -2028,12 +2091,12 @@ fn verify_macos_trust(app: &Path, tag: &str, target: &str) -> Result<()> {
         app.display(),
         manual_update_instructions(tag, target)
     );
-    let identity = prismattyc_process::spawn(
+    let identity = run(
         prismattyc_process::capture_command("codesign")
             .args(["--display", "--verbose=4"])
             .arg(app),
+        "codesign --display",
     )
-    .and_then(std::process::Child::wait_with_output)
     .context("codesign is required to inspect Prismattyc.app identity")?;
     let identity_text = format!(
         "{}\n{}",
@@ -2049,12 +2112,12 @@ fn verify_macos_trust(app: &Path, tag: &str, target: &str) -> Result<()> {
         app.display(),
         manual_update_instructions(tag, target)
     );
-    let gatekeeper = prismattyc_process::spawn(
+    let gatekeeper = run(
         prismattyc_process::capture_command("spctl")
             .args(["--assess", "--verbose=4", "--type", "exec"])
             .arg(app),
+        "spctl --assess",
     )
-    .and_then(std::process::Child::wait_with_output)
     .context("spctl is required to assess Prismattyc.app")?;
     let assessment = format!(
         "{}\n{}",

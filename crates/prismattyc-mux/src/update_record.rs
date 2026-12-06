@@ -64,6 +64,10 @@ pub struct Record {
     /// updater wrote one.
     #[serde(default)]
     pub workspace: Option<PathBuf>,
+    /// The checked installation of the version before the update, when this
+    /// pmux was installed by the updater.
+    #[serde(default)]
+    pub rollback: Option<crate::release_update::RollbackTarget>,
 }
 
 impl Record {
@@ -79,6 +83,7 @@ impl Record {
             trial_deadline_ms: None,
             attempts: 0,
             workspace,
+            rollback: None,
         }
     }
 }
@@ -120,7 +125,11 @@ pub fn path(socket: &Path) -> PathBuf {
 /// Read the record for the server on `socket`.
 #[must_use]
 pub fn load(socket: &Path) -> Loaded {
-    let path = path(socket);
+    load_file(&path(socket))
+}
+
+fn load_file(path: &Path) -> Loaded {
+    let path = path.to_path_buf();
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
@@ -144,6 +153,28 @@ pub fn load(socket: &Path) -> Loaded {
         Ok(record) => Loaded::Record(record),
         Err(error) => Loaded::Unreadable(format!("{}: {error}", path.display())),
     }
+}
+
+/// A record in `dir`, the directory of the control sockets, whose trial is
+/// still running at `now_ms`: it has not passed its deadline. A trial past
+/// its deadline is for the next start to decide and does not count.
+#[must_use]
+pub fn live_trial_in(dir: &Path, now_ms: u64) -> Option<Record> {
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(SUFFIX))
+        .find_map(|entry| match load_file(&entry.path()) {
+            Loaded::Record(record)
+                if record.phase == Phase::Trial
+                    && record
+                        .trial_deadline_ms
+                        .is_some_and(|deadline| now_ms < deadline) =>
+            {
+                Some(record)
+            }
+            _ => None,
+        })
 }
 
 /// Write `record` durably for the server on `socket`.
@@ -289,6 +320,18 @@ impl std::fmt::Display for Decision {
             Self::RolledBack => write!(f, "the previous release is serving again (record kept)"),
             Self::Keep(why) => write!(f, "the update record was left as it is: {why}"),
         }
+    }
+}
+
+/// What a trial can fall back on, for the log.
+#[must_use]
+pub fn protection(record: &Record) -> String {
+    match &record.rollback {
+        Some(target) => format!(
+            "it can go back to the installed {} ({})",
+            target.version, target.check
+        ),
+        None => "protection is limited: no installed release was kept to go back to".into(),
     }
 }
 
@@ -537,6 +580,29 @@ mod tests {
         assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
         // Rolling back is not done here, so the record stays for it.
         assert_eq!(load(&socket), Loaded::Record(after_retry));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_trial_before_its_deadline_counts_as_running() {
+        let dir = scratch("live-trial");
+        assert_eq!(live_trial_in(&dir, 500), None);
+        let socket = dir.join("work.sock");
+        // Phases other than trial never count.
+        write(&socket, &record(Phase::Committed, 0)).unwrap();
+        assert_eq!(live_trial_in(&dir, 500), None);
+        // The trial's deadline is 1000 ms.
+        write(&socket, &record(Phase::Trial, 0)).unwrap();
+        assert_eq!(live_trial_in(&dir, 500), Some(record(Phase::Trial, 0)));
+        assert_eq!(live_trial_in(&dir, 1_000), None);
+        // A trial without a deadline is not running.
+        let mut open_ended = record(Phase::Trial, 0);
+        open_ended.trial_deadline_ms = None;
+        write(&socket, &open_ended).unwrap();
+        assert_eq!(live_trial_in(&dir, 500), None);
+        // Another instance's record beside it counts too.
+        write(&dir.join("pmux-other.sock"), &record(Phase::Trial, 1)).unwrap();
+        assert_eq!(live_trial_in(&dir, 500), Some(record(Phase::Trial, 1)));
         fs::remove_dir_all(dir).unwrap();
     }
 }

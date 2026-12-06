@@ -122,6 +122,7 @@ pub(crate) fn frame_started() {
 }
 
 /// The first screen refresh after the committed frame. Prints the visible line.
+#[cfg(target_os = "macos")]
 pub(crate) fn visible(at: Instant) {
     if let Some((input, committed)) = AWAITING_VISIBLE.with(Cell::take) {
         eprintln!(
@@ -194,6 +195,7 @@ mod tests {
         assert_eq!(partial.stages(at(9_000)), None);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn visible_prints_once_and_only_after_a_commit_armed_it() {
         let now = Instant::now();

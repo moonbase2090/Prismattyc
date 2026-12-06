@@ -1,4 +1,4 @@
-//! PT-72 spike evidence: the emulator is a deterministic state machine over
+//! Spike evidence: the emulator is a deterministic state machine over
 //! an ordered log of `Output(bytes)` and `Resize(cols, rows)` events.
 //! Replaying the same log with any chunking yields an identical `Screen`;
 //! resizes replay identically when they sit at the same byte offset, and a

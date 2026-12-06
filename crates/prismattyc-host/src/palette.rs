@@ -1,4 +1,4 @@
-//! Pure command-palette state and keyboard behavior (PT-92, direction C):
+//! Pure command-palette state and keyboard behavior (design direction C):
 //! a query row, filter chips, a RECENT section, a MATCHES section, and a
 //! detail box for the selected row. No pixels here; `raster.rs` paints the
 //! [`PaletteView`] this module builds.
@@ -346,6 +346,16 @@ impl Palette {
         let mut labels = vec!["All"];
         labels.extend(ActionGroup::ALL.iter().map(|group| group.label()));
         labels
+    }
+
+    /// Context-aware footer hint. Filter keys are shown once on the chip bar.
+    #[must_use]
+    pub fn footer(&self) -> &'static str {
+        match self.awaiting_digit {
+            Some(PaletteEntry::SelectTabFamily) => "press the tab digit 1–9 · Esc back",
+            Some(PaletteEntry::LayoutFamily) => "press the column count 2–9 · Esc back",
+            _ => "Enter run · Esc close · ↑↓/wheel move",
+        }
     }
 
     /// Index of the selected chip (0 = All).
@@ -731,7 +741,7 @@ pub fn save_recent(path: &Path, recent: &[Action]) -> std::io::Result<()> {
     std::fs::write(path, json)
 }
 
-/// Palette overlay over saved spaces (PT-89).
+/// Palette overlay over saved spaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpacePickerKind {
     Open,
@@ -797,7 +807,7 @@ pub enum SpacePickerVerdict {
     Confirmed(String),
 }
 
-/// Shared keyboard state for the chip and pane context menus (PT-214/PT-215).
+/// Shared keyboard state for the chip and pane context menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuKind {
     SpaceChip,
@@ -2267,5 +2277,17 @@ mod tests {
         ] {
             assert!(!is_escape(&other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn palette_footer_omits_conflicting_filter_hint() {
+        let palette = Palette::default();
+        assert!(!palette.footer().contains("filter"));
+        assert!(!palette.footer().contains("C-←/→"));
+        let waiting = Palette {
+            awaiting_digit: Some(PaletteEntry::SelectTabFamily),
+            ..Palette::default()
+        };
+        assert!(waiting.footer().contains("1–9"));
     }
 }

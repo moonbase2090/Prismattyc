@@ -1,4 +1,4 @@
-//! Per-frame grid damage for the host paint path (PT-242).
+//! Per-frame grid damage for the host paint path.
 //!
 //! Cell dirty and row dirty track writes. Scroll events are recorded
 //! separately so a consumer can blit without walking the grid.
@@ -238,7 +238,7 @@ impl GridDamage {
         count_bits(&self.dirty_cells)
     }
 
-    /// Dirty row indices in order. PT-243 can walk this instead of the grid.
+    /// Dirty row indices in order. The partial raster can walk this instead of the grid.
     pub fn dirty_rows(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.rows).filter(move |row| self.is_row_dirty(*row))
     }

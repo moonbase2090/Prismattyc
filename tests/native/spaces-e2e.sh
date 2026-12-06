@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PT-217: spaces e2e in the native test container (Xvfb + xdotool).
+# Spaces e2e in the native test container (Xvfb + xdotool).
 # Run inside the prismattyc-native-tests container after entrypoint has started
 # Xvfb, Openbox, and pmux. Host driver: tests/native/docker/run.sh spaces-e2e.
 set -euo pipefail
@@ -20,8 +20,8 @@ PT298_CONFIG="${TMPDIR:-/tmp}/pt298-four-pane-$$.toml"
 PT298_DUMP="${TMPDIR:-/tmp}/pt298-four-pane-$$.png"
 PT298_BEFORE="${TMPDIR:-/tmp}/pt298-four-pane-$$-before.png"
 PT298_AFTER="${TMPDIR:-/tmp}/pt298-four-pane-$$-after.png"
-# PT-287 (codex-pc) changes this default to 1 when steady alternate-screen
-# frames can use partial raster. Keep an environment override for branch tests.
+# Set this to 1 once steady alternate-screen frames can use partial
+# raster. Keep an environment override for branch tests.
 PT287_ALT_TUI_SCROLL="${PT287_ALT_TUI_SCROLL:-1}"
 WIGGLE="${WIGGLE:-0}"
 ACTIVE_CONFIG=""
@@ -166,7 +166,7 @@ write_pt298_config() {
     render_timer="both"
   fi
   cat >"$PT298_CONFIG" <<'EOF'
-# Keep the PT-298 frame idle between the setup and the one key under test.
+# Keep the four-pane frame idle between the setup and the one key under test.
 EOF
   cat >>"$PT298_CONFIG" <<EOF
 render_timer = "$render_timer"
@@ -287,17 +287,17 @@ PY
     fi
     sleep 0.1
   done
-  fail "PT-298 present dump missing (seq=${last_seq:-none})"
+  fail "four-pane present dump missing (seq=${last_seq:-none})"
   return 1
 }
 
 run_pt298_four_pane_keystroke() {
   local mode="${1:-partial}"
   if [[ "$mode" != "partial" && "$mode" != "full" ]]; then
-    fail "PT-298 unknown raster mode: $mode"
+    fail "four-pane check: unknown raster mode: $mode"
     return 0
   fi
-  log "PT-298 four-pane host keystroke ($mode control)"
+  log "four-pane host keystroke ($mode control)"
   write_pt298_config "$mode"
   rm -f "$PT298_LOG" "$PT298_DUMP" "${PT298_DUMP%.png}.json" \
     "$PT298_BEFORE" "$PT298_AFTER"
@@ -321,7 +321,7 @@ run_pt298_four_pane_keystroke() {
     sleep 0.2
   done
   if [[ -z "${wid:-}" ]]; then
-    fail "PT-298 host window did not appear"
+    fail "four-pane host window did not appear"
     tail -20 "$PT298_LOG" || true
     stop_host
     return 0
@@ -388,7 +388,7 @@ PY
   if [[ "$four_alt" -eq 1 ]]; then
     pass "four host panes reached alternate screen"
   else
-    fail "PT-298 did not reach four alternate-screen panes"
+    fail "four-pane check did not reach four alternate-screen panes"
     cat "$status_tmp" 2>/dev/null || true
     tail -40 "$PT298_LOG" 2>/dev/null || true
     rm -f "$status_tmp"
@@ -413,7 +413,7 @@ PY
   read -r typed_pane_rows typed_pane_cols < "$PT298_LOG.pane-1.size" || true
   if [[ ! "$typed_pane_cols" =~ ^[0-9]+$ || ! "$typed_pane_rows" =~ ^[0-9]+$ ||
     "$typed_pane_cols" -eq 0 || "$typed_pane_rows" -eq 0 ]]; then
-    fail "PT-298 could not derive the live four-pane geometry"
+    fail "four-pane check could not derive the live four-pane geometry"
     rm -f "$status_tmp"
     stop_host
     return 0
@@ -489,7 +489,7 @@ PY
       return 0
     fi
   else
-    fail "PT-298 keystroke did not publish the expected $mode raster"
+    fail "four-pane keystroke did not publish the expected $mode raster"
     pmux render-status --json 2>/dev/null || true
     tail -40 "$PT298_LOG" 2>/dev/null || true
     rm -f "$status_tmp"
@@ -605,7 +605,7 @@ PY
   then
     pass "retained-frame equality holds outside typed pane and cells stay within typed rows + CHROME_DAMAGE_BUDGET_PX"
   else
-    fail "PT-298 retained-frame equality or damage bound failed"
+    fail "four-pane retained-frame equality or damage bound failed"
   fi
   rm -f "$status_tmp"
   stop_host
@@ -1034,7 +1034,7 @@ pmux space save beta c >/dev/null
 expect_ls alpha
 expect_ls beta
 
-# PT-267: this installed face must stay lazy until the pane displays CJK.
+# This installed face must stay lazy until the pane displays CJK.
 CJK_FONT=/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc
 [[ -f "$CJK_FONT" ]] || { fail "demo CJK font is missing"; exit 1; }
 export PRISMATTYC_HOST_FONT_FALLBACK="$CJK_FONT"
@@ -1050,7 +1050,7 @@ expect_partial_frame "$partial_mark"
 xdotool key --clearmodifiers ctrl+c
 sleep 0.2
 
-# PT-298: use the host's real four-pane shortcut, start an alternate-screen
+# Use the host's real four-pane shortcut, start an alternate-screen
 # child in every pane, and send one ordinary key through the X11 input path.
 # The step records the published raster mode, reason, guards, and cell bound;
 # its PNG comparison proves the three untouched panes retained their pixels.
@@ -1063,11 +1063,11 @@ write_partial_config
 write_tui_script
 launch_host
 
-# PT-286: attach must drain stale control replies. Two send() without
+# Attach must drain stale control replies. Two send() without
 # read(), then a Snapshot request. If request() still bails on id
 # mismatch, this probe fails. Reverting the drain is a no-op for this
 # step.
-log "PT-286 attach drain"
+log "attach drain"
 pt286_out="$(mktemp)"
 if PRISMATTYC_ATTACH_DRAIN_PROBE=1 pmux-attach --socket "$SOCK" \
     >"$pt286_out" 2>&1; then
@@ -1081,10 +1081,10 @@ else
 fi
 rm -f "$pt286_out"
 
-# PT-293: clear must write MailDepth 0 to the pane log. The windowed host
+# Clear must write MailDepth 0 to the pane log. The windowed host
 # reads depth only from that log, so a raise without a logged 0 leaves the
 # envelope lit. Reverting the mux log write fails this step.
-log "PT-293 mail depth clear"
+log "mail depth clear"
 if python3 - "$SOCK" <<'PY'
 import json, socket, sys
 
@@ -1154,9 +1154,9 @@ else
   fail "mail-depth-clear probe failed"
 fi
 
-# PT-244: drive a real curses application on the alternate screen. PT-287
-# permits partial raster after the transition frame; codex-pc enables this
-# prepared assertion by changing the PT287_ALT_TUI_SCROLL default above.
+# Drive a real curses application on the alternate screen. Partial raster
+# is allowed after the transition frame; the PT287_ALT_TUI_SCROLL default
+# above turns this prepared assertion on.
 if [[ "$PT287_ALT_TUI_SCROLL" == "1" ]]; then
   tui_mark="$(wc -l <"$HOST_LOG" | tr -d ' ')"
   activate
@@ -1165,10 +1165,10 @@ if [[ "$PT287_ALT_TUI_SCROLL" == "1" ]]; then
   expect_alt_tui_scroll_blit "$tui_mark"
   sleep 4
 else
-  log "SKIP: alternate-screen scroll blit waits on PT-287"
+  log "SKIP: alternate-screen scroll blit is off (PT287_ALT_TUI_SCROLL=0)"
 fi
 
-# PT-262: blank footer/splash glyphs must not load a system font.
+# Blank footer/splash glyphs must not load a system font.
 sleep 2
 if grep -q 'system fallback .* (U+0020)' "$HOST_LOG"; then
   fail "space triggered system font loading"
@@ -1206,7 +1206,7 @@ else
   fail "first CJK output did not load the configured fallback"
 fi
 
-# PT-263: the real shell, parser, and text export must keep complete clusters.
+# The real shell, parser, and text export must keep complete clusters.
 pt263_pane="$(pmux ls | awk '$1 == "session" { active = ($2 == "a") } active && $1 == "pane" && !found { print $2; found = 1 }')"
 [[ -n "$pt263_pane" ]]
 pmux send "$pt263_pane" "printf 'PT263: e\\u0301 \\U0001f1fa\\U0001f1f8 \\U0001f468\\u200d\\U0001f469\\nPT263-tail:e\\u0300\\u0301\\u0302\\u0303\\u0304\\u0305\\u0306\\u0307\\u0308\\u0309\\u030a\\u030b\\n'" --literal --enter
@@ -1239,7 +1239,7 @@ else
   fail "history export lost a grapheme tail"
 fi
 
-# PT-273: resize through the real host while retaining Unicode history.
+# Resize through the real host while retaining Unicode history.
 pt263_window="$(find_host)"
 xdotool windowstate --remove MAXIMIZED_VERT "$pt263_window"
 xdotool windowstate --remove MAXIMIZED_HORZ "$pt263_window"
@@ -1265,7 +1265,7 @@ PY
   fi
 done
 
-# PT-275: a fast producer must leave a complete final viewport.
+# A fast producer must leave a complete final viewport.
 activate
 xdotool type --clearmodifiers --delay 20 "printf 'PT275-flood-%06d\\n' {1..30000}"
 xdotool key --clearmodifiers Return
@@ -1285,7 +1285,7 @@ else
   fail "fast producer lost viewport updates"
 fi
 
-# PT-263: the byte budget must retain the ordinary 10,000-row history.
+# The byte budget must retain the ordinary 10,000-row history.
 # Send the complete command to the real child before observing retention.
 pmux send "$pt263_pane" "printf 'PT263-budget-%05d\\n' {1..10050}" --literal --enter
 sleep 5
@@ -1391,7 +1391,7 @@ if [[ "${after:-0}" -gt "${before:-0}" ]]; then
 else
   log "new-window host count $before -> $after (headless path may skip spawn)"
 fi
-# Do not click the window close box (PT-211). Leave extras for trap.
+# Do not click the window close box. Leave extras for trap.
 
 log "rename via right-click on a chip"
 activate

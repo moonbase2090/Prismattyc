@@ -1,4 +1,4 @@
-//! PT-115: pane-log snapshot + tail survive a real `pmuxd` restart.
+//! Pane-log snapshot + tail survive a real `pmuxd` restart.
 
 #![cfg(unix)]
 

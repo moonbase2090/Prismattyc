@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serialize heavy Local Actions jobs (PT-305).
+"""Serialize heavy Local Actions jobs.
 
 Mutants, demo-box jobs, and CRAP lcov must not overlap on the dogfood
 host. This script takes one exclusive lock for the job, then releases
@@ -638,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     if ok:
         print(message)
         return 0
-    print(f"error: {message} (PT-305)", file=sys.stderr)
+    print(f"error: {message}", file=sys.stderr)
     return 1
 
 

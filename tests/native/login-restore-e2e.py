@@ -890,6 +890,41 @@ def request_handoff(f, binary):
         return send("handoff_upgrade", 2, client_id=client_id, binary=str(binary))
 
 
+def overlapping_up_crash(f):
+    """Two `pmux up` calls that overlap wait for one daemon start; when it fails, both say why."""
+    f.env["PMUX_SERVER"] = str(stand_in(f, "pmuxd-broken", (
+        'echo "Error: accept control connection: Too many open files (os error 24)" >&2\n'
+        'exit 1\n')))
+    attempts = f.socket.with_suffix(".start-attempt")
+    # While this lock is held, each caller's supervisor exits at once, so no
+    # daemon starts until both callers have named their start.
+    with f.socket.with_suffix(".login.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        callers = [subprocess.Popen([str(f.binaries / "pmux"), "--socket", str(f.socket), "up"], env=f.env,
+                                    cwd=f.root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    start_new_session=True)
+                   for _ in range(2)]
+        f.children.extend(callers)
+        wait_for(lambda: {line.split("-")[0] for line in attempts.read_text().split()}
+                 >= {str(caller.pid) for caller in callers}, "both callers name their start")
+    for caller in callers:
+        _, stderr = caller.communicate(timeout=60)
+        assert caller.returncode != 0, stderr
+        assert "server exited during start — too many open files" in stderr, stderr
+    wait_for(lambda: not processes_for(f.socket), "no supervisor left after both callers failed")
+    # The last caller to report the crash retires it: the next start that
+    # works does not tell it again.
+    assert not f.socket.with_suffix(".crash.json").exists(), "the reported crash is still recorded"
+    f.env["PMUX_SERVER"] = str(f.binaries / "pmuxd")
+    up = subprocess.run([str(f.binaries / "pmux"), "--socket", str(f.socket), "up"], env=f.env, cwd=f.root,
+                        text=True, capture_output=True, timeout=60)
+    assert up.returncode == 0, up.stderr
+    assert "started pmuxd" in up.stdout, up.stdout
+    assert "too many open files" not in up.stdout + up.stderr, up.stderr
+    return {"case": "up-overlap-crash", "callers": len(callers), "both_told": True,
+            "next_start_quiet": True, "result": "PASS"}
+
+
 def stand_in(f, name, body):
     """A stand-in pmuxd: a shell script with `body`, next to the real one."""
     path = f.root / name
@@ -1292,13 +1327,13 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-silent-hand-off", "restart-keeps-a-later-session", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "up-overlap-crash", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-silent-hand-off", "restart-keeps-a-later-session", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     bins = args.bins.resolve()
-    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-silent-hand-off", "restart-keeps-a-later-session"]):
+    for name in ([args.case] if args.case != "all" else ["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "up-overlap-crash", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-silent-hand-off", "restart-keeps-a-later-session"]):
         with tempfile.TemporaryDirectory(prefix="plogin-", dir="/tmp") as directory:
             fixture = Fixture(bins, Path(directory).resolve())
             try:
@@ -1309,6 +1344,7 @@ def main():
                           "supervisor": lambda: supervisor(fixture), "new-install": lambda: new_install(fixture),
                           "up-crash-restart": lambda: up_crash_restart(fixture),
                           "crash-loop": lambda: crash_loop(fixture),
+                          "up-overlap-crash": lambda: overlapping_up_crash(fixture),
                           "sigterm-save": lambda: sigterm_save(fixture),
                           "snapshots-cli": lambda: snapshots_cli(fixture),
                           "crash-restore-login-off": lambda: crash_restore_login_off(fixture),

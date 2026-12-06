@@ -1,4 +1,4 @@
-//! Walkthrough session, caption band, and host detectors (PT-192–196).
+//! Walkthrough session, caption band, and host detectors.
 //!
 //! Catalog, progress, and `detect_step` live in `prismattyc_mux::walkthrough`.
 //! This module keeps `WalkthroughLive`, caption geometry, and hit testing.
@@ -32,7 +32,7 @@ pub(crate) struct CaptionView {
     pub skip: bool,
 }
 
-/// Pixel band and exclusive hit targets (PT-193).
+/// Pixel band and exclusive hit targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CaptionBand {
     pub x: usize,
@@ -522,7 +522,7 @@ mod tests {
         window_pad: usize,
         view: &CaptionView,
     ) -> CaptionBand {
-        // Pre-PT-295 layout: [show me] [skip] follow the chord. A shorter
+        // Older layout: [show me] [skip] follow the chord. A shorter
         // next chord slides [skip] under the recorded Show me pixel.
         let pad_x = cell_w;
         let pad_y = cell_h / 4 + 1;
@@ -933,7 +933,7 @@ mod tests {
 
     fn progress_fixture_path(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "pt-195-progress-{}-{}-{}",
+            "walkthrough-progress-{}-{}-{}",
             std::process::id(),
             tag,
             SystemTime::now()

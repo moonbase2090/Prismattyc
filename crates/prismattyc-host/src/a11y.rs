@@ -1,4 +1,4 @@
-//! AccessKit chrome tree for `prismattyc-host` (PT-173 / PT-174 / PT-175, accessibility).
+//! AccessKit chrome tree for `prismattyc-host` (accessibility).
 //!
 //! Tree shape is a pure function of [`ChromeSnapshot`]. Window, mux, and
 //! AccessKit side effects stay in the caller. The focused viewport is one
@@ -58,7 +58,7 @@ pub(crate) struct PaneSnap {
     pub focused: bool,
 }
 
-/// Title column for a pane in the chrome tree (PT-191).
+/// Title column for a pane in the chrome tree.
 pub(crate) fn pane_working_name(title: &str, working: bool) -> String {
     if working {
         format!("{title}, working")

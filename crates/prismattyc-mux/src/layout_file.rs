@@ -55,7 +55,7 @@ pub struct SavedWindow {
 }
 
 /// Layout tree node. Leaves carry cwd and optional spawn program (not re-run).
-/// Space files also store the live foreground `command` (PT-93).
+/// Space files also store the live foreground `command`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedNode {
@@ -67,7 +67,7 @@ pub enum SavedNode {
         /// at save time. `space open` may re-run it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
-        /// Pane title set with `pmux rename-pane` (PT-128). Absent when the
+        /// Pane title set with `pmux rename-pane`. Absent when the
         /// pane had no title at save time; `space open` restores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
@@ -105,7 +105,7 @@ pub struct LayoutListEntry {
     pub panes: usize,
 }
 
-/// Named collection of sessions (PT-56). Not the runtime Space from PT-54.
+/// Named collection of sessions. Not the runtime Space.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedSpace {
     pub version: u32,
@@ -118,14 +118,14 @@ pub struct SavedSpace {
     pub saved_at_unix: u64,
     pub sessions: Vec<SavedSpaceSession>,
     /// Host tab arrangement: which sessions share a tab as panes, in tab
-    /// and pane order (PT-60). Empty means one tab per session.
+    /// and pane order. Empty means one tab per session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tabs: Vec<SavedSpaceTab>,
-    /// Index into `tabs`. Missing or 0 means the first tab (PT-66).
+    /// Index into `tabs`. Missing or 0 means the first tab.
     #[serde(default, skip_serializing_if = "crate::attach_tabs::is_zero")]
     pub active_tab: usize,
     /// Session name of the focused host pane. Missing means the first
-    /// session of the active tab (PT-66).
+    /// session of the active tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_session: Option<String>,
 }
@@ -288,9 +288,9 @@ pub struct SpaceListEntry {
 /// How to pick a leaf cwd when snapshotting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CwdSource {
-    /// `PaneSnapshot.spawn.cwd` (PT-49 layout files).
+    /// `PaneSnapshot.spawn.cwd` (layout files).
     Spawn,
-    /// Live `/proc/<pid>/cwd` when readable, else spawn cwd (PT-56 space files).
+    /// Live `/proc/<pid>/cwd` when readable, else spawn cwd (space files).
     Live,
 }
 

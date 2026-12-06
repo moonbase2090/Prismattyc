@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PT-246: render bench in the native test container (Xvfb + xdotool).
+# Render bench in the native test container (Xvfb + xdotool).
 # Host driver: tests/native/docker/run.sh render-bench
 #
 # Eight experiments. The script records per-frame cells_max/mean and
@@ -21,7 +21,7 @@ VERSION="$(prismattyc-host --version 2>/dev/null | awk '{print $2; exit}' || ech
 OUTDIR="${RENDER_BENCH_OUT:-$HOME/build/render-bench/$VERSION}"
 FONT_PX="${RENDER_BENCH_FONT_PX:-16}"
 FOOT_FONT="JetBrainsMono Nerd Font:size=${FONT_PX}"
-# Opt-in PT-240 per-frame thresholds. Off in CI until PT-243/244 land.
+# Opt-in per-frame thresholds. Off in CI.
 TARGETS="${RENDER_BENCH_TARGETS:-0}"
 PROFILE="${RENDER_BENCH_PROFILE:-unknown}"
 BINS_NOTE="${RENDER_BENCH_BINS:-}"
@@ -103,7 +103,7 @@ log_mark() {
 }
 
 # Parse render_timer=log lines after a starting line count.
-# Per-frame cells (max/mean) and blit sum — PT-240 targets are per frame.
+# Per-frame cells (max/mean) and blit sum — the targets are per frame.
 parse_metrics() {
   local from="${1:-0}"
   python3 - "$HOST_LOG" "$from" <<'PY'
@@ -163,7 +163,7 @@ print(
 PY
 }
 
-# PT-240 per-frame bars. Skip unless RENDER_BENCH_TARGETS=1.
+# Per-frame bars. Skip unless RENDER_BENCH_TARGETS=1.
 target_verdict() {
   python3 - "$1" "$2" "$TARGETS" <<'PY'
 import sys

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Staged Local Actions PR run for the 32 GiB Nexus host (PT-305).
+# Staged Local Actions PR run for the 32 GiB dogfood host.
 # Do not use one-shot `local-actions run --event pull_request` on that
 # host. This script runs light, then e2e. After each
 # local-actions run it waits for a terminal status. It does not
@@ -91,7 +91,7 @@ check_headroom() {
   if python3 "${ROOT}/scripts/mutants-gate.py" --check-host-headroom; then
     return 0
   fi
-  echo "error: reclaim did not restore headroom (PT-305) before stage ${stage}" >&2
+  echo "error: reclaim did not restore headroom before stage ${stage}" >&2
   return 1
 }
 

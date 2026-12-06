@@ -1,4 +1,4 @@
-//! Title-row label and unfocused-pane notice (PT-190).
+//! Title-row label and unfocused-pane notice.
 //!
 //! Pure decisions. Window, mux, and paint side effects stay in the caller.
 

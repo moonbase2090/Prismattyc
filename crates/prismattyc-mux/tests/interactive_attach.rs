@@ -471,8 +471,8 @@ fn interactive_full_width_row_keeps_last_column() {
 
 /// The styled-row test runs three server + attach + PTY round trips in a
 /// row; under CI CPU contention (act in Docker) one of them took longer than
-/// the usual 3 s and the assertion fired on a frame that had not arrived yet
-/// (PT-134). The budget only matters on a failing run.
+/// the usual 3 s and the assertion fired on a frame that had not arrived yet.
+/// The budget only matters on a failing run.
 const STYLED_ROW_BUDGET: Duration = Duration::from_secs(10);
 
 #[test]
@@ -526,7 +526,7 @@ fn interactive_full_width_styled_row_keeps_last_column() {
     }
 }
 
-/// PT-140: `pmux send --force` against a REAL interactive attach that holds
+/// `pmux send --force` against a REAL interactive attach that holds
 /// the lease mid-line. The forced bytes land WITHOUT a CR, so the ledger
 /// stays dirty and the attach's next key — still carrying the stale
 /// `controller` flag from before the takeover — must re-acquire instead of
@@ -1234,7 +1234,7 @@ fn attach_ctrl_backslash_n_switches_session_chrome() {
     assert!(status.success(), "attach exit {status:?}");
 }
 
-/// PT-113: TTY attach must not issue a 50 ms ReadPaneStyled cadence while
+/// TTY attach must not issue a 50 ms ReadPaneStyled cadence while
 /// the pane is idle. The count file is written on detach.
 #[test]
 fn interactive_idle_does_not_poll_readpane_styled() {
@@ -1482,7 +1482,7 @@ fn resize_transport_failure_logs_request_error() {
     );
 }
 
-/// PT-200: a smaller TTY attach shrinks the pane; detach restores host size.
+/// A smaller TTY attach shrinks the pane; detach restores host size.
 #[test]
 fn attach_then_detach_restores_host_geometry() {
     let socket = socket_path();
@@ -1572,7 +1572,7 @@ fn geometry_changed_after(client: &mut TestClient, after: u64) -> (u64, usize) {
     }
 }
 
-/// PT-200 review: two real TTY attaches — latest wins, keystrokes do not storm.
+/// Two real TTY attaches — latest wins, keystrokes do not storm.
 #[test]
 fn two_tty_latest_wins_without_resize_storm() {
     let socket = socket_path();

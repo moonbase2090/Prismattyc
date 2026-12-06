@@ -380,7 +380,7 @@ fn even_along(leaves: &[PaneId], axis: Axis) -> Result<PaneLayout, GeometryError
     }
 }
 
-/// Named window arrangement (PT-132). Rebuilds the split tree from the
+/// Named window arrangement. Rebuilds the split tree from the
 /// current leaf order. `main` is the focused pane for main-vertical /
 /// main-horizontal; ignored for even/grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

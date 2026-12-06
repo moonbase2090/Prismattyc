@@ -1564,7 +1564,7 @@ mod tests {
     #[test]
     fn ensure_template_writes_missing_file_once() {
         let dir = std::env::temp_dir().join(format!(
-            "pt-179-ensure-template-{}-{}",
+            "ensure-template-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1691,7 +1691,7 @@ mod tests {
 
     fn load_from_str(raw: &str) -> ConfigFile {
         let dir = std::env::temp_dir().join(format!(
-            "pt-84-template-{}-{}",
+            "config-template-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

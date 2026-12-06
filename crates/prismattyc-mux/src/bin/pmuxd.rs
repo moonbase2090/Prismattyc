@@ -330,8 +330,14 @@ fn main() -> Result<()> {
         },
     ) {
         Ok(decision) => {
-            if decision != prismattyc_mux::update_record::Decision::Normal {
-                eprintln!("pmuxd: pending update: {decision}");
+            use prismattyc_mux::update_record::{self, Decision, Loaded};
+            match (&decision, update_record::load(&cli.socket)) {
+                (Decision::Normal, _) => {}
+                (Decision::Trial, Loaded::Record(record)) => eprintln!(
+                    "pmuxd: pending update: {decision}; {}",
+                    update_record::protection(&record)
+                ),
+                _ => eprintln!("pmuxd: pending update: {decision}"),
             }
             decision
         }

@@ -1,0 +1,542 @@
+//! The pending-update record: what a live update of the pmux server has done
+//! so far, kept on disk so an update cut off halfway is finished or undone on
+//! the next start instead of being forgotten.
+//!
+//! The record is `{stem}.update-pending.json` beside the control socket. The
+//! updater writes it before it asks the running server to hand over, moves it
+//! through its phases (`installed`, `trial`, then `committed` or
+//! `rolled_back`) and deletes it once the result is reported. Every write is
+//! durable: a temporary file is written and synced, renamed over the record,
+//! and the directory is synced, so a crash leaves either the old record or
+//! the new one.
+//!
+//! Every server start reads the record and turns it into a [`Decision`] with
+//! [`decide`], a pure function of the record and the start.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// The record format this build writes and acts on. A start never acts on a
+/// record in another format: a newer pmux may have meant something else.
+pub const FORMAT: u32 = 1;
+
+const SUFFIX: &str = ".update-pending.json";
+
+static WRITE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// How far a live update has gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// The new release is installed; the running server is untouched.
+    Installed,
+    /// The running server was asked to hand over to the new release, which
+    /// has not yet been found healthy.
+    Trial,
+    /// The new release took over and was found healthy.
+    Committed,
+    /// The previous release took the sessions back.
+    RolledBack,
+}
+
+/// One live update in flight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub format: u32,
+    /// The version of the server that was running before the update.
+    pub from_version: String,
+    /// The version the update moves to.
+    pub to_version: String,
+    pub phase: Phase,
+    /// When the current trial must be decided by, in milliseconds since the
+    /// Unix epoch. Set when the trial starts.
+    #[serde(default)]
+    pub trial_deadline_ms: Option<u64>,
+    /// Starts of the new release after the first trial was cut off.
+    #[serde(default)]
+    pub attempts: u32,
+    /// The workspace saved before the hand-over, to restore from, when the
+    /// updater wrote one.
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+}
+
+impl Record {
+    /// A record for an update from `from_version` to `to_version` whose
+    /// sessions were saved to `workspace`, if anywhere.
+    #[must_use]
+    pub fn new(from_version: &str, to_version: &str, workspace: Option<PathBuf>) -> Self {
+        Self {
+            format: FORMAT,
+            from_version: from_version.to_owned(),
+            to_version: to_version.to_owned(),
+            phase: Phase::Installed,
+            trial_deadline_ms: None,
+            attempts: 0,
+            workspace,
+        }
+    }
+}
+
+/// Milliseconds since the Unix epoch, for [`Record::trial_deadline_ms`].
+#[must_use]
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// What a start found on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Loaded {
+    Missing,
+    Record(Record),
+    /// The record could not be read, or is in another format. It is left in
+    /// place and never acted on.
+    Unreadable(String),
+}
+
+/// `{stem}.update-pending.json` beside the control socket.
+#[must_use]
+pub fn path(socket: &Path) -> PathBuf {
+    let mut file = socket.file_stem().map_or_else(
+        || std::ffi::OsString::from("prism"),
+        std::ffi::OsStr::to_os_string,
+    );
+    file.push(SUFFIX);
+    match socket.parent() {
+        Some(dir) => dir.join(file),
+        None => PathBuf::from(file),
+    }
+}
+
+/// Read the record for the server on `socket`.
+#[must_use]
+pub fn load(socket: &Path) -> Loaded {
+    let path = path(socket);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
+        Err(error) => return Loaded::Unreadable(format!("read {}: {error}", path.display())),
+    };
+    #[derive(Deserialize)]
+    struct Format {
+        format: u32,
+    }
+    match serde_json::from_slice::<Format>(&bytes) {
+        Ok(Format { format: FORMAT }) => {}
+        Ok(Format { format }) => {
+            return Loaded::Unreadable(format!(
+                "{} is in format {format}; this pmux reads format {FORMAT}",
+                path.display()
+            ))
+        }
+        Err(error) => return Loaded::Unreadable(format!("{}: {error}", path.display())),
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(record) => Loaded::Record(record),
+        Err(error) => Loaded::Unreadable(format!("{}: {error}", path.display())),
+    }
+}
+
+/// Write `record` durably for the server on `socket`.
+pub fn write(socket: &Path, record: &Record) -> Result<()> {
+    let path = path(socket);
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut bytes = serde_json::to_vec_pretty(record).context("serialize the update record")?;
+    bytes.push(b'\n');
+    let name = path
+        .file_name()
+        .map_or_else(Default::default, |name| name.to_string_lossy());
+    let temporary = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        WRITE_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = crate::private_fs::open(
+            &temporary,
+            fs::OpenOptions::new().write(true).create_new(true),
+        )
+        .with_context(|| format!("write {}", temporary.display()))?;
+        file.write_all(&bytes)
+            .with_context(|| format!("write {}", temporary.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync {}", temporary.display()))?;
+        drop(file);
+        crate::platform::replace_file(&temporary, &path)
+            .with_context(|| format!("replace {}", path.display()))?;
+        crate::platform::sync_directory(dir)
+            .with_context(|| format!("sync directory {}", dir.display()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Delete the record for the server on `socket`, durably. A missing record
+/// is not an error.
+pub fn remove(socket: &Path) -> Result<()> {
+    let path = path(socket);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("remove {}", path.display())),
+    }
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        crate::platform::sync_directory(dir)
+            .with_context(|| format!("sync directory {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// The server start that reads the record.
+#[derive(Debug, Clone, Copy)]
+pub struct Start<'a> {
+    /// The version of the starting server.
+    pub version: &'a str,
+    /// Whether it took the running panes over from another server, as a live
+    /// update does, rather than starting fresh.
+    pub adopted: bool,
+}
+
+/// What a start does with the record it found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// No update in flight.
+    Normal,
+    /// The update stopped before the running server was touched: drop the
+    /// record. The new release stays installed for the next update.
+    Discard,
+    /// The update finished (`committed` or `rolled_back`) and the updater did
+    /// not get to delete the record: drop it.
+    Clear,
+    /// This server is the new release taking over in a trial: it commits when
+    /// healthy.
+    Trial,
+    /// The trial was cut off with no server left (the machine stopped, or the
+    /// user logged out) and this is the new release starting fresh: try it
+    /// once more, restoring from the saved workspace.
+    Retry,
+    /// The new release was already retried, and is starting fresh again: go
+    /// back to the previous release and restore the saved workspace there.
+    RollBack,
+    /// This server is the previous release after a trial: the update was
+    /// rolled back.
+    RolledBack,
+    /// The record cannot be acted on safely (unreadable, another format, or
+    /// for versions other than this one): leave it and say why.
+    Keep(String),
+}
+
+/// Decide what the start in `start` does with what it `found`.
+#[must_use]
+pub fn decide(found: &Loaded, start: Start<'_>) -> Decision {
+    let record = match found {
+        Loaded::Missing => return Decision::Normal,
+        Loaded::Unreadable(why) => return Decision::Keep(why.clone()),
+        Loaded::Record(record) => record,
+    };
+    match record.phase {
+        Phase::Installed => Decision::Discard,
+        Phase::Committed | Phase::RolledBack => Decision::Clear,
+        Phase::Trial if start.version == record.to_version => {
+            if start.adopted {
+                Decision::Trial
+            } else if record.attempts == 0 {
+                Decision::Retry
+            } else {
+                Decision::RollBack
+            }
+        }
+        Phase::Trial if start.version == record.from_version => Decision::RolledBack,
+        Phase::Trial => Decision::Keep(format!(
+            "an update from {} to {} is in trial, and this server is {}",
+            record.from_version, record.to_version, start.version
+        )),
+    }
+}
+
+impl std::fmt::Display for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Normal => write!(f, "no update in flight"),
+            Self::Discard => write!(
+                f,
+                "an update stopped before the server was touched; its record was dropped"
+            ),
+            Self::Clear => write!(f, "a finished update's record was dropped"),
+            Self::Trial => write!(f, "this server is the new release in trial"),
+            Self::Retry => write!(
+                f,
+                "an update's trial was cut off; this start is its one retry"
+            ),
+            Self::RollBack => write!(
+                f,
+                "the new release was already retried; the update is to be rolled back (record kept)"
+            ),
+            Self::RolledBack => write!(f, "the previous release is serving again (record kept)"),
+            Self::Keep(why) => write!(f, "the update record was left as it is: {why}"),
+        }
+    }
+}
+
+/// Read the record at a server start, act on what this release acts on, and
+/// return what was decided.
+///
+/// A start drops the record on [`Decision::Discard`] and [`Decision::Clear`],
+/// and on [`Decision::Retry`] counts the attempt durably before it goes on,
+/// so a second cut-off start rolls back instead of retrying again. Every
+/// other decision leaves the record as it is.
+pub fn on_start(socket: &Path, start: Start<'_>) -> Result<Decision> {
+    let found = load(socket);
+    let decision = decide(&found, start);
+    match (&decision, found) {
+        (Decision::Discard | Decision::Clear, _) => remove(socket)?,
+        (Decision::Retry, Loaded::Record(mut record)) => {
+            record.attempts += 1;
+            write(socket, &record)?;
+        }
+        _ => {}
+    }
+    Ok(decision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pmux-update-record-{name}-{}-{}",
+            std::process::id(),
+            WRITE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn record(phase: Phase, attempts: u32) -> Record {
+        Record {
+            phase,
+            attempts,
+            trial_deadline_ms: Some(1_000),
+            ..Record::new(
+                "0.3.89",
+                "0.3.90",
+                Some(PathBuf::from("/saved/update-workspace.json")),
+            )
+        }
+    }
+
+    #[test]
+    fn the_record_sits_beside_the_socket_under_its_stem() {
+        assert_eq!(
+            path(Path::new("/run/pmux/work.sock")),
+            PathBuf::from("/run/pmux/work.update-pending.json")
+        );
+        assert_eq!(
+            path(Path::new("prism.sock")),
+            PathBuf::from("prism.update-pending.json")
+        );
+    }
+
+    #[test]
+    fn a_written_record_reads_back_and_each_write_replaces_it_whole() {
+        let dir = scratch("round-trip");
+        let socket = dir.join("work.sock");
+        assert_eq!(load(&socket), Loaded::Missing);
+        let mut written = record(Phase::Installed, 0);
+        write(&socket, &written).unwrap();
+        assert_eq!(load(&socket), Loaded::Record(written.clone()));
+        written.phase = Phase::Trial;
+        written.attempts = 1;
+        write(&socket, &written).unwrap();
+        assert_eq!(load(&socket), Loaded::Record(written));
+        // Only the record is left: no temporary file survives a write.
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("work.update-pending.json")]
+        );
+        remove(&socket).unwrap();
+        assert_eq!(load(&socket), Loaded::Missing);
+        // Removing a record that is gone is fine.
+        remove(&socket).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_kept_and_never_acted_on() {
+        let dir = scratch("unreadable");
+        let socket = dir.join("work.sock");
+        let start = Start {
+            version: "0.3.90",
+            adopted: false,
+        };
+        for (bytes, why) in [
+            (b"{ not json".to_vec(), "work.update-pending.json"),
+            (
+                br#"{"format":2,"phase":"trial"}"#.to_vec(),
+                "in format 2; this pmux reads format 1",
+            ),
+            (br#"{"format":1,"phase":"trial"}"#.to_vec(), "missing field"),
+        ] {
+            fs::write(path(&socket), &bytes).unwrap();
+            let Decision::Keep(reason) = decide(&load(&socket), start) else {
+                panic!("acted on {}", String::from_utf8_lossy(&bytes));
+            };
+            assert!(reason.contains(why), "{reason}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_start_decides_from_the_phase_the_attempts_and_its_own_version() {
+        let new = Start {
+            version: "0.3.90",
+            adopted: false,
+        };
+        let new_adopted = Start {
+            version: "0.3.90",
+            adopted: true,
+        };
+        let previous = Start {
+            version: "0.3.89",
+            adopted: false,
+        };
+        let previous_adopted = Start {
+            version: "0.3.89",
+            adopted: true,
+        };
+        let other = Start {
+            version: "0.4.0",
+            adopted: false,
+        };
+        let found = |phase, attempts| Loaded::Record(record(phase, attempts));
+        let table = [
+            // No update in flight.
+            (Loaded::Missing, new, Decision::Normal),
+            (Loaded::Missing, new_adopted, Decision::Normal),
+            // Stopped before the server was touched, whoever starts.
+            (found(Phase::Installed, 0), new, Decision::Discard),
+            (found(Phase::Installed, 0), previous, Decision::Discard),
+            (found(Phase::Installed, 0), new_adopted, Decision::Discard),
+            // Finished, and the updater did not get to delete the record.
+            (found(Phase::Committed, 0), new, Decision::Clear),
+            (found(Phase::RolledBack, 0), previous, Decision::Clear),
+            // The new release taking the panes over is the trial.
+            (found(Phase::Trial, 0), new_adopted, Decision::Trial),
+            (found(Phase::Trial, 1), new_adopted, Decision::Trial),
+            // Cut off with no server left (the machine stopped): the new
+            // release gets one more try from the snapshot, then rolls back.
+            (found(Phase::Trial, 0), new, Decision::Retry),
+            (found(Phase::Trial, 1), new, Decision::RollBack),
+            (found(Phase::Trial, 3), new, Decision::RollBack),
+            // The previous release is serving again.
+            (found(Phase::Trial, 0), previous, Decision::RolledBack),
+            (
+                found(Phase::Trial, 1),
+                previous_adopted,
+                Decision::RolledBack,
+            ),
+        ];
+        for (found, start, expected) in table {
+            assert_eq!(decide(&found, start), expected, "{found:?} at {start:?}");
+        }
+        // A third version never acts on another update's trial.
+        let Decision::Keep(reason) = decide(&found(Phase::Trial, 0), other) else {
+            panic!("a third version acted on the trial");
+        };
+        assert!(reason.contains("from 0.3.89 to 0.3.90"), "{reason}");
+        assert!(reason.contains("this server is 0.4.0"), "{reason}");
+    }
+
+    #[test]
+    fn a_start_drops_finished_records_and_leaves_the_rest() {
+        let dir = scratch("on-start");
+        let socket = dir.join("work.sock");
+        let fresh = Start {
+            version: "0.3.90",
+            adopted: false,
+        };
+        for (phase, start, expected, kept) in [
+            (Phase::Installed, fresh, Decision::Discard, false),
+            (Phase::Committed, fresh, Decision::Clear, false),
+            (Phase::RolledBack, fresh, Decision::Clear, false),
+            (
+                Phase::Trial,
+                Start {
+                    version: "0.3.90",
+                    adopted: true,
+                },
+                Decision::Trial,
+                true,
+            ),
+            (
+                Phase::Trial,
+                Start {
+                    version: "0.3.89",
+                    adopted: false,
+                },
+                Decision::RolledBack,
+                true,
+            ),
+        ] {
+            let written = record(phase, 0);
+            write(&socket, &written).unwrap();
+            assert_eq!(on_start(&socket, start).unwrap(), expected, "{phase:?}");
+            let after = load(&socket);
+            if kept {
+                assert_eq!(after, Loaded::Record(written), "{phase:?}");
+            } else {
+                assert_eq!(after, Loaded::Missing, "{phase:?}");
+            }
+        }
+        // No record: nothing is written.
+        remove(&socket).unwrap();
+        assert_eq!(on_start(&socket, fresh).unwrap(), Decision::Normal);
+        assert_eq!(load(&socket), Loaded::Missing);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_trial_cut_off_twice_retries_once_then_rolls_back() {
+        // The machine stopped during the trial, so no server is left, and
+        // the new release starts fresh. The first start retries and counts
+        // it before going on; a second cut-off start rolls back.
+        let dir = scratch("cut-off");
+        let socket = dir.join("work.sock");
+        write(&socket, &record(Phase::Trial, 0)).unwrap();
+        let fresh = Start {
+            version: "0.3.90",
+            adopted: false,
+        };
+        assert_eq!(on_start(&socket, fresh).unwrap(), Decision::Retry);
+        let Loaded::Record(after_retry) = load(&socket) else {
+            panic!("the retry dropped the record");
+        };
+        assert_eq!(after_retry.attempts, 1);
+        assert_eq!(after_retry.phase, Phase::Trial);
+        assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
+        assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
+        // Rolling back is not done here, so the record stays for it.
+        assert_eq!(load(&socket), Loaded::Record(after_retry));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

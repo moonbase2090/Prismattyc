@@ -3,6 +3,7 @@
 //! reads, sends one event, and asserts what the handler changed.
 
 use super::*;
+use winit::event::TouchPhase;
 use winit::platform::x11::EventLoopBuilderExtX11;
 
 const CHILD_ENV: &str = "PRISMATTYC_RENDER_TEST_CHILD";
@@ -187,6 +188,17 @@ fn modifier_chord_shows_the_footer(app: &mut App, event_loop: &ActiveEventLoop, 
     assert!(!h.dirty, "a change that is not the chord does not repaint");
 }
 
+/// A touch from finger `id`, at one point of the window.
+fn finger(id: u64, phase: TouchPhase) -> winit::event::Touch {
+    winit::event::Touch {
+        device_id: winit::event::DeviceId::dummy(),
+        phase,
+        location: winit::dpi::PhysicalPosition::new(40.0, 40.0),
+        force: None,
+        id,
+    }
+}
+
 fn focus_loss_drops_held_state(app: &mut App, event_loop: &ActiveEventLoop, id: WindowId) {
     let h = host(app, id);
     quiet(h);
@@ -196,6 +208,8 @@ fn focus_loss_drops_held_state(app: &mut App, event_loop: &ActiveEventLoop, id: 
     h.left_button_down = true;
     h.suppress_left_release = true;
     h.window_focused = true;
+    // A finger is down, and its lift will never come here.
+    h.touch_tap.on_touch(&finger(7, TouchPhase::Started), 20.0);
     app.window_event(event_loop, id, WindowEvent::Focused(false));
     let h = host(app, id);
     assert!(!h.window_focused);
@@ -209,6 +223,14 @@ fn focus_loss_drops_held_state(app: &mut App, event_loop: &ActiveEventLoop, id: 
         "a button held while focus left is dropped"
     );
     assert!(!h.suppress_left_release);
+    h.touch_tap.on_touch(&finger(8, TouchPhase::Started), 20.0);
+    assert_eq!(
+        h.touch_tap
+            .on_touch(&finger(8, TouchPhase::Ended), 20.0)
+            .len(),
+        3,
+        "a finger down when focus left is forgotten, so the next tap clicks"
+    );
 
     h.dirty = false;
     app.window_event(event_loop, id, WindowEvent::Focused(true));

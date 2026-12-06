@@ -201,7 +201,8 @@ fn a_build_tree_server_is_updated_with_limited_protection_and_says_so() {
 }
 
 /// Install this build as the managed release, as the updater lays it out:
-/// the real `pmux` and `pmuxd`, and the other core binaries, with digests.
+/// `pmux` and `pmuxd` that run this build, the other core binaries, and
+/// their digests.
 #[cfg(not(target_os = "macos"))]
 fn install_this_build(root: &Root) -> PathBuf {
     use sha2::{Digest, Sha256};
@@ -212,12 +213,14 @@ fn install_this_build(root: &Root) -> PathBuf {
     let mut digests = serde_json::Map::new();
     for binary in prismattyc_mux::release_update::BINARIES {
         let path = directory.join(binary);
-        match binary {
-            "pmux" => std::fs::copy(env!("CARGO_BIN_EXE_pmux"), &path).map(drop),
-            "pmuxd" => std::fs::copy(env!("CARGO_BIN_EXE_pmuxd"), &path).map(drop),
-            _ => std::fs::write(&path, format!("#!/bin/sh\necho {binary} {VERSION}\n")),
-        }
-        .unwrap();
+        // The real programs run through small launchers, as the hand-over
+        // only needs them to start; a launcher hashes in no time.
+        let body = match binary {
+            "pmux" => format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_pmux")),
+            "pmuxd" => format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_pmuxd")),
+            _ => format!("#!/bin/sh\necho {binary} {VERSION}\n"),
+        };
+        std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let digest = format!("sha256:{:x}", Sha256::digest(std::fs::read(&path).unwrap()));
         digests.insert(binary.into(), digest.into());

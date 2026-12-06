@@ -600,6 +600,110 @@ impl Action {
         }
     }
 
+    /// Human-readable Sentence-case label for the command palette and settings.
+    pub fn title(self) -> String {
+        match self {
+            Action::SplitRight => "Split right".into(),
+            Action::SplitDown => "Split down".into(),
+            Action::ClosePane => "Close pane".into(),
+            Action::Detach => "Detach".into(),
+            Action::FocusLeft => "Focus left".into(),
+            Action::FocusRight => "Focus right".into(),
+            Action::FocusUp => "Focus up".into(),
+            Action::FocusDown => "Focus down".into(),
+            Action::FocusBorderNext => "Focus border next".into(),
+            Action::FocusBorderPrev => "Focus border previous".into(),
+            Action::BarColorNext => "Bar color next".into(),
+            Action::BarColorPrev => "Bar color previous".into(),
+            Action::SwapPanePrev => "Swap pane previous".into(),
+            Action::SwapPaneNext => "Swap pane next".into(),
+            Action::RotatePanes => "Rotate panes".into(),
+            Action::RotatePanesBack => "Rotate panes back".into(),
+            Action::FocusLastPane => "Focus last pane".into(),
+            Action::LastTab => "Last tab".into(),
+            Action::NewTab => "New tab".into(),
+            Action::GoToDirectory => "Go to directory".into(),
+            Action::NewBlankTab => "New blank tab".into(),
+            Action::NewSessionTab => "New session tab".into(),
+            Action::BlankSplitRight => "Blank split right".into(),
+            Action::BlankSplitDown => "Blank split down".into(),
+            Action::SessionSplitRight => "Session split right".into(),
+            Action::SessionSplitDown => "Session split down".into(),
+            Action::TerminalSwitcher => "Terminal switcher".into(),
+            Action::StartServer => "Start server".into(),
+            Action::StopServer => "Stop server".into(),
+            Action::AttachSession => "Attach session".into(),
+            Action::AgentMessages => "Agent messages".into(),
+            Action::ActivityMonitor => "Activity Monitor".into(),
+            Action::JumpNeedsYou => "Jump to needs you".into(),
+            Action::UpdateRestart => "Update and restart".into(),
+            Action::PluginsCheck => "Check plug-ins".into(),
+            Action::PluginsUpdate => "Update plug-ins".into(),
+            Action::RecentMessages => "Recent messages".into(),
+            Action::CloseTab => "Close tab".into(),
+            Action::RenameTab => "Rename tab".into(),
+            Action::RenamePane => "Rename pane".into(),
+            Action::PrevTab => "Previous tab".into(),
+            Action::NextTab => "Next tab".into(),
+            Action::TabOverview => "Tab overview".into(),
+            Action::SelectTab(n) => format!("Select tab {n}"),
+            Action::MovePanePrevTab => "Move pane to previous tab".into(),
+            Action::MovePaneNextTab => "Move pane to next tab".into(),
+            Action::BreakPane => "Break pane".into(),
+            Action::JoinPane => "Join pane".into(),
+            Action::MoveTabLeft => "Move tab left".into(),
+            Action::MoveTabRight => "Move tab right".into(),
+            Action::Layout(n) => format!("Layout {n}"),
+            Action::PresetSingle => "Preset single".into(),
+            Action::PresetSplitH => "Preset split horizontal".into(),
+            Action::PresetSplitV => "Preset split vertical".into(),
+            Action::PresetGrid => "Preset grid".into(),
+            Action::PresetMainVertical => "Preset main vertical".into(),
+            Action::PresetMainHorizontal => "Preset main horizontal".into(),
+            Action::ArrangeSingle => "Arrange single".into(),
+            Action::ArrangeSplit => "Arrange split".into(),
+            Action::ArrangeGrid => "Arrange grid".into(),
+            Action::ZoomPane => "Zoom pane".into(),
+            Action::FloatPane => "Float pane".into(),
+            Action::ResizeFloat(0) => "Resize float wider".into(),
+            Action::ResizeFloat(1) => "Resize float narrower".into(),
+            Action::ResizeFloat(2) => "Resize float taller".into(),
+            Action::ResizeFloat(_) => "Resize float shorter".into(),
+            Action::NewWindow => "New window".into(),
+            Action::Quit => "Quit".into(),
+            Action::OpenConfig => "Open config".into(),
+            Action::CommandPalette => "Command palette".into(),
+            Action::PaletteFilterNext => "Palette filter next".into(),
+            Action::PaletteFilterPrev => "Palette filter previous".into(),
+            Action::ThemePicker => "Theme picker".into(),
+            Action::OpenSpace => "Open space".into(),
+            Action::DeleteSpace => "Delete space".into(),
+            Action::MovePaneToSpace => "Move pane to space".into(),
+            Action::SpaceRailFocus => "Space rail focus".into(),
+            Action::SpaceRailContextMenu => "Space rail context menu".into(),
+            Action::SpaceSettings => "Space settings".into(),
+            Action::UndoSpaceChange => "Undo space change".into(),
+            Action::SpaceRailNext => "Space rail next".into(),
+            Action::SpaceRailPrev => "Space rail previous".into(),
+            Action::SaveSpace => "Save space".into(),
+            Action::Find => "Find".into(),
+            Action::ClearScrollback => "Clear scrollback".into(),
+            Action::IncreaseFontSize => "Increase font size".into(),
+            Action::DecreaseFontSize => "Decrease font size".into(),
+            Action::ResetFontSize => "Reset font size".into(),
+            Action::Walkthrough => "Walkthrough".into(),
+            Action::WalkthroughReset => "Walkthrough reset".into(),
+            Action::Copy => "Copy".into(),
+            Action::Paste => "Paste".into(),
+            Action::SelectAll => "Select all".into(),
+            Action::ScrollLineUp => "Scroll line up".into(),
+            Action::ScrollLineDown => "Scroll line down".into(),
+            Action::Transparency => "Transparency".into(),
+            Action::ChromeLayout => "Chrome layout".into(),
+            Action::SidebarCollapse => "Sidebar collapse".into(),
+        }
+    }
+
     /// Parse a `[keys]` name.
     pub fn from_name(name: &str) -> Option<Action> {
         Action::all().into_iter().find(|a| a.name() == name)
@@ -2189,5 +2293,24 @@ mod detail_contract_tests {
         }
         assert_eq!(unshift('A'), 'a');
         assert_eq!(unshift('é'), 'é');
+    }
+
+    #[test]
+    fn every_action_has_sentence_case_human_title() {
+        for action in Action::all() {
+            let title = action.title();
+            assert!(!title.is_empty(), "{} has empty title", action.name());
+            assert!(
+                !title.contains('_'),
+                "{} title {title:?} must not contain underscores",
+                action.name()
+            );
+            let first = title.chars().next().expect("non-empty title");
+            assert!(
+                first.is_uppercase(),
+                "{} title {title:?} must start with an uppercase letter",
+                action.name()
+            );
+        }
     }
 }

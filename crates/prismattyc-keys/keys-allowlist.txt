@@ -47,7 +47,17 @@ crates/prismattyc-host/src/main.rs	terminal_action	permanent	the keymap dispatch
 crates/prismattyc-host/src/main.rs	extend_motion	permanent	maps a terminal action to a selection motion; matches no key events
 crates/prismattyc-host/src/main.rs	handle_selection_key	permanent	passes the event's physical key to the terminal context
 crates/prismattyc-host/src/main.rs	clear_guest_alt_selection_for_key	permanent	classifies modifier-only events so a selection survives them
-crates/prismattyc-host/src/main.rs	window_event	permanent	event conversion only: Escape spellings, modifier state for mouse reports, the Ctrl+Shift chord footer, and passing events to the keymap and pointer contexts
+crates/prismattyc-host/src/window_events.rs	on_keyboard_input	permanent	event conversion only: one spelling of Escape, then the event passes to the keymap stages
+crates/prismattyc-host/src/window_events.rs	key_to_prompt	permanent	passes the event to the prompt context; typed name text goes to the prompt
+crates/prismattyc-host/src/window_events.rs	key_to_binding	permanent	passes the event to the global keymap and the terminal context for the paste fallback
+crates/prismattyc-host/src/window_events.rs	on_modifiers_changed	permanent	the Ctrl+Shift chord footer: display only
+crates/prismattyc-host/src/window_events.rs	track_modifier_keys	permanent	event normalisation: folds modifier keys into modifier state for the chord footer
+crates/prismattyc-host/src/window_events.rs	splash_key	permanent	passes the event to the splash context
+crates/prismattyc-host/src/window_events.rs	key_to_terminal	permanent	passes the event to the terminal context, key_sends chords and the byte encoder of the terminal program
+crates/prismattyc-host/src/window_events.rs	report_button_to_app	permanent	modifier state for mouse reports to the terminal program
+crates/prismattyc-host/src/window_events.rs	report_motion_to_app	permanent	modifier state for mouse reports to the terminal program
+crates/prismattyc-host/src/window_events.rs	wheel_report_to_pane	permanent	modifier state for mouse reports to the terminal program
+crates/prismattyc-host/src/window_events.rs	wheel_report_to_focused	permanent	modifier state for mouse reports to the terminal program
 crates/prismattyc-host/src/palette.rs	is_escape	permanent	event normalisation: Escape delivered as its control character
 crates/prismattyc-host/src/palette.rs	typed_character_key	permanent	chooses the typed character for query text
 crates/prismattyc-host/src/render_diagnostics.rs	publish_render_status	permanent	reports modifier state in render status; display only

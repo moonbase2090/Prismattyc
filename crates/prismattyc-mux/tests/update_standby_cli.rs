@@ -1,0 +1,569 @@
+//! The live update's standby through the real server and CLI: a new server
+//! that fails its trial is rolled back by the standby, and the previous
+//! release serves the same panes with the same programs. A healthy new
+//! server commits, and the standby stands down.
+//!
+//! Faults are injected with the debug-only `PMUX_TEST_UPDATE_FAULT`, set on
+//! the server before the update. They act only while the update is in
+//! trial, so the server before it and the previous release after a rollback
+//! run normally.
+#![cfg(unix)]
+
+mod support;
+
+use std::io::BufRead;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use prismattyc_mux::update_record::{self, Loaded};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A short trial deadline, so a hung trial is decided quickly.
+const SHORT_TRIAL_MS: &str = "3000";
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pmux-standby-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["home", "config", "data", "run"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host = root.join("host-stub");
+        std::fs::write(&host, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self(root)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.0.join("run").join("pmux.sock")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn updates(&self) -> PathBuf {
+        self.0.join("data").join("prismattyc").join("updates")
+    }
+
+    fn isolate(&self, command: &mut Command) {
+        support::clear_command_env(command);
+        command
+            .env("PRISMATTYC_HOST", self.0.join("host-stub"))
+            .env("HOME", self.0.join("home"))
+            .env("XDG_CONFIG_HOME", self.0.join("config"))
+            .env("XDG_DATA_HOME", self.0.join("data"))
+            .env("XDG_RUNTIME_DIR", self.0.join("run"))
+            .env("PRISMATTYC_CONFIG", self.0.join("config/prismattyc.toml"))
+            .env("PRISMATTYC_NO_LOGIN_SERVICE", "1")
+            .env_remove("PMUX_AGENT")
+            .env_remove("PRISMATTYC_PANE_ID");
+    }
+
+    /// Start pmuxd with `faults` for its update's trial, and wait until it
+    /// says it is ready.
+    fn start(&self, faults: Option<&str>) -> Child {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pmuxd"));
+        self.isolate(&mut command);
+        if let Some(faults) = faults {
+            command.env(prismattyc_mux::update_fault::VAR, faults);
+        }
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.0.join("pmuxd.stderr"))
+            .unwrap();
+        let mut child = prismattyc_process::spawn(
+            command
+                .arg("--socket")
+                .arg(self.socket())
+                .args(["--", "/bin/sh", "-c", "exec sleep 999"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(stderr),
+        )
+        .expect("spawn pmuxd");
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(
+            ready.trim_end(),
+            self.socket().display().to_string(),
+            "{}",
+            self.log()
+        );
+        child
+    }
+
+    fn pmux_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut command = prismattyc_process::capture_command(env!("CARGO_BIN_EXE_pmux"));
+        self.isolate(&mut command);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command
+            .arg("--socket")
+            .arg(self.socket())
+            .args(args)
+            .stdin(Stdio::null());
+        prismattyc_process::spawn(&mut command)
+            .and_then(Child::wait_with_output)
+            .expect("run pmux")
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.pmux_with(args, &[]);
+        assert!(
+            output.status.success(),
+            "pmux {args:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            self.log()
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Restart the server as an update does, with a short trial deadline.
+    /// Returns the daemon's result and the restart's stderr.
+    fn restart(&self) -> (serde_json::Value, String) {
+        let output = self.pmux_with(
+            &["restart", "--daemon"],
+            &[("PMUX_TEST_TRIAL_DEADLINE_MS", SHORT_TRIAL_MS)],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (daemon(&stdout, &stderr), stderr)
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.0.join("pmuxd.stderr")).unwrap_or_default()
+    }
+
+    /// The process id of the program in `session`'s pane, from `pmux ls`.
+    fn program_pid(&self, session: &str) -> u32 {
+        let listing = self.ok(&["ls"]);
+        let mut lines = listing
+            .lines()
+            .skip_while(|line| !line.starts_with(&format!("session {session} ")));
+        lines
+            .find_map(|line| {
+                let (_, after) = line.split_once("(pid ")?;
+                after.split(')').next()?.parse().ok()
+            })
+            .unwrap_or_else(|| panic!("no program pid for {session}:\n{listing}"))
+    }
+
+    /// `session`'s screen and scrollback.
+    fn screen(&self, session: &str) -> String {
+        self.ok(&["save-buffer", session, "-", "--history"])
+    }
+
+    /// Start `session` running a program that prints `marker`, says it did
+    /// through a FIFO, and then echoes each line it reads to a second FIFO
+    /// (see [`Root::takes_input`]). Returns once the marker is printed.
+    fn session_with_marker(&self, session: &str, marker: &str) {
+        let fifo = self.0.join(format!("{session}.ready"));
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads the path only.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (sent, ready) = std::sync::mpsc::channel();
+        let reader = fifo.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if let Ok(file) = std::fs::File::open(&reader) {
+                let _ = std::io::BufReader::new(file).read_line(&mut line);
+            }
+            let _ = sent.send(line);
+        });
+        let input = self.0.join(format!("{session}.input"));
+        let input_path = std::ffi::CString::new(input.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads the path only.
+        assert_eq!(unsafe { libc::mkfifo(input_path.as_ptr(), 0o600) }, 0);
+        let script = format!(
+            "printf '%s\\n' {marker}; printf 'ready\\n' > '{}'; \
+             while read -r line; do printf 'got %s\\n' \"$line\" > '{}'; done",
+            fifo.display(),
+            input.display()
+        );
+        self.ok(&["new", "--no-attach", session, "/bin/sh", "-c", &script]);
+        let line = ready
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{session} never printed its marker"));
+        assert_eq!(line.trim(), "ready");
+    }
+}
+
+impl Root {
+    /// Type `text` into `session` and wait for its program to read it.
+    fn takes_input(&self, session: &str, text: &str) {
+        let input = self.0.join(format!("{session}.input"));
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if let Ok(file) = std::fs::File::open(&input) {
+                let _ = std::io::BufReader::new(file).read_line(&mut line);
+            }
+            let _ = sent.send(line);
+        });
+        let listing = self.ok(&["ls"]);
+        let pane = listing
+            .lines()
+            .skip_while(|line| !line.starts_with(&format!("session {session} ")))
+            .find_map(|line| line.trim_start().strip_prefix("pane ")?.split(' ').next())
+            .unwrap_or_else(|| panic!("no pane for {session}:\n{listing}"))
+            .to_owned();
+        self.ok(&["send", &pane, text, "--enter", "--force"]);
+        let line = got
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{session} never read its input\n{}", self.log()));
+        assert_eq!(line.trim(), format!("got {text}"));
+    }
+}
+
+impl Root {
+    /// Wait for this update's standby to exit, as it does once the update
+    /// committed: it must not outlive the trial.
+    fn standby_stands_down(&self) {
+        let log = self.log();
+        let pid: libc::pid_t = log
+            .split("started the update standby (pid ")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(|| panic!("no standby pid in the log:\n{log}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Each look also asks the server for its sessions; no fixed wait.
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the standby (pid {pid}) did not stand down:\n{}",
+                self.log()
+            );
+            self.ok(&["ls"]);
+        }
+        assert!(!self.log().contains("rolling back"), "{}", self.log());
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        if self.socket().exists() {
+            let _ = self.pmux_with(&["stop"], &[]);
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn daemon(stdout: &str, stderr: &str) -> serde_json::Value {
+    let receipt: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .rev()
+            .find(|line| line.starts_with('{'))
+            .unwrap_or("{}"),
+    )
+    .unwrap_or_else(|error| panic!("{error}: {stdout}\n{stderr}"));
+    receipt["components"]
+        .as_array()
+        .and_then(|components| {
+            components
+                .iter()
+                .find(|component| component["component"] == "daemon")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no daemon result: {stdout}\n{stderr}"))
+}
+
+/// A server with two sessions, `work` with a marker on its screen and
+/// `second`, started with `faults` for its update's trial.
+struct Serving {
+    server: Child,
+    work_pid: u32,
+    second_pid: u32,
+}
+
+fn serving(root: &Root, faults: Option<&str>) -> Serving {
+    let server = root.start(faults);
+    root.session_with_marker("work", "MARK-BEFORE-UPDATE");
+    root.session_with_marker("second", "SECOND-SESSION");
+    Serving {
+        server,
+        work_pid: root.program_pid("work"),
+        second_pid: root.program_pid("second"),
+    }
+}
+
+/// After a failed trial: the restart reported a rollback with `reason`,
+/// never stopped or restored anything, and the previous release serves the
+/// same programs with the marker still on screen.
+fn rolled_back_with_the_panes_kept(root: &Root, before: Serving, reason: &str) {
+    let Serving {
+        mut server,
+        work_pid,
+        second_pid,
+    } = before;
+    let (result, stderr) = root.restart();
+    assert_eq!(result["status"], "rolled_back", "{result}\n{}", root.log());
+    let detail = result["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains(reason), "{detail}\n{}", root.log());
+    assert!(
+        detail.contains(&format!("Your sessions kept running on {VERSION}")),
+        "{detail}"
+    );
+    // The one-line notice is on stderr too.
+    assert!(stderr.contains("and was rolled back"), "{stderr}");
+    // The same programs, never restarted: no stop-and-restore ran.
+    assert_eq!(root.program_pid("work"), work_pid, "{}", root.log());
+    assert_eq!(root.program_pid("second"), second_pid, "{}", root.log());
+    assert!(
+        root.screen("work").contains("MARK-BEFORE-UPDATE"),
+        "{}",
+        root.screen("work")
+    );
+    root.takes_input("work", "after-rollback");
+    let log = root.log();
+    assert!(log.contains("started the update standby"), "{log}");
+    assert!(
+        log.contains("pmuxd standby: rolling back the update"),
+        "{log}"
+    );
+    // The process that took the hand-over ended; the previous release runs
+    // in the standby's process.
+    server.wait().unwrap();
+    // Reported, then gone.
+    assert_eq!(update_record::load(&root.socket()), Loaded::Missing);
+    root.ok(&["stop"]);
+}
+
+#[test]
+fn a_healthy_new_server_commits_and_the_standby_stands_down() {
+    let root = Root::new("commit");
+    let Serving {
+        mut server,
+        work_pid,
+        ..
+    } = serving(&root, None);
+    let (result, _) = root.restart();
+    assert_eq!(result["status"], "updated_live", "{result}\n{}", root.log());
+    assert_eq!(root.program_pid("work"), work_pid);
+    assert!(root.screen("work").contains("MARK-BEFORE-UPDATE"));
+    root.takes_input("work", "after-commit");
+    let log = root.log();
+    assert!(log.contains("started the update standby"), "{log}");
+    assert!(
+        log.contains(&format!("the update to {VERSION} is committed")),
+        "{log}"
+    );
+    assert!(!log.contains("rolling back"), "{log}");
+    assert_eq!(update_record::load(&root.socket()), Loaded::Missing);
+    root.standby_stands_down();
+    // The server that took the hand-over is the same process.
+    assert!(server.try_wait().unwrap().is_none());
+    root.ok(&["stop"]);
+    server.wait().unwrap();
+}
+
+#[test]
+fn a_new_server_killed_as_it_starts_is_rolled_back_with_the_panes_kept() {
+    let root = Root::new("kill-at-start");
+    let before = serving(&root, Some("kill-at-start"));
+    rolled_back_with_the_panes_kept(&root, before, "ended before it was found healthy");
+}
+
+#[test]
+fn a_new_server_killed_after_adopting_is_rolled_back_with_the_panes_kept() {
+    let root = Root::new("kill-after-adopt");
+    let before = serving(&root, Some("kill-after-adopt"));
+    rolled_back_with_the_panes_kept(&root, before, "ended before it was found healthy");
+}
+
+#[test]
+fn a_new_server_that_hangs_is_stopped_at_the_deadline_and_rolled_back() {
+    let root = Root::new("hang");
+    let before = serving(&root, Some("hang-after-adopt"));
+    rolled_back_with_the_panes_kept(
+        &root,
+        before,
+        "was not found healthy by the trial's deadline",
+    );
+    assert!(
+        root.log().contains("stopping the new server"),
+        "{}",
+        root.log()
+    );
+}
+
+#[test]
+fn a_new_server_that_refuses_the_record_is_rolled_back_with_the_panes_kept() {
+    let root = Root::new("refuse");
+    let before = serving(&root, Some("refuse-record"));
+    rolled_back_with_the_panes_kept(&root, before, "ended before it was found healthy");
+    assert!(
+        root.log().contains("the live-update record was refused"),
+        "{}",
+        root.log()
+    );
+}
+
+#[test]
+fn a_failed_exec_of_the_new_release_is_rolled_back_with_the_panes_kept() {
+    let root = Root::new("exec-fails");
+    let before = serving(&root, Some("exec-fails"));
+    rolled_back_with_the_panes_kept(&root, before, "ended before it was found healthy");
+    assert!(
+        root.log()
+            .contains("the live update could not start the new server"),
+        "{}",
+        root.log()
+    );
+}
+
+#[test]
+fn a_program_that_ends_after_a_rollback_is_seen_to_end() {
+    // After a rollback the programs' parent (the server that took the
+    // hand-over) is gone, so the previous release cannot wait for them: it
+    // must see the end without waiting for it as a child.
+    let root = Root::new("exit-after-rollback");
+    let Serving {
+        mut server,
+        work_pid,
+        ..
+    } = serving(&root, Some("kill-after-adopt"));
+    let (result, _) = root.restart();
+    assert_eq!(result["status"], "rolled_back", "{result}\n{}", root.log());
+    server.wait().unwrap();
+    // SAFETY: ends the pane's own program.
+    assert_eq!(
+        unsafe { libc::kill(work_pid as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    // Each look is a separate `pmux ls`; no fixed wait between them.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let listing = root.ok(&["ls"]);
+        let work = listing
+            .split("session ")
+            .find(|section| section.starts_with("work "))
+            .unwrap_or_default()
+            .to_owned();
+        if work.contains("exited") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the previous release never saw the program end:\n{listing}\n{}",
+            root.log()
+        );
+    }
+    root.ok(&["stop"]);
+}
+
+#[test]
+fn a_lost_commit_signal_does_not_roll_back_a_healthy_server() {
+    let root = Root::new("drop-commit-signal");
+    let Serving {
+        mut server,
+        work_pid,
+        ..
+    } = serving(&root, Some("drop-commit-signal"));
+    let (result, _) = root.restart();
+    assert_eq!(result["status"], "updated_live", "{result}\n{}", root.log());
+    assert_eq!(root.program_pid("work"), work_pid);
+    assert!(server.try_wait().unwrap().is_none(), "{}", root.log());
+    // Without the wake-up the standby learns of the commit from the record,
+    // which the restart may already have removed after reporting it.
+    root.standby_stands_down();
+    assert!(server.try_wait().unwrap().is_none(), "{}", root.log());
+    root.ok(&["stop"]);
+    server.wait().unwrap();
+}
+
+/// Install this build as the managed release, as the updater lays it out:
+/// launchers for `pmux` and `pmuxd`, the other core binaries, and digests.
+#[cfg(not(target_os = "macos"))]
+fn install_this_build(root: &Root) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let target = prismattyc_mux::release_update::target().unwrap();
+    let name = format!("v{VERSION}-{target}-1");
+    let directory = root.updates().join(&name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut digests = serde_json::Map::new();
+    for binary in prismattyc_mux::release_update::BINARIES {
+        let path = directory.join(binary);
+        let body = match binary {
+            "pmux" => format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_pmux")),
+            "pmuxd" => format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_pmuxd")),
+            _ => format!("#!/bin/sh\necho {binary} {VERSION}\n"),
+        };
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = format!("sha256:{:x}", Sha256::digest(std::fs::read(&path).unwrap()));
+        digests.insert(binary.into(), digest.into());
+    }
+    std::fs::write(
+        directory.join("receipt.json"),
+        serde_json::json!({
+            "repository": prismattyc_mux::release_update::REPOSITORY,
+            "version": VERSION,
+            "target": target,
+            "bin_dir": root.0.join("bin"),
+            "digests": digests,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&name, root.updates().join("current")).unwrap();
+    directory
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_sound_installation_is_started_again_on_the_kept_panes() {
+    let root = Root::new("managed");
+    install_this_build(&root);
+    let before = serving(&root, Some("kill-after-adopt"));
+    rolled_back_with_the_panes_kept(&root, before, "ended before it was found healthy");
+    let log = root.log();
+    assert!(log.contains("pmuxd standby: starting"), "{log}");
+    assert!(
+        !log.contains("taking the panes back in this process"),
+        "{log}"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn an_installation_that_changed_during_the_trial_is_not_started_and_the_standby_adopts() {
+    let root = Root::new("tampered");
+    install_this_build(&root);
+    let before = serving(&root, Some("kill-after-adopt,tamper-target"));
+    rolled_back_with_the_panes_kept(&root, before, "the standby took the panes back itself");
+    let log = root.log();
+    assert!(
+        log.contains(&format!(
+            "the installed {VERSION} failed its check at rollback"
+        )),
+        "{log}"
+    );
+    // Both digests are in the log: what was recorded, and what is there now.
+    let line = log
+        .lines()
+        .find(|line| line.contains("pmux-attach changed since it was installed"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert_eq!(line.matches("sha256:").count(), 2, "{line}");
+    assert!(
+        log.contains("taking the panes back in this process"),
+        "{log}"
+    );
+    assert!(!log.contains("pmuxd standby: starting"), "{log}");
+}

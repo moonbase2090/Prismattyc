@@ -147,7 +147,9 @@ fn check_directory(directory: &Path, installed: &Receipt) -> Result<RollbackTarg
             let actual =
                 super::file_sha256(&path).map_err(|error| format!("{binary}: {error:#}"))?;
             if !actual.eq_ignore_ascii_case(expected) {
-                return Err(format!("{binary} changed since it was installed"));
+                return Err(format!(
+                    "{binary} changed since it was installed (recorded sha256 {expected}, now {actual})"
+                ));
             }
         }
     }
@@ -164,6 +166,42 @@ fn check_directory(directory: &Path, installed: &Receipt) -> Result<RollbackTarg
         location: std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf()),
         check,
     })
+}
+
+/// Check `target` again, as a rollback does just before it starts it: it
+/// must still be the installation that was checked before the hand-over.
+pub fn recheck(target: &RollbackTarget) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        recheck_app(target)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let installed = receipt(&target.location)
+            .map_err(|error| format!("its receipt cannot be read: {error:#}"))?;
+        if installed.version != target.version {
+            return Err(format!("it is now {}", installed.version));
+        }
+        check_directory(&target.location, &installed).map(drop)
+    }
+}
+
+/// The kept app checked again: its signature, notarization and version,
+/// under the same deadline as before the hand-over.
+#[cfg(target_os = "macos")]
+fn recheck_app(target: &RollbackTarget) -> Result<(), String> {
+    semver::Version::parse(&target.version)
+        .map_err(anyhow::Error::from)
+        .and_then(|version| {
+            super::verify_macos_trust_within(
+                &target.location,
+                &format!("v{version}"),
+                super::MACOS_BUNDLE_TARGET,
+                Some(std::time::Instant::now() + MACOS_TRUST_LIMIT),
+            )?;
+            super::reported_release_version(&target.location.join("Contents/MacOS/pmux"), &version)
+        })
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// How long the signature and notarization check of the kept app may take.

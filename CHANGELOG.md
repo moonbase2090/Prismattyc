@@ -2,14 +2,22 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS and Linux, a program in a pane that ignores the hangup no longer keeps running after the pmux server stops. A client still connected at that moment, such as an attached window, used to keep the server from ending its panes. Ending a pane also no longer waits 50 ms when its program exits on the hangup.
+
+## [0.3.92] - 2026-12-06
+
 ### Changed
 
+- A live update of the pmux server now keeps a durable record of how far it got, beside the control socket, and every server start reads it. An update cut off during the hand-over, for example by the machine stopping, is no longer forgotten: the new release's first fresh start restores the workspace saved just before the hand-over, and a second failed start is logged for rollback.
+- A live update of the pmux server now starts only when the installation it would go back to checks out. Installs record the digest of each core binary, and before the hand-over the updater checks the installed version the running server came from (on macOS, the app's signature, notarization and version). If that installation is missing or changed, the update is deferred with the reason and the server is left alone. A pmux not installed by the updater still updates live, and the result reports `"protection": "limited"`. While an update is on trial, installing a release or rolling back is refused.
 - The Command Palette now shows Sentence-case human-readable command titles in the left column and leaves the right shortcut column blank for unbound actions; raw `snake_case` action keys stay searchable and visible alongside `unbound` in the bottom detail box. Full Settings `Keybindings` rows now use matching Sentence-case labels.
 
 ### Fixed
 
 - `pmux stop` lets a server with many open panes finish shutting down. It used to kill the server about four seconds after asking it to stop, while its panes were still closing, so the server was recorded as crashed and the next `pmux up` reported that crash as its own failed start. The server now closes its panes together, `pmux stop` waits up to 30 seconds after the server accepts the stop and 15 after TERM, and `pmux up` counts only a crash of a server started for that start. Two `pmux up` calls that overlap both report the failed start; one of them used to wait 30 seconds and say only that the socket was not ready. Once every caller has reported it, the next `pmux up` does not report it again. Past 32 waiting calls, a new `pmux up` is refused instead of dropping one that still waits. If the server exits during the wait and another one takes over the socket, `pmux stop` leaves the new one running and keeps its pidfile.
-- On macOS and Linux, a program in a pane that ignores the hangup no longer keeps running after the pmux server stops. A client still connected at that moment, such as an attached window, used to keep the server from ending its panes. Ending a pane also no longer waits 50 ms when its program exits on the hangup.
+- On Linux, a one-finger tap on a touchscreen now acts as a left click where the finger came down, so tapping a tab, button or prompt works, including on phones in the browser try page. A drag, a second finger or a cancelled touch still sends nothing, and other systems keep their own touch handling.
 
 ## [0.3.91] - 2026-12-05
 

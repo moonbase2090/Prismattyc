@@ -2859,6 +2859,8 @@ mod from_parts_tests {
         input: Vec<u8>,
         size: Option<PtySize>,
         kills: u32,
+        /// The pid the program reports; 4242 when unset.
+        pid: Option<u32>,
     }
 
     struct FakeMaster(Arc<Mutex<Shared>>);
@@ -2929,7 +2931,7 @@ mod from_parts_tests {
             Ok(ExitStatus::with_exit_code(1))
         }
         fn process_id(&self) -> Option<u32> {
-            Some(4242)
+            Some(self.0.lock().unwrap().pid.unwrap_or(4242))
         }
         #[cfg(windows)]
         fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
@@ -2966,6 +2968,31 @@ mod from_parts_tests {
         pty.resize(size).unwrap();
         assert_eq!(shared.lock().unwrap().size, Some(size));
         assert_eq!(pty.process_id(), Some(4242));
+    }
+
+    /// The pid of a program that lives elsewhere means nothing here and may be
+    /// any local process. Ending the session must go through the program's own
+    /// kill, never a signal to that pid.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_session_from_parts_never_signals_the_pid_it_reports() {
+        let mut bystander = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("start a bystander");
+        let shared = Arc::new(Mutex::new(Shared {
+            pid: Some(bystander.id()),
+            ..Shared::default()
+        }));
+        drop(session(&shared));
+        let survived = bystander.try_wait().unwrap().is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(
+            survived,
+            "the session signalled the pid its program reported"
+        );
+        assert_eq!(shared.lock().unwrap().kills, 1);
     }
 
     #[test]

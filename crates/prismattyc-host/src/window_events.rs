@@ -1499,19 +1499,11 @@ fn strip_dispatch_exits(
     proxy: &EventLoopProxy<UserAction>,
     dispatch: Dispatch,
 ) -> bool {
-    match dispatch {
-        Dispatch::Exit => {
-            event_loop.exit();
-            return true;
-        }
-        Dispatch::OpenWindow => {
-            let _ = proxy.send_event(UserAction::NewWindow);
-        }
-        Dispatch::OpenConfig => {
-            let _ = proxy.send_event(UserAction::OpenConfig);
-        }
-        Dispatch::Handled => {}
+    if matches!(dispatch, Dispatch::Exit) {
+        event_loop.exit();
+        return true;
     }
+    follow_dispatch(event_loop, proxy, dispatch);
     false
 }
 

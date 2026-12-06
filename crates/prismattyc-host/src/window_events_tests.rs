@@ -364,14 +364,21 @@ fn key_steps() -> Vec<KeyStep> {
             done: |host| !tab_overview::is_open(host),
         },
         KeyStep {
-            name: "Escape closes settings",
-            keys: &["key", "Escape"],
+            name: "Down moves into the settings rows",
+            keys: &["key", "Down"],
             setup: |host| {
                 quiet(host);
                 settings::open(host);
-                assert!(host.settings.is_some());
+                assert_eq!(
+                    host.settings.as_ref().map(|panel| panel.selected()),
+                    Some(0)
+                );
             },
-            done: |host| host.settings.is_none(),
+            done: |host| {
+                host.settings
+                    .as_ref()
+                    .is_some_and(|panel| panel.selected() > 0)
+            },
         },
         KeyStep {
             name: "Escape closes a pane's menu",

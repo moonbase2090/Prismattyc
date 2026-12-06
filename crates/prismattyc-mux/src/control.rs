@@ -18469,24 +18469,7 @@ function Read-Exact([int]$Count) {
         let live = plane.live.as_ref().unwrap();
         assert_eq!(live.child_pid(pane), child);
         live.write(pane, b"after\r".to_vec()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            plane.drain_for_test();
-            let screen = plane
-                .live
-                .as_ref()
-                .and_then(|live| live.content(pane))
-                .map(|content| content.lines.join("\n"))
-                .unwrap_or_default();
-            if screen.contains("got-after") {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the pane stopped reading:\n{screen}"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        wait_spawn_then_quiet(&mut plane, pane, "got-after");
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -528,6 +528,26 @@ mod tests {
         WANTED
     }
 
+    /// When the job's process ends or is restarted, launchd must leave the
+    /// job's other processes running: the server, and during a live
+    /// update's trial the standby holding the panes. The systemd unit's
+    /// `KillMode=process` is the same requirement.
+    #[test]
+    fn launch_agent_leaves_the_jobs_other_processes_running() {
+        let plist =
+            render_launch_agent(Path::new("/tmp/pmux.sock"), Path::new("/usr/bin/pmux")).unwrap();
+        assert!(
+            plist.contains("<key>AbandonProcessGroup</key><true/>"),
+            "{plist}"
+        );
+        // The job starts again only after a failure, as the unit's
+        // Restart=on-failure does.
+        assert!(
+            plist.contains("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"),
+            "{plist}"
+        );
+    }
+
     #[test]
     fn launch_agent_sets_the_open_file_limit() {
         let plist =

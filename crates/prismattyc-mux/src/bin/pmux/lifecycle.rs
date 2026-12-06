@@ -309,7 +309,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                     let live = match live_update_binary() {
                         Ok(binary) => {
                             steps.start("Handing the sessions to the new pmux server");
-                            live_update(paths, &mut client, client_id, &binary)
+                            live_update(paths, &mut client, client_id, &binary, None)
                         }
                         Err(reason) => LiveUpdate::Off(reason),
                     };
@@ -412,6 +412,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
         "{}",
         json!({"status":"restart_results","components":results})
     );
+    forget_reported_update(paths);
     Ok(())
 }
 
@@ -489,8 +490,21 @@ fn live_update_binary() -> std::result::Result<PathBuf, String> {
 }
 
 /// Ask the running server to hand its sessions to `binary`, then wait for the
-/// new server on the same socket.
-fn live_update(paths: &Paths, client: &mut Client, client_id: u64, binary: &Path) -> LiveUpdate {
+/// new server on the same socket. The sessions were saved to `workspace`, if
+/// anywhere.
+///
+/// The pending-update record is written in `trial` before the server is
+/// asked, so an update cut off from here on is found by the next start. It
+/// ends `committed` when the new server answers; the restart deletes it once
+/// the result is reported. Any other outcome deletes it here, and the caller
+/// handles that outcome as before.
+fn live_update(
+    paths: &Paths,
+    client: &mut Client,
+    client_id: u64,
+    binary: &Path,
+    workspace: Option<&Path>,
+) -> LiveUpdate {
     let refused = |reason: String| {
         LiveUpdate::Refused(format!(
             "the new pmux server refused the hand-over: {reason}"
@@ -500,18 +514,84 @@ fn live_update(paths: &Paths, client: &mut Client, client_id: u64, binary: &Path
         Ok(reply) => reply.package_version,
         Err(error) => return refused(error.to_string()),
     };
+    let from = match client.request(|request_id| ControlRequest::ServerInfo {
+        version: PROTOCOL_VERSION,
+        request_id,
+    }) {
+        Ok(ControlResponseData::ServerInfo {
+            package_version, ..
+        }) => package_version,
+        Ok(other) => return refused(format!("unexpected server info answer {other:?}")),
+        Err(error) => return refused(format!("{error:#}")),
+    };
+    let wait = live_update_wait();
+    if let Err(error) = begin_trial(paths, &from, &expected, workspace, wait) {
+        return LiveUpdate::Refused(format!(
+            "the update could not be recorded, so the server was not asked to hand over: {error:#}"
+        ));
+    }
     let accepted = client.request(|request_id| ControlRequest::HandoffUpgrade {
         version: PROTOCOL_VERSION,
         request_id,
         client_id,
         binary: binary.to_owned(),
     });
-    match accepted {
-        Ok(ControlResponseData::ShutdownAccepted) => {}
-        Ok(other) => return refused(format!("unexpected answer {other:?}")),
-        Err(error) => return refused(format!("{error:#}")),
+    let outcome = match accepted {
+        Ok(ControlResponseData::ShutdownAccepted) => wait_for_new_server(paths, expected),
+        Ok(other) => refused(format!("unexpected answer {other:?}")),
+        Err(error) => refused(format!("{error:#}")),
+    };
+    end_trial(paths, &outcome);
+    outcome
+}
+
+/// Record that the server on `paths` is about to be asked to hand over from
+/// `from` to `to`, with `wait` to decide.
+fn begin_trial(
+    paths: &Paths,
+    from: &str,
+    to: &str,
+    workspace: Option<&Path>,
+    wait: Duration,
+) -> Result<()> {
+    use prismattyc_mux::update_record::{self, Phase, Record};
+    let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    let record = Record {
+        phase: Phase::Trial,
+        trial_deadline_ms: Some(update_record::now_ms().saturating_add(wait_ms)),
+        ..Record::new(from, to, workspace.map(Path::to_owned))
+    };
+    update_record::write(&paths.socket, &record)
+}
+
+/// Move the record on from `trial`: `committed` when the new server answers,
+/// gone otherwise.
+fn end_trial(paths: &Paths, outcome: &LiveUpdate) {
+    use prismattyc_mux::update_record::{self, Loaded, Phase};
+    if matches!(outcome, LiveUpdate::Done { .. }) {
+        if let Loaded::Record(mut record) = update_record::load(&paths.socket) {
+            record.phase = Phase::Committed;
+            match update_record::write(&paths.socket, &record) {
+                Ok(()) => return,
+                Err(error) => eprintln!("pmux: could not record the finished update: {error:#}"),
+            }
+        }
     }
-    wait_for_new_server(paths, expected)
+    if let Err(error) = update_record::remove(&paths.socket) {
+        eprintln!("pmux: could not remove the update record: {error:#}");
+    }
+}
+
+/// Delete a finished update's record once its result is reported.
+fn forget_reported_update(paths: &Paths) {
+    use prismattyc_mux::update_record::{self, Loaded, Phase};
+    if let Loaded::Record(record) = update_record::load(&paths.socket) {
+        if matches!(record.phase, Phase::Committed | Phase::RolledBack) {
+            if let Err(error) = update_record::remove(&paths.socket) {
+                eprintln!("pmux: could not remove the update record: {error:#}");
+            }
+        }
+    }
 }
 
 /// After the old server accepted a live update, wait for the new server of
@@ -840,7 +920,7 @@ fn hand_off_running(paths: &Paths, opts: &Options, results: &mut Vec<serde_json:
     let live = match &binary {
         Ok(binary) => {
             steps.start("Handing the sessions to the new pmux server");
-            live_update(paths, &mut client, client_id, binary)
+            live_update(paths, &mut client, client_id, binary, Some(&pending))
         }
         Err(reason) => LiveUpdate::Off(reason.clone()),
     };

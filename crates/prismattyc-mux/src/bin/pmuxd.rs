@@ -319,6 +319,20 @@ fn main() -> Result<()> {
             .context("acquire pmuxd instance lock")?,
         adopted.map(|never| match never {}),
     );
+    // An update cut off halfway left its record: finish or undo what this
+    // release can, and say what was found. The lock is held, so no other
+    // server reads it at the same time.
+    match prismattyc_mux::update_record::on_start(
+        &cli.socket,
+        prismattyc_mux::update_record::Start {
+            version: env!("CARGO_PKG_VERSION"),
+            adopted: adopted.is_some(),
+        },
+    ) {
+        Ok(prismattyc_mux::update_record::Decision::Normal) => {}
+        Ok(decision) => eprintln!("pmuxd: pending update: {decision}"),
+        Err(error) => eprintln!("pmuxd: could not act on the pending update record: {error:#}"),
+    }
     prismattyc_mux::mailbox::agents::repair_permissions()
         .context("repair session agent file permissions")?;
     let stopped_path = cli.socket.with_extension("stopped");

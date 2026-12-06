@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a Settings gear button beside `Run a command` in the Graphite top bar for one-click mouse access to Full Settings.
+
 ### Changed
 
+- `space_settings` now opens Full Settings directly on the `Spaces` section, and `Legacy autosave override` (`space_autosave`) now lives under `Advanced` so the `Spaces` section stays focused on primary Space controls.
 - Full Settings rows now show each setting's resolved effective value (such as `bars (default)`, active default keybinding chords, and RGB swatches with `#hex` values for theme colors) instead of repeating boilerplate timing and interaction hints in the middle column. Reload timing, interaction hints, config key, and the full untruncated description now appear in a shared detail card at the bottom of the panel.
 
 ### Fixed
@@ -14,6 +19,7 @@
 - The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. For a server one protocol generation behind, a refused hand-over stops nothing, and the note says so. **Restart without saving** says the sessions are stopped without being saved, and a pmux server that is down says it starts from its saved workspace. If the app cannot read the saved session list back, the note says the restart reads it again before anything stops, and stops nothing only if that read fails too. With `live_update = false` it still says the sessions are stopped.
 - The release text check scans archives of up to 2 GiB in total instead of 512 MiB. The macOS app archive had grown past the old limit, so the check reported the artifact as unreadable and stopped the release from publishing.
 - When the release text check cannot read an artifact, it now names the artifact and the reason, such as the total scan budget, the per-member limit, or an archive that could not be opened, instead of only saying the artifact could not be read. It still fails the check.
+- A progress report (`OSC 9;4;state;percent`, as sent by ConEmu and Windows Terminal style tools) no longer raises an attention notice such as "4;1;50" for the pane. Other `OSC 9` messages, including ones that start with 4 such as "4 files changed", still raise attention.
 
 ## [0.3.90] - 2026-12-04
 

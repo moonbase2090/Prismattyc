@@ -15496,9 +15496,10 @@ fn drag_toast_target(hit: Option<mux::StripHit>, titles: &[String]) -> String {
             }
         }
         Some(mux::StripHit::EmptyEnd) | Some(mux::StripHit::NewTab) => "→ new tab".to_string(),
-        Some(mux::StripHit::SpaceMenu) | Some(mux::StripHit::Command) | None => {
-            "→ (no target)".to_string()
-        }
+        Some(mux::StripHit::SpaceMenu)
+        | Some(mux::StripHit::Command)
+        | Some(mux::StripHit::Settings)
+        | None => "→ (no target)".to_string(),
     }
 }
 
@@ -16998,6 +16999,8 @@ enum StripClickHit {
     EmptyEnd,
     /// A Graphite bar button that runs an action.
     Button(keybind::Action),
+    /// Graphite Settings gear button: opens Full Settings directly.
+    OpenSettings,
 }
 
 fn strip_click_hit(hit: mux::StripHit) -> StripClickHit {
@@ -17008,6 +17011,7 @@ fn strip_click_hit(hit: mux::StripHit) -> StripClickHit {
         mux::StripHit::SpaceMenu => StripClickHit::Button(keybind::Action::OpenSpace),
         mux::StripHit::NewTab => StripClickHit::Button(keybind::Action::NewTab),
         mux::StripHit::Command => StripClickHit::Button(keybind::Action::CommandPalette),
+        mux::StripHit::Settings => StripClickHit::OpenSettings,
     }
 }
 
@@ -17022,6 +17026,7 @@ enum StripClickDecision {
     RenameTab(usize),
     RenamePane { tab: usize },
     Run(keybind::Action),
+    OpenSettings,
 }
 
 fn strip_click_decision(
@@ -17050,14 +17055,16 @@ fn strip_click_decision(
             } => StripClickDecision::StartTabDrag { index, x, y },
             StripClickHit::Pane { tab } => StripClickDecision::StartPaneDrag { tab, x, y },
             StripClickHit::Button(action) => StripClickDecision::Run(action),
+            StripClickHit::OpenSettings => StripClickDecision::OpenSettings,
             StripClickHit::EmptyEnd | StripClickHit::Tab { .. } => StripClickDecision::Handled,
         },
         MouseButton::Right => match hit {
             StripClickHit::Tab { index, .. } if title_row => StripClickDecision::RenameTab(index),
             StripClickHit::Pane { tab } => StripClickDecision::RenamePane { tab },
-            StripClickHit::Tab { .. } | StripClickHit::EmptyEnd | StripClickHit::Button(_) => {
-                StripClickDecision::Handled
-            }
+            StripClickHit::Tab { .. }
+            | StripClickHit::EmptyEnd
+            | StripClickHit::Button(_)
+            | StripClickHit::OpenSettings => StripClickDecision::Handled,
         },
         MouseButton::Middle => {
             if tab_rename_active && matches!(hit, StripClickHit::EmptyEnd) {
@@ -17066,7 +17073,9 @@ fn strip_click_decision(
             let tab = match hit {
                 StripClickHit::Tab { index, .. } => Some(index),
                 StripClickHit::Pane { tab } => Some(tab),
-                StripClickHit::EmptyEnd | StripClickHit::Button(_) => None,
+                StripClickHit::EmptyEnd
+                | StripClickHit::Button(_)
+                | StripClickHit::OpenSettings => None,
             };
             tab.map_or(StripClickDecision::Handled, StripClickDecision::CloseTab)
         }
@@ -17143,6 +17152,11 @@ fn handle_strip_click(host: &mut HostState, button: MouseButton) -> StripClickRe
         StripClickDecision::Run(action) => {
             cancel_tab_rename(host);
             StripClickResult::Action(action)
+        }
+        StripClickDecision::OpenSettings => {
+            cancel_tab_rename(host);
+            settings::open(host);
+            StripClickResult::Handled
         }
         StripClickDecision::RenamePane { tab } => {
             let Some(mux::StripHit::Pane { pane, .. }) = hit else {
@@ -25752,6 +25766,34 @@ mod tests {
                 CursorIcon::Pointer
             );
         }
+        let gear = graphite::bar_settings_rect(&layout).expect("wide bar keeps the settings gear");
+        let (gx, gy) = mid(gear);
+        assert_eq!(
+            graphite::bar_hit(&layout, gx, gy, false),
+            Some(mux::StripHit::Settings)
+        );
+        assert_eq!(
+            strip_click_decision(
+                MouseButton::Left,
+                Some(strip_click_hit(mux::StripHit::Settings)),
+                true,
+                false,
+                gx as f64,
+                gy as f64,
+            ),
+            StripClickDecision::OpenSettings
+        );
+        assert_eq!(
+            cursor_for_hover(
+                Some(HoverTarget::Strip(mux::StripHit::Settings)),
+                false,
+                false,
+                false,
+                None,
+                false,
+            ),
+            CursorIcon::Pointer
+        );
     }
 
     #[test]

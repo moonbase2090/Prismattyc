@@ -1283,6 +1283,18 @@ mod retention_tests {
     use crate::{CellPaint, CoverageInk, Decoration, GlyphInk};
     use std::sync::Arc;
 
+    /// Tests that open a graphics device take this lock first, so the process
+    /// never holds two devices at once. The software Vulkan driver on newer
+    /// Mesa can crash the whole test binary when parallel tests each open one.
+    /// Keep the guard alive until the renderer is dropped.
+    static GPU_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn gpu_device_lock() -> std::sync::MutexGuard<'static, ()> {
+        GPU_DEVICE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn row(color: u8) -> CellPaint {
         CellPaint {
             cols: 1,
@@ -1304,6 +1316,7 @@ mod retention_tests {
 
     #[test]
     fn atlas_pressure_rebuilds_the_current_draw_without_aliasing_glyphs() {
+        let _device = gpu_device_lock();
         let Ok(mut r) = Renderer::open_headless() else {
             eprintln!("no graphics adapter; retention check skipped");
             return;
@@ -1336,6 +1349,7 @@ mod retention_tests {
 
     #[test]
     fn a_chrome_patch_keeps_the_pixels_outside_its_rectangle() {
+        let _device = gpu_device_lock();
         let Ok(mut r) = Renderer::open_headless() else {
             eprintln!("no graphics adapter; retention check skipped");
             return;

@@ -645,4 +645,577 @@ impl App {
         // The echo wakes the event loop. On Wayland an idle frame
         // commits in that turn instead of waiting for a callback.
     }
+    /// The pointer moved over the window.
+    pub(super) fn on_cursor_moved(&mut self, id: WindowId, position: PhysicalPosition<f64>) {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        if sidebar_resize::motion(host, position.x, position.y) {
+            return;
+        }
+        if rail_resize::motion(host, position.x, position.y) {
+            return;
+        }
+        host.pointer_px = Some((position.x, position.y));
+        host.cursor_cell = cell_at_position(position, &host.font, &host.mux);
+        if let Some(anchor) = host.link_click_gesture.moved(position.x, position.y) {
+            begin_pointer_selection_with_clicks(host, anchor.pane, anchor.row, anchor.col, 1);
+        }
+        if host.link_click_gesture.owns_pointer() && !host.link_click_gesture.selecting_drag() {
+            host.window.request_redraw();
+            return;
+        }
+        if handle_space_reorder_drag_move(host) {
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if drag_graphite_side_thumb(host) {
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if drag_graphite_sidebar_thumb(host) {
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if handle_divider_drag_move(host) {
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if handle_float_drag_move(host) {
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        let hover_changed = sync_chrome_hover(host);
+        if handle_strip_drag_move(host) {
+            if host.strip_drag.as_ref().is_some_and(|drag| drag.active) {
+                App::refit_geom(host, host.window.inner_size(), Some("tab drag"));
+            }
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if handle_scrollbar_drag(host) {
+            host.window.request_redraw();
+            return;
+        }
+        let focused = host.mux.focused_id();
+        let app_owns_mouse = host.emulator.mouse_tracking().is_on()
+            && !takes_mouse(host)
+            && !host.link_click_gesture.selecting_drag();
+        if app_owns_mouse {
+            if let Some((pane, row, col)) = host.cursor_cell.filter(|(pane, _, _)| *pane == focused)
+            {
+                let cell = (pane, row, col);
+                if host.last_app_mouse_cell != Some(cell) {
+                    let button = host.app_mouse_button.unwrap_or(3);
+                    if let Some(report) = encode_app_mouse_report(
+                        &host.emulator,
+                        col,
+                        row,
+                        button,
+                        false,
+                        true,
+                        host.modifiers.alt_key(),
+                        host.modifiers.control_key(),
+                    ) {
+                        let _ = host.try_send_bytes(report);
+                    }
+                    host.last_app_mouse_cell = Some(cell);
+                }
+            }
+        } else if host.left_button_down && host.selection.active {
+            if let Some((_, row, col)) = host.cursor_cell.filter(|(pane, _, _)| *pane == focused) {
+                let abs = host.mux.focused().content().abs_row_at_view(row);
+                host.selection.update(abs, col);
+                host.dirty = true;
+                host.window.request_redraw();
+            }
+        }
+        if hover_changed {
+            host.window.request_redraw();
+        }
+    }
+    /// The pointer left the window.
+    pub(super) fn on_cursor_left(&mut self, id: WindowId) {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        host.pointer_px = None;
+        host.cursor_cell = None;
+        host.last_app_mouse_cell = None;
+        if let Some(anchor) = host.link_click_gesture.cancel_press_for_drag() {
+            begin_pointer_selection_with_clicks(host, anchor.pane, anchor.row, anchor.col, 1);
+        }
+        if sync_chrome_hover(host) {
+            host.window.request_redraw();
+        }
+    }
+    /// A wheel or trackpad scroll over the window.
+    pub(super) fn on_mouse_wheel(&mut self, id: WindowId, delta: MouseScrollDelta) {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        if scroll_graphite_sidebar(host, &delta) {
+            host.window.request_redraw();
+            return;
+        }
+        if scroll_graphite_side_rail(host, &delta) {
+            host.window.request_redraw();
+            return;
+        }
+        let shift = takes_mouse(host);
+        let focused_pane = host.mux.focused_id();
+        let pane_id = wheel_target_pane(
+            focused_pane,
+            host.cursor_cell.map(|(pane_id, _, _)| pane_id),
+        );
+        if pane_id != focused_pane {
+            if let Some(pane) = host.mux.pane(pane_id) {
+                let decision = wheel_decision(
+                    wheel_input(&delta, host.font.cell_h),
+                    pane_wheel_context(pane, shift, true),
+                );
+                match decision {
+                    WheelDecision::App { button } => {
+                        if let Some((_, row, col)) = host
+                            .cursor_cell
+                            .filter(|(hovered, _, _)| *hovered == pane_id)
+                        {
+                            let report = host.mux.pane(pane_id).and_then(|pane| {
+                                encode_app_mouse_report(
+                                    &pane.emulator,
+                                    col,
+                                    row,
+                                    button,
+                                    false,
+                                    false,
+                                    host.modifiers.alt_key(),
+                                    host.modifiers.control_key(),
+                                )
+                            });
+                            if let Some(report) = report {
+                                if let Some(pane) = host.mux.pane(pane_id) {
+                                    let _ = pane.try_send_bytes(report);
+                                }
+                            }
+                        }
+                    }
+                    WheelDecision::Host { rows } => {
+                        pan_pane_view_scroll(host, pane_id, rows);
+                    }
+                    WheelDecision::Consume => {}
+                }
+            }
+            host.window.request_redraw();
+            return;
+        }
+        let app_cursor_over_pane = host
+            .cursor_cell
+            .is_some_and(|(pane, _, _)| pane == host.mux.focused_id());
+        let decision = wheel_decision(
+            wheel_input(&delta, host.font.cell_h),
+            WheelContext {
+                shift,
+                app_wheel: host.emulator.reports_app_wheel(),
+                app_cursor_over_pane,
+                alt_active: host.emulator.screen().alt_active(),
+                page_rows: host.rows,
+            },
+        );
+        match decision {
+            WheelDecision::App { button } => {
+                if let Some((_, row, col)) = host
+                    .cursor_cell
+                    .filter(|(pane, _, _)| *pane == host.mux.focused_id())
+                {
+                    if let Some(report) = encode_app_mouse_report(
+                        &host.emulator,
+                        col,
+                        row,
+                        button,
+                        false,
+                        false,
+                        host.modifiers.alt_key(),
+                        host.modifiers.control_key(),
+                    ) {
+                        let _ = host.try_send_bytes(report);
+                    }
+                }
+            }
+            WheelDecision::Host { rows } => pan_view_scroll(host, rows),
+            WheelDecision::Consume => {}
+        }
+        host.window.request_redraw();
+    }
+    /// A mouse button pressed or released over the window.
+    pub(super) fn on_mouse_input(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        state: ElementState,
+        button: MouseButton,
+    ) {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        if state == ElementState::Released && button == MouseButton::Left {
+            host.rail_thumb_drag = None;
+            host.sidebar_thumb_drag = None;
+        }
+        if sidebar_resize::button(host, state, button) {
+            return;
+        }
+        if rail_resize::button(host, state, button) {
+            return;
+        }
+        if state == ElementState::Pressed
+            && button == MouseButton::Right
+            && pointer_gesture(host, keybind::KeyName::MouseRight) == Some("pane_menu")
+        {
+            match right_click_route(sidebar_pointer_hit(host), host.cursor_cell.is_some()) {
+                RightClickRoute::Sidebar | RightClickRoute::FallThrough => {}
+                RightClickRoute::Pane => {
+                    if let Some((pane, _, _)) = host.cursor_cell {
+                        let float_had_focus = host
+                            .mux
+                            .floated_pane()
+                            .filter(|floated| *floated == host.mux.focused_id());
+                        if host.mux.focus(pane) {
+                            mark_layout_dirty(host);
+                            host.window
+                                .set_title(&window_title(&host.mux, show_tab_strip(host)));
+                        }
+                        host.left_button_down = false;
+                        host.app_mouse_button = None;
+                        open_context_menu(host, ContextMenuTarget::Pane(pane));
+                        host.context_menu_float = float_had_focus;
+                        host.window.request_redraw();
+                        return;
+                    }
+                }
+            }
+        }
+        if state == ElementState::Pressed && handle_space_reorder_press(host, button) {
+            host.left_button_down = false;
+            host.app_mouse_button = None;
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Pressed && handle_rail_click(host, button) {
+            host.left_button_down = false;
+            host.app_mouse_button = None;
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Pressed
+            && !(button == MouseButton::Right
+                && pointer_gesture(host, keybind::KeyName::MouseRight) != Some("pane_menu"))
+        {
+            // Sidebar mode routes presses through the tree instead
+            // of the (unpainted, possibly stale) tab strip.
+            let sidebar = sidebar_mode(host);
+            let click = if sidebar
+                || pointer_cells(host)
+                    .and_then(|(x, y)| arrange_hit_at(host, x, y))
+                    .is_some()
+            {
+                handle_sidebar_click(host, button)
+            } else {
+                handle_strip_click(host, button)
+            };
+            match click {
+                StripClickResult::Exit => {
+                    event_loop.exit();
+                    return;
+                }
+                StripClickResult::Handled => {
+                    host.left_button_down = false;
+                    host.app_mouse_button = None;
+                    sync_chrome_hover(host);
+                    host.window.request_redraw();
+                    return;
+                }
+                StripClickResult::Action(action) => {
+                    host.left_button_down = false;
+                    host.app_mouse_button = None;
+                    match dispatch_strip_action(
+                        host,
+                        action,
+                        &self.cli.program,
+                        &self.cli.child_args,
+                    ) {
+                        Dispatch::Exit => {
+                            event_loop.exit();
+                            return;
+                        }
+                        Dispatch::OpenWindow => {
+                            let _ = self.event_proxy.send_event(UserAction::NewWindow);
+                        }
+                        Dispatch::OpenConfig => {
+                            let _ = self.event_proxy.send_event(UserAction::OpenConfig);
+                        }
+                        Dispatch::Handled => {}
+                    }
+                    sync_chrome_hover(host);
+                    host.window.request_redraw();
+                    return;
+                }
+                StripClickResult::NotHandled => {}
+            }
+        }
+        if state == ElementState::Pressed
+            && handle_caption_click(host, button, &self.cli.program, &self.cli.child_args)
+        {
+            host.left_button_down = false;
+            host.app_mouse_button = None;
+            host.suppress_left_release = true;
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Pressed && handle_bell_toast_click(host, button) {
+            host.left_button_down = false;
+            host.app_mouse_button = None;
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Pressed && handle_divider_press(host, button) {
+            host.left_button_down = false;
+            host.app_mouse_button = None;
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Pressed && handle_dock_button_press(host, button) {
+            host.left_button_down = false;
+            host.app_mouse_button = None;
+            host.suppress_left_release = true;
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Pressed && handle_float_drag_press(host, button) {
+            host.left_button_down = false;
+            host.app_mouse_button = None;
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Released && host.divider_drag.take().is_some() {
+            update_divider_cursor(host);
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Released && host.mux.end_float_drag() {
+            store_current_float(host);
+            host.cursor_cell = None;
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Pressed && handle_scrollbar_press(host, button) {
+            host.app_mouse_button = None;
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Pressed && handle_pane_handle_press(host, button) {
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Released && finish_space_reorder_drag(host) {
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Released && finish_strip_drag(host) {
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if state == ElementState::Released && host.scrollbar_drag.take().is_some() {
+            sync_chrome_hover(host);
+            host.window.request_redraw();
+            return;
+        }
+        if button == MouseButton::Left && state == ElementState::Released {
+            if host.link_click_gesture.selecting_drag() {
+                host.link_click_gesture.finish_drag();
+                finish_pointer_selection(host);
+                host.window.request_redraw();
+                return;
+            }
+            let (x, y) = host.pointer_px.unwrap_or((f64::NAN, f64::NAN));
+            let target = link_target_at_cursor(host);
+            match host.link_click_gesture.release(
+                host.mux.focused_id(),
+                target.as_ref(),
+                x,
+                y,
+                Instant::now(),
+            ) {
+                link_click::Release::Deferred => {
+                    host.left_button_down = false;
+                    host.window.request_redraw();
+                    return;
+                }
+                link_click::Release::Select(anchor) => {
+                    begin_pointer_selection_with_clicks(
+                        host,
+                        anchor.pane,
+                        anchor.row,
+                        anchor.col,
+                        1,
+                    );
+                    finish_pointer_selection(host);
+                    host.link_click_gesture.finish_drag();
+                    host.window.request_redraw();
+                    return;
+                }
+                link_click::Release::Ignore => {}
+            }
+        }
+        let shift = takes_mouse(host);
+        if state == ElementState::Pressed {
+            if let Some(pane) = host.cursor_cell.map(|(pane, _, _)| pane) {
+                if host.mux.focus(pane) {
+                    mark_layout_dirty(host);
+                    host.last_app_mouse_cell = None;
+                    host.window
+                        .set_title(&window_title(&host.mux, show_tab_strip(host)));
+                }
+            }
+        }
+        let focused = host.mux.focused_id();
+        let link_target = if button == MouseButton::Left
+            && state == ElementState::Pressed
+            && host.cursor_cell.is_some_and(|(pane, _, _)| pane == focused)
+        {
+            link_target_at_cursor(host)
+        } else {
+            None
+        };
+        let open_gesture = pointer_gesture(host, keybind::KeyName::MouseLeft) == Some("open_link");
+        let link_click_allowed = link_click::open_allowed(
+            host.link_click_mode,
+            host.modifiers.is_empty(),
+            open_gesture,
+            shift,
+            host.emulator.mouse_tracking().is_on(),
+        );
+        let url_openable = hyperlink::click_owns_url(link_click_allowed, link_target.is_some());
+        let decision = mouse_input_decision(MouseInputContext {
+            state,
+            button,
+            shift,
+            url_openable,
+            suppress_left_release: host.suppress_left_release,
+            tracking: host.emulator.mouse_tracking(),
+            guest_alt_blocks: guest_alt_blocks_host_select(
+                &host.emulator,
+                host.mux.focused().content(),
+            ),
+            cursor_cell: host.cursor_cell,
+            left_button_down: host.left_button_down,
+        });
+        match decision {
+            MouseInputDecision::OpenUrl => {
+                let (pane, row, col) = host.cursor_cell.expect("openable link hit");
+                let target = link_target.expect("openable link target");
+                let clicks = host.multi_click.on_left_down(pane, row, col);
+                if clicks > 1 {
+                    host.link_click_gesture
+                        .on_multi_click(pane, row, col, clicks);
+                    begin_pointer_selection_with_clicks(host, pane, row, col, clicks);
+                } else {
+                    let (x, y) = host.pointer_px.unwrap_or((0.0, 0.0));
+                    host.link_click_gesture.start(
+                        &target,
+                        link_click::Anchor {
+                            pane,
+                            row,
+                            col,
+                            x,
+                            y,
+                            threshold: link_click::drag_threshold(
+                                host.font.cell_w,
+                                host.font.cell_h,
+                            ),
+                        },
+                        Instant::now(),
+                    );
+                    host.selection.clear();
+                    host.keyboard_select_mode = false;
+                    host.left_button_down = true;
+                    host.dirty = true;
+                }
+                host.window.request_redraw();
+            }
+            MouseInputDecision::SuppressLeftRelease => {
+                let _ =
+                    take_suppressed_left_release(button, state, &mut host.suppress_left_release);
+                host.window.request_redraw();
+            }
+            MouseInputDecision::App { button: app_button } => {
+                if let Some(code) = app_button {
+                    match state {
+                        ElementState::Pressed => host.app_mouse_button = Some(code),
+                        ElementState::Released => host.app_mouse_button = None,
+                    }
+                    if let Some((pane, row, col)) =
+                        host.cursor_cell.filter(|(pane, _, _)| *pane == focused)
+                    {
+                        let (is_release, is_motion) = match state {
+                            ElementState::Pressed => (false, false),
+                            ElementState::Released => (true, false),
+                        };
+                        if let Some(report) = encode_app_mouse_report(
+                            &host.emulator,
+                            col,
+                            row,
+                            code,
+                            is_release,
+                            is_motion,
+                            host.modifiers.alt_key(),
+                            host.modifiers.control_key(),
+                        ) {
+                            host.last_app_mouse_cell = Some((pane, row, col));
+                            host.selection.clear();
+                            host.keyboard_select_mode = false;
+                            host.left_button_down = false;
+                            let _ = host.try_send_bytes(report);
+                            host.dirty = true;
+                        }
+                    }
+                }
+                host.window.request_redraw();
+            }
+            MouseInputDecision::GuestAltBlock => {
+                host.selection.clear();
+                host.left_button_down = false;
+                host.view_scroll = 0;
+                host.dirty = true;
+                host.window.request_redraw();
+            }
+            MouseInputDecision::BeginSelection { pane, row, col } => {
+                begin_pointer_selection(host, pane, row, col);
+                host.window.request_redraw();
+            }
+            MouseInputDecision::FinishSelection => {
+                finish_pointer_selection(host);
+                host.window.request_redraw();
+            }
+            MouseInputDecision::Ignore { clear_app_button } => {
+                if clear_app_button {
+                    host.app_mouse_button = None;
+                }
+                if button == MouseButton::Left {
+                    host.window.request_redraw();
+                }
+            }
+        }
+    }
 }

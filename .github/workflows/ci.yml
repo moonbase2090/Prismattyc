@@ -348,6 +348,9 @@ jobs:
       - name: Check release checksum generation
         run: python3 scripts/release/write_checksums_test.py
 
+      - name: Check the launch limit for release executable checks
+        run: python3 scripts/release/launch_timeout_test.py
+
       - name: Check fixed sleeps and retries in tests
         run: |
           python3 scripts/check-test-rules_test.py

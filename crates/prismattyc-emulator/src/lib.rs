@@ -793,6 +793,24 @@ impl Emulator {
     /// Side-channel replies (e.g. CPR for `CSI 6 n`) accumulate in
     /// [`Self::pending_replies`] for the host to forward to the child PTY.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<CollectedApc> {
+        self.feed_inner(bytes, None)
+    }
+
+    /// Deliver complete resume reports directly to a receiver that can authenticate
+    /// them before admitting them to its bounded queue.
+    pub fn feed_with_resume_handler(
+        &mut self,
+        bytes: &[u8],
+        handler: &mut dyn FnMut(Vec<u8>),
+    ) -> Vec<CollectedApc> {
+        self.feed_inner(bytes, Some(handler))
+    }
+
+    fn feed_inner(
+        &mut self,
+        bytes: &[u8],
+        mut handler: Option<&mut dyn FnMut(Vec<u8>)>,
+    ) -> Vec<CollectedApc> {
         let cursor_before = self.screen.cursor();
         self.screen.begin_deferred_cursor_damage();
         self.parser_boundary.push(bytes);
@@ -814,7 +832,7 @@ impl Emulator {
         for event in &graphics_events {
             let alt_before = self.screen.alt_active();
             let clears_before = self.screen.full_clears();
-            self.advance_parser(&bytes[offset..event.end]);
+            self.advance_parser(&bytes[offset..event.end], &mut handler);
             self.clear_graphics_if_screen_changed(alt_before, clears_before);
             if !graphics::GraphicsState::is_query(&event.apc) {
                 self.graphics
@@ -824,7 +842,7 @@ impl Emulator {
         }
         let alt_before = self.screen.alt_active();
         let clears_before = self.screen.full_clears();
-        self.advance_parser(&bytes[offset..]);
+        self.advance_parser(&bytes[offset..], &mut handler);
         self.clear_graphics_if_screen_changed(alt_before, clears_before);
         self.screen.end_deferred_cursor_damage(cursor_before);
         events
@@ -836,7 +854,7 @@ impl Emulator {
         }
     }
 
-    fn advance_parser(&mut self, bytes: &[u8]) {
+    fn advance_parser(&mut self, bytes: &[u8], handler: &mut Option<&mut dyn FnMut(Vec<u8>)>) {
         let Self {
             parser,
             screen,
@@ -863,6 +881,7 @@ impl Emulator {
         } = self;
         parser.advance(
             &mut ScreenPerformer {
+                resume_handler: handler,
                 screen,
                 bracketed_paste,
                 cursor_visible,
@@ -910,7 +929,8 @@ fn validate_keyboard_state(state: &KeyboardModeStateV1) -> Result<(), StateError
     Ok(())
 }
 
-struct ScreenPerformer<'a> {
+struct ScreenPerformer<'a, 'handler> {
+    resume_handler: &'a mut Option<&'handler mut dyn FnMut(Vec<u8>)>,
     screen: &'a mut Screen,
     bracketed_paste: &'a mut bool,
     cursor_visible: &'a mut bool,
@@ -933,7 +953,7 @@ struct ScreenPerformer<'a> {
     cell_height_px: u32,
 }
 
-impl ScreenPerformer<'_> {
+impl ScreenPerformer<'_, '_> {
     fn keyboard_mut(&mut self) -> &mut KeyboardModeStack {
         if self.screen.alt_active() {
             self.keyboard_alt
@@ -943,7 +963,7 @@ impl ScreenPerformer<'_> {
     }
 }
 
-impl Perform for ScreenPerformer<'_> {
+impl Perform for ScreenPerformer<'_, '_> {
     fn print(&mut self, character: char) {
         self.screen.put_char(character);
     }
@@ -970,10 +990,23 @@ impl Perform for ScreenPerformer<'_> {
         // verify; a report over the protocol's size limit is ignored.
         if params.first().is_some_and(|p| *p == b"7577") {
             if let Some(body) = resume_report_body(params, bell_terminated) {
-                if self.pending_resume_reports.len() >= MAX_PENDING_RESUME_REPORTS {
-                    self.pending_resume_reports.remove(0);
+                if let Some(handler) = self.resume_handler {
+                    handler(body);
+                } else {
+                    let queue = &mut self.pending_resume_reports;
+                    if queue.len() == MAX_PENDING_RESUME_REPORTS && looks_like_resume_report(&body)
+                    {
+                        if let Some(index) = queue
+                            .iter()
+                            .position(|candidate| !looks_like_resume_report(candidate))
+                        {
+                            queue.remove(index);
+                        }
+                    }
+                    if queue.len() < MAX_PENDING_RESUME_REPORTS {
+                        queue.push(body);
+                    }
                 }
-                self.pending_resume_reports.push(body);
             }
             return;
         }
@@ -1397,11 +1430,27 @@ fn join_attention_parts(parts: &[&[u8]]) -> Option<String> {
 /// Largest whole OSC 7577 report, counting `ESC ]`, `7577`, `;` and the
 /// terminator, that the program resume protocol requires a terminal to take.
 pub const MAX_RESUME_REPORT_BYTES: usize = 2048;
-/// Reports kept between takes. A burst past this keeps the newest.
+/// Capacity for callers collecting raw reports without a receiver.
 const MAX_PENDING_RESUME_REPORTS: usize = 8;
 /// The parser splits OSC text into at most this many `;` fields and drops
 /// the rest, so a report that reaches it may have lost bytes.
 const MAX_OSC_FIELDS: usize = 16;
+
+fn looks_like_resume_report(body: &[u8]) -> bool {
+    const MAC_PREFIX: &[u8] = b":mac=";
+    let Some(offset) = body.len().checked_sub(MAC_PREFIX.len() + 64) else {
+        return false;
+    };
+    let (message, signature) = body.split_at(offset);
+    signature
+        .strip_prefix(MAC_PREFIX)
+        .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        && message.split(|byte| *byte == b':').any(|field| {
+            field
+                .strip_prefix(b"pid=")
+                .is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit))
+        })
+}
 
 /// The exact body bytes of an OSC 7577 report, or `None` when it is over the
 /// size limit or may have been cut short. The value alphabet has no `;`, so
@@ -5061,15 +5110,63 @@ mod tests {
     }
 
     #[test]
-    fn osc7577_keeps_only_the_newest_reports_between_takes() {
+    fn osc7577_chunking_preserves_complete_reports_and_both_size_boundaries() {
+        let mut seed = 7577u32;
+        let widths: [usize; 48] = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 16) % 97 + 1) as usize
+        });
+        for terminator in [&b"\x07"[..], &b"\x1b\\"[..]] {
+            for length in [2048, 2049] {
+                let body = vec![b'x'; length - 7 - terminator.len()];
+                let packet = [&b"\x1b]7577;"[..], body.as_slice(), terminator].concat();
+                for pattern in [&[1usize][..], &widths[..], &[2048, 1][..], &[2049][..]] {
+                    let mut em = Emulator::new(10, 2, 0);
+                    let mut offset = 0;
+                    for &width in pattern.iter().cycle() {
+                        let end = (offset + width).min(packet.len());
+                        em.feed(&packet[offset..end]);
+                        offset = end;
+                        if end == packet.len() {
+                            break;
+                        }
+                    }
+                    let reports = em.take_resume_reports();
+                    if length == 2048 {
+                        assert_eq!(reports.as_slice(), std::slice::from_ref(&body));
+                    } else {
+                        assert!(reports.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn osc7577_discards_potentially_truncated_fields() {
+        for fields in [14, 15, 16, 20] {
+            let body = vec!["field"; fields].join(";");
+            let mut em = Emulator::new(10, 2, 0);
+            em.feed(format!("\x1b]7577;{body}\x07").as_bytes());
+            let reports = em.take_resume_reports();
+            if fields == 14 {
+                assert_eq!(reports, [body.as_bytes()]);
+            } else {
+                assert!(reports.is_empty(), "{fields} fields");
+            }
+        }
+    }
+
+    #[test]
+    fn osc7577_keeps_the_first_raw_reports_between_takes() {
         let mut emulator = Emulator::new(40, 2, 10);
         for index in 0..12 {
             emulator.feed(format!("\x1b]7577;n={index}\x07").as_bytes());
         }
         let taken = emulator.take_resume_reports();
         assert_eq!(taken.len(), 8);
-        assert_eq!(taken[0], b"n=4");
-        assert_eq!(taken[7], b"n=11");
+        assert_eq!(taken[0], b"n=0");
+        assert_eq!(taken[7], b"n=7");
     }
 
     #[test]

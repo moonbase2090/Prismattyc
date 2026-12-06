@@ -4639,7 +4639,15 @@ impl ControlPlane {
         self.domain.spaces_owned().clone()
     }
 
+    /// Internal checkpoints include resume records for all panes.
     pub fn snapshot(&self) -> Result<Snapshot, ControlError> {
+        self.snapshot_with_records(|_| true)
+    }
+
+    fn snapshot_with_records(
+        &self,
+        include_resume: impl Fn(Option<u64>) -> bool,
+    ) -> Result<Snapshot, ControlError> {
         let mut sessions = Vec::new();
         for session in self.domain.sessions() {
             let mut windows = Vec::new();
@@ -4687,6 +4695,7 @@ impl ControlPlane {
                         resume: self
                             .live
                             .as_ref()
+                            .filter(|_| include_resume(pane.controller.map(|id| id.get())))
                             .and_then(|live| live.resume_record(pane_id.get())),
                     });
                 }
@@ -4894,6 +4903,14 @@ impl ControlPlane {
     }
 
     pub fn handle(&mut self, request: ControlRequest) -> ControlResponse {
+        self.handle_for_connection(request, None)
+    }
+
+    fn handle_for_connection(
+        &mut self,
+        request: ControlRequest,
+        connection_client: Option<u64>,
+    ) -> ControlResponse {
         let (version, request_id) = request.header();
         if request_id == 0 {
             return ControlResponse::error(
@@ -4924,7 +4941,7 @@ impl ControlPlane {
                 ControlError::new(ControlErrorCode::InvalidRequest, "daemon is shutting down"),
             );
         }
-        match self.handle_compatible(request) {
+        match self.handle_compatible(request, connection_client) {
             Ok(response) => ControlResponse::ok(request_id, response),
             Err(error) => ControlResponse::error(request_id, error),
         }
@@ -4933,6 +4950,7 @@ impl ControlPlane {
     fn handle_compatible(
         &mut self,
         request: ControlRequest,
+        connection_client: Option<u64>,
     ) -> Result<ControlResponseData, ControlError> {
         match request {
             ControlRequest::Plugin { .. } => Err(ControlError::new(
@@ -4975,7 +4993,8 @@ impl ControlPlane {
                 Ok(ControlResponseData::PaneDirectory { directory })
             }
             ControlRequest::Snapshot { .. } => Ok(ControlResponseData::Snapshot {
-                snapshot: self.snapshot()?,
+                snapshot: self
+                    .snapshot_with_records(|owner| owner.is_some() && owner == connection_client)?,
             }),
             ControlRequest::Events {
                 after_sequence,
@@ -9114,7 +9133,7 @@ fn handle_client_loop(
                 let mut guard = plane
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.handle(request)
+                guard.handle_for_connection(request, state.connection_client)
             };
             // Wake watchers only after the plane lock drops: a waiter
             // holds the watch lock while its predicate takes the plane
@@ -14708,6 +14727,49 @@ function Read-Exact([int]$Count) {
                 None,
             )
             .expect("a handoff command");
+        let controller = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 3,
+        }));
+        let other = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 4,
+        }));
+        plane
+            .domain
+            .acquire_controller(
+                super::pane_id(pane_id).unwrap(),
+                client_id(controller).unwrap(),
+            )
+            .unwrap();
+        for client in [None, Some(other), Some(controller)] {
+            let response = plane.handle_for_connection(
+                ControlRequest::Snapshot {
+                    version: PROTOCOL_VERSION,
+                    request_id: 5,
+                },
+                client,
+            );
+            let ControlResponseBody::Ok {
+                response: ControlResponseData::Snapshot { snapshot },
+            } = response.body
+            else {
+                panic!("snapshot")
+            };
+            let json = serde_json::to_value(&snapshot).unwrap();
+            let wire = &json["sessions"][0]["windows"][0]["panes"][0];
+            if client == Some(controller) {
+                assert_eq!(wire["resume"]["argv"][0], "nvim");
+                assert_eq!(wire["resume"]["uid"], record.uid);
+            } else {
+                assert!(wire.get("resume").is_none());
+            }
+            let decoded: Snapshot = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                decoded.sessions[0].windows[0].panes[0].resume.is_some(),
+                client == Some(controller)
+            );
+        }
         let id = command
             .strip_prefix("'/opt/pmux it/pmux' resume-run ")
             .expect(&command)

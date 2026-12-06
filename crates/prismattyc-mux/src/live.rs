@@ -842,8 +842,8 @@ impl LivePane {
 
     /// The pane as a live-update record, reached through `transport`.
     #[cfg(any(unix, windows))]
-    fn to_handoff(
-        &self,
+    fn export_pane_handoff(
+        &mut self,
         pane_id: u64,
         transport: crate::handoff::PaneTransport,
     ) -> crate::handoff::PaneHandoff {
@@ -853,6 +853,9 @@ impl LivePane {
         } else {
             self.log.oldest_seq().unwrap_or(1).saturating_sub(1)
         };
+        self.resume.collect_sample(true);
+        self.resume.start_sample(self.child_pid, false);
+        self.resume.collect_sample(true);
         let (resume_token, resume_record, resume_times) = self.resume.handoff_parts();
         crate::handoff::PaneHandoff {
             pane_id,
@@ -876,6 +879,8 @@ impl LivePane {
             resume_token,
             resume_record,
             resume_times,
+            resume_distrust: self.resume.distrust(),
+            resume_distrust_noted: self.resume.distrust_noted,
         }
     }
 
@@ -921,6 +926,8 @@ impl LivePane {
                 record.resume_token,
                 record.resume_record,
                 record.resume_times,
+                record.resume_distrust,
+                record.resume_distrust_noted,
             ),
             resume_checked: None,
         })
@@ -981,6 +988,8 @@ impl LivePane {
                 record.resume_token,
                 record.resume_record,
                 record.resume_times,
+                record.resume_distrust,
+                record.resume_distrust_noted,
             ),
             resume_checked: None,
         })
@@ -988,22 +997,14 @@ impl LivePane {
 
     /// At most once a second: forget a resume record whose owner has exited.
     fn refresh_resume_owner(&mut self) {
-        if self.resume.record().is_none() {
-            return;
-        }
         let now = Instant::now();
-        if self
+        let periodic = self
             .resume_checked
-            .is_some_and(|checked| now.duration_since(checked) < Duration::from_secs(1))
-        {
-            return;
+            .is_none_or(|checked| now.duration_since(checked) >= Duration::from_secs(1));
+        if periodic {
+            self.resume_checked = Some(now);
         }
-        self.resume_checked = Some(now);
-        let lookup = crate::program_resume::SystemLookup {
-            root: self.child_pid,
-        };
-        self.resume
-            .refresh(crate::program_resume::unix_now(), &lookup);
+        self.resume.start_sample(self.child_pid, periodic);
     }
 
     fn record(&mut self, event: PaneEvent) {
@@ -1115,7 +1116,9 @@ impl LivePane {
             bytes,
             _reservation: reservation,
         } = chunk;
-        let _ = self.emulator.feed(&bytes);
+        let _ = self.emulator.feed_with_resume_handler(&bytes, &mut |body| {
+            self.resume.queue(&body, crate::program_resume::unix_now())
+        });
         for reply in self.emulator.take_pending_replies() {
             let _ = self.to_child_tx.try_send(reply);
         }
@@ -1130,30 +1133,6 @@ impl LivePane {
             }
         });
         let attention = self.emulator.take_pending_attention();
-        let reports = self.emulator.take_resume_reports();
-        if !reports.is_empty() {
-            let lookup = crate::program_resume::SystemLookup {
-                root: self.child_pid,
-            };
-            let now = crate::program_resume::unix_now();
-            for body in reports {
-                match self.resume.receive(&body, now, &lookup) {
-                    crate::program_resume::Outcome::Rejected(reason) => {
-                        eprintln!("pmuxd: program resume report refused: {reason}");
-                    }
-                    crate::program_resume::Outcome::PaneNotTrusted {
-                        reason,
-                        first: true,
-                    } => {
-                        eprintln!(
-                            "pmuxd: program resume reports from a pane are ignored while {reason}"
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         // Move the one admitted allocation into the ordered output frame.
         self.record(PaneEvent::Output { bytes });
         if let Some(text) = title {
@@ -1174,6 +1153,7 @@ impl LivePane {
     /// The bool is set when the per-pane cap was hit and more bytes may still
     /// be queued.
     fn drain(&mut self, pane_id: u64) -> (Option<CellExitNotice>, usize, Option<String>, bool) {
+        self.resume.collect_sample(false);
         if !self.child_alive() {
             return (None, 0, None, false);
         }
@@ -1266,6 +1246,7 @@ impl LivePane {
         } else {
             None
         };
+        self.resume.start_sample(self.child_pid, false);
         (notice, nbytes, attention, more && !died)
     }
 
@@ -1722,12 +1703,12 @@ impl LiveRuntime {
         ids.sort_unstable();
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let pane = &self.panes[id];
+            let pane = self.panes.get_mut(id).expect("listed pane");
             let master = pane
                 .session
                 .dup_master()
                 .with_context(|| format!("keep the PTY of pane {id}"))?;
-            out.push((pane.to_handoff(*id, master.as_raw_fd()), master));
+            out.push((pane.export_pane_handoff(*id, master.as_raw_fd()), master));
         }
         for id in ids {
             if let Some(mut pane) = self.panes.remove(&id) {
@@ -1750,13 +1731,13 @@ impl LiveRuntime {
         ids.sort_unstable();
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let pane = &self.panes[id];
+            let pane = self.panes.get_mut(id).expect("listed pane");
             let endpoint = match &pane.holder {
                 _ if !pane.child_alive() => crate::pty_holder::HolderEndpoint::default(),
                 Some(holder) => holder.endpoint(),
                 None => anyhow::bail!("pane {id} runs without a pane holder"),
             };
-            out.push(pane.to_handoff(*id, endpoint));
+            out.push(pane.export_pane_handoff(*id, endpoint));
         }
         for id in ids {
             if let Some(mut pane) = self.panes.remove(&id) {
@@ -2504,6 +2485,15 @@ mod tests {
         panic!("never saw {needle:?} in {:?}", pane.content(pane_id).lines);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_for_resume_record(pane: &mut LivePane, pane_id: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.resume.record().is_none() && Instant::now() < deadline {
+            pane.drain(pane_id);
+            std::thread::yield_now();
+        }
+    }
+
     /// A shell script that signs an OSC 7577 report with `$OSC7577_TOKEN`
     /// (or `key` when set) using the system SHA-256 tool, as a program would.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2538,6 +2528,7 @@ mod tests {
         };
         let mut pane = spawn_test_pane(3, &spawn, None);
         let text = wait_for_pane_text(&mut pane, 3, "SENT");
+        wait_for_resume_record(&mut pane, 3);
         assert!(!text.contains("7577"), "the report must not paint: {text}");
         let record = pane.resume.record().expect("the signed report is recorded");
         assert_eq!(record.argv, ["nvim", "-S", "a b"]);
@@ -2567,6 +2558,7 @@ mod tests {
         };
         let mut pane = spawn_test_pane(6, &spawn, None);
         wait_for_pane_text(&mut pane, 6, "SENT");
+        wait_for_resume_record(&mut pane, 6);
         let lookup = crate::program_resume::SystemLookup {
             root: pane.child_pid,
         };
@@ -2723,7 +2715,7 @@ mod tests {
             }
         }
         assert!(shows_marker(&runtime), "the command did not finish");
-        let pane = runtime.panes.get(&1).expect("pane");
+        let pane = runtime.panes.get_mut(&1).expect("pane");
         assert!(!pane.child_alive());
         // Its holder ended with the program: nothing answers at this pipe.
         let gone = crate::pty_holder::HolderEndpoint {
@@ -2731,7 +2723,7 @@ mod tests {
             token: "00".repeat(crate::pty_holder_frame::TOKEN_LEN),
             holder_pid: 0,
         };
-        let record = pane.to_handoff(1, gone);
+        let record = pane.export_pane_handoff(1, gone);
         assert!(record.exited);
 
         let (adopted, failed) = LiveRuntime::adopt_handoff(vec![record], None, PaneLogWatch::new());

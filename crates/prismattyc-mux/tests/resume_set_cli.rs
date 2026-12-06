@@ -3,15 +3,12 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use prismattyc_mux::{
-    ControlRequest, ControlResponse, ControlResponseBody, ControlResponseData, PROTOCOL_VERSION,
-};
+use prismattyc_mux::{space_team::TeamClient, ControlRequest, PROTOCOL_VERSION};
 
 mod support;
 use support::clear_command_env;
@@ -177,7 +174,7 @@ fn diagnostics(root: &Path) -> String {
     out.push_str(&format!("server log:\n{log}\n"));
     out.push_str(&format!(
         "live resume record: {:?}\n",
-        pane_record(&root.join("pmux.sock"))
+        pane_record(&root.join("pmux.sock"), Duration::ZERO)
     ));
     saved(root, &mut out);
     out
@@ -226,32 +223,30 @@ fn start_pane(server: &Server) {
 
 fn pane_record(
     socket: &Path,
+    timeout: Duration,
 ) -> anyhow::Result<Option<prismattyc_mux::program_resume::ResumeRecord>> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let request = ControlRequest::Snapshot {
+    let mut client = TeamClient::connect(socket)?;
+    client.call(|request_id, client_id| ControlRequest::AcquireLease {
         version: PROTOCOL_VERSION,
-        request_id: 1,
-    };
-    serde_json::to_writer(&mut stream, &request)?;
-    stream.write_all(b"\n")?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    let response: ControlResponse = serde_json::from_str(&line)?;
-    let ControlResponseBody::Ok {
-        response: ControlResponseData::Snapshot { snapshot },
-    } = response.body
-    else {
-        anyhow::bail!("expected pane snapshot");
-    };
-    let pane = snapshot
-        .sessions
-        .into_iter()
-        .flat_map(|s| s.windows)
-        .flat_map(|w| w.panes)
-        .find(|p| p.id == 2)
-        .ok_or_else(|| anyhow::anyhow!("work pane missing from snapshot"))?;
-    Ok(pane.resume)
+        request_id,
+        client_id,
+        pane_id: 2,
+    })?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let pane = client
+            .snapshot()?
+            .sessions
+            .into_iter()
+            .flat_map(|s| s.windows)
+            .flat_map(|w| w.panes)
+            .find(|p| p.id == 2)
+            .ok_or_else(|| anyhow::anyhow!("work pane missing from snapshot"))?;
+        if pane.resume.is_some() || std::time::Instant::now() >= deadline {
+            return Ok(pane.resume);
+        }
+        std::thread::yield_now();
+    }
 }
 
 // A terminal status query follows the report on the same PTY stream. Its
@@ -273,7 +268,7 @@ fn send_and_check_record(server: &Server, command: &str, phase: &str, wanted: &P
         "terminal status after {phase}"
     );
     assert_eq!(
-        pane_record(&server.socket)
+        pane_record(&server.socket, Duration::from_secs(5))
             .expect("pane snapshot")
             .map(|record| record.argv),
         Some(vec!["/bin/bash".into(), wanted.to_str().unwrap().into()]),

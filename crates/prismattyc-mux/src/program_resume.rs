@@ -647,6 +647,8 @@ pub(crate) trait OwnerLookup {
     fn executable(&self, pid: u32) -> Option<PathBuf>;
     /// Whether `pid` is the pane's first process or one of its descendants.
     fn in_pane(&self, pid: u32) -> bool;
+    /// Whether `pid` is a process started, directly or not, by `ancestor`.
+    fn is_descendant(&self, ancestor: u32, pid: u32) -> bool;
     /// The user the pmux server runs as.
     fn server_uid(&self) -> Option<u32>;
     /// Whether the pane's processes may speak for it: see [`pane_authority`].
@@ -670,6 +672,10 @@ impl OwnerLookup for SystemLookup {
     fn in_pane(&self, pid: u32) -> bool {
         self.root
             .is_some_and(|root| crate::procinfo::is_process_descendant(root, pid))
+    }
+
+    fn is_descendant(&self, ancestor: u32, pid: u32) -> bool {
+        ancestor != pid && crate::procinfo::is_process_descendant(ancestor, pid)
     }
 
     fn server_uid(&self) -> Option<u32> {
@@ -904,6 +910,21 @@ impl PaneResume {
                     return Outcome::Rejected("owner is not running");
                 };
                 self.remember(pid, time);
+                // A program that started this one keeps the record: resuming
+                // the outer program brings the inner one back with it.
+                let ancestor_lives = self
+                    .record
+                    .as_ref()
+                    .and_then(|record| record.owner)
+                    .is_some_and(|owner| {
+                        lookup
+                            .identity(owner.pid)
+                            .is_some_and(|alive| alive.start == owner.start)
+                            && lookup.is_descendant(owner.pid, pid)
+                    });
+                if ancestor_lives {
+                    return Outcome::Ignored("a program that started this one has a record");
+                }
                 self.record = Some(ResumeRecord {
                     argv,
                     cwd,
@@ -1398,6 +1419,7 @@ mod tests {
         processes: RefCell<BTreeMap<u32, ProcessIdentity>>,
         exes: RefCell<BTreeMap<u32, PathBuf>>,
         pane: Vec<u32>,
+        parents: RefCell<BTreeMap<u32, u32>>,
         uid: u32,
         authority: std::cell::Cell<Result<(), &'static str>>,
     }
@@ -1420,9 +1442,14 @@ mod tests {
                 processes: RefCell::new(processes),
                 exes: RefCell::new(BTreeMap::new()),
                 pane: pane.to_vec(),
+                parents: RefCell::new(BTreeMap::new()),
                 uid: 501,
                 authority: std::cell::Cell::new(Ok(())),
             }
+        }
+
+        fn child_of(&self, pid: u32, parent: u32) {
+            self.parents.borrow_mut().insert(pid, parent);
         }
 
         fn runs(&self, pid: u32, exe: &str) {
@@ -1439,6 +1466,17 @@ mod tests {
         }
         fn in_pane(&self, pid: u32) -> bool {
             self.pane.contains(&pid)
+        }
+        fn is_descendant(&self, ancestor: u32, pid: u32) -> bool {
+            let parents = self.parents.borrow();
+            let mut current = pid;
+            while let Some(parent) = parents.get(&current) {
+                if *parent == ancestor {
+                    return true;
+                }
+                current = *parent;
+            }
+            false
         }
         fn server_uid(&self) -> Option<u32> {
             Some(self.uid)
@@ -1716,6 +1754,41 @@ mod tests {
         let clear = send(&["--clear", "--pid", "7"], NOW);
         assert_eq!(pane.receive(&clear, NOW, &lookup), Outcome::Cleared);
         assert!(pane.record().is_none());
+    }
+
+    #[test]
+    fn a_record_of_a_program_that_started_the_reporter_is_kept() {
+        let lookup = FakeLookup::new(&[7, 8, 9]);
+        lookup.child_of(8, 7);
+        lookup.child_of(9, 8);
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        assert_eq!(
+            pane.receive(&set_report(7, NOW, "tmux"), NOW, &lookup),
+            Outcome::Recorded
+        );
+        // 9 was started by 8, which 7 started: the outer record stays.
+        assert!(matches!(
+            pane.receive(&set_report(9, NOW + 1, "nvim"), NOW + 1, &lookup),
+            Outcome::Ignored(_)
+        ));
+        assert_eq!(pane.record().unwrap().argv, ["tmux"]);
+        // A report from a program that is not below the owner still replaces it.
+        let other = FakeLookup::new(&[7, 20]);
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        pane.receive(&set_report(7, NOW, "tmux"), NOW, &other);
+        assert_eq!(
+            pane.receive(&set_report(20, NOW + 1, "nvim"), NOW + 1, &other),
+            Outcome::Recorded
+        );
+        assert_eq!(pane.record().unwrap().argv, ["nvim"]);
+        // An ancestor reporting after its descendant takes the record.
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        pane.receive(&set_report(9, NOW, "nvim"), NOW, &lookup);
+        assert_eq!(
+            pane.receive(&set_report(7, NOW + 1, "tmux"), NOW + 1, &lookup),
+            Outcome::Recorded
+        );
+        assert_eq!(pane.record().unwrap().argv, ["tmux"]);
     }
 
     #[test]

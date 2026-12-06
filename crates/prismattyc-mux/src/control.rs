@@ -4744,6 +4744,14 @@ impl ControlPlane {
         verified: Option<PathBuf>,
         not_resumed: Option<&str>,
     ) -> Option<String> {
+        // A record reported as another user is discarded, not kept (the spec
+        // says a restore must discard it).
+        if crate::program_resume::server_uid().is_some_and(|uid| uid != record.uid) {
+            eprintln!(
+                "pmuxd: pane {pane}: discarding a program resume record reported as another user"
+            );
+            return None;
+        }
         let command = verified.and_then(|program| {
             let pmux = crate::program_resume::pmux_executable()?;
             let id = crate::program_resume::new_token().ok()?;
@@ -14786,6 +14794,61 @@ function Read-Exact([int]$Count) {
         );
         let kept = plane.live.as_ref().unwrap().resume_record(pane_id).unwrap();
         assert_eq!(kept.not_resumed.as_deref(), Some("not trusted here"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_record_reported_as_another_user_is_discarded_on_restore() {
+        let domain = Domain::bootstrap("resume-uid").unwrap();
+        let session = domain.sessions().next().unwrap();
+        let window = session.windows[0];
+        let pane_id = domain.window(window).unwrap().layout.panes()[0].get();
+        let mut plane = ControlPlane::new_live(
+            domain,
+            [WindowBounds {
+                window_id: window.get(),
+                cols: 80,
+                rows: 24,
+            }],
+            Some(32),
+            [(pane_id, env_report_spawn())],
+            None,
+        )
+        .unwrap();
+        let mine = crate::program_resume::server_uid().unwrap();
+        let record = |uid: u32| -> crate::program_resume::ResumeRecord {
+            serde_json::from_value(serde_json::json!({
+                "argv": ["nvim", "notes.md"],
+                "cwd": "/tmp",
+                "reported_at": 1,
+                "uid": uid,
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            plane.restore_resume(pane_id, record(mine.wrapping_add(1)), None, None),
+            None
+        );
+        assert!(
+            plane
+                .live
+                .as_ref()
+                .unwrap()
+                .resume_record(pane_id)
+                .is_none(),
+            "another user's record is not kept"
+        );
+        // The same record from this user is kept, so the test sees the difference.
+        assert_eq!(
+            plane.restore_resume(pane_id, record(mine), None, None),
+            None
+        );
+        assert!(plane
+            .live
+            .as_ref()
+            .unwrap()
+            .resume_record(pane_id)
+            .is_some());
     }
 
     #[test]

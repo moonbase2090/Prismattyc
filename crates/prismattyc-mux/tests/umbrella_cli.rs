@@ -3168,6 +3168,174 @@ fn rename_pane_shows_in_ls_and_round_trips_through_a_space() {
     );
 }
 
+/// `--label` and `pmux label` name panes, the name shows in `ls` and
+/// `ls --json`, addresses a pane through `SESSION:LABEL` or a bare label,
+/// is unique per session, and is saved into and restored from a space.
+#[test]
+fn pane_labels_address_panes_and_round_trip_through_a_space() {
+    let socket = socket_path();
+    let _guard = start_server(&socket);
+    let data = layout_data_dir();
+    let xdg = &[("XDG_DATA_HOME", data.0.as_path())];
+
+    let bad = umbrella(&socket, &["new", "--no-attach", "--label", "123", "labsa"]);
+    assert!(!bad.status.success());
+    assert!(stderr(&bad).contains("label must be"), "{}", stderr(&bad));
+    let created = umbrella(
+        &socket,
+        &[
+            "new",
+            "--no-attach",
+            "--label",
+            "build",
+            "labsa",
+            "--",
+            "/bin/sh",
+        ],
+    );
+    assert!(created.status.success(), "{}", stderr(&created));
+    assert!(
+        stdout(&created).contains("label: build"),
+        "{}",
+        stdout(&created)
+    );
+    let other = umbrella(
+        &socket,
+        &[
+            "new",
+            "--no-attach",
+            "--label",
+            "Build",
+            "labsb",
+            "--",
+            "/bin/sh",
+        ],
+    );
+    assert!(
+        other.status.success(),
+        "the same label may exist in another session"
+    );
+
+    let listed = umbrella(&socket, &["ls"]);
+    assert!(
+        stdout(&listed).contains("label build"),
+        "{}",
+        stdout(&listed)
+    );
+    let json = umbrella(&socket, &["ls", "--json"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout(&json)).expect("ls --json is JSON");
+    let first = parsed
+        .as_array()
+        .and_then(|sessions| sessions.iter().find(|s| s["name"] == "labsa"))
+        .expect("labsa listed");
+    assert_eq!(first["windows"][0]["panes"][0]["label"], "build");
+
+    let mut ctl = TestClient::connect(&socket);
+    let _ = register_client(&mut ctl);
+    let snapshot = ctl.snapshot();
+    let window = session_window(&snapshot, "labsa");
+    let (window_id, first_pane) = (window.id, window.panes[0].id);
+    let split = ctl.request(|request_id| ControlRequest::Split {
+        version: PROTOCOL_VERSION,
+        request_id,
+        window_id,
+        target_pane_id: first_pane,
+        axis: AxisWire::Vertical,
+        ratio: 0.5,
+        spawn: sh_spawn(),
+        client_id: None,
+    });
+    assert!(
+        matches!(split, ControlResponseData::Mutation { .. }),
+        "{split:?}"
+    );
+    let second_pane = session_window(&ctl.snapshot(), "labsa")
+        .panes
+        .iter()
+        .map(|pane| pane.id)
+        .find(|id| *id != first_pane)
+        .expect("a second pane");
+
+    let taken = umbrella(&socket, &["label", &second_pane.to_string(), "BUILD"]);
+    assert!(!taken.status.success());
+    assert!(
+        stderr(&taken).contains(&format!("already used by pane {first_pane}")),
+        "{}",
+        stderr(&taken)
+    );
+    let logs = umbrella(&socket, &["label", &second_pane.to_string(), "logs"]);
+    assert!(logs.status.success(), "{}", stderr(&logs));
+    let shown = umbrella(&socket, &["label", "labsa:LOGS"]);
+    assert_eq!(stdout(&shown).trim(), "logs", "{}", stderr(&shown));
+    let by_bare = umbrella(&socket, &["label", "logs"]);
+    assert_eq!(
+        stdout(&by_bare).trim(),
+        "logs",
+        "a label in one session only"
+    );
+
+    let ambiguous = umbrella(&socket, &["label", "build"]);
+    assert!(!ambiguous.status.success());
+    let message = stderr(&ambiguous);
+    assert!(
+        message.contains("ambiguous")
+            && message.contains("labsa:build")
+            && message.contains("labsb:Build"),
+        "{message}"
+    );
+
+    let save = umbrella_env(&socket, xdg, &["space", "save", "labelled"]);
+    assert!(save.status.success(), "{}", stderr(&save));
+    let file = std::fs::read_to_string(spaces_data_dir(&data.0, &socket).join("labelled.json"))
+        .expect("space file");
+    assert!(
+        file.contains("\"label\": \"build\"") && file.contains("\"label\": \"logs\""),
+        "{file}"
+    );
+
+    let layout = umbrella_env(&socket, xdg, &["layout", "save", "labsa"]);
+    assert!(layout.status.success(), "{}", stderr(&layout));
+    let before = session_window(&ctl.snapshot(), "labsa").panes.len();
+    let refused = umbrella_env(&socket, xdg, &["layout", "apply", "labsa"]);
+    assert!(!refused.status.success(), "a clashing label is refused");
+    assert!(
+        stderr(&refused).contains("already used by pane")
+            && stderr(&refused).contains("nothing was applied"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        ctl.snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.name == "labsa")
+            .map(|s| s.windows.len()),
+        Some(1),
+        "nothing was added"
+    );
+    assert_eq!(session_window(&ctl.snapshot(), "labsa").panes.len(), before);
+
+    let cleared = umbrella(&socket, &["label", "labsa:logs", "--clear"]);
+    assert!(cleared.status.success(), "{}", stderr(&cleared));
+    assert!(!umbrella(&socket, &["label", "logs"]).status.success());
+
+    let stopped = umbrella(&socket, &["stop", "labsa"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    let restored = umbrella_env(&socket, xdg, &["space", "open", "labelled", "--no-attach"]);
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    let labels: Vec<Option<String>> = session_window(&ctl.snapshot(), "labsa")
+        .panes
+        .iter()
+        .map(|pane| pane.label.clone())
+        .collect();
+    assert!(
+        labels.contains(&Some("build".to_string())) && labels.contains(&Some("logs".to_string())),
+        "{labels:?}"
+    );
+}
+
 /// A leftover all-digit word with `--session` is a pane id, not a title.
 #[test]
 fn rename_pane_rejects_pane_id_with_session_flag() {

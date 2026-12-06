@@ -18,6 +18,7 @@
 //! pmux save-buffer PANE FILE    write the pane screen text to FILE (`-` = stdout)
 //! pmux pipe-pane PANE|SESSION (FILE | --exec CMD)  stream Output from current seq (`--exec` is sh -c)
 //! pmux rename-pane PANE TITLE   set a pane title (empty clears); PANE may be a session name
+//! pmux label PANE NAME|--clear  give a pane a label scripts can address (`SESSION:LABEL`)
 //! pmux break-pane PANE          move a pane into its own window
 //! pmux join-pane PANE --to TAB  move a pane onto another window [-h|-v]
 //! pmux arrange SESSION KIND     retile a session window (main-vertical, …)
@@ -259,6 +260,8 @@ session
     rename-pane --session KEY [TITLE]
                                   set a pane title; no TITLE clears it
                                   --session needs one pane; do not pass a pane id
+    label PANE NAME               name a pane for scripts (unique per session)
+    label PANE --clear            remove the pane's label
     break-pane PANE               move a pane into its own window
     join-pane PANE --to TAB [-h|-v]
                                   move a pane onto another window
@@ -395,6 +398,7 @@ enum Verb {
     SaveBuffer,
     PipePane,
     RenamePane,
+    Label,
     BreakPane,
     JoinPane,
     Arrange,
@@ -495,6 +499,7 @@ const VERBS: &[(&str, Verb)] = &[
     ("save-buffer", Verb::SaveBuffer),
     ("pipe-pane", Verb::PipePane),
     ("rename-pane", Verb::RenamePane),
+    ("label", Verb::Label),
     ("break-pane", Verb::BreakPane),
     ("join-pane", Verb::JoinPane),
     ("arrange", Verb::Arrange),
@@ -706,7 +711,7 @@ fn main() -> Result<()> {
         }
         Verb::Ls => {
             reject_session_flag(cli_session.as_deref(), "ls")?;
-            cmd_ls(&paths)
+            cmd_ls(&paths, rest)
         }
         Verb::Whoami => {
             reject_session_flag(cli_session.as_deref(), "whoami")?;
@@ -755,6 +760,10 @@ fn main() -> Result<()> {
             cmd_pipe_pane(&paths, rest)
         }
         Verb::RenamePane => cmd_rename_pane(&paths, cli_session, rest),
+        Verb::Label => {
+            reject_session_flag(cli_session.as_deref(), "label")?;
+            cmd_label(&paths, rest)
+        }
         Verb::BreakPane => {
             reject_session_flag(cli_session.as_deref(), "break-pane")?;
             cmd_break_pane(&paths, rest)
@@ -934,7 +943,7 @@ _prismattyc_mux() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
-  local cmds="up start attach ls list whoami status-set resume activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login"
+  local cmds="up start attach ls list whoami status-set resume activity-emit activity send save-buffer pipe-pane rename-pane label break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login"
   case "$prev" in
     --instance) return ;;
     --session) return ;;
@@ -1015,7 +1024,7 @@ _arguments -C \
   '--session[Session name or id for stop]:name:' \
   '--socket[Absolute socket path]:path:_files' \
   '(-h --help)'{-h,--help}'[Help]' \
-  '1:command:(up start attach ls list whoami status-set resume activity-emit activity send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login)' \
+  '1:command:(up start attach ls list whoami status-set resume activity-emit activity send save-buffer pipe-pane rename-pane label break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login)' \
   '*::arg:->args'
 case $state in
   args)
@@ -1068,6 +1077,7 @@ case $state in
       pipe-pane) _arguments '--exec[Command whose stdin receives Output bytes]:cmd:' '1:pane or session:' '2:file:_files' ;;
       break-pane) _arguments '1:pane:' ;;
       rename-pane) _arguments '--session[Session name or id]:key:' '1:pane or session:' '*:title:' ;;
+      label) _arguments '--clear[Remove the label]' '1:pane:' '2:label:' ;;
       join-pane) _arguments '--to[Window id]:id:' '-h' '-v' '1:pane:' ;;
       arrange) _arguments '1:session:' '2:kind:(main-vertical main-horizontal even-h even-v grid)' ;;
       restart) _arguments '--all' '--host' '--daemon' '--mcp' '--plan' '--stop-sessions' '--json' '--help' ;;
@@ -1097,6 +1107,7 @@ complete -c pmux -n '__fish_use_subcommand' -a 'send' -d 'Write keys to a pane i
 complete -c pmux -n '__fish_use_subcommand' -a 'save-buffer' -d 'Write pane screen text to a file'
 complete -c pmux -n '__fish_use_subcommand' -a 'pipe-pane' -d 'Stream pane Output bytes to a file or command'
 complete -c pmux -n '__fish_use_subcommand' -a 'rename-pane' -d 'Set or clear a pane title'
+complete -c pmux -n '__fish_use_subcommand' -a 'label' -d 'Set or clear a pane label scripts can address'
 complete -c pmux -n '__fish_use_subcommand' -a 'break-pane' -d 'Move a pane into its own window'
 complete -c pmux -n '__fish_use_subcommand' -a 'join-pane' -d 'Move a pane onto another window'
 complete -c pmux -n '__fish_use_subcommand' -a 'arrange' -d 'Retile a session window'
@@ -1847,7 +1858,7 @@ fn cmd_attach(paths: &Paths, rest: Vec<String>) -> Result<()> {
 }
 
 const NEW_USAGE: &str =
-    "usage: pmux new [--attach|--no-attach] [--headless] [--agent NAME|--no-agent] NAME [-- PROGRAM ARGS...]";
+    "usage: pmux new [--attach|--no-attach] [--headless] [--agent NAME|--no-agent] [--label LABEL] NAME [-- PROGRAM ARGS...]";
 
 /// Onboarding pack, embedded so `pmux tutorial` works on hosts without
 /// VectorVault. Keep in sync with the vault `prismattyc-tutorial-pack`
@@ -2541,6 +2552,8 @@ struct NewArgs {
     derive_agent_id: bool,
     headless: bool,
     cwd: Option<std::path::PathBuf>,
+    /// Label for the session's first pane (`pmux new --label`).
+    label: Option<String>,
 }
 
 /// True when `--help` or `-h` appears before any `--` program separator.
@@ -2569,9 +2582,15 @@ fn parse_new_args(rest: Vec<String>) -> Result<NewArgs> {
     let mut headless = false;
     let mut name: Option<String> = None;
     let mut cwd: Option<std::path::PathBuf> = None;
+    let mut label: Option<String> = None;
     let mut iter = rest.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--label" => {
+                let value = iter.next().context("--label requires a label")?;
+                prismattyc_mux::validate_label(&value).map_err(anyhow::Error::msg)?;
+                label = Some(value);
+            }
             "--attach" => attach = Some(true),
             "--no-attach" => attach = Some(false),
             "--headless" => headless = true,
@@ -2612,6 +2631,7 @@ fn parse_new_args(rest: Vec<String>) -> Result<NewArgs> {
                     derive_agent_id,
                     headless,
                     cwd,
+                    label,
                 });
             }
             flag if flag.starts_with('-') => bail!("unknown new argument {flag:?}"),
@@ -2632,6 +2652,7 @@ fn parse_new_args(rest: Vec<String>) -> Result<NewArgs> {
                     derive_agent_id,
                     headless,
                     cwd,
+                    label,
                 });
             }
         }
@@ -2649,6 +2670,7 @@ fn parse_new_args(rest: Vec<String>) -> Result<NewArgs> {
         derive_agent_id,
         headless,
         cwd,
+        label,
     })
 }
 
@@ -2931,6 +2953,16 @@ fn cmd_new(paths: &Paths, rest: Vec<String>, file: &prismattyc_mux::MuxSection) 
     else {
         bail!("server returned an unexpected create-session response");
     };
+    if let Some(label) = parsed.label.clone() {
+        client
+            .request(|request_id| ControlRequest::SetPaneLabel {
+                version: PROTOCOL_VERSION,
+                request_id,
+                pane_id,
+                label: Some(label.clone()),
+            })
+            .with_context(|| format!("label pane {pane_id} {label:?}"))?;
+    }
     if !parsed.headless && should_attach_new(want_attach, parsed.attach, stdin_is_tty()) {
         // Drop the create-session control connection before exec so the
         // attach client is the only live client on this fd.
@@ -2941,6 +2973,9 @@ fn cmd_new(paths: &Paths, rest: Vec<String>, file: &prismattyc_mux::MuxSection) 
         println!("created headless session {name:?} (id {session_id})");
     } else {
         println!("created session {name:?} (id {session_id}, pane {pane_id})");
+        if let Some(label) = parsed.label.as_deref() {
+            println!("  label: {label}");
+        }
         println!("  attach: pmux attach {name}");
     }
     Ok(())
@@ -3046,7 +3081,67 @@ fn cmd_tab(paths: &Paths, rest: Vec<String>) -> Result<()> {
     }
 }
 
-fn cmd_ls(paths: &Paths) -> Result<()> {
+/// One pane as `pmux ls --json` prints it.
+#[derive(serde::Serialize)]
+struct LsPane {
+    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    title: String,
+    cols: u32,
+    rows: u32,
+}
+
+#[derive(serde::Serialize)]
+struct LsWindow {
+    id: u64,
+    title: String,
+    panes: Vec<LsPane>,
+}
+
+#[derive(serde::Serialize)]
+struct LsSession {
+    name: String,
+    id: u64,
+    windows: Vec<LsWindow>,
+}
+
+fn ls_json(snapshot: &Snapshot) -> Vec<LsSession> {
+    snapshot
+        .sessions
+        .iter()
+        .map(|session| LsSession {
+            name: session.name.clone(),
+            id: session.id,
+            windows: session
+                .windows
+                .iter()
+                .map(|window| LsWindow {
+                    id: window.id,
+                    title: window.title.clone(),
+                    panes: window
+                        .panes
+                        .iter()
+                        .map(|pane| LsPane {
+                            id: pane.id,
+                            label: pane.label.clone(),
+                            title: pane.title.clone(),
+                            cols: pane.geometry.cols,
+                            rows: pane.geometry.rows,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn cmd_ls(paths: &Paths, rest: Vec<String>) -> Result<()> {
+    let json = match rest.as_slice() {
+        [] => false,
+        [flag] if flag == "--json" => true,
+        _ => bail!("usage: pmux ls [--json]"),
+    };
     if probe_socket_liveness(&paths.socket) != SocketLiveness::Live {
         return cmd_status(paths);
     }
@@ -3065,6 +3160,10 @@ fn cmd_ls(paths: &Paths) -> Result<()> {
     let ControlResponseData::Snapshot { snapshot } = snapshot else {
         bail!("server returned an unexpected snapshot response");
     };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&ls_json(&snapshot))?);
+        return Ok(());
+    }
     print_tree(&mut client, client_id, &snapshot, &paths.socket)
 }
 
@@ -3273,7 +3372,7 @@ const SEND_CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 struct SendArgs {
-    pane: u64,
+    pane: String,
     text: String,
     enter: bool,
     literal: bool,
@@ -3337,15 +3436,12 @@ fn parse_send_args(rest: Vec<String>) -> Result<SendArgs> {
 }
 
 fn push_send_token(
-    pane: &mut Option<u64>,
+    pane: &mut Option<String>,
     text_parts: &mut Vec<String>,
     token: String,
 ) -> Result<()> {
     if pane.is_none() {
-        let id: u64 = token
-            .parse()
-            .map_err(|_| anyhow::anyhow!("PANE must be a pane id"))?;
-        *pane = Some(id);
+        *pane = Some(token);
         Ok(())
     } else {
         text_parts.push(token);
@@ -3462,11 +3558,9 @@ No-op when the pane is already the only pane in its window.
     if rest.len() != 1 {
         bail!("{BREAK_PANE_USAGE}");
     }
-    let pane_id: u64 = rest[0]
-        .parse()
-        .map_err(|_| anyhow::anyhow!("PANE must be a pane id"))?;
     let (mut client, _client_id) = connect_registered(paths)?;
     let snapshot = take_snapshot(&mut client)?;
+    let pane_id = resolve_pane_target(&snapshot, &rest[0])?;
     let (session_id, window) = pane_home(&snapshot, pane_id)?;
     if window.panes.len() == 1 {
         println!("pane {pane_id} is already its own window {}", window.id);
@@ -3525,7 +3619,7 @@ No-op when the pane is already the only pane in its window.
 }
 
 struct JoinPaneArgs {
-    pane: u64,
+    pane: String,
     to: u64,
     axis: AxisWire,
 }
@@ -3550,13 +3644,10 @@ fn parse_join_pane_args(rest: Vec<String>) -> Result<JoinPaneArgs> {
             }
             flag if flag.starts_with('-') => bail!("unknown join-pane argument {flag:?}"),
             other => {
-                let id: u64 = other
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("PANE must be a pane id"))?;
                 if pane.is_some() {
                     bail!("{JOIN_PANE_USAGE}");
                 }
-                pane = Some(id);
+                pane = Some(other.to_string());
             }
         }
         i += 1;
@@ -3661,9 +3752,10 @@ splits above/below it. --help prints this text; -h is the axis flag.
     let parsed = parse_join_pane_args(rest)?;
     let (mut client, _client_id) = connect_registered(paths)?;
     let snapshot = take_snapshot(&mut client)?;
-    let (src_session, src) = pane_home(&snapshot, parsed.pane)?;
+    let pane = resolve_pane_target(&snapshot, &parsed.pane)?;
+    let (src_session, src) = pane_home(&snapshot, pane)?;
     if src.id == parsed.to {
-        bail!("pane {} is already in window {}", parsed.pane, parsed.to);
+        bail!("pane {pane} is already in window {}", parsed.to);
     }
     let dest = snapshot_window(&snapshot, parsed.to)
         .with_context(|| format!("unknown window {}", parsed.to))?;
@@ -3676,7 +3768,7 @@ splits above/below it. --help prints this text; -h is the axis flag.
         bail!(
             "join-pane --to {} is not a window in pane {}'s session",
             parsed.to,
-            parsed.pane
+            pane
         );
     }
     let target = dest
@@ -3690,14 +3782,14 @@ splits above/below it. --help prints this text; -h is the axis flag.
             request_id,
             from_window_id: src.id,
             to_window_id: dest.id,
-            pane_id: parsed.pane,
+            pane_id: pane,
             target_pane_id: target,
             axis: parsed.axis,
             ratio: 0.5,
             client_id: None,
         })
         .context("move pane")?;
-    println!("joined pane {} to window {}", parsed.pane, dest.id);
+    println!("joined pane {pane} to window {}", dest.id);
     Ok(())
 }
 
@@ -3789,18 +3881,186 @@ are set), and persist in space files. Max 64 bytes, no control characters.
     Ok(())
 }
 
-/// A pane id, or a session name that owns exactly one pane.
+const LABEL_USAGE: &str = "usage: pmux label PANE NAME | pmux label PANE --clear | pmux label PANE";
+
+/// `pmux label PANE NAME|--clear`. With no NAME it prints the pane's label.
+fn cmd_label(paths: &Paths, rest: Vec<String>) -> Result<()> {
+    if rest.iter().any(|arg| arg == "-h" || arg == "--help") {
+        print!(
+            "\
+pmux label PANE NAME
+pmux label PANE --clear
+pmux label PANE
+
+Give a pane a label so scripts can address it. PANE is a pane id,
+SESSION:LABEL, a label, or a session name with one pane. NAME is 1..=32 of
+A-Z a-z 0-9 . _ -, starts with a letter or digit, and is not all digits
+(so it never reads as a pane id). Labels are unique within a session,
+ignoring case; setting a taken label fails and names the holder. A label
+moves with its pane, ends when the pane closes, and survives a live update
+and a saved layout or Space. It does not change the pane title or the tab
+names. With no NAME the current label is printed.
+"
+        );
+        return Ok(());
+    }
+    let mut clear = false;
+    let mut words = Vec::new();
+    for arg in rest {
+        if arg == "--clear" {
+            clear = true;
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            bail!("unknown label argument {arg:?}; {LABEL_USAGE}");
+        } else {
+            words.push(arg);
+        }
+    }
+    let (target, name) = match words.as_slice() {
+        [target] => (target.clone(), None),
+        [target, name] if !clear => (target.clone(), Some(name.clone())),
+        _ => bail!("{LABEL_USAGE}"),
+    };
+    if let Some(name) = name.as_deref() {
+        prismattyc_mux::validate_label(name).map_err(anyhow::Error::msg)?;
+    }
+    require_live_socket(paths)?;
+    let (mut client, _client_id) = connect_registered(paths)?;
+    let snapshot = take_snapshot(&mut client)?;
+    let pane_id = resolve_pane_target(&snapshot, &target)?;
+    if name.is_none() && !clear {
+        let pane =
+            snapshot_pane(&snapshot, pane_id).with_context(|| format!("unknown pane {pane_id}"))?;
+        match pane.label.as_deref() {
+            Some(label) => println!("{label}"),
+            None => bail!("pane {pane_id} has no label"),
+        }
+        return Ok(());
+    }
+    client
+        .request(|request_id| ControlRequest::SetPaneLabel {
+            version: PROTOCOL_VERSION,
+            request_id,
+            pane_id,
+            label: name.clone(),
+        })
+        .with_context(|| format!("label pane {pane_id}"))?;
+    match name {
+        Some(name) => println!("labeled pane {pane_id} {name}"),
+        None => println!("cleared label on pane {pane_id}"),
+    }
+    Ok(())
+}
+
+/// Every PANE argument: a pane id, `SESSION:LABEL`, a label, or a session
+/// name that owns exactly one pane. Inside a pane (`PRISMATTYC_PANE_ID`) a
+/// bare label is read in that pane's own session first.
 fn resolve_pane_target(snapshot: &Snapshot, target: &str) -> Result<u64> {
+    let caller = std::env::var("PRISMATTYC_PANE_ID")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok());
+    resolve_pane_address(snapshot, target, caller)
+}
+
+fn session_panes(
+    session: &prismattyc_mux::SessionSnapshot,
+) -> impl Iterator<Item = &prismattyc_mux::PaneSnapshot> {
+    session
+        .windows
+        .iter()
+        .flat_map(|window| window.panes.iter())
+}
+
+fn pane_labeled<'a>(
+    session: &'a prismattyc_mux::SessionSnapshot,
+    label: &str,
+) -> Option<&'a prismattyc_mux::PaneSnapshot> {
+    session_panes(session).find(|pane| {
+        pane.label
+            .as_deref()
+            .is_some_and(|held| held.eq_ignore_ascii_case(label))
+    })
+}
+
+/// Resolution order: all digits is a pane id; `SESSION:LABEL` (split on the
+/// last colon) is that session's label; a bare word is a label in the
+/// caller's own session, else a label in exactly one session, else a session
+/// with one pane. A bare word that fits more than one fails and lists the
+/// qualified candidates; nothing is guessed.
+fn resolve_pane_address(snapshot: &Snapshot, target: &str, caller: Option<u64>) -> Result<u64> {
     if let Ok(id) = target.parse::<u64>() {
         snapshot_pane(snapshot, id).with_context(|| format!("unknown pane {id}"))?;
         return Ok(id);
     }
-    snapshot
+    if let Some((session_name, label)) = target.rsplit_once(':') {
+        if let Some(session) = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.name == session_name)
+        {
+            return match pane_labeled(session, label) {
+                Some(pane) => Ok(pane.id),
+                None => {
+                    let known: Vec<&str> = session_panes(session)
+                        .filter_map(|pane| pane.label.as_deref())
+                        .collect();
+                    if known.is_empty() {
+                        bail!("session {session_name:?} has no pane labeled {label:?} (no pane there has a label)")
+                    }
+                    bail!(
+                        "session {session_name:?} has no pane labeled {label:?} (labels there: {})",
+                        known.join(", ")
+                    )
+                }
+            };
+        }
+    }
+    if let Some(session) = caller.and_then(|id| {
+        snapshot
+            .sessions
+            .iter()
+            .find(|session| session_panes(session).any(|pane| pane.id == id))
+    }) {
+        if let Some(pane) = pane_labeled(session, target) {
+            return Ok(pane.id);
+        }
+    }
+    let labeled: Vec<(
+        &prismattyc_mux::SessionSnapshot,
+        &prismattyc_mux::PaneSnapshot,
+    )> = snapshot
         .sessions
         .iter()
-        .find(|session| session.name == target)
-        .with_context(|| format!("unknown pane or session {target:?}"))?;
-    only_pane_of_session(snapshot, target)
+        .filter_map(|session| pane_labeled(session, target).map(|pane| (session, pane)))
+        .collect();
+    let named = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.name == target);
+    match (labeled.as_slice(), named) {
+        ([], None) => bail!("unknown pane or session {target:?}"),
+        ([], Some(session)) => only_pane_of_session(snapshot, &session.name),
+        ([(_, pane)], None) => Ok(pane.id),
+        _ => {
+            let mut candidates: Vec<String> = labeled
+                .iter()
+                .map(|(session, pane)| {
+                    format!(
+                        "{}:{} (pane {})",
+                        session.name,
+                        pane.label.as_deref().unwrap_or(target),
+                        pane.id
+                    )
+                })
+                .collect();
+            if let Some(session) = named {
+                candidates.push(format!("session {}", session.name));
+            }
+            bail!(
+                "{target:?} is ambiguous; use one of: {}",
+                candidates.join(", ")
+            )
+        }
+    }
 }
 
 /// The single pane of session `name`, or an error listing the pane ids.
@@ -3870,35 +4130,36 @@ Exits nonzero if the pane is missing or dead.
         bail!("server returned an unexpected registration response");
     };
     let snapshot = take_snapshot(&mut client)?;
-    let pane = snapshot_pane(&snapshot, parsed.pane)
-        .with_context(|| format!("unknown pane {}", parsed.pane))?;
+    let target = resolve_pane_target(&snapshot, &parsed.pane)?;
+    let pane =
+        snapshot_pane(&snapshot, target).with_context(|| format!("unknown pane {target}"))?;
     let held = pane.controller_id.is_some();
     let dirty = pane.ledger.dirty_input;
     if (held || dirty) && !parsed.force {
         if held {
             bail!(
                 "pane {} has a live controller; pass --force to take over",
-                parsed.pane
+                target
             );
         }
         bail!(
             "pane {} has unsubmitted input; pass --force to write anyway",
-            parsed.pane
+            target
         );
     }
     match client.request(|request_id| ControlRequest::ReadPane {
         version: PROTOCOL_VERSION,
         request_id,
         client_id,
-        pane_id: parsed.pane,
+        pane_id: target,
     }) {
         Ok(ControlResponseData::PaneContent { content }) if !content.child_alive => {
-            bail!("pane {} is dead", parsed.pane);
+            bail!("pane {} is dead", target);
         }
         Ok(ControlResponseData::PaneContent { .. }) => {}
-        Ok(_) => bail!("pane {} returned an unexpected read", parsed.pane),
+        Ok(_) => bail!("pane {} returned an unexpected read", target),
         Err(error) => {
-            return Err(error).with_context(|| format!("read pane {}", parsed.pane));
+            return Err(error).with_context(|| format!("read pane {}", target));
         }
     }
     let nbytes = payload.len();
@@ -3906,11 +4167,11 @@ Exits nonzero if the pane is missing or dead.
         // --force always takes the lease: the snapshot can be stale by the
         // time the write lands, and the server refuses lease-free writes
         // into a partial line.
-        send_force_write(&mut client, client_id, parsed.pane, &payload)?;
+        send_force_write(&mut client, client_id, target, &payload)?;
     } else {
-        send_lease_free(&mut client, client_id, parsed.pane, &payload)?;
+        send_lease_free(&mut client, client_id, target, &payload)?;
     }
-    println!("sent {nbytes} bytes to pane {}", parsed.pane);
+    println!("sent {nbytes} bytes to pane {}", target);
     Ok(())
 }
 
@@ -4131,6 +4392,10 @@ fn print_tree(
                     String::new()
                 } else {
                     format!(" — title {:?}", pane.title)
+                };
+                let title_tag = match pane.label.as_deref() {
+                    Some(label) => format!(" — label {label}{title_tag}"),
+                    None => title_tag,
                 };
                 println!(
                     "    pane {} — {}x{} at ({},{}) — {state}{lease}{attach_tag}{title_tag}",
@@ -6728,6 +6993,11 @@ fn apply_layout_args(paths: &Paths, args: ApplyArgs) -> Result<()> {
             let agent = bind_agent
                 .then(|| space_bind_agent(None, &target))
                 .flatten();
+            let before_windows = snapshot
+                .sessions
+                .iter()
+                .find(|session| session.name == target || session.id.to_string() == target)
+                .map_or(0, |session| session.windows.len());
             let result = apply_saved_layout(
                 &mut client,
                 &snapshot,
@@ -6736,6 +7006,25 @@ fn apply_layout_args(paths: &Paths, args: ApplyArgs) -> Result<()> {
                 agent,
                 ApplyExisting::AddWindows,
             )?;
+            if layout
+                .windows
+                .iter()
+                .any(|window| window.root.leaf_labels().iter().any(Option::is_some))
+            {
+                let after = take_snapshot(&mut client)?;
+                let live_name = after
+                    .sessions
+                    .iter()
+                    .find(|session| session.name == target || session.id.to_string() == target)
+                    .map_or_else(|| target.clone(), |session| session.name.clone());
+                restore_layout_labels(
+                    &mut client,
+                    &after,
+                    &live_name,
+                    &layout.windows,
+                    before_windows,
+                )?;
+            }
             print_apply_one(&name, &target, &result);
         }
         ApplyArgs::Space {
@@ -6761,6 +7050,16 @@ fn apply_layout_args(paths: &Paths, args: ApplyArgs) -> Result<()> {
                 bail!("cannot add a different Space to this view; use Switch or New window");
             }
             refuse_space_path_escape(&dir, &space_path)?;
+            let live_now = take_snapshot(&mut client)?;
+            for session in &space.sessions {
+                let live = live_now
+                    .sessions
+                    .iter()
+                    .find(|live| live.name == session.name);
+                if live.is_none() || replace {
+                    check_layout_labels(&session.windows, live)?;
+                }
+            }
             let prior_unfinished = space_commands::begin_restore(&space)?;
             let mut applied = Vec::new();
             for session in &space.sessions {
@@ -6807,6 +7106,15 @@ fn apply_layout_args(paths: &Paths, args: ApplyArgs) -> Result<()> {
             let snapshot = take_snapshot(&mut client)?;
             run_space_open_commands(&mut client, client_id, &snapshot, &space, &applied, policy)?;
             restore_saved_pane_titles(&mut client, &snapshot, &space, &applied)?;
+            for (saved, (name, result, before_windows)) in space.sessions.iter().zip(applied.iter())
+            {
+                let first_new = match result {
+                    ApplyResult::Added { .. } => *before_windows,
+                    ApplyResult::Created { .. } => 0,
+                    ApplyResult::Skipped => continue,
+                };
+                restore_layout_labels(&mut client, &snapshot, name, &saved.windows, first_new)?;
+            }
             let after = take_snapshot(&mut client)?;
             space_commands::end_restore(&space, Some(&after), prior_unfinished)?;
             if !host {
@@ -7057,6 +7365,72 @@ fn layout_counts(layout: &SavedLayout) -> (usize, usize) {
     (windows, panes)
 }
 
+/// Refuse a layout whose pane labels cannot all be applied, before anything
+/// is created: a bad label, one label on two panes, or (when windows are added
+/// to a live session) a label a pane of that session already has. A clash is
+/// an error, never a silent drop.
+fn check_layout_labels(
+    windows: &[prismattyc_mux::SavedWindow],
+    session: Option<&prismattyc_mux::SessionSnapshot>,
+) -> Result<()> {
+    let mut seen: Vec<String> = Vec::new();
+    for label in windows
+        .iter()
+        .flat_map(|window| window.root.leaf_labels())
+        .flatten()
+    {
+        prismattyc_mux::validate_label(label)
+            .map_err(|error| anyhow::anyhow!("layout pane label {label:?}: {error}"))?;
+        let lower = label.to_ascii_lowercase();
+        ensure!(
+            !seen.contains(&lower),
+            "layout gives the label {label:?} to more than one pane; nothing was applied"
+        );
+        seen.push(lower);
+        if let Some(live) = session {
+            if let Some(holder) = pane_labeled(live, label) {
+                bail!(
+                    "layout label {label:?} is already used by pane {} in session {:?}; nothing was applied",
+                    holder.id,
+                    live.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Give the panes of the windows a layout just added the labels it saved.
+/// `first_new_window` is how many windows the session had before.
+fn restore_layout_labels(
+    client: &mut Client,
+    snapshot: &Snapshot,
+    session: &str,
+    saved: &[prismattyc_mux::SavedWindow],
+    first_new_window: usize,
+) -> Result<()> {
+    let Some(live) = snapshot.sessions.iter().find(|live| live.name == session) else {
+        return Ok(());
+    };
+    let windows = live.windows.get(first_new_window..).unwrap_or(&[]);
+    for (saved_window, live_window) in saved.iter().zip(windows) {
+        let labels = saved_window.root.leaf_labels();
+        let pane_ids = live_leaf_ids(&live_window.layout);
+        for (label, pane_id) in labels.into_iter().zip(pane_ids) {
+            let Some(label) = label else { continue };
+            client
+                .request(|request_id| ControlRequest::SetPaneLabel {
+                    version: PROTOCOL_VERSION,
+                    request_id,
+                    pane_id,
+                    label: Some(label.to_string()),
+                })
+                .with_context(|| format!("restore label {label:?} on pane {pane_id}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn apply_saved_layout(
     client: &mut Client,
     snapshot: &Snapshot,
@@ -7085,6 +7459,11 @@ fn apply_saved_layout(
                 );
             }
         }
+    }
+    if existing_id.is_none() || matches!(existing, ApplyExisting::AddWindows) {
+        let live =
+            existing_id.and_then(|id| snapshot.sessions.iter().find(|session| session.id == id));
+        check_layout_labels(&layout.windows, live)?;
     }
     match existing_id {
         Some(session_id) => match existing {
@@ -11065,7 +11444,7 @@ mod tests {
     #[test]
     fn send_args_parse_enter_literal_and_escapes() {
         let parsed = parse_send_args(vec!["7".into(), "hi".into(), "--enter".into()]).unwrap();
-        assert_eq!(parsed.pane, 7);
+        assert_eq!(parsed.pane, "7");
         assert_eq!(parsed.text, "hi");
         assert!(parsed.enter);
         assert!(!parsed.literal);
@@ -11076,7 +11455,9 @@ mod tests {
         assert!(lit.literal);
         assert_eq!(decode_send_escapes(r"a\n\t\\").unwrap(), "a\n\t\\");
         assert!(decode_send_escapes(r"\q").is_err());
-        assert!(parse_send_args(vec!["nope".into(), "x".into()]).is_err());
+        let labeled = parse_send_args(vec!["build".into(), "x".into()]).unwrap();
+        assert_eq!(labeled.pane, "build");
+        assert_eq!(labeled.text, "x");
         assert!(parse_send_args(vec!["1".into()]).is_err());
         let cr_only = parse_send_args(vec!["1".into(), "--enter".into()]).unwrap();
         assert!(cr_only.text.is_empty());
@@ -11092,12 +11473,12 @@ mod tests {
     #[test]
     fn join_pane_args_parse_axis_and_to() {
         let parsed = parse_join_pane_args(vec!["3".into(), "--to".into(), "9".into()]).unwrap();
-        assert_eq!(parsed.pane, 3);
+        assert_eq!(parsed.pane, "3");
         assert_eq!(parsed.to, 9);
         assert!(matches!(parsed.axis, AxisWire::Horizontal));
         let vertical =
             parse_join_pane_args(vec!["--to".into(), "2".into(), "-v".into(), "8".into()]).unwrap();
-        assert_eq!(vertical.pane, 8);
+        assert_eq!(vertical.pane, "8");
         assert_eq!(vertical.to, 2);
         assert!(matches!(vertical.axis, AxisWire::Vertical));
         assert!(parse_join_pane_args(vec!["3".into()]).is_err());
@@ -12139,6 +12520,109 @@ mod tests {
             }],
             sync_input: false,
         }
+    }
+
+    /// Sessions of `(name, [(pane id, label)])`, one window each.
+    type Labeled<'a> = &'a [(u64, Option<&'a str>)];
+
+    fn labeled_snapshot(sessions: &[(&str, Labeled<'_>)]) -> Snapshot {
+        let mut next_session = 1;
+        Snapshot {
+            sequence: 1,
+            sessions: sessions
+                .iter()
+                .map(|(name, panes)| {
+                    let mut window = leaf_window(panes[0].0, false);
+                    let template = window.panes[0].clone();
+                    window.panes = panes
+                        .iter()
+                        .map(|(id, label)| PaneSnapshot {
+                            id: *id,
+                            label: label.map(str::to_string),
+                            ..template.clone()
+                        })
+                        .collect();
+                    next_session += 1;
+                    SessionSnapshot {
+                        space_id: None,
+                        id: next_session,
+                        name: (*name).into(),
+                        agent_id: None,
+                        windows: vec![window],
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_pane_address_is_an_id_a_qualified_label_or_a_bare_label() {
+        let snap = labeled_snapshot(&[
+            ("work", &[(1, Some("Build")), (2, Some("logs"))]),
+            ("play", &[(3, Some("build")), (4, None)]),
+            ("solo", &[(5, None)]),
+        ]);
+        let at = |target: &str, caller: Option<u64>| resolve_pane_address(&snap, target, caller);
+        assert_eq!(at("2", None).unwrap(), 2);
+        assert!(at("99", None).is_err());
+        assert_eq!(at("work:build", None).unwrap(), 1, "case does not matter");
+        assert_eq!(at("play:BUILD", None).unwrap(), 3);
+        assert_eq!(at("logs", None).unwrap(), 2, "a label in one session only");
+        assert_eq!(at("solo", None).unwrap(), 5, "a session with one pane");
+        let missing = at("work:nope", None).unwrap_err().to_string();
+        assert!(
+            missing.contains("no pane labeled") && missing.contains("Build, logs"),
+            "{missing}"
+        );
+        assert!(at("ghost", None)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown pane or session"));
+    }
+
+    #[test]
+    fn a_bare_label_prefers_the_callers_session_and_is_never_guessed() {
+        let snap = labeled_snapshot(&[
+            ("work", &[(1, Some("build")), (2, None)]),
+            ("play", &[(3, Some("build")), (4, None)]),
+        ]);
+        assert_eq!(resolve_pane_address(&snap, "build", Some(2)).unwrap(), 1);
+        assert_eq!(resolve_pane_address(&snap, "build", Some(4)).unwrap(), 3);
+        let outside = resolve_pane_address(&snap, "build", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            outside.contains("ambiguous")
+                && outside.contains("work:build (pane 1)")
+                && outside.contains("play:build (pane 3)"),
+            "{outside}"
+        );
+        let unknown_caller = resolve_pane_address(&snap, "build", Some(77)).unwrap_err();
+        assert!(unknown_caller.to_string().contains("ambiguous"));
+    }
+
+    #[test]
+    fn a_label_that_is_also_a_session_name_is_ambiguous() {
+        let snap = labeled_snapshot(&[
+            ("work", &[(1, Some("logs")), (2, None)]),
+            ("logs", &[(3, None)]),
+        ]);
+        let error = resolve_pane_address(&snap, "logs", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("work:logs (pane 1)") && error.contains("session logs"),
+            "{error}"
+        );
+        assert_eq!(resolve_pane_address(&snap, "work:logs", None).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_session_name_with_a_colon_still_resolves() {
+        let snap = labeled_snapshot(&[("a:b", &[(1, Some("x")), (2, None)]), ("c", &[(3, None)])]);
+        assert_eq!(resolve_pane_address(&snap, "a:b:x", None).unwrap(), 1);
+        let only = labeled_snapshot(&[("a:b", &[(9, None)])]);
+        assert_eq!(resolve_pane_address(&only, "a:b", None).unwrap(), 9);
     }
 
     fn titled_space(session: &str, title: Option<&str>) -> SavedSpace {

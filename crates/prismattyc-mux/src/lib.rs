@@ -136,7 +136,9 @@ pub use config::{
     resolve_space_open_runs_commands, transact_config, write_config_atomic, write_file_atomic,
     ConfigCommit, MuxKeyKind, MuxKeySpec, MuxSection, SpaceOpenRunsCommands, MUX_KEYS,
 };
-pub use domain::{ClientView, Domain, DomainError, Pane, Session, Window};
+pub use domain::{
+    validate_label, ClientView, Domain, DomainError, Pane, Session, Window, LABEL_MAX,
+};
 pub use float_record::{float_panes_path, load_floats, save_floats, SavedFloat, SavedFloats};
 pub use geometry::{
     apply_arrangement, even_horizontal_row, even_two_row_grid, even_vertical_column,

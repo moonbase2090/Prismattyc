@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Panes can have a label that scripts address them by. `pmux label PANE NAME` and `pmux new --label NAME` set it, `pmux label PANE --clear` removes it, and `pmux ls` and the new `pmux ls --json` show it. A label is 1 to 32 of `A-Z a-z 0-9 . _ -`, not all digits, unique within its session ignoring case, and independent of the pane title. Every PANE argument now also accepts `SESSION:LABEL` or a bare label, read in the caller's own session first; an ambiguous bare word lists the qualified candidates. Labels persist in space and layout files and through a live update. `layout apply` and `space open` refuse a saved label that clashes with a pane of the session before they create anything.
+
 ### Changed
 
 - The command palette's **Layout** tab now features `chrome_layout` (`layout: bars | sidebar`) as its top option so switching between Bars and Sidebar is immediately discoverable.

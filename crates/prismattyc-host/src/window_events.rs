@@ -290,7 +290,7 @@ impl App {
         }
         false
     }
-    /// A key pressed or released in the window.
+    /// A key pressed or released in the window. Each stage below takes the key or passes it on.
     pub(super) fn on_keyboard_input(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -301,20 +301,7 @@ impl App {
         let Some(host) = self.windows.get_mut(&id) else {
             return;
         };
-        // Wayland can deliver KeyboardInput before ModifiersChanged for the
-        // same physical chord. Fold modifier keys from this event into state.
-        let prior_chord = host.modifiers.control_key() && host.modifiers.shift_key();
-        apply_modifier_key_event(&mut host.modifiers, &event.logical_key, event.state);
-        apply_modifier_physical(&mut host.modifiers, event.physical_key, event.state);
-        let now_chord = host.modifiers.control_key() && host.modifiers.shift_key();
-        if now_chord {
-            host.footer_until = Some(Instant::now() + FOOTER_LINGER);
-        }
-        if prior_chord != now_chord {
-            host.dirty = true;
-            host.window.request_redraw();
-        }
-
+        track_modifier_keys(host, &event);
         if event.state != ElementState::Pressed {
             return;
         }
@@ -331,77 +318,12 @@ impl App {
         if is_escape_event(&event) {
             event.logical_key = Key::Named(NamedKey::Escape);
         }
-        if host.session_prompt.is_some() {
-            let overlay = overlay_action(host, keybind::Context::Prompt, &event)
-                .or_else(|| text_action(host, &event));
-            session_prompt::dispatch_resolved(host, &event.logical_key, overlay, event.repeat);
+        if self.key_to_prompt(event_loop, id, &event) || self.key_to_panel(id, &event) {
             return;
         }
-        // The splash owns all input while it is up, including when a
-        // restore choice is waiting underneath. Nothing reaches the
-        // session, the mux chords, or the new-window chord.
-        if host.splash.is_some() {
-            // Digits and letters match the character typed, so they
-            // work on layouts where digits need Shift.
-            let overlay = keybind::overlay_action(
-                &host.keymap,
-                keybind::Context::Splash,
-                &event.logical_key,
-                event.physical_key,
-                host.modifiers,
-                keybind::Facts::default(),
-            );
-            let quit = host.splash.is_some_and(|splash_state| {
-                splash_key_plan(splash::action_for(splash_state.page, overlay))
-                    == SplashKeyPlan::Quit
-            });
-            dispatch_splash_action(host, overlay);
-            if quit {
-                self.exit_code = 0;
-                event_loop.exit();
-                return;
-            }
-            sync_chrome_hover(host);
-            host.window.request_redraw();
+        let Some(host) = self.windows.get_mut(&id) else {
             return;
-        }
-        if host.restore_prompt.is_some() {
-            let overlay = overlay_action(host, keybind::Context::Restore, &event);
-            restore_prompt::dispatch_action(host, overlay, event.repeat);
-            return;
-        }
-        if host.restart_modal.is_some() {
-            let overlay = overlay_action(host, keybind::Context::Dialog, &event);
-            restart_modal::dispatch_action(host, overlay);
-            return;
-        }
-        if tab_overview::is_open(host) {
-            tab_overview::dispatch_key(host, &event);
-            return;
-        }
-        if server_card_accepts_input(host) {
-            let overlay = overlay_action(host, keybind::Context::Card, &event);
-            match server_state::card_key(&host.server, overlay) {
-                server_state::CardKey::Act(action) => {
-                    host.server_card_request = Some(action);
-                    host.dirty = true;
-                    host.window.request_redraw();
-                    return;
-                }
-                server_state::CardKey::Swallow => return,
-                server_state::CardKey::Pass => {}
-            }
-        }
-        if host.space_rail.edit.is_some() {
-            handle_space_name_key(host, &event);
-            return;
-        }
-        if settings::handle_key(host, &event) {
-            return;
-        }
-        if ime_blocks_host_keyboard(&host.preedit) {
-            return;
-        }
+        };
         // One key-table lookup per event (keybindings). Repeats never
         // fire one-shot actions; history scroll may repeat.
         let keymap = self.keymap.clone();
@@ -413,176 +335,200 @@ impl App {
             terminal_facts(host, guest_alt),
         );
         let action = if event.repeat { None } else { action_any };
-        if handle_transparency_key(host, &event, action) {
+        if self.key_to_palette_or_menu(event_loop, id, &event, action)
+            || self.key_to_open_overlay(id, &event, action)
+            || self.key_to_binding(event_loop, id, &event, action_any, action)
+        {
+            return;
+        }
+        if let Some(host) = self.windows.get_mut(&id) {
+            key_to_terminal(host, &event, guest_alt);
+        }
+    }
+
+    /// A key for a dialog that owns the keyboard while it is up: the session prompt, the splash,
+    /// the restore prompt or the restart dialog. True when one was up.
+    fn key_to_prompt(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: &winit::event::KeyEvent,
+    ) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
+        if host.session_prompt.is_some() {
+            let overlay = overlay_action(host, keybind::Context::Prompt, event)
+                .or_else(|| text_action(host, event));
+            session_prompt::dispatch_resolved(host, &event.logical_key, overlay, event.repeat);
+            return true;
+        }
+        // The splash owns all input while it is up, including when a
+        // restore choice is waiting underneath. Nothing reaches the
+        // session, the mux chords, or the new-window chord.
+        if host.splash.is_some() {
+            if splash_key(host, event) {
+                self.exit_code = 0;
+                event_loop.exit();
+            }
+            return true;
+        }
+        if host.restore_prompt.is_some() {
+            let overlay = overlay_action(host, keybind::Context::Restore, event);
+            restore_prompt::dispatch_action(host, overlay, event.repeat);
+            return true;
+        }
+        if host.restart_modal.is_some() {
+            let overlay = overlay_action(host, keybind::Context::Dialog, event);
+            restart_modal::dispatch_action(host, overlay);
+            return true;
+        }
+        false
+    }
+
+    /// A key for a panel that takes typing before any binding: the tab overview, the server
+    /// card, a space name being edited, settings, or an input-method composition in progress.
+    /// True when one took it.
+    fn key_to_panel(&mut self, id: WindowId, event: &winit::event::KeyEvent) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
+        if tab_overview::is_open(host) {
+            tab_overview::dispatch_key(host, event);
+            return true;
+        }
+        if server_card_accepts_input(host) {
+            let overlay = overlay_action(host, keybind::Context::Card, event);
+            match server_state::card_key(&host.server, overlay) {
+                server_state::CardKey::Act(action) => {
+                    host.server_card_request = Some(action);
+                    host.dirty = true;
+                    host.window.request_redraw();
+                    return true;
+                }
+                server_state::CardKey::Swallow => return true,
+                server_state::CardKey::Pass => {}
+            }
+        }
+        if host.space_rail.edit.is_some() {
+            handle_space_name_key(host, event);
+            return true;
+        }
+        settings::handle_key(host, event) || ime_blocks_host_keyboard(&host.preedit)
+    }
+
+    /// A key for the transparency panel, the folder picker, the command palette or a context
+    /// menu. True when one took it.
+    fn key_to_palette_or_menu(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: &winit::event::KeyEvent,
+        action: Option<keybind::Action>,
+    ) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
+        if handle_transparency_key(host, event, action) {
             host.window.request_redraw();
-            return;
+            return true;
         }
-        if dir_picker::handle_key(host, &event) {
-            return;
+        if dir_picker::handle_key(host, event) {
+            return true;
         }
-        match handle_palette_key(host, &event, action) {
+        match handle_palette_key(host, event, action) {
             PaletteVerdict::NotHandled => {}
             PaletteVerdict::Consumed | PaletteVerdict::Close => {
                 host.window.request_redraw();
-                return;
+                return true;
             }
             PaletteVerdict::Run(selected) => {
-                let modal = handle_transparency_key(host, &event, Some(selected))
-                    || handle_theme_picker_key(host, &event, Some(selected))
-                    || handle_space_picker_key(host, &event, Some(selected))
-                    || handle_find_key(host, &event, Some(selected));
+                let modal = handle_transparency_key(host, event, Some(selected))
+                    || handle_theme_picker_key(host, event, Some(selected))
+                    || handle_space_picker_key(host, event, Some(selected))
+                    || handle_find_key(host, event, Some(selected));
                 if !modal {
-                    match dispatch_action(host, selected, &self.cli.program, &self.cli.child_args) {
-                        Dispatch::Exit => {
-                            event_loop.exit();
-                            return;
-                        }
-                        Dispatch::OpenWindow => {
-                            let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                            return;
-                        }
-                        Dispatch::OpenConfig => {
-                            let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                            return;
-                        }
-                        Dispatch::Handled => {}
+                    let dispatch =
+                        dispatch_action(host, selected, &self.cli.program, &self.cli.child_args);
+                    if follow_dispatch(event_loop, &self.event_proxy, dispatch) {
+                        return true;
                     }
                 }
                 host.window.request_redraw();
-                return;
+                return true;
             }
         }
-        if let Some(menu_dispatch) =
-            handle_context_menu_key(host, &event, &self.cli.program, &self.cli.child_args)
-        {
-            match menu_dispatch {
-                Dispatch::Exit => {
-                    event_loop.exit();
-                    return;
-                }
-                Dispatch::OpenWindow => {
-                    let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                    return;
-                }
-                Dispatch::OpenConfig => {
-                    let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                    return;
-                }
-                Dispatch::Handled => {}
-            }
+        let Some(dispatch) =
+            handle_context_menu_key(host, event, &self.cli.program, &self.cli.child_args)
+        else {
+            return false;
+        };
+        if !follow_dispatch(event_loop, &self.event_proxy, dispatch) {
             host.window.request_redraw();
-            return;
         }
-        let rename_key = overlay_action(host, keybind::Context::Rail, &event) == Some("rename");
-        if sidebar_f2_rename(host, rename_key, event.repeat) {
+        true
+    }
+
+    /// A key for an open picker, a name being edited, find, or the caption bar. True when one
+    /// took it; the window repaints.
+    fn key_to_open_overlay(
+        &mut self,
+        id: WindowId,
+        event: &winit::event::KeyEvent,
+        action: Option<keybind::Action>,
+    ) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
+        let rename_key = overlay_action(host, keybind::Context::Rail, event) == Some("rename");
+        let taken = sidebar_f2_rename(host, rename_key, event.repeat)
+            || handle_space_rail_key(host, event)
+            || handle_theme_picker_key(host, event, action)
+            || handle_space_picker_key(host, event, action)
+            || handle_rename_key(host, event)
+            || handle_find_key(host, event, action)
+            || (overlay_action(host, keybind::Context::Caption, event) == Some("dismiss")
+                && handle_caption_escape(host));
+        if taken {
             host.window.request_redraw();
-            return;
         }
-        if handle_space_rail_key(host, &event) {
-            host.window.request_redraw();
-            return;
-        }
-        if handle_theme_picker_key(host, &event, action) {
-            host.window.request_redraw();
-            return;
-        }
-        if handle_space_picker_key(host, &event, action) {
-            host.window.request_redraw();
-            return;
-        }
-        if handle_rename_key(host, &event) {
-            host.window.request_redraw();
-            return;
-        }
-        if handle_find_key(host, &event, action) {
-            host.window.request_redraw();
-            return;
-        }
-        if overlay_action(host, keybind::Context::Caption, &event) == Some("dismiss")
-            && handle_caption_escape(host)
-        {
-            host.window.request_redraw();
-            return;
-        }
+        taken
+    }
+
+    /// A key bound to an action: history scroll (repeats allowed), a one-shot action, or the
+    /// paste fallback. True when it was one.
+    fn key_to_binding(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: &winit::event::KeyEvent,
+        action_any: Option<keybind::Action>,
+        action: Option<keybind::Action>,
+    ) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
         // Host selection actions yield inside a guest alt screen
         // (vim/less) exactly like the fixed selection keys do.
         let host_select =
             !guest_alt_blocks_host_select(&host.emulator, host.mux.focused().content());
-        match action_any {
-            Some(keybind::Action::ScrollLineUp) if host_select => {
-                match dispatch_action(
-                    host,
-                    keybind::Action::ScrollLineUp,
-                    &self.cli.program,
-                    &self.cli.child_args,
-                ) {
-                    Dispatch::Exit => {
-                        event_loop.exit();
-                        return;
-                    }
-                    Dispatch::OpenWindow => {
-                        let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                        return;
-                    }
-                    Dispatch::OpenConfig => {
-                        let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                        return;
-                    }
-                    Dispatch::Handled => {}
-                }
+        let scroll = action_any.filter(|action| {
+            host_select
+                && matches!(
+                    action,
+                    keybind::Action::ScrollLineUp | keybind::Action::ScrollLineDown
+                )
+        });
+        if let Some(action) = scroll.or(action) {
+            let dispatch = dispatch_action(host, action, &self.cli.program, &self.cli.child_args);
+            if !follow_dispatch(event_loop, &self.event_proxy, dispatch) {
                 host.window.request_redraw();
-                return;
             }
-            Some(keybind::Action::ScrollLineDown) if host_select => {
-                match dispatch_action(
-                    host,
-                    keybind::Action::ScrollLineDown,
-                    &self.cli.program,
-                    &self.cli.child_args,
-                ) {
-                    Dispatch::Exit => {
-                        event_loop.exit();
-                        return;
-                    }
-                    Dispatch::OpenWindow => {
-                        let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                        return;
-                    }
-                    Dispatch::OpenConfig => {
-                        let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                        return;
-                    }
-                    Dispatch::Handled => {}
-                }
-                host.window.request_redraw();
-                return;
-            }
-            _ => {}
+            return true;
         }
         if repeated_copy_action_is_consumed(action_any, event.repeat) {
             host.window.request_redraw();
-            return;
-        }
-        if let Some(action) = action {
-            {
-                match dispatch_action(host, action, &self.cli.program, &self.cli.child_args) {
-                    Dispatch::Exit => {
-                        event_loop.exit();
-                        return;
-                    }
-                    Dispatch::OpenWindow => {
-                        let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                        return;
-                    }
-                    Dispatch::OpenConfig => {
-                        let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                        return;
-                    }
-                    Dispatch::Handled => {}
-                }
-                host.window.request_redraw();
-                return;
-            }
+            return true;
         }
         if !event.repeat
             && terminal_action(
@@ -595,55 +541,9 @@ impl App {
         {
             let _ = paste_clipboard_native(host);
             host.window.request_redraw();
-            return;
+            return true;
         }
-        if handle_selection_key(host, &event.logical_key, event.physical_key) {
-            host.window.request_redraw();
-            return;
-        }
-        if handle_placeholder_key(host, &event) {
-            host.window.request_redraw();
-            return;
-        }
-        // A [[key_sends]] chord sends its bytes in place of the key.
-        if let Some(bytes) = host.keymap.send_for_key(
-            &keybind::logical(&event.logical_key),
-            keybind::physical(event.physical_key),
-            keybind::mods(host.modifiers),
-        ) {
-            let _ = host.try_send_bytes(bytes.to_vec());
-            return;
-        }
-        // The macOS line-edit keys send the shell's own bytes.
-        let edit = terminal_action(
-            &host.keymap,
-            &event.logical_key,
-            event.physical_key,
-            host.modifiers,
-            terminal_facts(host, guest_alt),
-        );
-        if let Some(bytes) = edit.and_then(line_edit_bytes) {
-            let _ = host.try_send_bytes(bytes.to_vec());
-            return;
-        }
-        // Named + Character + text + physical fallbacks (see keys.rs).
-        // Space is NamedKey::Space; do not rely on Character(" ") alone.
-        let text = event.text.as_ref().map(|s| s.as_str());
-        if let Some(bytes) = keys::encode_key_event_with_modes(
-            &event.logical_key,
-            event.physical_key,
-            text,
-            host.modifiers,
-            keys::KeyModes {
-                kitty_flags: host.emulator.keyboard_flags(),
-                modify_other_keys: host.emulator.modify_other_keys(),
-                cursor_keys_app: host.emulator.cursor_keys_app(),
-            },
-        ) {
-            let _ = host.try_send_bytes(bytes);
-        }
-        // The echo wakes the event loop. On Wayland an idle frame
-        // commits in that turn instead of waiting for a callback.
+        false
     }
     /// The pointer moved over the window.
     pub(super) fn on_cursor_moved(&mut self, id: WindowId, position: PhysicalPosition<f64>) {
@@ -1305,4 +1205,115 @@ impl App {
             host.window.request_redraw();
         }
     }
+}
+
+/// Folds a modifier key from this event into the held modifiers. Wayland can deliver
+/// KeyboardInput before ModifiersChanged for the same physical chord. Holding Ctrl+Shift shows
+/// the chord footer; the window repaints when the chord starts or ends.
+fn track_modifier_keys(host: &mut HostState, event: &winit::event::KeyEvent) {
+    let prior_chord = host.modifiers.control_key() && host.modifiers.shift_key();
+    apply_modifier_key_event(&mut host.modifiers, &event.logical_key, event.state);
+    apply_modifier_physical(&mut host.modifiers, event.physical_key, event.state);
+    let now_chord = host.modifiers.control_key() && host.modifiers.shift_key();
+    if now_chord {
+        host.footer_until = Some(Instant::now() + FOOTER_LINGER);
+    }
+    if prior_chord != now_chord {
+        host.dirty = true;
+        host.window.request_redraw();
+    }
+}
+
+/// A key on the splash. True when it chose Quit; otherwise the splash acted on it and the
+/// window repaints.
+fn splash_key(host: &mut HostState, event: &winit::event::KeyEvent) -> bool {
+    // Digits and letters match the character typed, so they
+    // work on layouts where digits need Shift.
+    let overlay = keybind::overlay_action(
+        &host.keymap,
+        keybind::Context::Splash,
+        &event.logical_key,
+        event.physical_key,
+        host.modifiers,
+        keybind::Facts::default(),
+    );
+    let quit = host.splash.is_some_and(|splash_state| {
+        splash_key_plan(splash::action_for(splash_state.page, overlay)) == SplashKeyPlan::Quit
+    });
+    dispatch_splash_action(host, overlay);
+    if !quit {
+        sync_chrome_hover(host);
+        host.window.request_redraw();
+    }
+    quit
+}
+
+/// Carries out what a dispatched action asks of the app beyond its window: ending the event
+/// loop, or opening a new window or the config. True when it asked for one of those.
+fn follow_dispatch(
+    event_loop: &ActiveEventLoop,
+    proxy: &EventLoopProxy<UserAction>,
+    dispatch: Dispatch,
+) -> bool {
+    match dispatch {
+        Dispatch::Exit => event_loop.exit(),
+        Dispatch::OpenWindow => {
+            let _ = proxy.send_event(UserAction::NewWindow);
+        }
+        Dispatch::OpenConfig => {
+            let _ = proxy.send_event(UserAction::OpenConfig);
+        }
+        Dispatch::Handled => return false,
+    }
+    true
+}
+
+/// A key no overlay or binding took: keyboard selection, a placeholder, a `[[key_sends]]`
+/// chord, a line-edit key, or the key's own bytes to the focused pane.
+fn key_to_terminal(host: &mut HostState, event: &winit::event::KeyEvent, guest_alt: bool) {
+    if handle_selection_key(host, &event.logical_key, event.physical_key)
+        || handle_placeholder_key(host, event)
+    {
+        host.window.request_redraw();
+        return;
+    }
+    // A [[key_sends]] chord sends its bytes in place of the key.
+    if let Some(bytes) = host.keymap.send_for_key(
+        &keybind::logical(&event.logical_key),
+        keybind::physical(event.physical_key),
+        keybind::mods(host.modifiers),
+    ) {
+        let _ = host.try_send_bytes(bytes.to_vec());
+        return;
+    }
+    // The macOS line-edit keys send the shell's own bytes.
+    let edit = terminal_action(
+        &host.keymap,
+        &event.logical_key,
+        event.physical_key,
+        host.modifiers,
+        terminal_facts(host, guest_alt),
+    );
+    if let Some(bytes) = edit.and_then(line_edit_bytes) {
+        let _ = host.try_send_bytes(bytes.to_vec());
+        return;
+    }
+    // Named + Character + text + physical fallbacks (see keys.rs).
+    // Space is NamedKey::Space; do not rely on Character(" ") alone.
+    let text = event.text.as_ref().map(|s| s.as_str());
+    if let Some(bytes) = keys::encode_key_event_with_modes(
+        &event.logical_key,
+        event.physical_key,
+        text,
+        host.modifiers,
+        keys::KeyModes {
+            kitty_flags: host.emulator.keyboard_flags(),
+            modify_other_keys: host.emulator.modify_other_keys(),
+            cursor_keys_app: host.emulator.cursor_keys_app(),
+        },
+    ) {
+        let _ = host.try_send_bytes(bytes);
+    }
+    // The echo wakes the event loop. On Wayland an idle frame
+    // commits in that turn instead of waiting for a callback.
 }

@@ -788,6 +788,8 @@ impl App {
                 close_context_menu(host);
             }
             host.left_button_down = false;
+            // A finger down when focus left may never lift here; it must not spoil later taps.
+            host.touch_tap.forget();
             host.link_click_gesture.cancel_press();
             host.suppress_left_release = false;
             host.scrollbar_drag = None;

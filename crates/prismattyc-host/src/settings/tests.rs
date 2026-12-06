@@ -1917,6 +1917,116 @@ fn keybindings_section_labels_use_sentence_case() {
 }
 
 #[test]
+fn detail_editor_header_and_footer_are_context_aware_and_plugins_keeps_section_hint() {
+    let mut fixture = Fixture::new("font_px = 16.0\n");
+
+    // Section focus mentions sections in footer.
+    let root_footer = fixture.panel.footer();
+    assert!(root_footer.contains("sections"), "{root_footer}");
+
+    // Row focus on a steppable setting omits sections and describes value adjustment.
+    let none = ModifiersState::empty();
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::ArrowDown), none, false));
+    assert!(matches!(fixture.panel.focus, Focus::Rows(0)));
+    let row_footer = fixture.panel.footer();
+    assert!(!row_footer.contains("section"), "{row_footer}");
+    assert!(row_footer.contains("←/→ value"), "{row_footer}");
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+    assert!(matches!(fixture.panel.focus, Focus::Sections));
+
+    // Row focus on a non-steppable setting (e.g. Keybindings) omits sections and Left/Right.
+    let keys_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Keybindings)
+        .expect("Keybindings section");
+    fixture.panel.section = keys_idx;
+    fixture.panel.focus = Focus::Rows(0);
+    let key_row_footer = fixture.panel.footer();
+    assert!(!key_row_footer.contains("section"), "{key_row_footer}");
+    assert!(!key_row_footer.contains("←/→"), "{key_row_footer}");
+
+    // Detail editor header does not repeat nav hints, and footer omits sections.
+    fixture.open_key("font_px");
+    let (editor_header, _) = fixture.panel.rows();
+    assert_eq!(editor_header, "Font px");
+    let editor_footer = fixture.panel.footer();
+    assert!(!editor_footer.contains("section"), "{editor_footer}");
+    assert!(editor_footer.contains("value"), "{editor_footer}");
+
+    // Text-field editing mode has its own context-aware footer.
+    assert!(!fixture.panel.key(&Key::Named(NamedKey::Enter), none, false));
+    let text_footer = fixture.panel.footer();
+    assert!(!text_footer.contains("section"), "{text_footer}");
+    assert!(text_footer.contains("caret"), "{text_footer}");
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+
+    // Key-capture mode has its own context-aware footer.
+    fixture.open_key("keys.find");
+    assert!(!fixture.panel.key(&Key::Named(NamedKey::Enter), none, false));
+    let capture_footer = fixture.panel.footer();
+    assert!(!capture_footer.contains("section"), "{capture_footer}");
+    assert!(capture_footer.contains("chord"), "{capture_footer}");
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+
+    // Plug-ins row 0 keeps the section + plug-ins hint when idle, and omits raw Unix socket paths.
+    let plugins_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Plugins)
+        .expect("Plugins section");
+    let mut idle_fixture = Fixture::new("");
+    idle_fixture.panel.section = plugins_idx;
+    idle_fixture.panel.focus = Focus::Sections;
+    let (_, idle_plugin_rows) = idle_fixture.panel.rows();
+    assert!(
+        idle_plugin_rows[0].describe.contains("←/→ sections")
+            && idle_plugin_rows[0].describe.contains("↓ plug-ins"),
+        "Plug-ins row 0 must keep section and plug-ins hints: {:?}",
+        idle_plugin_rows[0].describe
+    );
+    fixture.panel.section = plugins_idx;
+    fixture.panel.focus = Focus::Sections;
+    fixture.panel.plugins.bind(
+        Some(PathBuf::from("/tmp/test-pmux.sock")),
+        std::sync::Arc::new(|| {}),
+    );
+    let (_, plugin_rows) = fixture.panel.rows();
+    assert!(
+        plugin_rows[0].describe.contains("←/→ sections"),
+        "Plug-ins row 0 must keep section hint: {:?}",
+        plugin_rows[0].describe
+    );
+    assert!(
+        plugin_rows
+            .iter()
+            .all(|row| !row.describe.contains("test-pmux.sock")
+                && !row.name.contains("test-pmux.sock")),
+        "raw Unix socket path must not appear at top level of Plug-ins: {plugin_rows:?}"
+    );
+    // Row focus inside Plug-ins omits both section navigation and Left/Right hints.
+    fixture.panel.focus = Focus::Rows(0);
+    let plugin_row_footer = fixture.panel.footer();
+    assert!(
+        !plugin_row_footer.contains("section"),
+        "{plugin_row_footer}"
+    );
+    assert!(!plugin_row_footer.contains("←/→"), "{plugin_row_footer}");
+}
+
+#[test]
 fn legacy_autosave_override_is_under_advanced_not_spaces() {
     let mut fixture = Fixture::new("");
     let spaces_idx = controls::Section::ALL
@@ -2080,7 +2190,7 @@ fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate(
         selected: fixture.panel.selected(),
         scroll: 0,
         detail: Some(&detail),
-        footer: "↑/↓ rows · ←/→ section or value · Enter edit/reset · Escape back",
+        footer: fixture.panel.footer(),
     };
     let (width, height) = (1280usize, 800usize);
     let target_swatch = crate::raster::pack_argb(255, theme.default_fg);

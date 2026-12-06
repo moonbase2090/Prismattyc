@@ -9258,11 +9258,7 @@ fn rasterize_frame(
                 rows: &view.matches,
             },
         ];
-        let footer = match palette.awaiting_digit {
-            Some(palette::PaletteEntry::SelectTabFamily) => "press the tab digit 1–9 · Esc back",
-            Some(palette::PaletteEntry::LayoutFamily) => "press the column count 2–9 · Esc back",
-            _ => "Enter run · Esc close · ↑↓/wheel move · C-←/→ filter",
-        };
+        let footer = palette.footer();
         let frame = PaletteFrame {
             layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&palette.query),
@@ -9622,11 +9618,10 @@ fn rasterize_frame(
                     |panel| panel.scroll,
                 ),
                 detail: settings_detail.as_ref(),
-                footer: if host.settings.is_some() {
-                    "↑/↓ rows · ←/→ section or value · Enter edit/reset · Escape back"
-                } else {
-                    "Enter select · Esc close · ↑↓ move"
-                },
+                footer: host.settings.as_ref().map_or(
+                    "Enter select · Esc close · ↑↓ move",
+                    settings::Panel::footer,
+                ),
             };
             paint_palette_overlay(
                 &host.font,

@@ -2,28 +2,39 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The Command Palette now shows Sentence-case human-readable command titles in the left column and leaves the right shortcut column blank for unbound actions; raw `snake_case` action keys stay searchable and visible alongside `unbound` in the bottom detail box. Full Settings `Keybindings` rows now use matching Sentence-case labels.
+
+## [0.3.91] - 2026-12-05
+
 ### Added
 
-- Added a Settings gear button beside `Run a command` in the Graphite top bar for one-click mouse access to Full Settings.
+- Opaque windows can use a GPU glyph atlas (`renderer = "gpu"` or `--gpu`). The CPU presenter stays the default. Opacity and blur still use the native presenter.
+- Login services on macOS and Linux set the open-file limit to 8192, or to the hard limit when that is lower. The daemon warns once when open files reach 80 percent of its soft limit. It samples when it starts, when a client connects or leaves, when a pane is created or removed, and when `pmux status` asks, and that command prints the files in use against the limit while the daemon is running. On Windows the same 8192 budget is the warning and status comparison. The installer does not change the Windows handle limit.
+- The Graphite top bar has a Settings gear beside `Run a command` that opens Full Settings with one click.
 
 ### Changed
 
 - `space_settings` now opens Full Settings directly on the `Spaces` section, and `Legacy autosave override` (`space_autosave`) now lives under `Advanced` so the `Spaces` section stays focused on primary Space controls.
 - Full Settings rows now show each setting's resolved effective value (such as `bars (default)`, active default keybinding chords, and RGB swatches with `#hex` values for theme colors) instead of repeating boilerplate timing and interaction hints in the middle column. Reload timing, interaction hints, config key, and the full untruncated description now appear in a shared detail card at the bottom of the panel.
-- The Command Palette now shows Sentence-case human-readable command titles in the left column and leaves the right shortcut column blank for unbound actions; raw `snake_case` action keys stay searchable and visible alongside `unbound` in the bottom detail box. Full Settings `Keybindings` rows now use matching Sentence-case labels.
 
 ### Fixed
 
+- The Command Palette now shows a single consistent `←/→ filter` hint on the chip bar and drops the conflicting `C-←/→ filter` hint from its footer.
+- Full Settings detail editors no longer repeat navigation hints in both header and footer, and the Settings footer now follows the active focus and input mode (section bar, steppable setting row, non-steppable row, Plug-ins list, detail editor, text input, and key capture).
+- The Full Settings Plug-ins section keeps the `←/→ sections` and `↓ plug-ins` hints on row 0 and moves the raw daemon socket path off the top-level list onto a non-focusable secondary detail line inside a plug-in's detail view.
 - The update progress no longer says "Stopping the running sessions" while it hands them to the new pmux server. With live updates on, it says the sessions keep running through the update and move to the new server, and what happens if the new server cannot take them: they are saved and restored, or, for **Restart now** and the update notice, nothing is stopped. For a server one protocol generation behind, a refused hand-over stops nothing, and the note says so. **Restart without saving** says the sessions are stopped without being saved, and a pmux server that is down says it starts from its saved workspace. If the app cannot read the saved session list back, the note says the restart reads it again before anything stops, and stops nothing only if that read fails too. With `live_update = false` it still says the sessions are stopped.
-- The release text check scans archives of up to 2 GiB in total instead of 512 MiB. The macOS app archive had grown past the old limit, so the check reported the artifact as unreadable and stopped the release from publishing.
-- When the release text check cannot read an artifact, it now names the artifact and the reason, such as the total scan budget, the per-member limit, or an archive that could not be opened, instead of only saying the artifact could not be read. It still fails the check.
+- The release text check scans archives of up to 2 GiB in total instead of 512 MiB. The macOS app archive had grown past the old limit, so the check reported the artifact as unreadable and stopped the release from publishing. When it cannot read an artifact, it now names the artifact and the reason, such as the total scan budget, the per-member limit, or an archive that could not be opened. It still fails the check.
+- Ordinary mail injects no longer write a line to the daemon log. A line is written only when an inject is stuck, or skipped because it is stuck or exhausted.
 - A progress report (`OSC 9;4;state;percent`, as sent by ConEmu and Windows Terminal style tools) no longer raises an attention notice such as "4;1;50" for the pane. Other `OSC 9` messages, including ones that start with 4 such as "4 files changed", still raise attention.
+- The update check, `pmux versions`, `pmux restart --plan` and `pmux plugin pending` now stop at a deadline, together with everything they started, so a probe that hangs can no longer hang an update or its dialog.
+- **Skip and continue** in the update's session-server dialog no longer stops the pmux server. The rest of the update only hands sessions over: a server that came back while the dialog was open is handed to the new release, and if it refuses, the update is deferred and the server keeps running. **Restart without saving** still ends the sessions.
 
 ## [0.3.90] - 2026-12-04
 
 ### Added
 
-- Login services on macOS and Linux set the open-file limit to 8192, or to the hard limit when that is lower. The daemon warns once when open files reach 80 percent of its soft limit. It samples when it starts, when a client connects or leaves, when a pane is created or removed, and when `pmux status` asks, and that command prints the files in use against the limit while the daemon is running. On Windows the same 8192 budget is the warning and status comparison. The installer does not change the Windows handle limit.
 - `pmux resume set -- COMMAND [ARGS...]` records the command that restarts a pane's program after a pmux restart, so a hook or script can register one without writing the OSC 7577 report itself. `--cwd DIR` sets the directory, `--pid PID` names the program's process, and `pmux resume set --clear` removes the record. The report uses the pane's own token, and the server checks it like any other report. `docs/program-resume.md` has a guide for agent and tool authors.
 
 ### Fixed

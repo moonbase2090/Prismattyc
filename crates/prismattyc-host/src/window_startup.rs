@@ -49,6 +49,86 @@ impl App {
         Ok((attrs, os_tree, want_alpha))
     }
 
+    /// The sessions a new window attaches (none for the config editor or while an update
+    /// completes) and its startup plan: how it groups them and whether it writes the shared
+    /// layout cache.
+    pub(super) fn startup_targets(
+        &self,
+        first_window: bool,
+        config_editor: bool,
+        complete_update: bool,
+    ) -> (Vec<AttachTarget>, StartupWindowPlan) {
+        let attach_sessions = if config_editor || complete_update {
+            Vec::new()
+        } else {
+            startup_attach_targets(
+                first_window || self.restart_view.is_some(),
+                &self.cli.attach_sessions,
+            )
+            .to_vec()
+        };
+        let startup = if config_editor {
+            StartupWindowPlan {
+                attach: StartupAttachPlan::Bare,
+                cache_writer: false,
+            }
+        } else {
+            startup_window_plan(
+                first_window,
+                self.registered_host.is_some(),
+                !attach_sessions.is_empty(),
+            )
+        };
+        (attach_sessions, startup)
+    }
+
+    /// Settles a window just stored: its theme, whether it writes the layout cache and starts
+    /// fresh, the configured answer to the restore prompt, the Space rail hint, and focus for
+    /// the config editor (and on Windows, a focus request that arrived before it opened).
+    pub(super) fn settle_new_window(
+        &mut self,
+        id: WindowId,
+        config_editor: bool,
+        complete_update: bool,
+    ) {
+        if let Some(host) = self.windows.get_mut(&id) {
+            let configured = host.theme.clone();
+            apply_host_theme(host, configured);
+            host.cache_writer = !config_editor && !complete_update;
+            host.local_views.fresh = complete_update
+                || self
+                    .file_config
+                    .space_startup
+                    .map(crate::config::SpaceStartup::as_str)
+                    == Some("fresh");
+            if host.restore_prompt.is_some() {
+                match self
+                    .file_config
+                    .space_startup
+                    .map(crate::config::SpaceStartup::as_str)
+                {
+                    Some("restore") => restore_prompt::finish(host, true),
+                    Some("fresh") => restore_prompt::finish(host, false),
+                    _ => {}
+                }
+            }
+            if host.cache_writer {
+                persist_attach_layout_from_live(host);
+            }
+            if !config_editor {
+                maybe_space_rail_hint(host);
+            }
+            if config_editor {
+                host.window.focus_window();
+            }
+            #[cfg(windows)]
+            if self.pending_focus {
+                self.pending_focus = false;
+                instance::foreground(&host.window);
+            }
+        }
+    }
+
     /// The view a restart or `PMUX_VIEW_PATH` names, and where this window's tab layout is read
     /// and written: that view, the shared cache when this window writes it, or a file of its own.
     pub(super) fn startup_layout_paths(

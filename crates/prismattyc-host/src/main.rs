@@ -4732,27 +4732,8 @@ impl App {
         let first_window = self.windows.is_empty();
         let complete_update = std::env::var_os("PRISMATTYC_COMPLETE_UPDATE").is_some();
         self.register_host_pid();
-        let mut attach_sessions = if config_editor || complete_update {
-            Vec::new()
-        } else {
-            startup_attach_targets(
-                first_window || self.restart_view.is_some(),
-                &self.cli.attach_sessions,
-            )
-            .to_vec()
-        };
-        let startup = if config_editor {
-            StartupWindowPlan {
-                attach: StartupAttachPlan::Bare,
-                cache_writer: false,
-            }
-        } else {
-            startup_window_plan(
-                first_window,
-                self.registered_host.is_some(),
-                !attach_sessions.is_empty(),
-            )
-        };
+        let (mut attach_sessions, startup) =
+            self.startup_targets(first_window, config_editor, complete_update);
         let (explicit_view, attach_layout_path) =
             self.startup_layout_paths(first_window, startup, window.id());
         let stored_layout = window_startup::startup_stored_layout(
@@ -4822,6 +4803,8 @@ impl App {
             e2e_initial_window_cells().unwrap_or((80, 24))
         };
         let _ = window.request_inner_size(initial_window_size(&font, geom, init_cols, init_rows));
+        // Only macOS keeps the native blur flag on the window state.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let (present, alpha_visual, native_window_blur, use_iosurface) =
             self.open_window_present(&window, want_alpha)?;
 
@@ -5141,42 +5124,7 @@ impl App {
                 title_notice: None,
             },
         );
-        if let Some(host) = self.windows.get_mut(&id) {
-            let configured = host.theme.clone();
-            apply_host_theme(host, configured);
-            host.cache_writer = !config_editor && !complete_update;
-            host.local_views.fresh = complete_update
-                || self
-                    .file_config
-                    .space_startup
-                    .map(crate::config::SpaceStartup::as_str)
-                    == Some("fresh");
-            if host.restore_prompt.is_some() {
-                match self
-                    .file_config
-                    .space_startup
-                    .map(crate::config::SpaceStartup::as_str)
-                {
-                    Some("restore") => restore_prompt::finish(host, true),
-                    Some("fresh") => restore_prompt::finish(host, false),
-                    _ => {}
-                }
-            }
-            if host.cache_writer {
-                persist_attach_layout_from_live(host);
-            }
-            if !config_editor {
-                maybe_space_rail_hint(host);
-            }
-            if config_editor {
-                host.window.focus_window();
-            }
-            #[cfg(windows)]
-            if self.pending_focus {
-                self.pending_focus = false;
-                instance::foreground(&host.window);
-            }
-        }
+        self.settle_new_window(id, config_editor, complete_update);
         Ok(id)
     }
 

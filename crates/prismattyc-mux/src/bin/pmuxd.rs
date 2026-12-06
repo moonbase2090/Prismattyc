@@ -333,11 +333,10 @@ fn main() -> Result<()> {
                 Some((adopted.plane, adopted.listener, adopted.resumes)),
             )
         }
-        None => (
-            prismattyc_mux::daemon_lock::DaemonLock::acquire(&cli.socket)
-                .context("acquire pmuxd instance lock")?,
-            None,
-        ),
+        None => match acquire_for_start(&cli.socket)? {
+            Some(lock) => (lock, None),
+            None => return Ok(()),
+        },
     };
     #[cfg(windows)]
     let (instance, adopted) = match adopted {
@@ -351,18 +350,16 @@ fn main() -> Result<()> {
                 Some((adopted.plane, adopted.resumes)),
             )
         }
-        None => (
-            prismattyc_mux::daemon_lock::DaemonLock::acquire(&cli.socket)
-                .context("acquire pmuxd instance lock")?,
-            None,
-        ),
+        None => match acquire_for_start(&cli.socket)? {
+            Some(lock) => (lock, None),
+            None => return Ok(()),
+        },
     };
     #[cfg(not(any(unix, windows)))]
-    let (instance, adopted) = (
-        prismattyc_mux::daemon_lock::DaemonLock::acquire(&cli.socket)
-            .context("acquire pmuxd instance lock")?,
-        adopted.map(|never| match never {}),
-    );
+    let (instance, adopted) = match acquire_for_start(&cli.socket)? {
+        Some(lock) => (lock, adopted.map(|never| match never {})),
+        None => return Ok(()),
+    };
     // An update cut off halfway left its record: finish or undo what this
     // release can, and say what was found. The lock is held, so no other
     // server reads it at the same time.
@@ -675,6 +672,51 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     prismattyc_mux::session_end::saved();
     Ok(())
+}
+
+/// Take the instance lock for a start that was handed nothing, or `None`
+/// when this start is not needed.
+///
+/// During a live update's trial the standby holds the lock. A start then,
+/// such as the login service starting the server again after it ended,
+/// waits for the trial to end instead of failing, and stands aside for the
+/// server the update left. Without an update in flight, a held lock is
+/// waited on and reported as before.
+fn acquire_for_start(
+    socket: &std::path::Path,
+) -> Result<Option<prismattyc_mux::daemon_lock::DaemonLock>> {
+    use prismattyc_mux::update_record::{self, WhileHeld};
+    let mut waited = false;
+    while prismattyc_mux::daemon_lock::DaemonLock::is_held(socket).unwrap_or(false) {
+        match update_record::while_held(&update_record::load(socket), update_record::now_ms()) {
+            WhileHeld::WaitForTrial => {}
+            // The restart that started the update removes the record once it
+            // has reported the outcome, so a start that waited may find none.
+            held => {
+                let finished = held == WhileHeld::StandAside || waited;
+                if finished
+                    && prismattyc_mux::probe_socket_liveness(socket)
+                        == prismattyc_mux::SocketLiveness::Live
+                {
+                    eprintln!(
+                        "pmuxd: the live update finished and its server is running; this start is not needed"
+                    );
+                    return Ok(None);
+                }
+                if held == WhileHeld::NoUpdate {
+                    break;
+                }
+            }
+        }
+        if !waited {
+            eprintln!("pmuxd: a live update is in its trial; waiting for it to finish");
+            waited = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    prismattyc_mux::daemon_lock::DaemonLock::acquire(socket)
+        .map(Some)
+        .context("acquire pmuxd instance lock")
 }
 
 /// The instance lock after a Windows live update: the old server holds it

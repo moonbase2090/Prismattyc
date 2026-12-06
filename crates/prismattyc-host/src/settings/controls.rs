@@ -40,6 +40,25 @@ impl Section {
         Self::Keybindings,
         Self::Advanced,
     ];
+    pub fn chip_labels() -> &'static [&'static str] {
+        &[
+            "Appearance",
+            "Fonts",
+            "Layout",
+            "Spaces",
+            "Input",
+            "Notifications",
+            "Startup",
+            "Accessibility",
+            "Colors",
+            "Remote",
+            "Mux",
+            "Plug-ins",
+            "Keybindings",
+            "Advanced",
+        ]
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",

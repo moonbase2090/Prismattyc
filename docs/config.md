@@ -1529,14 +1529,17 @@ Full Settings is on by default (`settings_panel = true`). Set
 `settings_panel = false` to return to the compact Space settings menu; the
 command palette's `full_settings` action always opens Full Settings directly.
 
-The top row selects a section with plain Left and Right arrows. Down enters
-that section's settings. Up and Down select rows; Up from the first setting
-returns to the section row. Left and Right adjust booleans, numbers, and
-choices. Enter opens an editor with Save, Reset / inherit, Reload from disk,
-and Cancel actions. In a text field, arrows move the caret and Escape cancels
-the text edit. Escape from the editor discards the draft. No Control modifier
-is needed for these navigation actions. In the command palette, plain Left
-and Right select filter chips.
+The top search bar filters setting labels, TOML keys, and keybinding actions
+across all 14 sections as you type; Escape clears the search before closing
+Full Settings. Persistent section tabs show all 14 sections and your current
+`N / 14` position so you can click any section directly, or use plain Left and
+Right arrows on the section row. Down enters that section's settings. Up and
+Down select rows; Up from the first setting returns to the section row. Left
+and Right adjust booleans, numbers, and choices. Enter opens an editor with
+Save, Reset / inherit, Reload from disk, and Cancel actions. In a text field,
+arrows move the caret and Escape cancels the text edit. Escape from the editor
+discards the draft. No Control modifier is needed for these navigation actions.
+In the command palette, plain Left and Right select filter chips.
 
 All accepted settings and keybinding actions have controls, including nested
 accessibility, mux, and theme settings. Lists support adding, editing,

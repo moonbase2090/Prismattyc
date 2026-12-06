@@ -215,12 +215,19 @@ impl App {
         if host.context_menu.is_none() {
             return false;
         }
-        let Some(row) = pointer_at(host).and_then(|(x, y)| {
+        let Some(target) = pointer_at(host).and_then(|(x, y)| {
             host.palette_layout
                 .as_ref()
-                .and_then(|layout| palette_hit(layout, x, y))
+                .and_then(|layout| palette_pointer_hit(layout, x, y))
         }) else {
             return false;
+        };
+        let row = match target {
+            PalettePointerTarget::Filter(index) => {
+                settings::select_section(host, index);
+                return false;
+            }
+            PalettePointerTarget::Row(row) => row,
         };
         let dispatch = activate_context_menu(host, row, &self.cli.program, &self.cli.child_args);
         follow_dispatch(event_loop, &self.event_proxy, dispatch)

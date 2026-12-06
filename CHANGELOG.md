@@ -8,6 +8,7 @@ This release also carries every change listed under 0.3.92, which was tagged but
 
 ### Changed
 
+- A live update of the pmux server now keeps the panes in a standby until the new server proves healthy, and goes back to the previous release when it does not. The new server has 20 seconds to take over every pane, answer on its socket with its own version and save the workspace. If it ends or hangs before then, the previous release is checked again (by digest on Linux, by signature on macOS), put back as the installed release, and its server takes the panes back. Programs in the panes keep running, with their screens, throughout.
 - The command palette's **Layout** tab now features `chrome_layout` (`layout: bars | sidebar`) as its top option so switching between Bars and Sidebar is immediately discoverable.
 - Full Settings is out of preview, enabled by default (`settings_panel = true`), and now has its own **Settings** tab and `full_settings` action in the command palette. Set `settings_panel = false` to opt back into the compact Space settings menu.
 

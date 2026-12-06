@@ -23,6 +23,7 @@ fn window_events_reach_their_handlers() {
         input_method_text(app, event_loop, id);
         wheel_scrolls_the_history(app, event_loop, id);
         mouse_buttons_over_the_pane(app, event_loop, id);
+        resizing_refits_the_grid(app, event_loop, id);
         closing_the_last_window_empties_the_app(app, event_loop, id);
     });
     std::fs::write(
@@ -361,6 +362,19 @@ fn mouse_buttons_over_the_pane(app: &mut App, event_loop: &ActiveEventLoop, id: 
     );
     app.window_event(event_loop, id, button(Released, MouseButton::Left));
     let _ = host(app, id).emulator.feed(b"\x1b[?1049l");
+}
+
+fn resizing_refits_the_grid(app: &mut App, event_loop: &ActiveEventLoop, id: WindowId) {
+    let h = host(app, id);
+    let before = h.emulator.screen().columns();
+    let size = h.window.inner_size();
+    let wider = PhysicalSize::new(size.width + 20 * h.font.cell_w as u32, size.height);
+    app.window_event(event_loop, id, WindowEvent::Resized(wider));
+    let after = host(app, id).emulator.screen().columns();
+    assert!(
+        after > before,
+        "a wider window gives the terminal more columns ({before} -> {after})"
+    );
 }
 
 fn closing_the_last_window_empties_the_app(

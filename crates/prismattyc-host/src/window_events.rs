@@ -290,6 +290,55 @@ impl App {
         }
         false
     }
+    /// The window resized, the OS theme changed, or the window moved to a different scale.
+    pub(super) fn on_window_metrics(&mut self, id: WindowId, event: WindowEvent) {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        match event {
+            WindowEvent::Resized(size) => {
+                Self::resize_grid(host, size);
+                host.window.request_redraw();
+            }
+            // Wayland compositors (Hyprland fractional scaling, KWin)
+            // change scale without a logical resize. winit guarantees a
+            // `Resized` after this event, so here we only swap in a font
+            // rasterized at the new scale; the `Resized` arm refits the grid
+            // with the new cell metrics.
+            WindowEvent::ThemeChanged(_) => {
+                // Only the follow-OS Prismattyc theme reacts (#145).
+                if theme::follows_os(&host.theme) {
+                    let current = host.theme.clone();
+                    apply_host_theme(host, current);
+                    host.window.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                Self::refit_font_for_scale(host, scale_factor);
+                host.window.request_redraw();
+            }
+            _ => {}
+        }
+    }
+
+    /// The pointer moved or left, the wheel turned, or a button went down or up.
+    pub(super) fn on_pointer(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(id, position),
+            WindowEvent::CursorLeft { .. } => self.on_cursor_left(id),
+            WindowEvent::MouseWheel { delta, .. } => self.on_mouse_wheel(id, delta),
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.on_mouse_input(event_loop, id, state, button)
+            }
+            _ => {}
+        }
+    }
+
     /// A key pressed or released in the window. Each stage below takes the key or passes it on.
     pub(super) fn on_keyboard_input(
         &mut self,

@@ -22969,33 +22969,15 @@ impl ApplicationHandler<UserAction> for App {
         if self.route_pointer_to_overlays(event_loop, id, &event) {
             return;
         }
-        let Some(host) = self.windows.get_mut(&id) else {
+        if !self.windows.contains_key(&id) {
             return;
-        };
+        }
 
         match event {
             WindowEvent::CloseRequested => unreachable!("handled above"),
-            WindowEvent::Resized(size) => {
-                Self::resize_grid(host, size);
-                host.window.request_redraw();
-            }
-            // PT-124: Wayland compositors (Hyprland fractional scaling, KWin)
-            // change scale without a logical resize. winit guarantees a
-            // `Resized` after this event, so here we only swap in a font
-            // rasterized at the new scale; the `Resized` arm refits the grid
-            // with the new cell metrics.
-            WindowEvent::ThemeChanged(_) => {
-                // Only the follow-OS Prismattyc theme reacts (#145).
-                if theme::follows_os(&host.theme) {
-                    let current = host.theme.clone();
-                    apply_host_theme(host, current);
-                    host.window.request_redraw();
-                }
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                Self::refit_font_for_scale(host, scale_factor);
-                host.window.request_redraw();
-            }
+            WindowEvent::Resized(_)
+            | WindowEvent::ThemeChanged(_)
+            | WindowEvent::ScaleFactorChanged { .. } => self.on_window_metrics(id, event),
             WindowEvent::RedrawRequested => unreachable!("handled above"),
             WindowEvent::Ime(ime) => self.on_ime(id, ime),
             WindowEvent::ModifiersChanged(m) => self.on_modifiers_changed(id, m),
@@ -23004,12 +22986,10 @@ impl ApplicationHandler<UserAction> for App {
                 is_synthetic,
                 ..
             } => self.on_keyboard_input(event_loop, id, event, is_synthetic),
-            WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(id, position),
-            WindowEvent::CursorLeft { .. } => self.on_cursor_left(id),
-            WindowEvent::MouseWheel { delta, .. } => self.on_mouse_wheel(id, delta),
-            WindowEvent::MouseInput { state, button, .. } => {
-                self.on_mouse_input(event_loop, id, state, button)
-            }
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::MouseInput { .. } => self.on_pointer(event_loop, id, event),
             WindowEvent::Focused(focused) => self.on_focus_changed(id, focused),
             WindowEvent::Occluded(occluded) => self.on_occluded(id, occluded),
             _ => {}

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(all(test, windows))]
@@ -26,6 +26,41 @@ use crate::pane_log_persist::{
     replay_event, reset_output_event, restore_emulator, CaptureMarks, PendingPane, PersistPane,
     ScreenCodec,
 };
+
+/// Wakes the server runtime thread as soon as a pane reader publishes output,
+/// so the thread does not poll on a short timer while every pane is quiet.
+pub(crate) struct RuntimeWake {
+    rung: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl RuntimeWake {
+    const fn new() -> Self {
+        Self {
+            rung: Mutex::new(false),
+            condvar: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn ring(&self) {
+        let mut rung = self.rung.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *rung = true;
+        self.condvar.notify_one();
+    }
+
+    /// Wait until rung or `timeout` passes. Returns whether it was rung.
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        let rung = self.rung.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut rung, _) = self
+            .condvar
+            .wait_timeout_while(rung, timeout, |rung| !*rung)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *rung)
+    }
+}
+
+/// Rung by every pane reader after it publishes a chunk, an end of file or an error.
+pub(crate) static RUNTIME_WAKE: RuntimeWake = RuntimeWake::new();
 
 const FROM_PTY_CAP: usize = 64;
 const TO_CHILD_CAP: usize = 32;
@@ -432,6 +467,7 @@ fn read_pty(
                 continue;
             }
             let _ = tx.send(Err(error));
+            RUNTIME_WAKE.ring();
             return;
         }
         if fds[1].revents != 0 {
@@ -448,11 +484,13 @@ fn read_pty(
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 let _ = tx.send(Err(error));
+                RUNTIME_WAKE.ring();
                 return;
             }
         };
         if count == 0 {
             let _ = tx.send(Ok(PtyChunk::eof()));
+            RUNTIME_WAKE.ring();
             return;
         }
         let Some((bytes, reservation)) = budget
@@ -464,6 +502,7 @@ fn read_pty(
                 std::io::ErrorKind::InvalidData,
                 "PTY output chunk exceeds byte budget",
             )));
+            RUNTIME_WAKE.ring();
             return;
         };
         if tx
@@ -475,6 +514,7 @@ fn read_pty(
         {
             return;
         }
+        RUNTIME_WAKE.ring();
     }
 }
 
@@ -535,6 +575,7 @@ fn start_windows_io(
                 match pty_reader.read(&mut buffer) {
                     Ok(0) => {
                         let _ = from_pty_tx.send(Ok(PtyChunk::eof()));
+                        RUNTIME_WAKE.ring();
                         break;
                     }
                     Ok(count) => {
@@ -555,6 +596,7 @@ fn start_windows_io(
                                 std::io::ErrorKind::InvalidData,
                                 "PTY output chunk exceeds byte budget",
                             )));
+                            RUNTIME_WAKE.ring();
                             break;
                         };
                         if from_pty_tx
@@ -566,9 +608,11 @@ fn start_windows_io(
                         {
                             break;
                         }
+                        RUNTIME_WAKE.ring();
                     }
                     Err(error) => {
                         let _ = from_pty_tx.send(Err(error));
+                        RUNTIME_WAKE.ring();
                         break;
                     }
                 }

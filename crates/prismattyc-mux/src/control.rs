@@ -60,6 +60,14 @@ pub use pane_write::PaneWriteSubmit;
 const MAX_SPAWN_BYTES: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
+/// Longest the runtime thread waits with no pane output. Every timer it serves
+/// (idle, mail nudges, log persistence) counts in hundreds of milliseconds.
+#[cfg(not(windows))]
+const RUNTIME_IDLE_TICK: Duration = Duration::from_millis(50);
+/// Windows has no end-of-file for an exited child; the drain polls its handle.
+#[cfg(windows)]
+const RUNTIME_IDLE_TICK: Duration = Duration::from_millis(4);
+const RUNTIME_BURST_PAUSE: Duration = Duration::from_millis(1);
 
 /// Wire-safe split orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -7857,7 +7865,12 @@ impl ControlServer {
                             guard.pane_log_watch()
                         };
                         watch.ring_pending();
-                        thread::sleep(Duration::from_millis(4));
+                        // Pane readers ring this on output, so a quiet daemon wakes
+                        // only on the backstop. Windows also polls child exit here.
+                        if crate::live::RUNTIME_WAKE.wait(RUNTIME_IDLE_TICK) {
+                            // Let a burst of chunks gather before the next pass.
+                            thread::sleep(RUNTIME_BURST_PAUSE);
+                        }
                     }
                 }) {
                 Ok(thread) => Some(thread),
@@ -8062,12 +8075,34 @@ fn accept_loop(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
+                wait_for_connection(&listener);
             }
             Err(_) => break,
         }
     }
 }
+
+/// Block until a client is waiting or the shutdown check is due.
+#[cfg(unix)]
+fn wait_for_connection(listener: &UnixListener) {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `fd` is one valid pollfd for a socket this call borrows.
+    let _ = unsafe { libc::poll(&mut fd, 1, ACCEPT_STOP_CHECK_MS) };
+}
+
+#[cfg(not(unix))]
+fn wait_for_connection(_listener: &UnixListener) {
+    thread::sleep(Duration::from_millis(5));
+}
+
+/// How long the accept loop waits before it checks for shutdown again.
+#[cfg(unix)]
+const ACCEPT_STOP_CHECK_MS: libc::c_int = 100;
 
 struct ClientCountGuard(Arc<AtomicUsize>);
 

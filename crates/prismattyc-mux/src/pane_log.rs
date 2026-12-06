@@ -212,7 +212,7 @@ impl PaneEvent {
         self.frame_kind().policy()
     }
 
-    fn byte_len(&self) -> usize {
+    pub(crate) fn byte_len(&self) -> usize {
         // 8-byte seq + 1-byte tag, counted with the payload.
         PANE_FRAME_OVERHEAD
             + match self {

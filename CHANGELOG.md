@@ -6,6 +6,10 @@
 
 - Full Settings now shows persistent horizontal section tabs for all 14 sections (plus the current `N / 14` position in the header) so you can jump directly to any section in one click, and a live search bar at the top that filters setting labels, TOML keys, and keybinding actions across all 14 sections.
 
+### Fixed
+
+- On Linux under Wayland with no X server running, the desktop app no longer stalls at startup or on paste while trying to reach X11 for the clipboard. It uses the Wayland clipboard when the compositor offers one and otherwise goes without a clipboard right away. X11 sessions, Wayland sessions with XWayland, macOS and Windows are unchanged.
+
 ## [0.3.93] - 2026-12-06
 
 This release also carries every change listed under 0.3.92, which was tagged but not published.

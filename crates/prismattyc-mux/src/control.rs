@@ -3515,7 +3515,6 @@ impl ControlPlane {
 
     /// End every live pane at daemon shutdown. Call after `flush_pane_logs`,
     /// which records the scrollback the next daemon restores.
-    #[cfg(windows)]
     pub(crate) fn close_live_panes(&mut self) {
         if let Some(live) = self.live.as_mut() {
             live.close_all();
@@ -8232,9 +8231,9 @@ impl Drop for ControlServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         plane.flush_pane_logs();
         // A connection thread can still hold the plane after this drop, and
-        // the process exit that follows skips its destructors. On Windows a
-        // pane's console host then outlives the daemon, so close them here.
-        #[cfg(windows)]
+        // the process exit that follows skips its destructors. A program
+        // that ignores the hangup would then outlive the daemon, and on
+        // Windows so would a pane's console host, so end the panes here.
         plane.close_live_panes();
         drop(plane);
         if !self.keep_socket {
@@ -18414,6 +18413,27 @@ function Read-Exact([int]$Count) {
 
     fn live_inject_fixture(script: &str) -> (ControlPlane, u64) {
         live_inject_plane(sh_c(script))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_server_ends_panes_while_a_connection_still_holds_the_plane() {
+        let (mut plane, pane) =
+            live_inject_fixture("trap '' HUP; printf 'READY\\n'; exec sleep 999");
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        let child = plane.live.as_ref().unwrap().child_pid(pane).unwrap() as libc::pid_t;
+        let server = ControlServer::bind(socket_path(), plane).unwrap();
+        // What a connection thread that has not yet seen the stop holds.
+        let held = server.plane();
+        drop(server);
+        // SAFETY: signal 0 only checks that the pid exists.
+        let survived = unsafe { libc::kill(child, 0) } == 0;
+        if survived {
+            // SAFETY: the pane's program is this test's child.
+            unsafe { libc::kill(child, libc::SIGKILL) };
+        }
+        drop(held);
+        assert!(!survived, "the pane's program outlived the server");
     }
 
     #[test]

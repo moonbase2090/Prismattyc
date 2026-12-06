@@ -19,7 +19,7 @@ fn handlers(context: Context) -> &'static [(&'static str, &'static str)] {
             ("main.rs", "extend_motion"),
             ("main.rs", "find_key_try_open"),
             ("main.rs", "line_edit_bytes"),
-            ("main.rs", "window_event"),
+            ("window_events.rs", "key_to_binding"),
         ],
         Context::MacosMenu => &[("macos_menu.rs", "MENU_ITEM_BINDINGS")],
         Context::Palette => &[("palette.rs", "key_resolved")],
@@ -42,7 +42,7 @@ fn handlers(context: Context) -> &'static [(&'static str, &'static str)] {
         Context::Splash => &[("splash.rs", "action_for")],
         Context::Card => &[("server_state.rs", "card_key")],
         Context::Placeholder => &[("main.rs", "handle_placeholder_key")],
-        Context::Caption => &[("main.rs", "window_event")],
+        Context::Caption => &[("window_events.rs", "key_to_open_overlay")],
         Context::Text => &[
             ("palette.rs", "key_resolved"),
             ("dir_picker.rs", "key_resolved"),
@@ -70,7 +70,7 @@ fn handlers(context: Context) -> &'static [(&'static str, &'static str)] {
         Context::Pointer => &[
             ("keybind.rs", "takes_mouse"),
             ("main.rs", "handle_pane_handle_press"),
-            ("main.rs", "window_event"),
+            ("window_events.rs", "button_to_pane"),
         ],
     }
 }

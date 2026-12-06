@@ -1892,6 +1892,31 @@ fn remapped_settings_keys_act_and_the_old_keys_do_not() {
 }
 
 #[test]
+fn keybindings_section_labels_use_sentence_case() {
+    let mut fixture = Fixture::new("");
+    fixture.panel.section = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Keybindings)
+        .expect("Keybindings section");
+    let (_, rows) = fixture.panel.rows();
+    assert!(rows.len() > 1, "expected keybinding controls");
+    for row in rows.iter().skip(1) {
+        assert!(
+            !row.name.contains('_'),
+            "keybinding label {:?} must not contain underscores",
+            row.name
+        );
+        assert!(
+            row.name.chars().next().is_some_and(char::is_uppercase),
+            "keybinding label {:?} must use Sentence case",
+            row.name
+        );
+    }
+    assert!(rows.iter().any(|row| row.name == "Split right"));
+    assert!(rows.iter().any(|row| row.name == "Check plug-ins"));
+}
+
+#[test]
 fn detail_editor_header_and_footer_are_context_aware_and_plugins_keeps_section_hint() {
     let mut fixture = Fixture::new("font_px = 16.0\n");
 
@@ -2118,14 +2143,14 @@ fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate(
     let (_, key_rows) = fixture.panel.rows();
     let split_right = key_rows
         .iter()
-        .find(|row| row.name == "split right")
+        .find(|row| row.name == "Split right")
         .unwrap();
     let expected_chord =
         crate::keybind::KeyMap::default().label(crate::keybind::Action::SplitRight);
     assert_eq!(split_right.describe, format!("{expected_chord} (default)"));
     let unbound_row = key_rows
         .iter()
-        .find(|row| row.name == "bar color prev")
+        .find(|row| row.name == "Bar color previous")
         .unwrap();
     assert_eq!(unbound_row.describe, "unbound (default)");
 

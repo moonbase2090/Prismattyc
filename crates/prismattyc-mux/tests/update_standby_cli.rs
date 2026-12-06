@@ -229,6 +229,32 @@ impl Root {
     }
 }
 
+impl Root {
+    /// Wait for this update's standby to exit, as it does once the update
+    /// committed: it must not outlive the trial.
+    fn standby_stands_down(&self) {
+        let log = self.log();
+        let pid: libc::pid_t = log
+            .split("started the update standby (pid ")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(|| panic!("no standby pid in the log:\n{log}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Each look also asks the server for its sessions; no fixed wait.
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the standby (pid {pid}) did not stand down:\n{}",
+                self.log()
+            );
+            self.ok(&["ls"]);
+        }
+        assert!(!self.log().contains("rolling back"), "{}", self.log());
+    }
+}
+
 impl Drop for Root {
     fn drop(&mut self) {
         if self.socket().exists() {
@@ -340,6 +366,7 @@ fn a_healthy_new_server_commits_and_the_standby_stands_down() {
     );
     assert!(!log.contains("rolling back"), "{log}");
     assert_eq!(update_record::load(&root.socket()), Loaded::Missing);
+    root.standby_stands_down();
     // The server that took the hand-over is the same process.
     assert!(server.try_wait().unwrap().is_none());
     root.ok(&["stop"]);
@@ -453,7 +480,10 @@ fn a_lost_commit_signal_does_not_roll_back_a_healthy_server() {
     assert_eq!(result["status"], "updated_live", "{result}\n{}", root.log());
     assert_eq!(root.program_pid("work"), work_pid);
     assert!(server.try_wait().unwrap().is_none(), "{}", root.log());
-    assert!(!root.log().contains("rolling back"), "{}", root.log());
+    // Without the wake-up the standby learns of the commit from the record,
+    // which the restart may already have removed after reporting it.
+    root.standby_stands_down();
+    assert!(server.try_wait().unwrap().is_none(), "{}", root.log());
     root.ok(&["stop"]);
     server.wait().unwrap();
 }

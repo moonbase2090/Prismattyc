@@ -292,7 +292,14 @@ fn watch_trial(args: &Args, watch: &mut ServerWatch) -> Option<String> {
         let woken = WOKEN.swap(false, Ordering::SeqCst);
         let record = match update_record::load(&args.socket) {
             Loaded::Record(record) => Some(record),
-            _ => None,
+            // Records are replaced whole, so a missing one was removed: the
+            // restart deletes it only once it reported the outcome, which
+            // only the new server's commit can be at this point.
+            Loaded::Missing => {
+                eprintln!("pmuxd standby: the update's outcome was reported; standing down");
+                return None;
+            }
+            Loaded::Unreadable(_) => None,
         };
         let to = record
             .as_ref()

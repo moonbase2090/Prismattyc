@@ -79,16 +79,16 @@ impl App {
         ) {
             drag_trace(|| format!("{event:?} at_px={:?}", host.pointer_px));
         }
-        if session_prompt::handle_pointer(host, &event) {
+        if session_prompt::handle_pointer(host, event) {
             return true;
         }
-        if restore_prompt::handle_pointer(host, &event) {
+        if restore_prompt::handle_pointer(host, event) {
             return true;
         }
-        if restart_modal::handle_pointer(host, &event) {
+        if restart_modal::handle_pointer(host, event) {
             return true;
         }
-        if tab_overview::handle_pointer(host, &event) {
+        if tab_overview::handle_pointer(host, event) {
             return true;
         }
         if server_card_accepts_input(host) {
@@ -117,7 +117,7 @@ impl App {
                     | WindowEvent::MouseInput { .. }
             )
         {
-            handle_transparency_pointer(host, &event);
+            handle_transparency_pointer(host, event);
             sync_chrome_hover(host);
             host.window.request_redraw();
             return true;

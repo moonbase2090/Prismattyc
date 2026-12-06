@@ -91,7 +91,7 @@ impl std::error::Error for DomainError {}
 pub struct Pane {
     pub id: PaneId,
     pub title: String,
-    /// `pmux rename-pane` pin (PT-230). While true, child OSC 0/2 does not
+    /// `pmux rename-pane` pin. While true, child OSC 0/2 does not
     /// change `title` (tmux `allow-rename off`). An empty rename clears it.
     pub title_pinned: bool,
     /// Writable controller lease (PRD §2.8.4 — at most one per pane).
@@ -660,8 +660,8 @@ impl Domain {
         Ok(window_id)
     }
 
-    /// Set a pane's title (PT-128). Empty clears it back to the default
-    /// and unpins OSC 0/2 (PT-230). A non-empty rename pins the title.
+    /// Set a pane's title. Empty clears it back to the default
+    /// and unpins OSC 0/2. A non-empty rename pins the title.
     pub fn rename_pane(&mut self, pane: PaneId, title: &str) -> Result<(), DomainError> {
         let entry = self
             .panes

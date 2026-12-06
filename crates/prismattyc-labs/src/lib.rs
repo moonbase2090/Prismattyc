@@ -1,4 +1,4 @@
-//! Prismattyc browser labs (PT-106 POC).
+//! Prismattyc browser labs (proof of concept).
 //!
 //! Pure client WASM: in-memory agent mail + splash `art_frame` from core.
 //! No PTYs, sockets, or pmuxd.
@@ -6,7 +6,7 @@
 //! This crate is a **teaching mirror** of the real pmux mailbox. Its
 //! lifecycle, identity binding, and id-scoped commit/release must match
 //! `prismattyc-mux::mailbox::store` and the `Mail*` handlers in
-//! `prismattyc-mux::control`; if those change, change this too (PT-117).
+//! `prismattyc-mux::control`; if those change, change this too.
 //!
 //! Native builds compile the mailbox and the agent-id validator (and their
 //! unit tests) only. The `wasm_bindgen` `Lab` surface is gated to

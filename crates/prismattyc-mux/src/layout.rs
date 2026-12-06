@@ -68,7 +68,7 @@ impl PaneLayout {
 
     /// The same tree with leaves `a` and `b` exchanged; splits and ratios
     /// stay (tmux `swap-pane`). `None` when either pane is absent or they
-    /// are the same pane (PT-125).
+    /// are the same pane.
     pub fn swap_leaves(&self, a: PaneId, b: PaneId) -> Option<Self> {
         if a == b || !self.contains_pane(a) || !self.contains_pane(b) {
             return None;

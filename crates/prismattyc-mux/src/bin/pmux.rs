@@ -604,9 +604,8 @@ fn main() -> Result<()> {
     prismattyc_mux::release_update::forward_installed("pmux")?;
     let vt = prismattyc_mux::platform::enter_console_vt();
     // Execute stays in `main` rather than a new `run`. Extracting `run`
-    // scores C=75 as a new function and PT-277 blocks it; leaving the
-    // same code here is allowed because `main` is already above 30
-    // (PT-280).
+    // scores C=75 as a new function and the complexity gate blocks it; leaving the
+    // same code here is allowed because `main` is already above 30.
     let cli = parse_argv(std::env::args().skip(1))?;
     prismattyc_mux::cli_output::stop_when_reader_goes(when_reader_goes(&cli));
     let Cli::Verb {
@@ -2155,7 +2154,7 @@ fn control_event_kind(event: &Event) -> &'static str {
 
 fn detected_from_control_event(event: &Event) -> Detected {
     // Stamp `current` on session/window events so catalog predicates match
-    // any event of that kind, not the learner's specific session (PT-196).
+    // any event of that kind, not the learner's specific session.
     let kind = control_event_kind(event);
     match event {
         Event::SessionCreated { .. }
@@ -2753,7 +2752,7 @@ fn attach_is_dump_or_write(parsed: &AttachArgs) -> bool {
 /// Interactive TTY attach may host-route. Dump/write flags and pipes must not.
 ///
 /// Gate mutants (`&&`→`||`, `delete !`) are follow-up coverage
-/// (PT-306 mux scrollbar/seat-route), not the log-replica core.
+/// (mux scrollbar and seat route), not the log-replica core.
 #[mutants::skip]
 fn should_try_host_route_attach(dump_or_write: bool, stdin_tty: bool, stdout_tty: bool) -> bool {
     !dump_or_write && stdin_tty && stdout_tty
@@ -2762,7 +2761,7 @@ fn should_try_host_route_attach(dump_or_write: bool, stdin_tty: bool, stdout_tty
 /// Route an interactive seat through the attach-tabs cache when a host is live.
 ///
 /// Session-key `||` / `delete !` / `Ok(false)` mutants are follow-up coverage
-/// (PT-306 mux scrollbar/seat-route), not the log-replica core.
+/// (mux scrollbar and seat route), not the log-replica core.
 #[mutants::skip]
 fn try_host_route_seat(
     paths: &Paths,
@@ -3704,11 +3703,11 @@ splits above/below it. --help prints this text; -h is the axis flag.
 const RENAME_PANE_USAGE: &str =
     "usage: pmux rename-pane PANE|SESSION [TITLE...] | pmux rename-pane --session KEY [TITLE...]";
 
-/// `pmux rename-pane PANE|SESSION [TITLE...]` (PT-128). Words join with a
+/// `pmux rename-pane PANE|SESSION [TITLE...]`. Words join with a
 /// space; no title clears. A session name resolves to its only pane and is
 /// rejected when the session has more than one (pass the pane id).
 /// `--session KEY` (or the global flag) names the session by name OR opaque
-/// id, so an all-digit id is never read as a pane id (PT-148: the host
+/// id, so an all-digit id is never read as a pane id (the host
 /// knows its attach panes by session id).
 fn cmd_rename_pane(paths: &Paths, global_session: Option<String>, rest: Vec<String>) -> Result<()> {
     if rest.iter().any(|arg| arg == "-h" || arg == "--help") {
@@ -3905,7 +3904,7 @@ Exits nonzero if the pane is missing or dead.
     if parsed.force {
         // --force always takes the lease: the snapshot can be stale by the
         // time the write lands, and the server refuses lease-free writes
-        // into a partial line (PT-140).
+        // into a partial line.
         send_force_write(&mut client, client_id, parsed.pane, &payload)?;
     } else {
         send_lease_free(&mut client, client_id, parsed.pane, &payload)?;
@@ -4713,7 +4712,7 @@ fn parse_render_status_args(rest: Vec<String>) -> Result<bool> {
     Ok(json)
 }
 
-/// `pmux detach --other|-a [SESSION]` (PT-129). The flag is required so a
+/// `pmux detach --other|-a [SESSION]`. The flag is required so a
 /// bare `pmux detach` cannot kick anyone by accident.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DetachArgs {
@@ -4841,7 +4840,7 @@ fn format_client_rows(rows: &[ClientRow]) -> String {
     out
 }
 
-/// `pmux clients [SESSION] [--json]` (PT-129).
+/// `pmux clients [SESSION] [--json]`.
 fn cmd_clients(paths: &Paths, key: Option<&str>, json: bool) -> Result<()> {
     require_live(paths)?;
     let mut client = Client::connect(&paths.socket)?;
@@ -4899,7 +4898,7 @@ fn attach_pid_is_live(live_pids: &[u32], pid: u32) -> bool {
     live_pids.contains(&pid)
 }
 
-/// `pmux detach --other [SESSION]` (PT-129): TERM every attach client on
+/// `pmux detach --other [SESSION]`: TERM every attach client on
 /// the socket (or on one session) except the ones this process runs
 /// under, so a `pmux detach --other` typed inside an attach keeps that
 /// attach. Sessions stay; only viewers/nested attaches go.
@@ -6071,7 +6070,7 @@ fn format_space_list_row(entry: &prismattyc_mux::SpaceListEntry, layout_prefix: 
     let tabs = if entry.tabs == 1 { "tab" } else { "tabs" };
     let prefix = if layout_prefix { "space " } else { "" };
     // No pmuxd window count: the glossary reserves "window" for a host
-    // tab, and every saved session has one window (PT-210).
+    // tab, and every saved session has one window.
     format!(
         "{prefix}{}  {} {sessions}  {} {panes}  {} {tabs}",
         entry.name, entry.sessions, entry.panes, entry.tabs
@@ -6527,8 +6526,8 @@ fn omitted_space_members(existing: &[String], saved_names: &[String]) -> Vec<Str
 /// single-pane tab, appended after the cache tabs in saved order. Without
 /// this, a live session missing from the host cache is saved but has no
 /// tab, so `space open` drops it from the arrangement. This mirrors the
-/// one-tab-per-session fallback `space open` uses for a tabless space
-/// (PT-142). A note reports each synthesized tab.
+/// one-tab-per-session fallback `space open` uses for a tabless space.
+/// A note reports each synthesized tab.
 fn tab_untabbed_sessions(space: &mut SavedSpace, saved_names: &[String]) {
     let tabbed: BTreeSet<&str> = space
         .tabs
@@ -6615,7 +6614,7 @@ fn apply_attach_records_to_space(
 /// with the live session ids. Sessions missing from the snapshot are
 /// dropped. A space that records no tabs opens one tab per session, in
 /// space order, so a live host regroups to the same arrangement a fresh
-/// host would spawn (PT-142).
+/// host would spawn.
 fn attach_file_from_space(space: &SavedSpace, snapshot: &Snapshot) -> attach_tabs::AttachTabsFile {
     let one_per_session: Vec<SavedSpaceTab>;
     let tabs = if space.tabs.is_empty() {
@@ -7198,9 +7197,9 @@ struct PlannedRun {
     skip_if_running: bool,
 }
 
-/// `space open` restores pane titles saved by `space save` (PT-128).
+/// `space open` restores pane titles saved by `space save`.
 /// Live sessions (`Skipped`) also take saved titles, but only when the
-/// live pane is unpinned (PT-230). A live `rename-pane` is never clobbered.
+/// live pane is unpinned. A live `rename-pane` is never clobbered.
 fn restore_saved_pane_titles(
     client: &mut Client,
     snapshot: &Snapshot,
@@ -7220,7 +7219,7 @@ fn restore_saved_pane_titles(
     })
 }
 
-/// Walk saved titles that `space open` should apply. PT-251: unit-tested so
+/// Walk saved titles that `space open` should apply. Unit-tested so
 /// the `session.name == name` match and the trailing `Ok(())` cannot slip
 /// past cargo-mutants.
 fn each_restored_pane_title<F>(
@@ -10633,7 +10632,7 @@ mod tests {
         std::sync::Arc::new(std::sync::Mutex::new(None))
     }
 
-    /// Kill and wait on drop so a panic cannot leave a zombie (PT-258).
+    /// Kill and wait on drop so a panic cannot leave a zombie.
     struct ReapChild(Option<std::process::Child>);
 
     impl ReapChild {

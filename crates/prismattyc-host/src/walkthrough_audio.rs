@@ -1,4 +1,4 @@
-//! Bundled walkthrough narration (PT-197).
+//! Bundled walkthrough narration.
 //!
 //! Clips are generated offline and bundled. Runtime makes no network
 //! calls. Missing clips, disabled audio, or no player

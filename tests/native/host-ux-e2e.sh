@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PT-303: native X11 caret, focus-border, and cold-start regression checks.
+# Native X11 caret, focus-border, and cold-start regression checks.
 set -euo pipefail
 export DISPLAY="${DISPLAY:-:99}"
 export WINIT_UNIX_BACKEND=x11

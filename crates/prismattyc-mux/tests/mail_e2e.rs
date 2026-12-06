@@ -72,7 +72,7 @@ fn start_server(socket: &Path, data: &Path) -> ServerGuard {
                 .env("XDG_DATA_HOME", data)
                 .env("PMUX_SESSION_AGENTS", data.join("session-agents.json"))
                 // The pane child is a plain shell; the debug-only seam makes the
-                // doorbell see an agent in the terminal foreground (PT-94).
+                // doorbell see an agent in the terminal foreground.
                 .env(
                     prismattyc_mux::procinfo::TEST_FOREGROUND_COMMAND_ENV,
                     "claude",
@@ -362,7 +362,7 @@ fn mail_full_loop_two_sessions_no_external_watcher() {
         "mailbox must be empty after commit: {inbox:?}"
     );
 
-    // PT-293: the pane log, not only the Events channel, must carry depth 0.
+    // The pane log, not only the Events channel, must carry depth 0.
     // The windowed host reads mail_depth from MailDepth log frames.
     let subscribed = ok_data(kiro_sb.call(&ControlRequest::SubscribePane {
         version: PROTOCOL_VERSION,

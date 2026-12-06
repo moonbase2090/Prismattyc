@@ -79,216 +79,126 @@ impl App {
         ) {
             drag_trace(|| format!("{event:?} at_px={:?}", host.pointer_px));
         }
-        if session_prompt::handle_pointer(host, event) {
+        if pointer_to_dialog(host, event)
+            || server_card_click(host, event)
+            || transparency_pointer(host, event)
+        {
             return true;
         }
-        if restore_prompt::handle_pointer(host, event) {
+        self.pointer_to_open_menu(event_loop, id, event)
+    }
+
+    /// A pointer event while a picker, the palette, a menu or the splash is open: motion and
+    /// leaving move the pointer over it, the wheel scrolls it, and a button goes to it. True when
+    /// one was open.
+    fn pointer_to_open_menu(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: &WindowEvent,
+    ) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
             return true;
+        };
+        if !menu_is_open(host) || !is_pointer_event(event) {
+            return false;
         }
-        if restart_modal::handle_pointer(host, event) {
-            return true;
-        }
-        if tab_overview::handle_pointer(host, event) {
-            return true;
-        }
-        if server_card_accepts_input(host) {
-            if let WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } = &event
-            {
-                if let Some(action) = host.pointer_px.and_then(|(x, y)| {
-                    server_state::hit(&host.server_card_buttons, x as usize, y as usize)
-                }) {
-                    host.server_card_request = Some(action);
-                    host.dirty = true;
-                    host.window.request_redraw();
+        match event {
+            WindowEvent::CursorMoved { position, .. } => menu_pointer_moved(host, *position),
+            WindowEvent::CursorLeft { .. } => {
+                host.pointer_px = None;
+                host.cursor_cell = None;
+                host.last_app_mouse_cell = None;
+            }
+            WindowEvent::MouseWheel { delta, .. } => menu_wheel(host, delta),
+            WindowEvent::MouseInput { state, button, .. } => {
+                if self.menu_button(event_loop, id, *state, *button) {
                     return true;
                 }
             }
+            _ => unreachable!("modal pointer filter only admits pointer events"),
         }
-        if host.transparency.is_some()
-            && matches!(
-                &event,
-                WindowEvent::CursorMoved { .. }
-                    | WindowEvent::CursorLeft { .. }
-                    | WindowEvent::MouseWheel { .. }
-                    | WindowEvent::MouseInput { .. }
-            )
-        {
-            handle_transparency_pointer(host, event);
-            sync_chrome_hover(host);
-            host.window.request_redraw();
+        let Some(host) = self.windows.get_mut(&id) else {
             return true;
-        }
+        };
+        sync_chrome_hover(host);
+        host.window.request_redraw();
+        true
+    }
 
-        if (host.theme_picker.is_some()
-            || host.palette.is_some()
-            || host.space_picker.is_some()
-            || host.context_menu.is_some()
-            || host.splash.is_some())
-            && matches!(
-                &event,
-                WindowEvent::CursorMoved { .. }
-                    | WindowEvent::CursorLeft { .. }
-                    | WindowEvent::MouseWheel { .. }
-                    | WindowEvent::MouseInput { .. }
-            )
-        {
-            match &event {
-                WindowEvent::CursorMoved { position, .. } => {
-                    host.pointer_px = Some((position.x, position.y));
-                    host.cursor_cell = None;
-                    apply_palette_pointer(host);
-                    if sync_chrome_hover(host) {
-                        host.window.request_redraw();
-                    }
-                }
-                WindowEvent::CursorLeft { .. } => {
-                    host.pointer_px = None;
-                    host.cursor_cell = None;
-                    host.last_app_mouse_cell = None;
-                }
-                WindowEvent::MouseWheel { delta, .. } => {
-                    if let Some(panel) = host.settings.as_mut() {
-                        let rows = match delta {
-                            MouseScrollDelta::LineDelta(_, y) => (-*y * 3.0).round() as i32,
-                            MouseScrollDelta::PixelDelta(position) => {
-                                (-position.y / host.font.cell_h.max(1) as f64).round() as i32
-                            }
-                        };
-                        panel.scroll_rows(rows);
-                        if let Some(menu) = host.context_menu.as_mut() {
-                            menu.selected = panel.selected();
-                        }
-                        host.dirty = true;
-                    } else if host.palette.is_some() {
-                        scroll_palette_with_wheel(host, delta);
-                    } else if host.theme_picker.is_some() {
-                        scroll_theme_picker_with_wheel(host, delta);
-                    } else if host.space_picker.is_some() {
-                        scroll_space_picker_with_wheel(host, delta);
-                    } else {
-                        apply_palette_pointer(host);
-                    }
-                }
-                WindowEvent::MouseInput { state, button, .. } => {
-                    if sidebar_resize::button(host, *state, *button) {
-                        return true;
-                    }
-                    if rail_resize::button(host, *state, *button) {
-                        return true;
-                    }
-                    apply_palette_pointer(host);
-                    if host.dir_picker.is_some() {
-                        if *state == ElementState::Pressed && *button == MouseButton::Left {
-                            if let Some((x, y)) = host.pointer_px.filter(|(x, y)| {
-                                x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0
-                            }) {
-                                dir_picker::click(host, x as usize, y as usize);
-                            }
-                        }
-                        return true;
-                    }
-                    if host.palette.is_some()
-                        && *state == ElementState::Pressed
-                        && *button == MouseButton::Left
-                    {
-                        let action = host.pointer_px.and_then(|(x, y)| {
-                            (x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0)
-                                .then(|| activate_palette_at_pointer(host, x as usize, y as usize))
-                                .flatten()
-                        });
-                        if let Some(action) = action {
-                            match dispatch_palette_mouse_action(
-                                host,
-                                action,
-                                &self.cli.program,
-                                &self.cli.child_args,
-                            ) {
-                                Dispatch::Exit => {
-                                    event_loop.exit();
-                                    return true;
-                                }
-                                Dispatch::OpenWindow => {
-                                    let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                                    return true;
-                                }
-                                Dispatch::OpenConfig => {
-                                    let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                                    return true;
-                                }
-                                Dispatch::Handled => {}
-                            }
-                        }
-                    }
-                    if host.theme_picker.is_some()
-                        && host.mux.geom().chrome.graphite
-                        && *state == ElementState::Pressed
-                        && *button == MouseButton::Left
-                    {
-                        if let Some((x, y)) = host.pointer_px.filter(|(x, y)| {
-                            x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0
-                        }) {
-                            activate_theme_picker_at_pointer(host, x as usize, y as usize);
-                        }
-                    }
-                    if host.space_picker.is_some()
-                        && host.palette.is_none()
-                        && *state == ElementState::Pressed
-                        && *button == MouseButton::Left
-                    {
-                        if let Some((x, y)) = host.pointer_px.filter(|(x, y)| {
-                            x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0
-                        }) {
-                            activate_space_menu_at_pointer(host, x as usize, y as usize);
-                        }
-                    }
-                    if host.context_menu.is_some()
-                        && *state == ElementState::Pressed
-                        && *button == MouseButton::Left
-                    {
-                        let row = host.pointer_px.and_then(|(x, y)| {
-                            (x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0)
-                                .then(|| {
-                                    host.palette_layout.as_ref().and_then(|layout| {
-                                        palette_hit(layout, x as usize, y as usize)
-                                    })
-                                })
-                                .flatten()
-                        });
-                        if let Some(row) = row {
-                            match activate_context_menu(
-                                host,
-                                row,
-                                &self.cli.program,
-                                &self.cli.child_args,
-                            ) {
-                                Dispatch::Exit => {
-                                    event_loop.exit();
-                                    return true;
-                                }
-                                Dispatch::OpenWindow => {
-                                    let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                                    return true;
-                                }
-                                Dispatch::OpenConfig => {
-                                    let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                                    return true;
-                                }
-                                Dispatch::Handled => {}
-                            }
-                        }
-                    }
-                }
-                _ => unreachable!("modal pointer filter only admits pointer events"),
-            }
-            sync_chrome_hover(host);
-            host.window.request_redraw();
+    /// A button while a menu is open. True when the event is finished with: a resize handle took
+    /// it, the folder picker is open, or a click ran an action that leaves the window.
+    fn menu_button(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        state: ElementState,
+        button: MouseButton,
+    ) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
+        if sidebar_resize::button(host, state, button) || rail_resize::button(host, state, button) {
             return true;
         }
-        false
+        apply_palette_pointer(host);
+        let left_press = state == ElementState::Pressed && button == MouseButton::Left;
+        if host.dir_picker.is_some() {
+            if left_press {
+                if let Some((x, y)) = pointer_at(host) {
+                    dir_picker::click(host, x, y);
+                }
+            }
+            return true;
+        }
+        if !left_press {
+            return false;
+        }
+        if self.click_palette(event_loop, id) {
+            return true;
+        }
+        if let Some(host) = self.windows.get_mut(&id) {
+            click_theme_picker(host);
+            click_space_picker(host);
+        }
+        self.click_context_menu(event_loop, id)
+    }
+
+    /// A left click on a palette row runs it. True when that action leaves the window.
+    fn click_palette(&mut self, event_loop: &ActiveEventLoop, id: WindowId) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
+        if host.palette.is_none() {
+            return false;
+        }
+        let Some(action) =
+            pointer_at(host).and_then(|(x, y)| activate_palette_at_pointer(host, x, y))
+        else {
+            return false;
+        };
+        let dispatch =
+            dispatch_palette_mouse_action(host, action, &self.cli.program, &self.cli.child_args);
+        follow_dispatch(event_loop, &self.event_proxy, dispatch)
+    }
+
+    /// A left click on a context menu row runs it. True when that action leaves the window.
+    fn click_context_menu(&mut self, event_loop: &ActiveEventLoop, id: WindowId) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
+        if host.context_menu.is_none() {
+            return false;
+        }
+        let Some(row) = pointer_at(host).and_then(|(x, y)| {
+            host.palette_layout
+                .as_ref()
+                .and_then(|layout| palette_hit(layout, x, y))
+        }) else {
+            return false;
+        };
+        let dispatch = activate_context_menu(host, row, &self.cli.program, &self.cli.child_args);
+        follow_dispatch(event_loop, &self.event_proxy, dispatch)
     }
     /// The window resized, the OS theme changed, or the window moved to a different scale.
     pub(super) fn on_window_metrics(&mut self, id: WindowId, event: WindowEvent) {
@@ -599,92 +509,26 @@ impl App {
         let Some(host) = self.windows.get_mut(&id) else {
             return;
         };
-        if sidebar_resize::motion(host, position.x, position.y) {
-            return;
-        }
-        if rail_resize::motion(host, position.x, position.y) {
+        if sidebar_resize::motion(host, position.x, position.y)
+            || rail_resize::motion(host, position.x, position.y)
+        {
             return;
         }
         host.pointer_px = Some((position.x, position.y));
         host.cursor_cell = cell_at_position(position, &host.font, &host.mux);
-        if let Some(anchor) = host.link_click_gesture.moved(position.x, position.y) {
-            begin_pointer_selection_with_clicks(host, anchor.pane, anchor.row, anchor.col, 1);
-        }
-        if host.link_click_gesture.owns_pointer() && !host.link_click_gesture.selecting_drag() {
-            host.window.request_redraw();
+        if link_click_takes_motion(host, position) {
             return;
         }
-        if handle_space_reorder_drag_move(host) {
-            sync_chrome_hover(host);
-            host.window.request_redraw();
-            return;
-        }
-        if drag_graphite_side_thumb(host) {
-            sync_chrome_hover(host);
-            host.window.request_redraw();
-            return;
-        }
-        if drag_graphite_sidebar_thumb(host) {
-            sync_chrome_hover(host);
-            host.window.request_redraw();
-            return;
-        }
-        if handle_divider_drag_move(host) {
-            sync_chrome_hover(host);
-            host.window.request_redraw();
-            return;
-        }
-        if handle_float_drag_move(host) {
+        if chrome_drag_moved(host) || layout_drag_moved(host) {
             sync_chrome_hover(host);
             host.window.request_redraw();
             return;
         }
         let hover_changed = sync_chrome_hover(host);
-        if handle_strip_drag_move(host) {
-            if host.strip_drag.as_ref().is_some_and(|drag| drag.active) {
-                App::refit_geom(host, host.window.inner_size(), Some("tab drag"));
-            }
-            sync_chrome_hover(host);
-            host.window.request_redraw();
+        if strip_or_scrollbar_drag_moved(host) {
             return;
         }
-        if handle_scrollbar_drag(host) {
-            host.window.request_redraw();
-            return;
-        }
-        let focused = host.mux.focused_id();
-        let app_owns_mouse = host.emulator.mouse_tracking().is_on()
-            && !takes_mouse(host)
-            && !host.link_click_gesture.selecting_drag();
-        if app_owns_mouse {
-            if let Some((pane, row, col)) = host.cursor_cell.filter(|(pane, _, _)| *pane == focused)
-            {
-                let cell = (pane, row, col);
-                if host.last_app_mouse_cell != Some(cell) {
-                    let button = host.app_mouse_button.unwrap_or(3);
-                    if let Some(report) = encode_app_mouse_report(
-                        &host.emulator,
-                        col,
-                        row,
-                        button,
-                        false,
-                        true,
-                        host.modifiers.alt_key(),
-                        host.modifiers.control_key(),
-                    ) {
-                        let _ = host.try_send_bytes(report);
-                    }
-                    host.last_app_mouse_cell = Some(cell);
-                }
-            }
-        } else if host.left_button_down && host.selection.active {
-            if let Some((_, row, col)) = host.cursor_cell.filter(|(pane, _, _)| *pane == focused) {
-                let abs = host.mux.focused().content().abs_row_at_view(row);
-                host.selection.update(abs, col);
-                host.dirty = true;
-                host.window.request_redraw();
-            }
-        }
+        motion_over_pane(host);
         if hover_changed {
             host.window.request_redraw();
         }
@@ -704,16 +548,12 @@ impl App {
             host.window.request_redraw();
         }
     }
-    /// A wheel or trackpad scroll over the window.
+    /// The wheel turned over the window.
     pub(super) fn on_mouse_wheel(&mut self, id: WindowId, delta: MouseScrollDelta) {
         let Some(host) = self.windows.get_mut(&id) else {
             return;
         };
-        if scroll_graphite_sidebar(host, &delta) {
-            host.window.request_redraw();
-            return;
-        }
-        if scroll_graphite_side_rail(host, &delta) {
+        if scroll_graphite_sidebar(host, &delta) || scroll_graphite_side_rail(host, &delta) {
             host.window.request_redraw();
             return;
         }
@@ -724,80 +564,9 @@ impl App {
             host.cursor_cell.map(|(pane_id, _, _)| pane_id),
         );
         if pane_id != focused_pane {
-            if let Some(pane) = host.mux.pane(pane_id) {
-                let decision = wheel_decision(
-                    wheel_input(&delta, host.font.cell_h),
-                    pane_wheel_context(pane, shift, true),
-                );
-                match decision {
-                    WheelDecision::App { button } => {
-                        if let Some((_, row, col)) = host
-                            .cursor_cell
-                            .filter(|(hovered, _, _)| *hovered == pane_id)
-                        {
-                            let report = host.mux.pane(pane_id).and_then(|pane| {
-                                encode_app_mouse_report(
-                                    &pane.emulator,
-                                    col,
-                                    row,
-                                    button,
-                                    false,
-                                    false,
-                                    host.modifiers.alt_key(),
-                                    host.modifiers.control_key(),
-                                )
-                            });
-                            if let Some(report) = report {
-                                if let Some(pane) = host.mux.pane(pane_id) {
-                                    let _ = pane.try_send_bytes(report);
-                                }
-                            }
-                        }
-                    }
-                    WheelDecision::Host { rows } => {
-                        pan_pane_view_scroll(host, pane_id, rows);
-                    }
-                    WheelDecision::Consume => {}
-                }
-            }
-            host.window.request_redraw();
-            return;
-        }
-        let app_cursor_over_pane = host
-            .cursor_cell
-            .is_some_and(|(pane, _, _)| pane == host.mux.focused_id());
-        let decision = wheel_decision(
-            wheel_input(&delta, host.font.cell_h),
-            WheelContext {
-                shift,
-                app_wheel: host.emulator.reports_app_wheel(),
-                app_cursor_over_pane,
-                alt_active: host.emulator.screen().alt_active(),
-                page_rows: host.rows,
-            },
-        );
-        match decision {
-            WheelDecision::App { button } => {
-                if let Some((_, row, col)) = host
-                    .cursor_cell
-                    .filter(|(pane, _, _)| *pane == host.mux.focused_id())
-                {
-                    if let Some(report) = encode_app_mouse_report(
-                        &host.emulator,
-                        col,
-                        row,
-                        button,
-                        false,
-                        false,
-                        host.modifiers.alt_key(),
-                        host.modifiers.control_key(),
-                    ) {
-                        let _ = host.try_send_bytes(report);
-                    }
-                }
-            }
-            WheelDecision::Host { rows } => pan_view_scroll(host, rows),
-            WheelDecision::Consume => {}
+            wheel_over_other_pane(host, pane_id, &delta, shift);
+        } else {
+            wheel_over_focused_pane(host, &delta, shift);
         }
         host.window.request_redraw();
     }
@@ -859,80 +628,59 @@ impl App {
         let Some(host) = self.windows.get_mut(&id) else {
             return true;
         };
-        if handle_space_reorder_press(host, button) {
+        if handle_space_reorder_press(host, button) || handle_rail_click(host, button) {
             host.left_button_down = false;
             host.app_mouse_button = None;
             sync_chrome_hover(host);
             host.window.request_redraw();
             return true;
         }
-        if handle_rail_click(host, button) {
-            host.left_button_down = false;
-            host.app_mouse_button = None;
-            sync_chrome_hover(host);
-            host.window.request_redraw();
-            return true;
-        }
-        if !(button == MouseButton::Right
-            && pointer_gesture(host, keybind::KeyName::MouseRight) != Some("pane_menu"))
+        if button == MouseButton::Right
+            && pointer_gesture(host, keybind::KeyName::MouseRight) != Some("pane_menu")
         {
-            // Sidebar mode routes presses through the tree instead
-            // of the (unpainted, possibly stale) tab strip.
-            let sidebar = sidebar_mode(host);
-            let click = if sidebar
-                || pointer_cells(host)
-                    .and_then(|(x, y)| arrange_hit_at(host, x, y))
-                    .is_some()
-            {
-                handle_sidebar_click(host, button)
-            } else {
-                handle_strip_click(host, button)
-            };
-            match click {
-                StripClickResult::Exit => {
-                    event_loop.exit();
-                    return true;
-                }
-                StripClickResult::Handled => {
-                    host.left_button_down = false;
-                    host.app_mouse_button = None;
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return true;
-                }
-                StripClickResult::Action(action) => {
-                    host.left_button_down = false;
-                    host.app_mouse_button = None;
-                    match dispatch_strip_action(
-                        host,
-                        action,
-                        &self.cli.program,
-                        &self.cli.child_args,
-                    ) {
-                        Dispatch::Exit => {
-                            event_loop.exit();
-                            return true;
-                        }
-                        Dispatch::OpenWindow => {
-                            let _ = self.event_proxy.send_event(UserAction::NewWindow);
-                        }
-                        Dispatch::OpenConfig => {
-                            let _ = self.event_proxy.send_event(UserAction::OpenConfig);
-                        }
-                        Dispatch::Handled => {}
-                    }
-                    sync_chrome_hover(host);
-                    host.window.request_redraw();
-                    return true;
-                }
-                StripClickResult::NotHandled => {}
-            }
+            return false;
         }
-        false
+        let click = strip_or_sidebar_click(host, button);
+        self.follow_strip_click(event_loop, id, click)
     }
 
-    /// A press on a caption, a bell toast, a divider, a dock button, a floating pane's frame, a
-    /// scrollbar or a pane handle. True when one took it.
+    /// Carries out a click on the tab strip or sidebar. True when the strip took it.
+    fn follow_strip_click(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        click: StripClickResult,
+    ) -> bool {
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
+        match click {
+            StripClickResult::Exit => {
+                event_loop.exit();
+                return true;
+            }
+            StripClickResult::Handled => {
+                host.left_button_down = false;
+                host.app_mouse_button = None;
+            }
+            StripClickResult::Action(action) => {
+                host.left_button_down = false;
+                host.app_mouse_button = None;
+                let dispatch =
+                    dispatch_strip_action(host, action, &self.cli.program, &self.cli.child_args);
+                if strip_dispatch_exits(event_loop, &self.event_proxy, dispatch) {
+                    return true;
+                }
+            }
+            StripClickResult::NotHandled => return false,
+        }
+        sync_chrome_hover(host);
+        host.window.request_redraw();
+        true
+    }
+
+    /// A press on a caption, a bell toast or a divider, then the pane controls. True when one
+    /// took it.
     fn press_on_layout_controls(&mut self, id: WindowId, button: MouseButton) -> bool {
         let Some(host) = self.windows.get_mut(&id) else {
             return true;
@@ -957,30 +705,7 @@ impl App {
             host.window.request_redraw();
             return true;
         }
-        if handle_dock_button_press(host, button) {
-            host.left_button_down = false;
-            host.app_mouse_button = None;
-            host.suppress_left_release = true;
-            host.window.request_redraw();
-            return true;
-        }
-        if handle_float_drag_press(host, button) {
-            host.left_button_down = false;
-            host.app_mouse_button = None;
-            host.window.request_redraw();
-            return true;
-        }
-        if handle_scrollbar_press(host, button) {
-            host.app_mouse_button = None;
-            sync_chrome_hover(host);
-            host.window.request_redraw();
-            return true;
-        }
-        if handle_pane_handle_press(host, button) {
-            host.window.request_redraw();
-            return true;
-        }
-        false
+        press_on_pane_controls(host, button)
     }
     /// Text or a composition from an input method.
     pub(super) fn on_ime(&mut self, id: WindowId, ime: Ime) {
@@ -1431,4 +1156,390 @@ fn report_button_to_app(
         }
     }
     host.window.request_redraw();
+}
+
+/// The pointer's position in whole pixels, when it is a real point inside the window.
+fn pointer_at(host: &HostState) -> Option<(usize, usize)> {
+    host.pointer_px
+        .filter(|(x, y)| x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0)
+        .map(|(x, y)| (x as usize, y as usize))
+}
+
+/// Motion, leaving, the wheel or a button: the events an open overlay takes from the pointer.
+fn is_pointer_event(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::MouseInput { .. }
+    )
+}
+
+/// A pointer event for a dialog that owns the pointer while it is up: the session prompt, the
+/// restore prompt, the restart dialog or the tab overview. True when one took it.
+fn pointer_to_dialog(host: &mut HostState, event: &WindowEvent) -> bool {
+    session_prompt::handle_pointer(host, event)
+        || restore_prompt::handle_pointer(host, event)
+        || restart_modal::handle_pointer(host, event)
+        || tab_overview::handle_pointer(host, event)
+}
+
+/// A left press on one of the server card's buttons while the card takes input. True when it
+/// hit one.
+fn server_card_click(host: &mut HostState, event: &WindowEvent) -> bool {
+    if !server_card_accepts_input(host) {
+        return false;
+    }
+    let WindowEvent::MouseInput {
+        state: ElementState::Pressed,
+        button: MouseButton::Left,
+        ..
+    } = event
+    else {
+        return false;
+    };
+    let Some(action) = host
+        .pointer_px
+        .and_then(|(x, y)| server_state::hit(&host.server_card_buttons, x as usize, y as usize))
+    else {
+        return false;
+    };
+    host.server_card_request = Some(action);
+    host.dirty = true;
+    host.window.request_redraw();
+    true
+}
+
+/// Every pointer event goes to the transparency panel while it is open. True when it was.
+fn transparency_pointer(host: &mut HostState, event: &WindowEvent) -> bool {
+    if host.transparency.is_none() || !is_pointer_event(event) {
+        return false;
+    }
+    handle_transparency_pointer(host, event);
+    sync_chrome_hover(host);
+    host.window.request_redraw();
+    true
+}
+
+/// True while a picker, the palette, a menu or the splash is open over the window.
+fn menu_is_open(host: &HostState) -> bool {
+    host.theme_picker.is_some()
+        || host.palette.is_some()
+        || host.space_picker.is_some()
+        || host.context_menu.is_some()
+        || host.splash.is_some()
+}
+
+/// The pointer moved over an open menu: it hovers the menu's rows, never a terminal cell.
+fn menu_pointer_moved(host: &mut HostState, position: PhysicalPosition<f64>) {
+    host.pointer_px = Some((position.x, position.y));
+    host.cursor_cell = None;
+    apply_palette_pointer(host);
+    if sync_chrome_hover(host) {
+        host.window.request_redraw();
+    }
+}
+
+/// The wheel over an open menu scrolls settings, the palette or a picker, whichever is up.
+fn menu_wheel(host: &mut HostState, delta: &MouseScrollDelta) {
+    if settings_wheel(host, delta) {
+        return;
+    }
+    if host.palette.is_some() {
+        scroll_palette_with_wheel(host, delta);
+    } else if host.theme_picker.is_some() {
+        scroll_theme_picker_with_wheel(host, delta);
+    } else if host.space_picker.is_some() {
+        scroll_space_picker_with_wheel(host, delta);
+    } else {
+        apply_palette_pointer(host);
+    }
+}
+
+/// The wheel scrolls the settings panel's rows, three per line step. True when settings is open.
+fn settings_wheel(host: &mut HostState, delta: &MouseScrollDelta) -> bool {
+    let Some(panel) = host.settings.as_mut() else {
+        return false;
+    };
+    let rows = match delta {
+        MouseScrollDelta::LineDelta(_, y) => (-*y * 3.0).round() as i32,
+        MouseScrollDelta::PixelDelta(position) => {
+            (-position.y / host.font.cell_h.max(1) as f64).round() as i32
+        }
+    };
+    panel.scroll_rows(rows);
+    if let Some(menu) = host.context_menu.as_mut() {
+        menu.selected = panel.selected();
+    }
+    host.dirty = true;
+    true
+}
+
+/// A left click in the theme picker (on the Graphite chrome) picks the theme under it.
+fn click_theme_picker(host: &mut HostState) {
+    if host.theme_picker.is_some() && host.mux.geom().chrome.graphite {
+        if let Some((x, y)) = pointer_at(host) {
+            activate_theme_picker_at_pointer(host, x, y);
+        }
+    }
+}
+
+/// A left click in the Space picker, when no palette is over it, picks the Space under it.
+fn click_space_picker(host: &mut HostState) {
+    if host.space_picker.is_some() && host.palette.is_none() {
+        if let Some((x, y)) = pointer_at(host) {
+            activate_space_menu_at_pointer(host, x, y);
+        }
+    }
+}
+
+/// Motion during a link click: past the drag threshold it starts a selection from the press;
+/// until then the link click owns the pointer and the window only repaints. True in that case.
+fn link_click_takes_motion(host: &mut HostState, position: PhysicalPosition<f64>) -> bool {
+    if let Some(anchor) = host.link_click_gesture.moved(position.x, position.y) {
+        begin_pointer_selection_with_clicks(host, anchor.pane, anchor.row, anchor.col, 1);
+    }
+    if host.link_click_gesture.owns_pointer() && !host.link_click_gesture.selecting_drag() {
+        host.window.request_redraw();
+        return true;
+    }
+    false
+}
+
+/// Motion that moves a Space being reordered or a Graphite scroll thumb. True when one moved.
+fn chrome_drag_moved(host: &mut HostState) -> bool {
+    handle_space_reorder_drag_move(host)
+        || drag_graphite_side_thumb(host)
+        || drag_graphite_sidebar_thumb(host)
+}
+
+/// Motion that moves a pane divider or a floating pane. True when one moved.
+fn layout_drag_moved(host: &mut HostState) -> bool {
+    handle_divider_drag_move(host) || handle_float_drag_move(host)
+}
+
+/// Motion that moves a tab being dragged (refitting the layout while the drag is live) or a
+/// scrollbar thumb. True when one moved; the window repaints.
+fn strip_or_scrollbar_drag_moved(host: &mut HostState) -> bool {
+    if handle_strip_drag_move(host) {
+        if host.strip_drag.as_ref().is_some_and(|drag| drag.active) {
+            App::refit_geom(host, host.window.inner_size(), Some("tab drag"));
+        }
+        sync_chrome_hover(host);
+        host.window.request_redraw();
+        return true;
+    }
+    if handle_scrollbar_drag(host) {
+        host.window.request_redraw();
+        return true;
+    }
+    false
+}
+
+/// Motion over the focused pane: reported to an app that tracks the mouse, or extending a
+/// selection while the left button is held.
+fn motion_over_pane(host: &mut HostState) {
+    let focused = host.mux.focused_id();
+    let app_owns_mouse = host.emulator.mouse_tracking().is_on()
+        && !takes_mouse(host)
+        && !host.link_click_gesture.selecting_drag();
+    if app_owns_mouse {
+        report_motion_to_app(host, focused);
+    } else if host.left_button_down && host.selection.active {
+        extend_selection_to_pointer(host, focused);
+    }
+}
+
+/// Reports motion to the app in the focused pane once per cell, with the held button or none.
+fn report_motion_to_app(host: &mut HostState, focused: PaneId) {
+    if let Some((pane, row, col)) = host.cursor_cell.filter(|(pane, _, _)| *pane == focused) {
+        let cell = (pane, row, col);
+        if host.last_app_mouse_cell != Some(cell) {
+            let button = host.app_mouse_button.unwrap_or(3);
+            if let Some(report) = encode_app_mouse_report(
+                &host.emulator,
+                col,
+                row,
+                button,
+                false,
+                true,
+                host.modifiers.alt_key(),
+                host.modifiers.control_key(),
+            ) {
+                let _ = host.try_send_bytes(report);
+            }
+            host.last_app_mouse_cell = Some(cell);
+        }
+    }
+}
+
+/// Extends the selection to the cell under the pointer in the focused pane.
+fn extend_selection_to_pointer(host: &mut HostState, focused: PaneId) {
+    if let Some((_, row, col)) = host.cursor_cell.filter(|(pane, _, _)| *pane == focused) {
+        let abs = host.mux.focused().content().abs_row_at_view(row);
+        host.selection.update(abs, col);
+        host.dirty = true;
+        host.window.request_redraw();
+    }
+}
+
+/// The wheel over a pane other than the focused one: reported to its app or panning its view,
+/// as that pane's own modes decide.
+fn wheel_over_other_pane(
+    host: &mut HostState,
+    pane_id: PaneId,
+    delta: &MouseScrollDelta,
+    shift: bool,
+) {
+    let Some(pane) = host.mux.pane(pane_id) else {
+        return;
+    };
+    let decision = wheel_decision(
+        wheel_input(delta, host.font.cell_h),
+        pane_wheel_context(pane, shift, true),
+    );
+    match decision {
+        WheelDecision::App { button } => wheel_report_to_pane(host, pane_id, button),
+        WheelDecision::Host { rows } => pan_pane_view_scroll(host, pane_id, rows),
+        WheelDecision::Consume => {}
+    }
+}
+
+/// Sends a wheel step to the app in an unfocused pane, at the cell under the pointer.
+fn wheel_report_to_pane(host: &mut HostState, pane_id: PaneId, button: u8) {
+    if let Some((_, row, col)) = host
+        .cursor_cell
+        .filter(|(hovered, _, _)| *hovered == pane_id)
+    {
+        let report = host.mux.pane(pane_id).and_then(|pane| {
+            encode_app_mouse_report(
+                &pane.emulator,
+                col,
+                row,
+                button,
+                false,
+                false,
+                host.modifiers.alt_key(),
+                host.modifiers.control_key(),
+            )
+        });
+        if let Some(report) = report {
+            if let Some(pane) = host.mux.pane(pane_id) {
+                let _ = pane.try_send_bytes(report);
+            }
+        }
+    }
+}
+
+/// The wheel over the focused pane: reported to its app, or scrolling the history.
+fn wheel_over_focused_pane(host: &mut HostState, delta: &MouseScrollDelta, shift: bool) {
+    let app_cursor_over_pane = host
+        .cursor_cell
+        .is_some_and(|(pane, _, _)| pane == host.mux.focused_id());
+    let decision = wheel_decision(
+        wheel_input(delta, host.font.cell_h),
+        WheelContext {
+            shift,
+            app_wheel: host.emulator.reports_app_wheel(),
+            app_cursor_over_pane,
+            alt_active: host.emulator.screen().alt_active(),
+            page_rows: host.rows,
+        },
+    );
+    match decision {
+        WheelDecision::App { button } => wheel_report_to_focused(host, button),
+        WheelDecision::Host { rows } => pan_view_scroll(host, rows),
+        WheelDecision::Consume => {}
+    }
+}
+
+/// Sends a wheel step to the app in the focused pane, at the cell under the pointer.
+fn wheel_report_to_focused(host: &mut HostState, button: u8) {
+    if let Some((_, row, col)) = host
+        .cursor_cell
+        .filter(|(pane, _, _)| *pane == host.mux.focused_id())
+    {
+        if let Some(report) = encode_app_mouse_report(
+            &host.emulator,
+            col,
+            row,
+            button,
+            false,
+            false,
+            host.modifiers.alt_key(),
+            host.modifiers.control_key(),
+        ) {
+            let _ = host.try_send_bytes(report);
+        }
+    }
+}
+
+/// Which handles a press on the chrome: the sidebar's tree in sidebar mode or over an arrange
+/// control, otherwise the tab strip.
+fn strip_or_sidebar_click(host: &mut HostState, button: MouseButton) -> StripClickResult {
+    // Sidebar mode routes presses through the tree instead
+    // of the (unpainted, possibly stale) tab strip.
+    let sidebar = sidebar_mode(host);
+    if sidebar
+        || pointer_cells(host)
+            .and_then(|(x, y)| arrange_hit_at(host, x, y))
+            .is_some()
+    {
+        handle_sidebar_click(host, button)
+    } else {
+        handle_strip_click(host, button)
+    }
+}
+
+/// Follows a strip action beyond the window: ending the loop (true), or opening a new window or
+/// the config, after which the strip still repaints.
+fn strip_dispatch_exits(
+    event_loop: &ActiveEventLoop,
+    proxy: &EventLoopProxy<UserAction>,
+    dispatch: Dispatch,
+) -> bool {
+    match dispatch {
+        Dispatch::Exit => {
+            event_loop.exit();
+            return true;
+        }
+        Dispatch::OpenWindow => {
+            let _ = proxy.send_event(UserAction::NewWindow);
+        }
+        Dispatch::OpenConfig => {
+            let _ = proxy.send_event(UserAction::OpenConfig);
+        }
+        Dispatch::Handled => {}
+    }
+    false
+}
+
+/// A press on a floating pane's dock button or frame, a scrollbar, or a pane's handle. True when
+/// one took it.
+fn press_on_pane_controls(host: &mut HostState, button: MouseButton) -> bool {
+    if handle_dock_button_press(host, button) {
+        host.left_button_down = false;
+        host.app_mouse_button = None;
+        host.suppress_left_release = true;
+        host.window.request_redraw();
+        return true;
+    }
+    if handle_float_drag_press(host, button) {
+        host.left_button_down = false;
+        host.app_mouse_button = None;
+        host.window.request_redraw();
+        return true;
+    }
+    if handle_scrollbar_press(host, button) {
+        host.app_mouse_button = None;
+        sync_chrome_hover(host);
+        host.window.request_redraw();
+        return true;
+    }
+    if handle_pane_handle_press(host, button) {
+        host.window.request_redraw();
+        return true;
+    }
+    false
 }

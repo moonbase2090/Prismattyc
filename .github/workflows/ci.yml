@@ -18,7 +18,7 @@ concurrency:
 # Split into a few jobs so local-actions can queue/run them independently
 # (and GHA can parallelize when it is turned back on).
 # On the 32 GiB Nexus host, do not fire the full matrix in one shot.
-# Use scripts/la-staged-pr.sh (PT-305).
+# Use scripts/la-staged-pr.sh.
 env:
   RUSTUP_TOOLCHAIN: "1.90.0"
 
@@ -128,22 +128,29 @@ jobs:
         if: runner.os != 'Linux'
         run: python scripts/check-process-boundary.py
 
+      # The Wine "Windows test" job builds five portable crates and does not
+      # build prismattyc-mux. These runners do. Linux runs the same tests in
+      # the workspace Test job.
+      - name: Test the open-file budget
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cargo test -p prismattyc-mux --lib --locked fd_budget
+          cargo test -p prismattyc-mux --lib --locked open_file_limit
+
       - name: Exercise production archives through native adapters
         run: python scripts/test-plugin-runtime.py --bundle target/native-plugin-bundle --feature production
 
       # Native runtime proof on each OS: a daemon started by plain `pmux up`
       # comes back after it is killed, with its session and a crash record.
       - name: Prove the supervised daemon comes back after a crash
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target/supervision-proof
-        run: |
-          cargo build --locked --release -p prismattyc-mux --bin pmux --bin pmuxd
-          python scripts/test-supervised-daemon.py --bins target/supervision-proof/release
+        run: python scripts/test-supervised-daemon.py --bins target/plugin-proof/release
 
       # Native proof on each OS: the server saves when the system ends it
       # (SIGTERM on Linux and macOS, WM_ENDSESSION on Windows).
+      # Same release binaries as the crash-recovery step.
       - name: Prove the server saves when the system ends it
-        run: python scripts/test-save-on-shutdown.py --bins target/supervision-proof/release
+        run: python scripts/test-save-on-shutdown.py --bins target/plugin-proof/release
 
       # Native proof on each OS: an app pane's input follows the server
       # through a restart instead of dropping every key.
@@ -383,6 +390,14 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo check -p prismattyc-labs --target wasm32-unknown-unknown --locked
 
+      - name: Check the pane renderer on wasm32
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-gpu --target wasm32-unknown-unknown --no-default-features --features web --locked
+
       - name: Check the emulator's parser and screen state on wasm32
         env:
           RUSTFLAGS: -D warnings
@@ -465,7 +480,7 @@ jobs:
       - name: Install CJK test font
         run: |
           ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
-          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk mesa-vulkan-drivers
           fc-cache -f
 
       - name: Test workspace
@@ -474,6 +489,11 @@ jobs:
           [ -f "$cargo_env" ] && . "$cargo_env"
           [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           cargo test --workspace --locked
+
+      - name: Measure a one-row update through the CPU and GPU presenters
+        run: |
+          cargo build --locked -p prismattyc-host -p prismattyc-mux --bins
+          xvfb-run -a python3 tests/native/pane-latency.py --bins target/debug --rounds 1 --samples 8
 
       - name: Measure keystroke latency without a GPU
         run: |
@@ -490,7 +510,10 @@ jobs:
           cargo test -p prismattyc-host --locked --bin prismattyc-host escape_closes_overlays_in_a_real_window -- --nocapture --test-threads=1
 
       - name: Test GPU adapter enumeration without hardware
-        run: cargo test -p prismattyc-host --features gpu,wgpu/noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+        run: cargo test -p prismattyc-host --features noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+
+      - name: GPU frame bench
+        run: cargo test -p prismattyc-host --bin prismattyc-host bench_pane_frame_against_the_cpu_rasterizer -- --nocapture
 
       - name: Update and restart end to end
         run: |
@@ -555,7 +578,7 @@ jobs:
       - name: Install CJK test font
         run: |
           ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
-          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk mesa-vulkan-drivers
           fc-cache -f
 
       - name: Test workspace
@@ -566,7 +589,10 @@ jobs:
           cargo test --workspace --locked
 
       - name: Test GPU adapter enumeration without hardware
-        run: cargo test -p prismattyc-host --features gpu,wgpu/noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+        run: cargo test -p prismattyc-host --features noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+
+      - name: GPU frame bench
+        run: cargo test -p prismattyc-host --bin prismattyc-host bench_pane_frame_against_the_cpu_rasterizer -- --nocapture
 
   # Classic host transport rows T2/T3/T6: capability messages never reach
   # the grid through tmux or a nested host. Not a light-stage gate.
@@ -684,10 +710,10 @@ jobs:
           cargo build --manifest-path "$manifest" --release --locked
           tools/activity-monitor/target/release/pmux-activity-monitor --version
 
-  # Windows CI guard (PT-101). Cross-compile + Wine. Not a Windows container.
+  # Windows CI guard. Cross-compile + Wine. Not a Windows container.
   # Portable set (named with -p below): prismattyc-core, prismattyc-protocol,
   # prismattyc-emulator, prismattyc-render, prismattyc-labs.
-  # Excluded (lift crate-by-crate in PT-180; no stubs here):
+  # Excluded (lift crate by crate later; no stubs here):
   # - prismattyc-mux: pmux/pmuxd/pmux-attach import Unix sockets and PTY types
   # - prismattyc-host: attach_log uses UnixStream; main.rs names unix-only mux symbols
   # - prismattyc: classic expand_empty_paste is a unix-only mux export
@@ -964,7 +990,7 @@ jobs:
           fi
           # Act copies the workspace; host docker does not see overlay files.
           # Stage bins and scripts onto a host path, then run run.sh in a
-          # sidecar that bind-mounts that same path (PT-219).
+          # sidecar that bind-mounts that same path.
           host_root="/tmp/prismattyc-spaces-e2e-$$"
           trap "dkr run --rm -v /tmp:/tmp alpine:latest rm -rf '$host_root'" EXIT
           dkr run --rm -v "$host_root:$host_root" alpine:latest \
@@ -1089,11 +1115,11 @@ jobs:
         run: python3 scripts/la-heavy-serial.py --release --job walkthrough-caption-e2e
 
   spaces-e2e-wayland:
-    # PT-290: weston headless --socket=pt290-wayland.
+    # Weston headless --socket=pt290-wayland.
     # Run 1: window_opacity 0.95, native wl_shm. Fail on XWayland or
     # softbuffer. Run 2: opacity 1.0, blur off; startup line is not
     # wl_shm; dismiss splash, type, no splash pixels across two
-    # presents (PT-294). Not --privileged (PT-278). See
+    # presents. Not --privileged. See
     # docs/testing-policy.md.
     name: Spaces e2e Wayland (PT-290)
     if: ${{ github.actor == 'nektos/act' }}

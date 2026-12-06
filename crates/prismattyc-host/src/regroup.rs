@@ -1,4 +1,4 @@
-//! Apply an attach-tabs file to a live host (PT-65, PT-213).
+//! Apply an attach-tabs file to a live host.
 //!
 //! Sessions already attached move (identity preserved). Sessions in the
 //! file but not attached get a new pane via `pmux attach`. In `add` mode
@@ -24,7 +24,7 @@ use crate::mux::MuxRuntime;
 /// it attached under, which drifts when a session is respawned or the
 /// daemon rebinds. Matching on the stable name, not the id, stops regroup
 /// from re-attaching a session that is already live under a different id
-/// (the open-side mirror of PT-108).
+/// (the open-side mirror).
 pub fn apply(
     mux: &mut MuxRuntime,
     pane_sessions: &mut HashMap<PaneId, String>,
@@ -49,7 +49,7 @@ pub fn apply_with_placeholders(
     // a pane attached under. `file` names sessions by their current id;
     // resolve those ids to names, and read each live pane's name from its
     // mark, so a session already live under a drifted id is recognised as
-    // present instead of re-attached (PT-108 open-side mirror).
+    // present instead of re-attached (open-side mirror).
     let mut id_of_name: HashMap<String, String> = HashMap::new();
     let file = named_file(file, names, &mut id_of_name);
     let live = live_session_tabs(mux, pane_sessions, names);
@@ -73,7 +73,7 @@ pub fn apply_with_placeholders(
     // A reused window whose only pane is local (not an attach) is the launch
     // placeholder of a bare host. Once the regroup fills that window with
     // sessions the placeholder is closed like a dummy; it survives when the
-    // window stays single-pane (PT-170). Collect before switch-detach so a
+    // window stays single-pane. Collect before switch-detach so a
     // leftover local shell is not treated as that placeholder.
     for (_, panes) in mux.tab_panes() {
         if let [only] = panes.as_slice() {
@@ -561,7 +561,7 @@ mod tests {
             "focused_session is honoured"
         );
         // The bare host's launch shell is closed once tab 0 holds a session;
-        // no dummy placeholder survives (PT-170).
+        // no dummy placeholder survives.
         assert_eq!(total_panes(&mux), 3);
     }
 
@@ -730,7 +730,7 @@ mod tests {
     }
 
     /// A session that is already live must not be re-attached as a duplicate
-    /// when a fresh cache names it under a new id (PT-108 open-side mirror).
+    /// when a fresh cache names it under a new id (open-side mirror).
     /// The pane attached under one id; the session was respawned and the
     /// daemon rebound it to another. Matching on the stable name, not the id,
     /// recognises the session as present.
@@ -789,7 +789,7 @@ mod tests {
         );
     }
     /// Opening a space into a bare host must not keep the launch shell as
-    /// pane 1 of the first tab (owner macOS dogfood, PT-170).
+    /// pane 1 of the first tab (owner macOS dogfood).
     #[test]
     fn apply_closes_the_bare_host_launch_shell_once_the_tab_holds_a_session() {
         let mut mux = runtime();

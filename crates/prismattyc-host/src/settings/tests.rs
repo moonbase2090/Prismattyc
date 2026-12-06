@@ -610,6 +610,7 @@ fn enter_cycles_every_finite_choice_and_persists_immediately() {
         ("bar_color", &["graphite", "harbor", "moss", "plum"]),
         ("layout", &["bars", "sidebar"]),
         ("render_timer", &["off", "osd", "log", "both"]),
+        ("renderer", &["gpu", "cpu"]),
         ("focus_border_animation", &["none", "light-cycle"]),
         ("space_rail", &["bottom", "left", "top", "right", "off"]),
         ("session_naming", &["ask", "auto", "blank"]),
@@ -1394,18 +1395,27 @@ fn settings_painters_keep_selected_rows_visible_and_clickable_in_both_chromes() 
 }
 
 #[test]
-fn root_rows_show_saved_values_before_help_text() {
-    let fixture = Fixture::new("focus_border_animation_ms=850\n");
+fn root_rows_show_saved_values_and_put_help_in_detail_card() {
+    let mut fixture = Fixture::new("focus_border_animation_ms=850\n");
     let rows = fixture.panel.rows().1;
-    let row = rows
+    let index = rows
         .iter()
-        .find(|row| row.name == "Focus border animation ms")
+        .position(|row| row.name == "Focus border animation ms")
         .unwrap();
-    assert!(
-        row.describe.starts_with("850 · Live after config reload"),
-        "{}",
-        row.describe
-    );
+    let row = &rows[index];
+    assert_eq!(row.describe, "850");
+    assert!(!row.describe.contains("Live after config reload"));
+
+    fixture.panel.select(index);
+    let detail = fixture
+        .panel
+        .detail()
+        .expect("detail card for selected row");
+    assert_eq!(detail.name, "Focus border animation ms");
+    assert!(detail.text.contains("Light-cycle"), "{}", detail.text);
+    let meta = detail.meta_line.as_deref().unwrap_or("");
+    assert!(meta.contains("Live after config reload"), "{meta}");
+    assert!(meta.contains("key: focus_border_animation_ms"), "{meta}");
 }
 
 #[test]
@@ -1469,12 +1479,16 @@ fn appearance_rows_put_animation_controls_next_to_focus_border() {
     );
     assert_eq!(fixture.panel.selected(), focused + 1);
     assert_eq!(names[focused + 1], "Focus border animation");
-    // Unset keys read as the built-in default in the panel.
+    // Unset keys show their resolved built-in defaults (never "Default / inherit").
     for offset in 1..=3 {
         assert!(
-            rows[border + offset]
-                .describe
-                .starts_with("Default / inherit"),
+            rows[border + offset].describe.ends_with("(default)"),
+            "fresh config row {}: {}",
+            names[border + offset],
+            rows[border + offset].describe
+        );
+        assert!(
+            !rows[border + offset].describe.contains("Default / inherit"),
             "fresh config row {}: {}",
             names[border + offset],
             rows[border + offset].describe
@@ -1910,4 +1924,332 @@ fn settings_panel_defaults_on_and_only_explicit_false_falls_back() {
         fixture.settle_disabled(),
         "explicit settings_panel = false must fall back to the compact menu"
     );
+}
+
+#[test]
+fn keybindings_section_labels_use_sentence_case() {
+    let mut fixture = Fixture::new("");
+    fixture.panel.section = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Keybindings)
+        .expect("Keybindings section");
+    let (_, rows) = fixture.panel.rows();
+    assert!(rows.len() > 1, "expected keybinding controls");
+    for row in rows.iter().skip(1) {
+        assert!(
+            !row.name.contains('_'),
+            "keybinding label {:?} must not contain underscores",
+            row.name
+        );
+        assert!(
+            row.name.chars().next().is_some_and(char::is_uppercase),
+            "keybinding label {:?} must use Sentence case",
+            row.name
+        );
+    }
+    assert!(rows.iter().any(|row| row.name == "Split right"));
+    assert!(rows.iter().any(|row| row.name == "Check plug-ins"));
+}
+
+#[test]
+fn detail_editor_header_and_footer_are_context_aware_and_plugins_keeps_section_hint() {
+    let mut fixture = Fixture::new("font_px = 16.0\n");
+
+    // Section focus mentions sections in footer.
+    let root_footer = fixture.panel.footer();
+    assert!(root_footer.contains("sections"), "{root_footer}");
+
+    // Row focus on a steppable setting omits sections and describes value adjustment.
+    let none = ModifiersState::empty();
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::ArrowDown), none, false));
+    assert!(matches!(fixture.panel.focus, Focus::Rows(0)));
+    let row_footer = fixture.panel.footer();
+    assert!(!row_footer.contains("section"), "{row_footer}");
+    assert!(row_footer.contains("←/→ value"), "{row_footer}");
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+    assert!(matches!(fixture.panel.focus, Focus::Sections));
+
+    // Row focus on a non-steppable setting (e.g. Keybindings) omits sections and Left/Right.
+    let keys_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Keybindings)
+        .expect("Keybindings section");
+    fixture.panel.section = keys_idx;
+    fixture.panel.focus = Focus::Rows(0);
+    let key_row_footer = fixture.panel.footer();
+    assert!(!key_row_footer.contains("section"), "{key_row_footer}");
+    assert!(!key_row_footer.contains("←/→"), "{key_row_footer}");
+
+    // Detail editor header does not repeat nav hints, and footer omits sections.
+    fixture.open_key("font_px");
+    let (editor_header, _) = fixture.panel.rows();
+    assert_eq!(editor_header, "Font px");
+    let editor_footer = fixture.panel.footer();
+    assert!(!editor_footer.contains("section"), "{editor_footer}");
+    assert!(editor_footer.contains("value"), "{editor_footer}");
+
+    // Text-field editing mode has its own context-aware footer.
+    assert!(!fixture.panel.key(&Key::Named(NamedKey::Enter), none, false));
+    let text_footer = fixture.panel.footer();
+    assert!(!text_footer.contains("section"), "{text_footer}");
+    assert!(text_footer.contains("caret"), "{text_footer}");
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+
+    // Key-capture mode has its own context-aware footer.
+    fixture.open_key("keys.find");
+    assert!(!fixture.panel.key(&Key::Named(NamedKey::Enter), none, false));
+    let capture_footer = fixture.panel.footer();
+    assert!(!capture_footer.contains("section"), "{capture_footer}");
+    assert!(capture_footer.contains("chord"), "{capture_footer}");
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+    assert!(!fixture
+        .panel
+        .key(&Key::Named(NamedKey::Escape), none, false));
+
+    // Plug-ins row 0 keeps the section + plug-ins hint when idle, and omits raw Unix socket paths.
+    let plugins_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Plugins)
+        .expect("Plugins section");
+    let mut idle_fixture = Fixture::new("");
+    idle_fixture.panel.section = plugins_idx;
+    idle_fixture.panel.focus = Focus::Sections;
+    let (_, idle_plugin_rows) = idle_fixture.panel.rows();
+    assert!(
+        idle_plugin_rows[0].describe.contains("←/→ sections")
+            && idle_plugin_rows[0].describe.contains("↓ plug-ins"),
+        "Plug-ins row 0 must keep section and plug-ins hints: {:?}",
+        idle_plugin_rows[0].describe
+    );
+    fixture.panel.section = plugins_idx;
+    fixture.panel.focus = Focus::Sections;
+    fixture.panel.plugins.bind(
+        Some(PathBuf::from("/tmp/test-pmux.sock")),
+        std::sync::Arc::new(|| {}),
+    );
+    let (_, plugin_rows) = fixture.panel.rows();
+    assert!(
+        plugin_rows[0].describe.contains("←/→ sections"),
+        "Plug-ins row 0 must keep section hint: {:?}",
+        plugin_rows[0].describe
+    );
+    assert!(
+        plugin_rows
+            .iter()
+            .all(|row| !row.describe.contains("test-pmux.sock")
+                && !row.name.contains("test-pmux.sock")),
+        "raw Unix socket path must not appear at top level of Plug-ins: {plugin_rows:?}"
+    );
+    // Row focus inside Plug-ins omits both section navigation and Left/Right hints.
+    fixture.panel.focus = Focus::Rows(0);
+    let plugin_row_footer = fixture.panel.footer();
+    assert!(
+        !plugin_row_footer.contains("section"),
+        "{plugin_row_footer}"
+    );
+    assert!(!plugin_row_footer.contains("←/→"), "{plugin_row_footer}");
+}
+
+#[test]
+fn legacy_autosave_override_is_under_advanced_not_spaces() {
+    let mut fixture = Fixture::new("");
+    let spaces_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Spaces)
+        .expect("Spaces section");
+    let advanced_idx = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Advanced)
+        .expect("Advanced section");
+
+    fixture.panel.section = spaces_idx;
+    let (_, spaces_rows) = fixture.panel.rows();
+    assert!(
+        spaces_rows
+            .iter()
+            .all(|row| row.name != "Legacy autosave override"),
+        "Spaces section should not list Legacy autosave override: {spaces_rows:?}"
+    );
+    assert!(
+        spaces_rows.iter().any(|row| row.name == "Spaces autosave"),
+        "Spaces section keeps primary Spaces autosave control"
+    );
+
+    fixture.panel.section = advanced_idx;
+    let (_, advanced_rows) = fixture.panel.rows();
+    assert!(
+        advanced_rows
+            .iter()
+            .any(|row| row.name == "Legacy autosave override"),
+        "Advanced section owns Legacy autosave override"
+    );
+}
+
+#[test]
+fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate() {
+    use crate::raster::{FontMetrics, OverlaySurface, PaletteFrame, PaletteSection};
+
+    let mut fixture = Fixture::new("");
+
+    // Appearance: chrome_style & focus_border show real defaults + focus border swatch.
+    let (_, appearance_rows) = fixture.panel.rows();
+    for row in appearance_rows.iter().skip(1) {
+        assert!(
+            !row.describe.contains("Default / inherit"),
+            "row {} still shows Default / inherit: {}",
+            row.name,
+            row.describe
+        );
+        assert!(
+            !row.describe.contains("Live after config reload"),
+            "row {} still has timing boilerplate in middle column: {}",
+            row.name,
+            row.describe
+        );
+        assert!(
+            !row.describe
+                .contains("Enter cycles; Shift+Enter opens editor"),
+            "row {} still has interaction boilerplate in middle column: {}",
+            row.name,
+            row.describe
+        );
+    }
+    let focus_row = appearance_rows
+        .iter()
+        .find(|row| row.name == "Focus border")
+        .unwrap();
+    assert_eq!(focus_row.describe, "blue (default)");
+    assert_eq!(
+        focus_row.swatches[0],
+        Some(crate::raster::focus_border_rgb(
+            crate::raster::DEFAULT_FOCUS_BORDER_INDEX
+        ))
+    );
+    let bg_opacity_row = appearance_rows
+        .iter()
+        .find(|row| row.name == "Background opacity")
+        .unwrap();
+    assert_eq!(bg_opacity_row.describe, "0.35 (default)");
+
+    // Layout: layout shows "bars (default)" and detail card has full untruncated help + timing + hint.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|s| *s == Section::Layout)
+        .unwrap();
+    let (_, layout_rows) = fixture.panel.rows();
+    let layout_idx = layout_rows
+        .iter()
+        .position(|row| row.name == "Layout" && row.chord_label == "Cycle")
+        .unwrap();
+    assert_eq!(layout_rows[layout_idx].describe, "bars (default)");
+    fixture.panel.select(layout_idx);
+    let layout_detail = fixture.panel.detail().expect("Layout detail card");
+    assert_eq!(layout_detail.name, "Layout");
+    assert!(
+        layout_detail.text.contains("Chrome arrangement"),
+        "{}",
+        layout_detail.text
+    );
+    let layout_meta = layout_detail.meta_line.as_deref().unwrap_or("");
+    assert!(
+        layout_meta.contains("Live after config reload"),
+        "{layout_meta}"
+    );
+    assert!(layout_meta.contains("Enter cycles"), "{layout_meta}");
+    assert!(layout_meta.contains("Shift+Enter"), "{layout_meta}");
+    assert!(layout_meta.contains("key: layout"), "{layout_meta}");
+
+    // Keybindings: default bound action shows chord label + (default); unbound shows unbound (default).
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|s| *s == Section::Keybindings)
+        .unwrap();
+    let (_, key_rows) = fixture.panel.rows();
+    let split_right = key_rows
+        .iter()
+        .find(|row| row.name == "Split right")
+        .unwrap();
+    let expected_chord =
+        crate::keybind::KeyMap::default().label(crate::keybind::Action::SplitRight);
+    assert_eq!(split_right.describe, format!("{expected_chord} (default)"));
+    let unbound_row = key_rows
+        .iter()
+        .find(|row| row.name == "Bar color previous")
+        .unwrap();
+    assert_eq!(unbound_row.describe, "unbound (default)");
+
+    // Theme colors: default color rows show RGB swatch + #hex (default) and paint the swatch pixels.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|s| *s == Section::Colors)
+        .unwrap();
+    let (header, color_rows) = fixture.panel.rows();
+    let fg_row = color_rows
+        .iter()
+        .find(|row| row.name == "Default fg")
+        .unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let expected_hex = format!(
+        "#{:02x}{:02x}{:02x} (default)",
+        theme.default_fg[0], theme.default_fg[1], theme.default_fg[2]
+    );
+    assert_eq!(fg_row.describe, expected_hex);
+    assert_eq!(fg_row.swatches, [Some(theme.default_fg), None]);
+
+    // Verify both Classic and Graphite paint the swatch RGB pixels and detail card cleanly.
+    let font = FontMetrics::load_with(15.0, None, &[]).unwrap();
+    fixture.panel.select(1);
+    let detail = fixture.panel.detail().unwrap();
+    let sections = [PaletteSection {
+        header: &header,
+        subtitle: "",
+        rows: &color_rows,
+    }];
+    let frame = PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&detail),
+        footer: fixture.panel.footer(),
+    };
+    let (width, height) = (1280usize, 800usize);
+    let target_swatch = crate::raster::pack_argb(255, theme.default_fg);
+    for graphite in [false, true] {
+        let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+        let layout = crate::paint_palette_overlay(
+            &font,
+            &theme,
+            crate::mux::ChromeGeom {
+                graphite,
+                scale_milli: 1000,
+            },
+            [0x62, 0xa8, 0xff],
+            &frame,
+            OverlaySurface::default(),
+            &mut pixels,
+            width,
+            height,
+        )
+        .expect("settings paints");
+        assert!(layout.detail_y.is_some() && !layout.detail_hidden);
+        assert!(
+            pixels.contains(&target_swatch),
+            "swatch pixel for default_fg must be painted (graphite={graphite})"
+        );
+    }
 }

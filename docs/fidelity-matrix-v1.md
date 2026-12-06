@@ -2,7 +2,7 @@
 
 **Status:** Published supported classic claim — exact-head gated.
 **Release id:** `prismattyc-classic/0.1.1` (classic claim). Workspace package
-version is **`0.3.90`** and can move without widening this claim.
+version is **`0.3.91`** and can move without widening this claim.
 **Kind:** Supported classic product subset — not universal xterm parity,
 not a modern-terminal marketing claim outside the rows below.
 
@@ -211,7 +211,7 @@ git diff --check origin/main...HEAD
 | **Evidence** | `encode_key_alt_b_is_esc_b`, `encode_key_f1_is_xterm_ss3`, `encode_key_ctrl_left_right_are_modified_csi`, `encode_key_ctrl_up_down_and_alt_arrows`, `encode_key_ctrl_shift_letter_is_csi27`, `encode_key_backtab_is_csi_z`, `encode_key_super_mod_in_arrow`, `encode_key_modified_page_home_and_fkeys`, `kitty_keyboard_push_pop_set_and_query`, `kitty_keyboard_alt_screen_has_independent_stack`, `ris_clears_kitty_keyboard_flags`, `kitty_disambiguate_encodes_esc_and_ctrl_as_csi_u`, `kitty_report_all_encodes_plain_keys_as_csi_u`, `kitty_event_types_encode_repeat_and_release` |
 | **Desktop app** | **Partial.** The evidence above is from the terminal (`prismattyc`). The desktop app (`prismattyc-host`) keeps the same flag stacks but encodes per flags only for Enter (report all keys sends `CSI 13 u`) and unmodified Home/End/arrows (disambiguate keeps the CSI form). Other keys use legacy encoding. A held key repeats as ordinary presses; Kitty repeat and release event types are not reported. Evidence: `kitty_enter_modes_follow_protocol_exceptions_and_report_all`, `decckm_home_end_and_arrows_use_ss3_until_a_modifier_or_kitty`. |
 
-### H1 — Windowed-host styled underlines (PT-45)
+### H1 — Windowed-host styled underlines
 
 This optional row applies only to the windowed `prismattyc-host` raster path.
 It does not widen the supported classic claim. Classic renderer re-emission and
@@ -219,9 +219,9 @@ mux/protocol styled-underline passthrough remain deferred.
 
 | | |
 |--|--|
-| **Inputs** | Windowed host output using SGR `4`, `4:0..5`, `24`, and optional SGR `58` underline colors; the PT-45 acceptance command `printf '\\e[4:3mcurly\\e[0m \\e[58:2:255:0:0m\\e[4:3mred\\e[0m\\n'` |
+| **Inputs** | Windowed host output using SGR `4`, `4:0..5`, `24`, and optional SGR `58` underline colors; the acceptance command `printf '\\e[4:3mcurly\\e[0m \\e[58:2:255:0:0m\\e[4:3mred\\e[0m\\n'` |
 | **Expected** | Render single, double, curly, dotted, and dashed underlines. Clear the underline with `4:0` or `24`. Use the effective foreground when no explicit underline color is set. Use explicit SGR `58` colors for normal text. Preserve Kitty placeholder placement semantics. |
-| **Evidence** | Core style tests, emulator SGR tests, host raster pattern/color tests, `cargo test --workspace --locked`, and live PT-45 dogfood |
+| **Evidence** | Core style tests, emulator SGR tests, host raster pattern/color tests, `cargo test --workspace --locked`, and live dogfood |
 
 ## Compatibility limits
 

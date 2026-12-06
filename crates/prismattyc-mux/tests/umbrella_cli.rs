@@ -1219,7 +1219,7 @@ fn layout_space_save_apply_skips_default_and_binds_agent() {
     let stop_f = umbrella(&socket, &["stop", "pt56-b"]);
     assert!(stop_f.status.success(), "{}", stderr(&stop_f));
 
-    // `apply space` opens prismattyc-host (detached) since PT-59; tests
+    // `apply space` opens prismattyc-host (detached); tests
     // must restore only, or a developer's desktop fills with windows.
     let apply = umbrella_env(
         &socket,
@@ -2990,7 +2990,7 @@ fn send_keys_refuses_dirty_input_unless_force() {
     assert!(forced.status.success(), "{}", stderr(&forced));
 }
 
-/// PT-140: the dirty refusal is the server's, not only the CLI's snapshot
+/// The dirty refusal is the server's, not only the CLI's snapshot
 /// read. A lease-free `WritePane` into a partial line fails with
 /// `InputDirty`; taking the lease (`pmux send --force`) writes; once the
 /// line is submitted the lease-free path is open again.
@@ -3053,7 +3053,7 @@ fn write_pane_lease_free_is_refused_while_input_dirty_until_force() {
     assert!(clean.is_ok(), "lease-free write after submit: {clean:?}");
 }
 
-/// PT-128: `rename-pane` by session name, shown by `ls`, saved into the
+/// `rename-pane` by session name, shown by `ls`, saved into the
 /// space file, and restored by `space open` after the session is gone.
 #[test]
 fn rename_pane_shows_in_ls_and_round_trips_through_a_space() {
@@ -3086,7 +3086,7 @@ fn rename_pane_shows_in_ls_and_round_trips_through_a_space() {
         "build server"
     );
 
-    // --session takes the name or the opaque id (PT-148: the host knows its
+    // --session takes the name or the opaque id (the host knows its
     // attach panes by session id, which must not read as a pane id).
     let session_id = ctl
         .snapshot()
@@ -3138,7 +3138,7 @@ fn rename_pane_shows_in_ls_and_round_trips_through_a_space() {
     assert_eq!(session_window(&ctl.snapshot(), "pt128").panes[0].title, "");
 
     // Live unpinned session: `space open` reuses it and restores the saved
-    // title (PT-230). A pinned live rename is not clobbered.
+    // title. A pinned live rename is not clobbered.
     let reopened = umbrella_env(&socket, xdg, &["space", "open", "titled", "--no-attach"]);
     assert!(reopened.status.success(), "{}", stderr(&reopened));
     assert_eq!(
@@ -3168,7 +3168,7 @@ fn rename_pane_shows_in_ls_and_round_trips_through_a_space() {
     );
 }
 
-/// PT-150: a leftover all-digit word with `--session` is a pane id, not a title.
+/// A leftover all-digit word with `--session` is a pane id, not a title.
 #[test]
 fn rename_pane_rejects_pane_id_with_session_flag() {
     let socket = socket_path();
@@ -3220,7 +3220,7 @@ fn rename_pane_rejects_pane_id_with_session_flag() {
     );
 }
 
-/// PT-150: `--session` and a session-name target both require exactly one pane.
+/// `--session` and a session-name target both require exactly one pane.
 #[test]
 fn rename_pane_session_target_rejects_a_split_session() {
     let socket = socket_path();
@@ -3283,7 +3283,7 @@ fn rename_pane_session_target_rejects_a_split_session() {
     assert_eq!(titled, Some("left"));
 }
 
-/// PT-154: the legacy `pmux mail SESSION [--pane ID]` arming verb (cmd_mail,
+/// The legacy `pmux mail SESSION [--pane ID]` arming verb (cmd_mail,
 /// 0 % covered before) sets sticky mail attention on the session's only pane
 /// and reports the inject outcome; bad targets exit nonzero without arming.
 #[test]
@@ -3350,7 +3350,7 @@ fn mail_session_arming_sets_attention_and_rejects_bad_targets() {
     );
 }
 
-/// PT-154: `pmux sync on|off|status` (cmd_sync, 0 % covered before) flips
+/// `pmux sync on|off|status` (cmd_sync, 0 % covered before) flips
 /// every window of the session and reports it; the global `--session` flag
 /// and the positional name both resolve; bad verbs and a missing verb exit
 /// nonzero.
@@ -4221,7 +4221,7 @@ fn space_save_tabs_a_live_session_the_cache_omits() {
     let save = umbrella_env(&socket, xdg, &["space", "save", "partial"]);
     assert!(save.status.success(), "{}", stderr(&save));
     // No-list save follows the live window (cache). A live session the
-    // cache omits is not saved (PT-213). Explicit SESSION still includes it.
+    // cache omits is not saved. Explicit SESSION still includes it.
     let err = stderr(&save);
     assert!(
         !err.contains("pt108-b"),
@@ -4388,7 +4388,7 @@ fn space_open_tabless_space_replaces_stale_cache_with_one_tab_per_session() {
         .find(|session| session.name == "pt66-empty-a")
         .map(|session| session.id.to_string())
         .expect("pt66-empty-a is live");
-    // PT-142: a space with no tabs section opens one tab per session, so a
+    // A space with no tabs section opens one tab per session, so a
     // live host regroups to what a fresh host would spawn; the stale record
     // is gone.
     let loaded = attach_tabs::load(&cache).expect("cache rewritten");
@@ -4713,7 +4713,7 @@ fn layout_apply_all_binds_agent_and_skips_existing() {
     assert_eq!(alpha_after.windows.len(), 1);
 }
 
-/// PT-116: `pmux save-buffer` writes ReadPane screen text; `-` is stdout;
+/// `pmux save-buffer` writes ReadPane screen text; `-` is stdout;
 /// `--history` is accepted; a missing target and a missing file fail.
 #[test]
 fn save_buffer_writes_readpane_text() {
@@ -4855,7 +4855,7 @@ impl Drop for SpawnGuard {
     }
 }
 
-/// PT-116: pipe-pane streams from the current seq (BEFORE is absent,
+/// `pipe-pane` streams from the current seq (BEFORE is absent,
 /// AFTER is present), stops when the pane exits, and `--exec` cleanup
 /// does not hang on a child that ignores stdin EOF.
 #[test]

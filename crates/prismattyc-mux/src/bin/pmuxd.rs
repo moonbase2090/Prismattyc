@@ -319,6 +319,48 @@ fn main() -> Result<()> {
             .context("acquire pmuxd instance lock")?,
         adopted.map(|never| match never {}),
     );
+    // An update cut off halfway left its record: finish or undo what this
+    // release can, and say what was found. The lock is held, so no other
+    // server reads it at the same time.
+    let update_decision = match prismattyc_mux::update_record::on_start(
+        &cli.socket,
+        prismattyc_mux::update_record::Start {
+            version: env!("CARGO_PKG_VERSION"),
+            adopted: adopted.is_some(),
+        },
+    ) {
+        Ok(decision) => {
+            use prismattyc_mux::update_record::{self, Decision, Loaded};
+            match (&decision, update_record::load(&cli.socket)) {
+                (Decision::Normal, _) => {}
+                (Decision::Trial, Loaded::Record(record)) => eprintln!(
+                    "pmuxd: pending update: {decision}; {}",
+                    update_record::protection(&record)
+                ),
+                _ => eprintln!("pmuxd: pending update: {decision}"),
+            }
+            decision
+        }
+        Err(error) => {
+            eprintln!("pmuxd: could not act on the pending update record: {error:#}");
+            prismattyc_mux::update_record::Decision::Normal
+        }
+    };
+    // The retry of a cut-off trial starts from the workspace frozen before
+    // the hand-over, not from a later checkpoint.
+    let frozen = if update_decision == prismattyc_mux::update_record::Decision::Retry {
+        match prismattyc_mux::update_record::frozen_workspace(&cli.socket) {
+            Ok(frozen) => frozen,
+            Err(error) => {
+                eprintln!(
+                    "pmuxd: the workspace saved before the update could not be read: {error:#}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     prismattyc_mux::mailbox::agents::repair_permissions()
         .context("repair session agent file permissions")?;
     let stopped_path = cli.socket.with_extension("stopped");
@@ -331,7 +373,13 @@ fn main() -> Result<()> {
     // plain start must never overwrite a saved workspace it did not restore.
     let restore = supervised.restores(cli.restore_workspace, login_enabled) && adopted.is_none();
     let handed_off = adopted.is_some();
-    let saved = if restore {
+    let saved = if let Some(frozen) = frozen {
+        eprintln!(
+            "pmuxd: pending update: restoring the {} sessions saved before the update",
+            frozen.session_count()
+        );
+        Some(frozen)
+    } else if restore {
         match prismattyc_mux::workspace::load(&cli.socket)? {
             Some(saved) => Some(saved),
             None => prismattyc_mux::workspace::Workspace::migrate_saved_spaces(&cli.socket)?,
@@ -443,6 +491,8 @@ fn main() -> Result<()> {
     prismattyc_mux::workspace::Workspace::resume_panes(&server.plane(), &deferred_resumes)?;
     // Off the startup path; a failure is logged and the daemon keeps running.
     server.seed_default_plugins();
+    // Includes fds opened while resuming panes. Not on the key path.
+    prismattyc_mux::fd_budget::note(&cli.socket);
     let checkpoint = prismattyc_mux::workspace::Checkpointer::start(
         server.plane(),
         cli.socket.clone(),

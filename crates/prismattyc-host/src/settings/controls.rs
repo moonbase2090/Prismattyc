@@ -179,7 +179,7 @@ fn row(section: Section, key: &str, kind: Kind) -> Control {
 }
 fn timing(key: &str) -> &'static str {
     match key {
-        "macos_present" | "async_file_writes" | "snapshot_client" | "a11y.os_tree" => {
+        "renderer" | "macos_present" | "async_file_writes" | "snapshot_client" | "a11y.os_tree" => {
             "Next host launch"
         }
         "panes" | "splash" | "space_startup" => "Next startup",
@@ -230,6 +230,7 @@ pub(super) fn catalog() -> Vec<Control> {
         row(Section::Layout, "sidebar_collapsed", Kind::Bool),
         row(Section::Layout, "sidebar_harness_icons", Kind::Bool),
         row(Section::Advanced, "render_timer", choice("render_timer")),
+        row(Section::Advanced, "renderer", choice("renderer")),
         row(Section::Advanced, "macos_present", Kind::Text),
         row(
             Section::Advanced,
@@ -283,7 +284,7 @@ pub(super) fn catalog() -> Vec<Control> {
         row(Section::Spaces, "restore_blank_terminals", Kind::Bool),
         row(Section::Input, "alt_screen_scrollback", Kind::Bool),
         row(Section::Spaces, "space_rail_pane_names", Kind::Bool),
-        row(Section::Spaces, "space_autosave", Kind::Bool),
+        row(Section::Advanced, "space_autosave", Kind::Bool),
         row(Section::Spaces, "session_naming", choice("session_naming")),
         row(Section::Spaces, "space_startup", choice("space_startup")),
         row(Section::Notifications, "visual_bell", Kind::Bool),
@@ -426,7 +427,7 @@ pub(super) fn catalog() -> Vec<Control> {
             &format!("keys.{}", action.name()),
             Kind::Binding(action),
         );
-        control.label = action.name().replace('_', " ");
+        control.label = action.title();
         control.help = action.describe();
         rows.push(control);
     }

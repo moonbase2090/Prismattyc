@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for scripts/la-heavy-serial.py (PT-305)."""
+"""Tests for scripts/la-heavy-serial.py."""
 
 from __future__ import annotations
 

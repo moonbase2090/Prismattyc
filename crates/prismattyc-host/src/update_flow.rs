@@ -7,7 +7,8 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use update_meter::Meter;
+use std::time::Duration;
+use update_meter::{Meter, Sessions};
 
 /// How often a step without a fraction moves its bar.
 const TICK: std::time::Duration = std::time::Duration::from_millis(150);
@@ -81,6 +82,8 @@ pub(super) enum Event {
         down: Vec<DownServer>,
         live_only: bool,
     },
+    /// The update learned what the restart does with the running sessions.
+    Sessions(Sessions),
     /// A restart that skipped the dialog could not hand the sessions to the
     /// new pmux server, so it stopped nothing. Says why.
     HandOffDeferred(String),
@@ -328,6 +331,24 @@ fn show(app: &mut App, text: &str, actions: &[(&str, Action)]) {
 }
 
 /// Redraw the meter after it changed, while the install is still running.
+/// Apply an event that changes the progress meter. Returns whether the
+/// meter changed.
+fn meter_event(meter: &mut Meter, event: &Event) -> bool {
+    match event {
+        Event::Progress(progress) => {
+            meter.apply(progress);
+            true
+        }
+        Event::Doing(text) => {
+            meter.doing(text);
+            true
+        }
+        Event::Tick => meter.tick(),
+        Event::Sessions(sessions) => meter.set_sessions(*sessions),
+        _ => false,
+    }
+}
+
 fn refresh_meter(app: &mut App, change: impl FnOnce(&mut Meter) -> bool) {
     let Flow::Installing(meter, _) = &mut app.full_update else {
         return;
@@ -363,6 +384,81 @@ fn hands_off_expected() -> bool {
         && prismattyc_mux::load_mux_section(&prismattyc_mux::prism_config_path())
             .map(|section| section.live_update())
             .unwrap_or(true)
+}
+
+/// What the progress note says the restart does with the running sessions.
+/// It takes the choices that build the `pmux restart` command
+/// ([`restart_daemon_args`]), plus what the saved file turned out to be
+/// (`saved`, `None` when nothing was saved) and whether live updates are on.
+/// The update that continues after a choice in the preflight dialog.
+struct AfterPreflight {
+    plan: Plan,
+    save: bool,
+    views: Vec<restart::WindowState>,
+    live_only: bool,
+}
+
+/// What Start and retry or Skip and continue go on with, from the preflight
+/// `flow`. `None` when the dialog is no longer open.
+///
+/// Skip never stops the server: a server that came back while the dialog was
+/// open is only handed over (`live_only`) and, if it refuses, left running
+/// with the update deferred. Restart without saving (`save` false) already
+/// consents to ending the sessions, so it keeps its choice.
+fn after_preflight(flow: Flow, action: Action) -> Option<AfterPreflight> {
+    let Flow::Preflight {
+        plan,
+        save,
+        views,
+        live_only,
+    } = flow
+    else {
+        return None;
+    };
+    let live_only = live_only || (matches!(action, Action::SkipAndContinue) && save);
+    Some(AfterPreflight {
+        plan,
+        save,
+        views,
+        live_only,
+    })
+}
+
+fn restart_sessions(
+    saved: Option<&SavedFile>,
+    delete_consent: bool,
+    restore_saved: bool,
+    live_only: bool,
+    hands_off: bool,
+) -> Sessions {
+    let Some(saved) = saved else {
+        // No snapshot: a down server starts from its saved workspace.
+        return if restore_saved {
+            Sessions::FromWorkspace
+        } else {
+            Sessions::Stop
+        };
+    };
+    if let SavedFile::Unreadable(_) = saved {
+        // `pmux restart` reads the consented list again before it stops or
+        // deletes anything. If that read fails too it stops nothing; if it
+        // works the restart goes ahead as chosen, so the note promises
+        // neither.
+        return Sessions::Unread;
+    }
+    if delete_consent {
+        // Restart without saving: the consented sessions are ended.
+        return Sessions::Discard;
+    }
+    // A server one protocol generation behind keeps its sessions only by a
+    // live update; when it refuses, nothing is stopped.
+    let only_hand_over = live_only || *saved == SavedFile::ConsentOnly;
+    match (hands_off, only_hand_over) {
+        (true, true) => Sessions::HandOverOnly,
+        (true, false) => Sessions::HandOver,
+        (false, true) => Sessions::Kept,
+        (false, false) => Sessions::Stop,
+    }
 }
 
 /// What the dialog says after a restart that skipped it could not hand the
@@ -497,16 +593,12 @@ pub(super) fn action(app: &mut App, action: Action) {
             // saved. One that is still down is restored from its workspace
             // by the new binary, after the release is installed. The binary
             // that just ran out of files is not started again first.
-            let Flow::Preflight {
-                plan,
-                save,
-                views,
-                live_only,
-            } = std::mem::replace(&mut app.full_update, Flow::Idle)
+            let Some(next) =
+                after_preflight(std::mem::replace(&mut app.full_update, Flow::Idle), action)
             else {
                 return;
             };
-            begin_install(app, plan, save, views, true, live_only);
+            begin_install(app, next.plan, next.save, next.views, true, next.live_only);
         }
         Action::Restore => {
             let Flow::Restore(resume) = &app.full_update else {
@@ -632,15 +724,9 @@ pub(super) fn event(app: &mut App, event: Event) {
                 show(app, &hand_off_question(&reason), &[]);
             }
         }
-        Event::Progress(progress) => refresh_meter(app, |meter| {
-            meter.apply(&progress);
-            true
-        }),
-        Event::Doing(text) => refresh_meter(app, |meter| {
-            meter.doing(text);
-            true
-        }),
-        Event::Tick => refresh_meter(app, Meter::tick),
+        event @ (Event::Progress(_) | Event::Doing(_) | Event::Tick | Event::Sessions(_)) => {
+            refresh_meter(app, |meter| meter_event(meter, &event));
+        }
         Event::SessionServersDown {
             plan,
             save,
@@ -749,8 +835,11 @@ fn reopen_views(app: &mut App) {
 }
 
 fn prepare() -> Result<Plan> {
-    let check: Value =
-        serde_json::from_str(&run(&find_mux_bin(), &["update", "--check", "--json"])?)?;
+    let check: Value = serde_json::from_str(&probe(
+        &find_mux_bin(),
+        &["update", "--check", "--json"],
+        CHECK_LIMIT,
+    )?)?;
     Ok(Plan {
         installed: check["installed"]
             .as_str()
@@ -768,7 +857,8 @@ fn prepare() -> Result<Plan> {
 }
 
 fn sessions(pmux: &Path) -> Result<Vec<(u64, String)>> {
-    let value: Value = serde_json::from_str(&run(pmux, &["restart", "--plan", "--json"])?)?;
+    let value: Value =
+        serde_json::from_str(&probe(pmux, &["restart", "--plan", "--json"], PROBE_LIMIT)?)?;
     serde_json::from_value(value["sessions"].clone()).context("read running sessions")
 }
 
@@ -905,6 +995,20 @@ fn unreachable_servers(main: &Path, skipped: &[PathBuf]) -> Vec<DownServer> {
     down
 }
 
+/// The meter an install opens with. Until the install checks the server, it
+/// expects this generation's server to be saved; [`prepare_restart`]
+/// corrects the note when the server is down or older, or the saved list
+/// cannot be read back.
+fn install_meter(plan: &Plan, save: bool, live_only: bool) -> Meter {
+    Meter::new(plan.update_available).with_sessions(restart_sessions(
+        Some(&SavedFile::Restorable),
+        !save,
+        false,
+        live_only,
+        hands_off_expected(),
+    ))
+}
+
 /// How the main session server is restarted.
 enum MainRestart {
     /// A snapshot was just written, so stopping its sessions is allowed.
@@ -921,7 +1025,7 @@ fn begin_install(
     after_preflight: bool,
     live_only: bool,
 ) {
-    let meter = Meter::new(plan.update_available);
+    let meter = install_meter(&plan, save, live_only);
     let stop = Arc::new(AtomicBool::new(false));
     // The dialog turns into the update's progress.
     restart_modal::show_progress(app, &meter);
@@ -1004,24 +1108,20 @@ fn install(
     report: &dyn Fn(Event),
 ) -> Result<Resume> {
     let pmux = find_mux_bin();
-    let (file, delete_consent, restore_saved) = match mode {
-        MainRestart::RestoreSaved => {
-            report(Event::Doing("Checking the session servers"));
-            (None, true, true)
-        }
-        MainRestart::Snapshot => {
-            require_same_sessions(&plan, &pmux)?;
-            let file = snapshot_path("update")?;
-            report(Event::Doing("Saving the session configuration"));
-            run(&pmux, &["session-config", "save", &file.to_string_lossy()])?;
-            (Some(file), !save, false)
-        }
-    };
-    // A server one protocol generation behind gets a consent-only file: the
-    // sessions a live update may keep, with no layouts. It is not a backup,
-    // so nothing offers to restore it or says it is saved. Neither is a file
-    // that cannot be read back.
-    let saved = file.as_deref().map(SavedFile::read);
+    let Prepared {
+        file,
+        saved,
+        delete_consent,
+        restore_saved,
+    } = prepare_restart(
+        &plan,
+        &pmux,
+        mode,
+        save,
+        live_only,
+        || snapshot_path("update"),
+        report,
+    )?;
     let consent_only = matches!(saved, Some(SavedFile::ConsentOnly));
     let backup = restorable_backup(file.clone(), save, restore_saved, saved.as_ref());
     let result = complete_install(
@@ -1067,6 +1167,61 @@ fn install(
             Err(error).context(failure_context(backup.as_deref(), saved.as_ref()))
         }
     }
+}
+
+/// What [`prepare_restart`] saved for the restart.
+struct Prepared {
+    /// The snapshot just written; `None` for a down server.
+    file: Option<PathBuf>,
+    /// What the snapshot turned out to be when read back.
+    saved: Option<SavedFile>,
+    delete_consent: bool,
+    restore_saved: bool,
+}
+
+/// Save the sessions the restart may stop (a running server), read the file
+/// back and tell the meter what the restart does with the sessions.
+/// `snapshot` names the file to save to.
+fn prepare_restart(
+    plan: &Plan,
+    pmux: &Path,
+    mode: MainRestart,
+    save: bool,
+    live_only: bool,
+    snapshot: impl FnOnce() -> Result<PathBuf>,
+    report: &dyn Fn(Event),
+) -> Result<Prepared> {
+    let (file, delete_consent, restore_saved) = match mode {
+        MainRestart::RestoreSaved => {
+            report(Event::Doing("Checking the session servers"));
+            (None, true, true)
+        }
+        MainRestart::Snapshot => {
+            require_same_sessions(plan, pmux)?;
+            let file = snapshot()?;
+            report(Event::Doing("Saving the session configuration"));
+            run(pmux, &["session-config", "save", &file.to_string_lossy()])?;
+            (Some(file), !save, false)
+        }
+    };
+    // A server one protocol generation behind gets a consent-only file: the
+    // sessions a live update may keep, with no layouts. It is not a backup,
+    // so nothing offers to restore it or says it is saved. Neither is a file
+    // that cannot be read back.
+    let saved = file.as_deref().map(SavedFile::read);
+    report(Event::Sessions(restart_sessions(
+        saved.as_ref(),
+        delete_consent,
+        restore_saved,
+        live_only,
+        hands_off_expected(),
+    )));
+    Ok(Prepared {
+        file,
+        saved,
+        delete_consent,
+        restore_saved,
+    })
 }
 
 /// What a saved session configuration turned out to be when read back.
@@ -1188,7 +1343,8 @@ fn complete_install(
         .unwrap_or_else(|| pmux.to_path_buf());
     let launcher = monitor_launcher(&installed, plan, report);
     report(Event::Doing("Checking the installed versions"));
-    let installed_versions: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
+    let installed_versions: Value =
+        serde_json::from_str(&probe(&installed, &["versions"], PROBE_LIMIT)?)?;
     verify_installed_versions(&installed_versions, plan.target())?;
     if consent.is_some() {
         report(Event::Doing("Checking the sessions"));
@@ -1199,7 +1355,8 @@ fn complete_install(
     // their sessions still exist: a window whose sessions were already stopped
     // cannot save its view and would defer.
     let own = std::process::id();
-    let others_before: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
+    let others_before: Value =
+        serde_json::from_str(&probe(&installed, &["versions"], PROBE_LIMIT)?)?;
     let others = other_host_pids(&others_before, own);
     let host_restart = if others.is_empty() {
         None
@@ -1224,7 +1381,8 @@ fn complete_install(
     let mcp = run(&installed, &["restart", "--mcp", "--json"])
         .context("The daemon restarted, but the MCP restart failed")?;
     report(Event::Doing("Checking the running versions"));
-    let mut versions: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
+    let mut versions: Value =
+        serde_json::from_str(&probe(&installed, &["versions"], PROBE_LIMIT)?)?;
     verify_installed_versions(&versions, plan.target())?;
     // This host is replaced next; do not present its old heartbeat as the
     // final running version in the replacement's result view.
@@ -1505,14 +1663,46 @@ fn read_progress(input: impl BufRead, on_progress: &mut dyn FnMut(Progress)) -> 
 /// inherit every inheritable handle), and then the end of output never comes,
 /// so waiting on a pipe could block until that daemon exits.
 pub(super) fn run(pmux: &Path, args: &[&str]) -> Result<String> {
+    run_limited(pmux, args, None)
+}
+
+/// The longest an update probe may run. `pmux versions` and
+/// `pmux restart --plan` answer from the local server. Tests use a short
+/// limit so a hung probe fails them quickly.
+const PROBE_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(30)
+};
+/// `pmux update --check` and `pmux plugin pending` may also reach the
+/// network.
+const CHECK_LIMIT: Duration = Duration::from_secs(120);
+
+/// Run an update probe, stopping it at `limit` so a hung probe cannot hang
+/// the update or its dialog.
+fn probe(pmux: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    run_limited(pmux, args, Some(limit))
+}
+
+fn run_limited(pmux: &Path, args: &[&str], limit: Option<Duration>) -> Result<String> {
     let capture = Capture::new()?;
-    let status = prismattyc_process::status(
-        command(pmux)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(capture.create("stdout")?)
-            .stderr(capture.create("stderr")?),
-    )
+    let mut command = command(pmux);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(capture.create("stdout")?)
+        .stderr(capture.create("stderr")?);
+    let status = match limit {
+        // A probe runs with its whole process tree under the deadline, so a
+        // transfer it started cannot outlive it.
+        Some(limit) => {
+            let what = format!("pmux {}", args.join(" "));
+            let mut running = prismattyc_mux::child_deadline::spawn(&mut command)
+                .context("run update command")?;
+            prismattyc_mux::child_deadline::wait(&mut running, limit, &what)
+        }
+        None => prismattyc_process::status(&mut command),
+    }
     .context("run update command")?;
     let stdout = capture.read("stdout")?;
     anyhow::ensure!(status.success(), "{stdout}{}", capture.read("stderr")?);
@@ -1691,7 +1881,7 @@ fn idle_consent_for(plan: &Plan) -> Result<IdleConsent> {
 }
 
 fn pending_plugins(pmux: &Path) -> Result<Vec<String>> {
-    let value: Value = serde_json::from_str(&run(pmux, &["plugin", "pending"])?)
+    let value: Value = serde_json::from_str(&probe(pmux, &["plugin", "pending"], CHECK_LIMIT)?)
         .context("the pending official plug-ins were not readable")?;
     if let Some(reason) = value["unchecked"].as_str() {
         anyhow::bail!("the pending official plug-ins could not be checked: {reason}");
@@ -2107,6 +2297,45 @@ echo note >&2"#,
 
     #[cfg(unix)]
     #[test]
+    fn a_hung_update_probe_is_stopped_at_its_deadline() {
+        let _run = run_lock();
+        // The probe starts a transfer of its own, as the update check does,
+        // then hangs. The transfer holds a FIFO open for writing, so the
+        // reader sees its end only once the transfer has stopped.
+        let pmux = fake_pmux(
+            "hung-probe",
+            r#"sleep 30 > "$(dirname "$0")/transfer.fifo" &
+sleep 30"#,
+        );
+        let fifo = pmux.parent().unwrap().join("transfer.fifo");
+        let path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid C path and mode.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let transfer = std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            std::fs::File::open(&fifo)
+                .and_then(|mut file| file.read_to_end(&mut rest))
+                .map(|_| std::time::Instant::now())
+        });
+        let error = format!("{:#}", sessions(&pmux).unwrap_err());
+        let elapsed = started.elapsed();
+        assert!(error.contains("did not finish"), "{error}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(15),
+            "the probe waited for the hung command: {elapsed:?}"
+        );
+        let ended = transfer.join().unwrap().unwrap();
+        assert!(
+            ended.duration_since(started) < std::time::Duration::from_secs(15),
+            "the probe's child outlived the deadline: {:?}",
+            ended.duration_since(started)
+        );
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_failed_command_reports_both_outputs_and_leaves_no_files() {
         let _run = run_lock();
         let pmux = fake_pmux("fails", "echo out; echo err >&2; exit 3");
@@ -2161,6 +2390,188 @@ echo note >&2"#,
         // The command palette keeps its full review either way.
         assert!(confirm_needed(ConfirmStyle::Review, true, false));
         assert!(confirm_needed(ConfirmStyle::Review, false, false));
+    }
+
+    #[test]
+    fn the_progress_note_follows_the_restart_command() {
+        let file = PathBuf::from("/tmp/prismattyc-consent.json");
+        let restorable = SavedFile::Restorable;
+        let older = SavedFile::ConsentOnly;
+        let unreadable = SavedFile::Unreadable("No such file or directory".into());
+        // (case, saved, delete_consent, restore_saved, live_only, live
+        // updates on, an argument the command carries, the note's mode)
+        #[rustfmt::skip]
+        let cases = [
+            // Restart without saving ends the sessions even with live
+            // updates on: nothing is handed over or saved.
+            ("without saving", Some(&restorable), true, false, false, true, "--delete-consented-config", Sessions::Discard),
+            ("without saving, older server", Some(&older), true, false, false, true, "--delete-consented-config", Sessions::Discard),
+            // `pmux restart` reads the consented list before it stops or
+            // deletes anything: a file it cannot read stops nothing.
+            ("without saving, unreadable", Some(&unreadable), true, false, false, true, "--delete-consented-config", Sessions::Unread),
+            ("save, unreadable", Some(&unreadable), false, false, false, true, "--consented-config", Sessions::Unread),
+            ("one step, unreadable", Some(&unreadable), false, false, true, true, "--live-only", Sessions::Unread),
+            // A server still down after the preflight starts from its saved
+            // workspace; there is nothing running to hand over.
+            ("down server", None, true, true, false, true, "--restore-workspace", Sessions::FromWorkspace),
+            ("down server, one step", None, true, true, true, true, "--restore-workspace", Sessions::FromWorkspace),
+            // Save and restart: handed over, or saved and restored.
+            ("save", Some(&restorable), false, false, false, true, "--consented-config", Sessions::HandOver),
+            ("save, live updates off", Some(&restorable), false, false, false, false, "--consented-config", Sessions::Stop),
+            // A reviewed Save and restart of a server one protocol generation
+            // behind: its consent file is no backup, and a refused hand-over
+            // leaves the old sessions running.
+            ("save, older server", Some(&older), false, false, false, true, "--consented-config", Sessions::HandOverOnly),
+            ("save, older server, live updates off", Some(&older), false, false, false, false, "--consented-config", Sessions::Kept),
+            // The dialog-less restart runs `--live-only`.
+            ("one step", Some(&restorable), false, false, true, true, "--live-only", Sessions::HandOverOnly),
+        ];
+        for (case, saved, delete_consent, restore_saved, live_only, hands_off, arg, sessions) in
+            cases
+        {
+            let consent = saved.map(|_| file.as_path());
+            let args = restart_daemon_args(consent, delete_consent, restore_saved, live_only);
+            assert!(args.iter().any(|a| a == arg), "{case}: {args:?}");
+            assert_eq!(
+                restart_sessions(saved, delete_consent, restore_saved, live_only, hands_off),
+                sessions,
+                "{case}"
+            );
+        }
+    }
+
+    /// The install opens the meter on its first guess, then corrects the
+    /// note once it has checked the server and read the saved list back.
+    /// The events come from [`prepare_restart`] and reach the meter through
+    /// the dialog's own handler.
+    #[cfg(unix)]
+    #[test]
+    fn the_install_corrects_the_note_once_it_checks_the_server() {
+        let _run = run_lock();
+        // A server with one session. `session-config save` copies `saves`
+        // next to the script to the snapshot (the last argument), or writes
+        // nothing without it.
+        let pmux = fake_pmux(
+            "prepare",
+            r#"dir=$(dirname "$0")
+for last; do :; done
+case " $* " in
+*" restart --plan "*) echo '{"sessions":[[1,"main"]]}' ;;
+*" session-config save "*) if [ -f "$dir/saves" ]; then cp "$dir/saves" "$last"; fi ;;
+*) exit 2 ;;
+esac"#,
+        );
+        let dir = pmux.parent().unwrap().to_path_buf();
+        let plan = Plan {
+            installed: "0.4.0".into(),
+            available: "0.4.0".into(),
+            update_available: false,
+            sessions: vec![(1, "main".into())],
+        };
+        let stopping = "Stopping the running sessions and restarting each component.";
+        // (case, the server is down, what `session-config save` writes,
+        // the note at the restart step)
+        let cases = [
+            (
+                "current",
+                false,
+                Some(r#"{"version":1,"sessions":[]}"#),
+                stopping,
+            ),
+            (
+                "older",
+                false,
+                Some(r#"{"consent_only":true}"#),
+                "This restart cannot hand the sessions over, so it stops nothing and they keep \
+                 running.",
+            ),
+            (
+                "missing",
+                false,
+                None,
+                "The saved session list could not be read back. The restart reads it again before anything stops: if it still cannot, nothing is stopped; if it can, the restart goes ahead as chosen.",
+            ),
+            (
+                "down",
+                true,
+                None,
+                "Starting the pmux server from its saved workspace and restarting each component.",
+            ),
+        ];
+        for (case, down, saves, note) in cases {
+            let _ = std::fs::remove_file(dir.join("saves"));
+            if let Some(body) = saves {
+                std::fs::write(dir.join("saves"), body).unwrap();
+            }
+            let mode = if down {
+                MainRestart::RestoreSaved
+            } else {
+                MainRestart::Snapshot
+            };
+            let mut meter = install_meter(&plan, true, false);
+            // A restart of the installed version opens on the restart step,
+            // with the guess that this generation's server is saved.
+            assert_eq!(meter.note(), stopping, "{case}");
+            let events = std::cell::RefCell::new(Vec::new());
+            let snapshot = dir.join(format!("{case}.json"));
+            prepare_restart(&plan, &pmux, mode, true, false, || Ok(snapshot), &|event| {
+                events.borrow_mut().push(event)
+            })
+            .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            for event in events.into_inner() {
+                meter_event(&mut meter, &event);
+            }
+            meter.apply(&restart_progress("Saving the sessions", 1, 3));
+            assert_eq!(meter.note(), note, "{case}");
+            assert!(!meter.note().contains("saved and come back"), "{case}");
+        }
+
+        // A read error that passes: with **Restart without saving** the
+        // host cannot read the list, but the restart reads it again and,
+        // finding it, still ends the sessions. The note must not say
+        // nothing stops.
+        let _ = std::fs::remove_file(dir.join("saves"));
+        let snapshot = dir.join("passing.json");
+        let mut meter = install_meter(&plan, false, false);
+        let events = std::cell::RefCell::new(Vec::new());
+        let prepared = prepare_restart(
+            &plan,
+            &pmux,
+            MainRestart::Snapshot,
+            false,
+            false,
+            || Ok(snapshot.clone()),
+            &|event| events.borrow_mut().push(event),
+        )
+        .unwrap();
+        for event in events.into_inner() {
+            meter_event(&mut meter, &event);
+        }
+        assert!(
+            matches!(prepared.saved, Some(SavedFile::Unreadable(_))),
+            "{:?}",
+            prepared.saved
+        );
+        // The file turns up before the restart reads it.
+        std::fs::write(&snapshot, r#"{"version":1,"sessions":[]}"#).unwrap();
+        let args = restart_daemon_args(
+            prepared.file.as_deref(),
+            prepared.delete_consent,
+            prepared.restore_saved,
+            false,
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--delete-consented-config"),
+            "{args:?}"
+        );
+        meter.apply(&restart_progress("Stopping the sessions", 1, 3));
+        let note = meter.note();
+        assert!(
+            note.contains("if it can, the restart goes ahead as chosen"),
+            "{note}"
+        );
+        assert!(!note.contains("keep running"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The one-step restart runs `--live-only`. When the new server does not
@@ -2738,6 +3149,78 @@ echo '{"status":"restart_results"}'"#,
         let plain = restart_daemon_args(None, false, false, false);
         assert!(!plain.iter().any(|arg| arg == "--stop-sessions"));
         assert!(!plain.iter().any(|arg| arg == "--restore-workspace"));
+    }
+
+    /// The restart the update runs after `action` in the preflight dialog,
+    /// against a server that came back while the dialog was open: the
+    /// handler's own decision, then the arguments `prepare_restart` and
+    /// `complete_install` build from it (`delete_consent` is `!save`).
+    #[cfg(unix)]
+    fn restart_after_preflight(action: Action, save: bool, live_only: bool) -> Vec<String> {
+        let flow = Flow::Preflight {
+            plan: Plan {
+                installed: "0.3.89".into(),
+                available: "0.3.90".into(),
+                update_available: true,
+                sessions: vec![(1, "work".into())],
+            },
+            save,
+            views: Vec::new(),
+            live_only,
+        };
+        let next = after_preflight(flow, action).expect("the preflight dialog is open");
+        let saved = PathBuf::from("/tmp/prismattyc-consent.json");
+        let mut args = restart_daemon_args(Some(&saved), !next.save, false, next.live_only);
+        args.extend(["--worker".into(), "--json".into()]);
+        args
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_after_the_preflight_never_stops_a_running_server() {
+        // A server that refuses the hand-over: with --live-only it is left
+        // running and the restart says deferred; without, it is stopped.
+        let deferred = r#"{"status":"restart_results","components":[{"component":"daemon","status":"deferred","live_only":true,"detail":"the new pmux server refused the hand-over"}]}"#;
+        let pmux = fake_pmux(
+            "skip-preflight",
+            &format!(
+                r#"echo "$*" >> "$(dirname "$0")/args"
+case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"restart_results","components":[{{"component":"daemon","status":"restarted"}}]}}';; esac"#
+            ),
+        );
+        let args = restart_after_preflight(Action::SkipAndContinue, true, false);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let error = restart_daemon(&pmux, &args, &|_| {})
+            .expect_err("Skip must never stop the server, so a refused hand-over defers");
+        assert!(
+            error.downcast_ref::<HandOffDeferred>().is_some(),
+            "not a deferral: {error:#}"
+        );
+        let ran = std::fs::read_to_string(pmux.parent().unwrap().join("args")).unwrap();
+        assert!(ran.contains("--live-only"), "{ran}");
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+
+        // Skip after Restart without saving keeps that explicit choice.
+        let discard = restart_after_preflight(Action::SkipAndContinue, false, false);
+        assert!(discard.iter().any(|arg| arg == "--delete-consented-config"));
+        assert!(
+            !discard.iter().any(|arg| arg == "--live-only"),
+            "{discard:?}"
+        );
+        // Start and retry keeps the confirmed update as chosen.
+        let retried = restart_after_preflight(Action::StartAndRetry, true, false);
+        assert!(
+            !retried.iter().any(|arg| arg == "--live-only"),
+            "{retried:?}"
+        );
+        // An update that was already hand-over-only stays so.
+        let one_step = restart_after_preflight(Action::StartAndRetry, true, true);
+        assert!(
+            one_step.iter().any(|arg| arg == "--live-only"),
+            "{one_step:?}"
+        );
+        // Any other flow is no longer the preflight dialog.
+        assert!(after_preflight(Flow::Idle, Action::SkipAndContinue).is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Native Wayland `wl_shm` present with per-pixel alpha (PT-118).
+//! Native Wayland `wl_shm` present with per-pixel alpha.
 //!
 //! softbuffer 0.4 hardcodes `wl_shm` `Xrgb8888`, so its Wayland path drops
 //! the alpha byte. This module presents `Argb8888` buffers on the winit

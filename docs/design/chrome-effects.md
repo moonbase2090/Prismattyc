@@ -1,6 +1,6 @@
 # Pane-local visual bell
 
-PT-308 scope narrowed with user approval: a pane-local visual bell and concrete
+Scope narrowed with the owner's approval: a pane-local visual bell and concrete
 bell cleanup fixes. Existing focus borders, optional light-cycle animation and
 inactive-pane background treatment keep their current behavior. No shared effects
 framework, additional focus/Space cue, shader interface or GPU pass is introduced.

@@ -32,7 +32,7 @@ fn version_flag_prints_package_and_exits_zero() {
 
 fn isolated_config_path(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
-        "pt-84-host-cli-{tag}-{}-{}",
+        "host-cli-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -3322,7 +3322,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pmux-activity-connector-plugin"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "anyhow",
  "jsonschema",
@@ -3334,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "pmux-activity-monitor-plugin"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "anyhow",
  "lunatui-badge",
@@ -3356,7 +3356,7 @@ dependencies = [
 
 [[package]]
 name = "pmux-mcp"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -3375,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "pmux-plugin-api"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "prismattyc-core",
  "schemars",
@@ -3390,7 +3390,7 @@ dependencies = [
 
 [[package]]
 name = "pmux-plugin-fixture"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "anyhow",
  "pmux-plugin-api",
@@ -3401,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "pmux-plugin-runtime"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "anyhow",
  "pmux-plugin-api",
@@ -3535,7 +3535,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -3553,14 +3553,14 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-cmd-forwarder"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "prismattyc-process",
 ]
 
 [[package]]
 name = "prismattyc-core"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "prismattyc-process",
  "serde",
@@ -3570,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-emulator"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3587,8 +3587,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "prismattyc-gpu"
+version = "0.3.91"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "fontdue",
+ "pollster",
+ "rustybuzz",
+ "ttf-parser",
+ "wgpu",
+]
+
+[[package]]
 name = "prismattyc-host"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -3612,6 +3625,7 @@ dependencies = [
  "portable-pty",
  "prismattyc-core",
  "prismattyc-emulator",
+ "prismattyc-gpu",
  "prismattyc-keys",
  "prismattyc-mux",
  "prismattyc-process",
@@ -3642,7 +3656,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-keys"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "schemars",
  "serde",
@@ -3650,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-labs"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "prismattyc-core",
  "serde",
@@ -3660,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-mux"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3706,25 +3720,25 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-process"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "prismattyc-protocol"
-version = "0.3.90"
+version = "0.3.91"
 
 [[package]]
 name = "prismattyc-render"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "prismattyc-core",
 ]
 
 [[package]]
 name = "prismattyc-web"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "js-sys",
  "prismattyc-core",
@@ -3736,7 +3750,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-winres"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "winresource",
 ]
@@ -5782,6 +5796,7 @@ dependencies = [
  "thiserror 2.0.20",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
+ "wgpu-core-deps-wasm",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-types",
@@ -5801,6 +5816,15 @@ name = "wgpu-core-deps-emscripten"
 version = "26.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7670e390f416006f746b4600fdd9136455e3627f5bd763abf9a65daa216dd2d"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-wasm"
+version = "26.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c03b9f9e1a50686d315fc6debe4980cc45cd37b0e919351917df494e8fdc8885"
 dependencies = [
  "wgpu-hal",
 ]

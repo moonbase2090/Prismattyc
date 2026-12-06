@@ -13,7 +13,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::config;
 use crate::config_document::{Change, Destination, Edit};
-use crate::palette::{PaletteRow, StatusTone};
+use crate::palette::{PaletteDetail, PaletteRow, StatusTone};
 use crate::server_state::{CardAction, ServerState};
 use controls::{Control, Kind, Section};
 
@@ -227,7 +227,7 @@ impl Panel {
 
     fn row_count(&self) -> usize {
         if Section::ALL[self.section] == Section::Plugins {
-            self.plugins.rows().len()
+            self.plugins.action_count()
         } else {
             self.indices().len() + self.control_offset()
         }
@@ -348,24 +348,302 @@ impl Panel {
         crate::config_document::value_at(&self.values, &control.paths[0]).cloned()
     }
 
-    fn shown(&self, control: &Control) -> String {
-        let Some(value) = self.configured(control) else {
-            return "Default / inherit".into();
+    fn effective_display(
+        &self,
+        control: &Control,
+        theme: &crate::theme::Theme,
+        keymap: &crate::keybind::KeyMap,
+        default_keymap: &crate::keybind::KeyMap,
+    ) -> (String, [Option<[u8; 3]>; 2]) {
+        let key = control.key();
+        match &control.kind {
+            Kind::Binding(action) => {
+                if let Some(value) = self.configured(control) {
+                    let empty = matches!(&value, toml::Value::Array(items) if items.is_empty());
+                    if empty {
+                        return ("disabled".into(), [None, None]);
+                    }
+                    let label = keymap.label(*action);
+                    if !label.is_empty() {
+                        return (label, [None, None]);
+                    }
+                    return (format_toml_value(&value), [None, None]);
+                }
+                let label = default_keymap.label(*action);
+                if label.is_empty() {
+                    ("unbound (default)".into(), [None, None])
+                } else {
+                    (format!("{label} (default)"), [None, None])
+                }
+            }
+            Kind::Color => {
+                if let Some(toml::Value::String(hex)) = self.configured(control) {
+                    let swatch = parse_hex_rgb(&hex);
+                    return (hex, [swatch, None]);
+                }
+                if let Some(rgb) = theme_color_for_key(theme, &key) {
+                    return (format!("{} (default)", format_rgb(rgb)), [Some(rgb), None]);
+                }
+                ("default".into(), [None, None])
+            }
+            Kind::Pair => {
+                let fg_cfg = crate::config_document::value_at(&self.values, &control.paths[0])
+                    .and_then(toml::Value::as_str);
+                let bg_cfg = control
+                    .paths
+                    .get(1)
+                    .and_then(|path| crate::config_document::value_at(&self.values, path))
+                    .and_then(toml::Value::as_str);
+                if fg_cfg.is_some() || bg_cfg.is_some() {
+                    let fg_text = fg_cfg.unwrap_or("default");
+                    let bg_text = bg_cfg.unwrap_or("default");
+                    return (
+                        format!("{fg_text} / {bg_text}"),
+                        [
+                            fg_cfg.and_then(parse_hex_rgb),
+                            bg_cfg.and_then(parse_hex_rgb),
+                        ],
+                    );
+                }
+                let (fg, bg) = if key.contains("cursor") {
+                    (theme.cursor_fg, theme.cursor_bg)
+                } else {
+                    (theme.selection_fg, theme.selection_bg)
+                };
+                match (fg, bg) {
+                    (Some(fg), Some(bg)) => (
+                        format!("{} / {} (default)", format_rgb(fg), format_rgb(bg)),
+                        [Some(fg), Some(bg)],
+                    ),
+                    _ => ("auto (default)".into(), [None, None]),
+                }
+            }
+            Kind::Ansi => {
+                if self.configured(control).is_some() {
+                    ("16 custom colors".into(), [None, None])
+                } else {
+                    ("16 theme colors (default)".into(), [None, None])
+                }
+            }
+            Kind::BorderColor => {
+                if let Some(value) = self.configured(control) {
+                    let text = format_toml_value(&value);
+                    let rgb = crate::raster::parse_focus_border(&text)
+                        .map(crate::raster::focus_border_rgb)
+                        .or_else(|| parse_hex_rgb(&text));
+                    return (text, [rgb, None]);
+                }
+                let idx = crate::raster::DEFAULT_FOCUS_BORDER_INDEX;
+                let name = crate::raster::focus_border_name(idx);
+                let rgb = crate::raster::focus_border_rgb(idx);
+                (format!("{name} (default)"), [Some(rgb), None])
+            }
+            Kind::Font => {
+                if let Some(value) = self.configured(control) {
+                    return (format_toml_value(&value), [None, None]);
+                }
+                if !self.effective_font.is_empty() {
+                    (format!("{} (default)", self.effective_font), [None, None])
+                } else {
+                    ("bundled JetBrains Mono NF (default)".into(), [None, None])
+                }
+            }
+            Kind::Theme => {
+                if let Some(value) = self.configured(control) {
+                    return (format_toml_value(&value), [None, None]);
+                }
+                (
+                    format!("{} (default)", crate::theme::shipped_default().id),
+                    [None, None],
+                )
+            }
+            Kind::ChipWidth => {
+                if let Some(value) = self.configured(control) {
+                    return (format_toml_value(&value), [None, None]);
+                }
+                ("auto (default)".into(), [None, None])
+            }
+            Kind::Strings => {
+                if let Some(toml::Value::Array(items)) = self.configured(control) {
+                    if items.is_empty() {
+                        return ("none".into(), [None, None]);
+                    }
+                    if items.len() <= 2 {
+                        let joined = items
+                            .iter()
+                            .map(format_toml_value)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return (joined, [None, None]);
+                    }
+                    return (format!("{} entries", items.len()), [None, None]);
+                }
+                if key == "mux.resume_trusted" {
+                    return ("editors & Git UIs (default)".into(), [None, None]);
+                }
+                if let Some(toml::Value::Array(items)) = &control.default {
+                    if !items.is_empty() {
+                        let joined = items
+                            .iter()
+                            .map(format_toml_value)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return (format!("{joined} (default)"), [None, None]);
+                    }
+                }
+                ("none (default)".into(), [None, None])
+            }
+            Kind::Remote => {
+                let count = self.config.remote.as_ref().map_or(0, Vec::len);
+                if count == 0 {
+                    ("none (default)".into(), [None, None])
+                } else if count == 1 {
+                    ("1 destination".into(), [None, None])
+                } else {
+                    (format!("{count} destinations"), [None, None])
+                }
+            }
+            _ => {
+                if let Some(value) = self.configured(control) {
+                    return (format_toml_value(&value), [None, None]);
+                }
+                if let Some(default) = &control.default {
+                    return (
+                        format!("{} (default)", format_toml_value(default)),
+                        [None, None],
+                    );
+                }
+                let fallback = match key.as_str() {
+                    "chrome_style" => "graphite (default)",
+                    "bar_color" => "theme (default)",
+                    "layout" => "bars (default)",
+                    "space_autosave" => "follows Spaces autosave (default)",
+                    "background_image" => "none (default)",
+                    "mux.socket" => "auto (default)",
+                    "mux.shell" => "login shell (default)",
+                    "mux.activity_webhook_url" | "mux.activity_webhook_secret_file" => {
+                        "off (default)"
+                    }
+                    _ => "default",
+                };
+                (fallback.into(), [None, None])
+            }
+        }
+    }
+
+    fn control_detail(&self, control: &Control) -> PaletteDetail {
+        let mut text = if control.help.is_empty() {
+            control.label.clone()
+        } else {
+            control.help.clone()
         };
-        match value {
-            toml::Value::String(text) => text,
-            toml::Value::Array(items) => format!("{} entries", items.len()),
-            other => other.to_string(),
+        if control.key() == "font" && !self.effective_font.is_empty() {
+            text.push_str(&format!(" Active font: {}.", self.effective_font));
+        }
+        if control.key() == "font" && std::env::var_os("PRISMATTYC_HOST_FONT").is_some() {
+            text.push_str(" Environment font takes precedence when loadable.");
+        }
+        if control.key() == "focus_border"
+            && (std::env::var_os("PRISMATTYC_FOCUS_BORDER").is_some()
+                || std::env::var_os("PRISMATTYC_FOCUS_COLOR").is_some())
+        {
+            text.push_str(" Environment/CLI override may take precedence.");
+        }
+        let interaction = if control.kind.cycles_on_enter() {
+            "Enter cycles · Shift+Enter opens editor"
+        } else if matches!(control.kind, Kind::Integer { .. } | Kind::Float { .. }) {
+            "←/→ steps · Enter opens editor"
+        } else {
+            "Enter opens editor"
+        };
+        let key = control.key();
+        let meta = format!("{} · {} · key: {}", control.timing, interaction, key);
+        PaletteDetail {
+            name: control.label.clone(),
+            text,
+            chords: String::new(),
+            config_key: key,
+            meta_line: Some(meta),
+        }
+    }
+
+    /// Detail card for the currently selected Full Settings row, shared with
+    /// the Command Palette detail box painter.
+    pub fn detail(&self) -> Option<PaletteDetail> {
+        match &self.focus {
+            Focus::Editing(editor) => Some(self.control_detail(&self.controls[editor.control])),
+            Focus::Sections => {
+                let section = Section::ALL[self.section];
+                let text = if !self.notice.is_empty() {
+                    self.notice.clone()
+                } else {
+                    "Use ←/→ to switch sections, ↓ to browse settings, or Esc to close.".into()
+                };
+                let count = self.row_count();
+                let items = if count == 1 { "item" } else { "items" };
+                Some(PaletteDetail {
+                    name: section.label().into(),
+                    text,
+                    chords: String::new(),
+                    config_key: String::new(),
+                    meta_line: Some(format!(
+                        "Section {} of {} · {count} {items}",
+                        self.section + 1,
+                        Section::ALL.len(),
+                    )),
+                })
+            }
+            Focus::Rows(row) => {
+                if Section::ALL[self.section] == Section::Plugins {
+                    let rows = self.plugins.rows();
+                    let selected = rows.get(*row)?;
+                    return Some(PaletteDetail {
+                        name: selected.name.clone(),
+                        text: selected.describe.clone(),
+                        chords: String::new(),
+                        config_key: String::new(),
+                        meta_line: Some(self.plugins.notice().into()),
+                    });
+                }
+                if let Some(index) = self.control_at(*row) {
+                    return Some(self.control_detail(&self.controls[index]));
+                }
+                if *row == 0 {
+                    if let Some(action) = self.mux_action() {
+                        let (name, text) = match action {
+                            CardAction::Start => (
+                                "Start the pmux server",
+                                "Start the local multiplexer server and restore saved sessions.",
+                            ),
+                            CardAction::Stop => (
+                                "Stop the pmux server",
+                                "Save every running session cleanly, then stop the local multiplexer server.",
+                            ),
+                            _ => return None,
+                        };
+                        return Some(PaletteDetail {
+                            name: name.into(),
+                            text: text.into(),
+                            chords: String::new(),
+                            config_key: String::new(),
+                            meta_line: Some("Enter activates · Esc cancels".into()),
+                        });
+                    }
+                }
+                None
+            }
         }
     }
 
     fn root_rows(&self) -> Vec<PaletteRow> {
         if Section::ALL[self.section] == Section::Plugins {
-            let mut rows = vec![PaletteRow::plain(
-                "Plug-ins".into(),
-                self.plugins.notice().into(),
-                String::new(),
-            )];
+            let notice = self.plugins.notice();
+            let detail = if notice.is_empty() {
+                "←/→ sections · ↓ plug-ins · Escape close".into()
+            } else {
+                format!("←/→ sections · {notice}")
+            };
+            let mut rows = vec![PaletteRow::plain("Plug-ins".into(), detail, String::new())];
             rows.extend(self.plugins.rows());
             return rows;
         }
@@ -381,36 +659,24 @@ impl Panel {
         if Section::ALL[self.section] == Section::Mux {
             self.server_rows(&mut rows);
         }
+        let theme = self.config.loaded_theme();
+        let default_keymap = crate::keybind::KeyMap::default();
+        let keymap = crate::keybind::KeyMap::from_config(self.config.keys.as_ref())
+            .unwrap_or_else(|_| default_keymap.clone());
         rows.extend(self.indices().into_iter().map(|index| {
             let control = &self.controls[index];
-            let mut detail = format!("{} · {}", self.shown(control), control.timing);
-            if control.key() == "font" && !self.effective_font.is_empty() {
-                detail.push_str(&format!(" · Using {}", self.effective_font));
-            }
-            if control.key() == "font" && std::env::var_os("PRISMATTYC_HOST_FONT").is_some() {
-                detail.push_str(" · Environment font takes precedence when loadable");
-            }
-            if control.key() == "focus_border"
-                && (std::env::var_os("PRISMATTYC_FOCUS_BORDER").is_some()
-                    || std::env::var_os("PRISMATTYC_FOCUS_COLOR").is_some())
-            {
-                detail.push_str(" · Environment/CLI override may take precedence");
-            }
-            if control.kind.cycles_on_enter() {
-                detail.push_str(" · Enter cycles; Shift+Enter opens editor");
-            }
-            if !control.help.is_empty() {
-                detail.push_str(&format!(" · {}", control.help));
-            }
+            let (value, swatches) =
+                self.effective_display(control, &theme, &keymap, &default_keymap);
             PaletteRow::plain(
                 control.label.clone(),
-                detail,
+                value,
                 if control.kind.cycles_on_enter() {
                     "Cycle".into()
                 } else {
                     "Enter".into()
                 },
             )
+            .with_swatches(swatches)
         }));
         rows
     }
@@ -437,20 +703,50 @@ impl Panel {
                 };
                 PaletteRow::plain(label,detail,if active {"Editing"}else{"Enter"}.into())
             }).collect();
-            let notice = if self.notice.is_empty() {
-                "↑/↓ rows · ←/→ value · Enter edit · Escape cancel"
+            let header = if self.notice.is_empty() {
+                self.controls[editor.control].label.clone()
             } else {
-                &self.notice
+                format!("{} — {}", self.controls[editor.control].label, self.notice)
             };
-            (
-                format!("{} — {}", self.controls[editor.control].label, notice),
-                rows,
-            )
+            (header, rows)
         } else {
             (
                 format!("SETTINGS — {}", Section::ALL[self.section].label()),
                 self.root_rows(),
             )
+        }
+    }
+
+    /// Context-aware footer hint for the active settings view and input mode.
+    #[must_use]
+    pub fn footer(&self) -> &'static str {
+        match &self.focus {
+            Focus::Sections => "←/→ sections · ↓/Enter settings · Escape close",
+            Focus::Rows(_) if Section::ALL[self.section] == Section::Plugins => {
+                "↑/↓ rows · Enter select · Escape back"
+            }
+            Focus::Rows(row) => match self.control_at(*row) {
+                Some(index)
+                    if matches!(
+                        self.controls[index].kind,
+                        Kind::Bool
+                            | Kind::Integer { .. }
+                            | Kind::Float { .. }
+                            | Kind::ChipWidth
+                            | Kind::Choice(_)
+                            | Kind::BorderColor
+                    ) =>
+                {
+                    "↑/↓ rows · ←/→ value · Enter edit/cycle · Escape back"
+                }
+                Some(_) => "↑/↓ rows · Enter edit · Escape back",
+                None => "↑/↓ rows · Enter select · Escape back",
+            },
+            Focus::Editing(editor) => match &editor.cursor {
+                EditorFocus::Row(_) => "↑/↓ rows · ←/→ value · Enter select · Escape back",
+                EditorFocus::Text { .. } => "Type value · ←/→ caret · Enter apply · Escape cancel",
+                EditorFocus::Capture { .. } => "Press a key chord · Escape cancel",
+            },
         }
     }
 
@@ -1857,6 +2153,20 @@ pub(super) fn open_plugins(host: &mut crate::HostState) {
     }
 }
 
+pub(super) fn open_spaces(host: &mut crate::HostState) {
+    open(host);
+    if let Some(panel) = host.settings.as_mut() {
+        panel.section = Section::ALL
+            .iter()
+            .position(|section| *section == Section::Spaces)
+            .expect("spaces section");
+        panel.focus = Focus::Sections;
+        if let Some(menu) = host.context_menu.as_mut() {
+            menu.selected = panel.selected();
+        }
+    }
+}
+
 pub(super) fn activate(host: &mut crate::HostState, index: usize) -> bool {
     let Some(panel) = host.settings.as_mut() else {
         return false;
@@ -1985,3 +2295,52 @@ pub(super) fn poll(host: &mut crate::HostState) {
 
 #[cfg(test)]
 mod tests;
+
+fn format_toml_value(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(text) => text.clone(),
+        toml::Value::Float(num) => {
+            let rounded = (*num * 10_000.0).round() / 10_000.0;
+            if rounded.fract() == 0.0 {
+                format!("{rounded:.1}")
+            } else {
+                format!("{rounded}")
+            }
+        }
+        toml::Value::Array(items) => format!("{} entries", items.len()),
+        other => other.to_string(),
+    }
+}
+
+fn format_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+fn theme_color_for_key(theme: &crate::theme::Theme, key: &str) -> Option<[u8; 3]> {
+    match key.strip_prefix("theme_overrides.")? {
+        "default_fg" => Some(theme.default_fg),
+        "default_bg" => Some(theme.default_bg),
+        "chrome_fg" => Some(theme.chrome_fg),
+        "chrome_bg" => Some(theme.chrome_bg),
+        "tab_active_bg" => Some(theme.tab_active_bg),
+        "pane_backdrop" => Some(theme.pane_backdrop),
+        "pane_border" => Some(theme.pane_border),
+        "overlay_bg" => Some(theme.overlay_bg),
+        "unseen_badge" => Some(theme.unseen_badge),
+        "mail_letter" => Some(theme.mail_letter),
+        "active_badge" => Some(theme.active_badge),
+        "attention_badge" => Some(theme.attention_badge),
+        _ => None,
+    }
+}

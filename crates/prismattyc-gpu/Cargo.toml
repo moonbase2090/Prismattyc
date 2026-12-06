@@ -1,0 +1,32 @@
+[package]
+name = "prismattyc-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "GPU pane renderer for Prismattyc. No window or PTY dependencies."
+
+[features]
+default = ["native"]
+native = [
+    "wgpu/std",
+    "wgpu/vulkan",
+    "wgpu/metal",
+    "wgpu/dx12",
+    "wgpu/gles",
+    "wgpu/wgsl",
+    "dep:pollster",
+]
+web = ["wgpu/std", "wgpu/webgpu", "wgpu/webgl", "wgpu/wgsl"]
+
+[dependencies]
+anyhow.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
+rustybuzz = "0.20"
+ttf-parser = "0.25"
+wgpu = { version = "26", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = { version = "0.4", optional = true }

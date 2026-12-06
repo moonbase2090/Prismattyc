@@ -1,4 +1,4 @@
-# PT-89: pmux space rm deletes saved space files.
+# pmux space rm deletes saved space files.
 session:
   command: pmux
   args: ["space", "--help"]

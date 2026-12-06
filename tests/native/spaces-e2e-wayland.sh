@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PT-290: native Wayland present in the native test container.
+# Native Wayland present in the native test container.
 # Second job beside X11 spaces-e2e. Weston headless --socket=pt290-wayland.
 # Proves wl_shm against a conforming compositor, not KWin buffer-release
 # timing. See docs/testing-policy.md.
@@ -12,7 +12,7 @@
 # Run 2: window_opacity 1.0, window_blur false. Opaque native Wayland
 # stays on softbuffer. Assert the startup line is not wl_shm. Dismiss
 # the splash, type, and assert splash pixels are gone across two
-# consecutive presents. That is the PT-294 catch.
+# consecutive presents. That is the leftover-buffer catch.
 set -euo pipefail
 
 export PATH="/usr/local/bin:$HOME/.local/bin:/usr/bin:$PATH"
@@ -304,7 +304,7 @@ capture_compositor() {
 # Brand splash spectrum from prismattyc-core splash.rs.
 # SPECTRUM-only (no INK): grey glyphs and chrome are not the signature.
 # SLOP=12 covers the tinted beam. MAX_STALE=0: any leftover SPECTRUM
-# pixel after dismiss is the PT-294 leftover-buffer catch. AA edges of
+# pixel after dismiss is the leftover-buffer catch. AA edges of
 # INK text are excluded because INK is not in the signature.
 splash_pixel_cmd() {
   python3 - "$@" <<'PY'
@@ -486,7 +486,7 @@ assert_splash_then_gone() {
   log "present1 seq=$seq1 (splash gone)"
 
   # weston has no zwp_virtual_keyboard_manager_v1, so wtype cannot type.
-  # Type through pmux send (PT-126) into the real session PTY.
+  # Type through pmux send into the real session PTY.
   ls_out="$(pmux --socket "$SOCK" ls 2>&1 || true)"
   pane="$(printf '%s\n' "$ls_out" | awk '/^[[:space:]]*pane [0-9]+/ { print $2 }' | sort -n \
     | comm -13 /tmp/pt290-panes-before - | tail -1)"
@@ -529,7 +529,7 @@ assert_splash_then_gone() {
     pass "no splash pixels across two presents after dismiss+type (seq $seq1 then $seq2)"
     return 0
   fi
-  fail "splash pixels remained after dismiss+type (PT-294 catch)"
+  fail "splash pixels remained after dismiss+type (leftover-buffer catch)"
   return 1
 }
 

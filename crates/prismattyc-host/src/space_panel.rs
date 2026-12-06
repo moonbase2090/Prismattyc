@@ -985,7 +985,7 @@ pub(super) fn settings(host: &mut HostState) {
         .and_then(|file| file.settings_panel)
         .unwrap_or(true)
     {
-        crate::settings::open(host);
+        crate::settings::open_spaces(host);
         return;
     }
     open_settings_menu(host);

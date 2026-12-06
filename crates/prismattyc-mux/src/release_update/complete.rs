@@ -692,6 +692,10 @@ fn restart(plan: &Plan, core: &Core) -> Restart {
     }
 }
 
+/// The longest `pmux versions` may run before the update treats every
+/// component as stale.
+const VERSIONS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Running components on another release. A failed `pmux versions` counts
 /// as stale so the restart runs and reports what it finds.
 fn running_stale(plan: &Plan, installed: &str) -> Vec<String> {
@@ -702,7 +706,7 @@ fn running_stale(plan: &Plan, installed: &str) -> Vec<String> {
             .arg("versions")
             .stdin(Stdio::null())
             .stderr(Stdio::null());
-        let output = capture(&mut command)?;
+        let output = crate::child_deadline::output(&mut command, VERSIONS_LIMIT, "pmux versions")?;
         ensure!(output.status.success(), "pmux versions failed");
         last_json(&String::from_utf8_lossy(&output.stdout)).context("pmux versions printed no JSON")
     })();

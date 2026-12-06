@@ -1,4 +1,4 @@
-# PT-176: a fast typed command must reach a nested classic shell intact.
+# A fast typed command must reach a nested classic shell intact.
 session:
   command: prismattyc
   args: ["/bin/sh"]

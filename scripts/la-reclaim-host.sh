@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Between-stage Local Actions reclaim on the 32 GiB host (PT-305).
+# Between-stage Local Actions reclaim on the 32 GiB host.
 # Tear down leftover act containers, drop a stale heavy-job lock,
 # clear SSD mutants scratch, then reclaim zram.
 # Never writes mutants leftovers into host /tmp.

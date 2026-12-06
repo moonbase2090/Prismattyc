@@ -92,6 +92,7 @@ pub mod supervisor;
 pub mod team_attention;
 pub mod uninstall;
 pub mod update;
+pub mod update_record;
 pub mod walkthrough;
 pub mod workspace;
 pub mod workspace_snapshots;

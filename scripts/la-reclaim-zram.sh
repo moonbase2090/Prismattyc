@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reclaim sticky zram swap (PT-305).
+# Reclaim sticky zram swap.
 # This script only runs swapoff and swapon on /dev/zram* devices
 # listed in /proc/swaps. Install a root-owned copy at
 # /usr/local/sbin/prismattyc-la-reclaim-zram and allow that path

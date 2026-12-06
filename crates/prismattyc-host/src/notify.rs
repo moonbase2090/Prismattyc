@@ -1,4 +1,4 @@
-//! Desktop notifications for the windowed host (PT-39).
+//! Desktop notifications for the windowed host.
 //!
 //! Spawn-and-forget over the platform CLI: `notify-send` on Linux/BSD,
 //! `osascript` on macOS. Every failure — missing binary, no notification
@@ -70,7 +70,7 @@ fn spawn_detached(command: &mut Command) -> bool {
 }
 
 /// The bundled "Zen" bell: 528 Hz + octave partial, long calm decay
-/// (operator pick, PT-39). 16-bit mono PCM WAV, synthesized — no external
+/// (operator pick). 16-bit mono PCM WAV, synthesized — no external
 /// asset, and identical on every machine.
 const ZEN_WAV: &[u8] = include_bytes!("../assets/bell-zen.wav");
 

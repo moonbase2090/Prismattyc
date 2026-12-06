@@ -147,6 +147,7 @@ mod status_toasts;
 mod system_fonts;
 mod theme;
 mod title_row;
+mod touch_tap;
 mod walkthrough;
 mod walkthrough_audio;
 mod walkthrough_demo;
@@ -269,7 +270,7 @@ struct PaneSpacing {
     window_padding_px: usize,
     pane_gap_px: usize,
     pane_padding_px: usize,
-    /// Spaces rail edge (PT-91); part of the geometry so a config change
+    /// Spaces rail edge; part of the geometry so a config change
     /// reflows through the same path as the paddings.
     space_rail: space_rail::RailSide,
     space_rail_chip_cols: usize,
@@ -1203,7 +1204,7 @@ struct HostState {
     render_window: RenderWindow,
     render_osd: RenderWindowSummary,
     pending_full_repaint: Option<FullRepaintReason>,
-    /// Damage taken from panes for the current raster pass (PT-243).
+    /// Damage taken from panes for the current raster pass.
     pane_damage: HashMap<PaneId, GridDamage>,
     /// When set, classic pane cells are recorded for the GPU atlas instead of
     /// painted by the CPU rasterizer. Chrome still lands in the framebuffer.
@@ -1227,9 +1228,9 @@ struct HostState {
     /// Clean pixels from before the modal scrim, so a partial update can be
     /// scrimmed again without darkening the rest of the frame.
     pre_scrim: Vec<u32>,
-    /// Last pane geometry used by the pure PT-289 damage composer.
+    /// Last pane geometry used by the pure damage composer.
     last_layout_snapshot: Option<LayoutSnapshot>,
-    /// Last known bounded chrome model used by the pure PT-289 composer.
+    /// Last known bounded chrome model used by the pure composer.
     last_chrome_snapshot: Option<ChromeSnapshot>,
     /// Which transient overlays the previous frame painted. Opening, closing,
     /// or swapping one needs a full frame to clear the old pixels.
@@ -1335,14 +1336,14 @@ struct HostState {
     palette: Option<Palette>,
     /// The go-to-directory picker, while open.
     dir_picker: Option<dir_picker::DirPicker>,
-    /// Last painted palette / space-picker list geometry (PT-201).
+    /// Last painted palette / space-picker list geometry.
     palette_layout: Option<PaletteLayout>,
-    /// RECENT section source, most recent first (PT-92).
+    /// RECENT section source, most recent first.
     palette_recent: Vec<keybind::Action>,
     /// `$XDG_DATA_HOME/prismattyc/palette-recent.json`, when resolvable.
     palette_recent_path: Option<PathBuf>,
     space_picker: Option<SpacePicker>,
-    /// Shared right-click menu overlay for spaces and panes (PT-214/PT-215).
+    /// Shared right-click menu overlay for spaces and panes.
     context_menu: Option<ContextMenu>,
     space_panel: Option<space_panel::Panel>,
     space_polish: spaces_polish::State,
@@ -1352,7 +1353,7 @@ struct HostState {
     /// The floating pane, when it had focus just before a right-click opened
     /// the pane menu on another pane: the menu then offers Dock for it.
     context_menu_float: Option<PaneId>,
-    /// Saved-spaces rail (PT-91): chip list, current space, keyboard mode.
+    /// Saved-spaces rail: chip list, current space, keyboard mode.
     space_rail: space_rail::SpaceRail,
     /// `[[remote]]` catalog state, shared by every window (issue #24).
     remote: Rc<RefCell<remote_rail::RemoteRail>>,
@@ -1360,7 +1361,7 @@ struct HostState {
     remote_open: Option<prismattyc_mux::remote_catalog::DestinationId>,
     /// Host-rendered text from the active input method. It is never sent to the PTY.
     preedit: Preedit,
-    /// Incremental find over the focused pane's history (PT-37).
+    /// Incremental find over the focused pane's history.
     find: FindMode,
     /// Launch splash overlay on the first window. While shown it owns all
     /// input and paints above everything; sessions keep running underneath,
@@ -1389,7 +1390,7 @@ struct HostState {
     dump_present_seq: u64,
     /// Job-only: one extra dirty after e2e dismiss so two post-dismiss seqs exist.
     e2e_second_dump_at: Option<Instant>,
-    /// In-memory walkthrough (PT-193). XDG progress is PT-195.
+    /// In-memory walkthrough. Progress saved under XDG is kept elsewhere.
     walkthrough: Option<walkthrough::WalkthroughLive>,
     walkthrough_demo: Option<walkthrough_demo::Job>,
     walkthrough_save_after_open: bool,
@@ -1469,7 +1470,7 @@ struct HostState {
     /// Live bell toasts, one per pane; a re-ring extends the linger.
     bell_toasts: Vec<BellToast>,
     /// Config `drag_toaster` (default true): "Moving tab NAME → …" chip
-    /// while a strip drag is in progress (PT-79).
+    /// while a strip drag is in progress.
     drag_toaster: bool,
     /// Config `toasts` (default all): which status toasts show (#171).
     toasts: config::ToastLevel,
@@ -1510,15 +1511,17 @@ struct HostState {
     layout_dirty: bool,
     tab_rename: Option<TabRename>,
     pointer_px: Option<(f64, f64)>,
+    /// A finger on a touchscreen, until it lifts: a tap becomes a left click.
+    touch_tap: touch_tap::TouchTap,
     /// Interactive chrome element under the pointer. Changes, rather than raw
-    /// pointer motion, invalidate the frame (PT-96).
+    /// pointer motion, invalidate the frame.
     hover_target: Option<HoverTarget>,
     hyperlink_hover: hyperlink::HoverPreview,
     /// Configured immediate hover blend (0.0-0.3).
     hover_blend: f32,
-    /// Drag state for the host scrollback scrollbar (PT-40).
+    /// Drag state for the host scrollback scrollbar.
     scrollbar_drag: Option<ScrollbarDrag>,
-    /// Tab-strip drag (PT-69). None when the pointer is not capturing the strip.
+    /// Tab-strip drag. None when the pointer is not capturing the strip.
     strip_drag: Option<StripDrag>,
     /// A Space chip drag in any rail or in the Graphite sidebar (#140).
     space_reorder_drag: Option<SpaceReorderDrag>,
@@ -1538,7 +1541,7 @@ struct HostState {
         Option<prismattyc_mux::SavedSpace>,
         Option<prismattyc_mux::Snapshot>,
     )>,
-    /// Divider drag (PT-133): the split whose ratio follows the pointer.
+    /// Divider drag: the split whose ratio follows the pointer.
     divider_drag: Option<mux::Divider>,
     /// A resize cursor is showing (over a divider or while dragging one).
     divider_cursor: bool,
@@ -1546,7 +1549,7 @@ struct HostState {
     attach_layout: Option<attach_tabs::AttachTabsFile>,
     attach_layout_path: Option<PathBuf>,
     /// Attach pane → mux session id, so tab membership can be re-derived
-    /// from the live tabs after a pane moves (PT-60).
+    /// from the live tabs after a pane moves.
     attach_pane_sessions: HashMap<PaneId, String>,
     /// Clean-exit Space cleanup commands that should be retried on the next pump.
     pending_exited_cleanups: Vec<(String, String)>,
@@ -1563,7 +1566,7 @@ struct HostState {
     /// A working attach on that id is left alone. A child that exits again
     /// stays a placeholder until the daemon pid changes or the user reopens it.
     attach_rebound_same_id: HashSet<(u64, PaneId)>,
-    /// Panes whose local shell runs a nested `pmux-attach` (PT-210).
+    /// Panes whose local shell runs a nested `pmux-attach`.
     adopted: attach_adopt::Adopted,
     /// Off-UI Windows process scan. The pump only reaps a finished job.
     #[cfg(windows)]
@@ -1630,7 +1633,7 @@ struct HostState {
     pending_selection_announce: Option<String>,
     pending_title_announce: Option<String>,
     last_mail_depths: BTreeMap<u64, u32>,
-    /// Previous multi-pane `handle_titles` snapshot (PT-190 notice diff).
+    /// Previous multi-pane `handle_titles` snapshot (title notice diff).
     last_handle_titles: Vec<Vec<String>>,
     /// Unfocused-pane title notice linger.
     title_notice: Option<LiveTitleNotice>,
@@ -2090,7 +2093,7 @@ fn rail_oriented_space_menu(host: &HostState) -> bool {
 /// Present path for the CPU `u32` framebuffer. macOS uses an alpha-capable
 /// Core Animation layer. Other platforms default to softbuffer;
 /// on native Wayland with transparency configured, our own `wl_shm`
-/// ARGB8888 path (PT-118) takes over because softbuffer presents XRGB
+/// ARGB8888 path takes over because softbuffer presents XRGB
 /// there. Opaque windows can opt into the glyph atlas and fall back here.
 enum PresentBackend {
     #[cfg(target_os = "macos")]
@@ -2717,7 +2720,7 @@ impl PresentBackend {
     /// softbuffer 0.4 posts `wl_shm` `Xrgb8888` on Wayland, so the alpha
     /// byte is dropped there; its X11 backend accepts depth-32 visuals, so
     /// a window created with `with_transparent(true)` under X11/XWayland
-    /// does carry premultiplied alpha. The PT-118 shm path is ARGB8888.
+    /// does carry premultiplied alpha. The native Wayland shm path is ARGB8888.
     fn carries_alpha(&self, window: &Window) -> bool {
         match self {
             #[cfg(target_os = "macos")]
@@ -2755,7 +2758,7 @@ impl PresentBackend {
 struct TabRename {
     index: usize,
     window: MuxWindowId,
-    /// `Some` when the editor renames a pane title (PT-148) instead of the
+    /// `Some` when the editor renames a pane title instead of the
     /// tab; the text still edits in the tab chip.
     pane: Option<PaneId>,
     buffer: String,
@@ -2800,7 +2803,7 @@ const PULSE_STEPS: u128 = frame_damage::PULSE_STEPS as u128;
 const DEFAULT_LIGHT_CYCLE_MS: u128 = 280;
 const LIGHT_CYCLE_STEPS: u128 = 24;
 
-/// Visual bell: full-frame invert stays lit this long (PT-39).
+/// Visual bell: full-frame invert stays lit this long.
 const BELL_FLASH_MS: u128 = 120;
 /// Minimum gap between OS bell notifications; a BEL storm (`yes $'\a'`)
 /// must not spam the notification daemon.
@@ -2826,7 +2829,7 @@ struct BellToast {
     opens_update: bool,
 }
 
-/// Writer-death chip text is not a BEL toast (PT-119).
+/// Writer-death chip text is not a BEL toast.
 fn is_write_fail_toast(label: &str) -> bool {
     label == attach_log::WRITE_FAILED_TOAST || label == attach_log::INPUT_DROPPED_TOAST
 }
@@ -3484,7 +3487,7 @@ struct App {
     /// Keeps the registration heartbeat thread running; it stops once the
     /// app is gone.
     _heartbeat: Arc<()>,
-    /// Live `{stem}.host.pid` this process registered (PT-65).
+    /// Live `{stem}.host.pid` this process registered.
     registered_host: Option<(PathBuf, u32)>,
     /// Default attach-layout path. Remembered so an idle pump does not
     /// resolve the mux socket again. On Windows that resolution used to
@@ -4006,7 +4009,7 @@ impl App {
             if host.bell_toaster != bell_toaster {
                 host.bell_toaster = bell_toaster;
                 if !bell_toaster {
-                    // BEL/paste chips go away. Write-fail chips stay (PT-119).
+                    // BEL/paste chips go away. Write-fail chips stay.
                     if settle_bell_toasts_on_toaster_off(&mut host.bell_toasts) {
                         host.dirty = true;
                     }
@@ -4146,7 +4149,7 @@ impl App {
     /// An unregistered window (`--new-window`, or a bare launch while an
     /// older host held `{stem}.host.pid`) takes the registration over once
     /// that host is gone, so its spaces rail and attach-tabs cache come
-    /// alive without a relaunch (PT-123). Once a second at most.
+    /// alive without a relaunch. Once a second at most.
     fn retry_register_host_pid(&mut self) {
         if self.windows.is_empty() {
             return;
@@ -4590,7 +4593,7 @@ impl App {
             // adoption all run from this pump. An idle host (no PTY bytes,
             // no input) sat in `Wait` forever, so `pmux space open` found
             // "host did not reload" and a rail chip looked dead until the
-            // pointer moved (PT-171). Heartbeat once a second while this
+            // pointer moved. Heartbeat once a second while this
             // window owns the cache.
             let cache_poll = host
                 .attach_layout_path
@@ -5047,6 +5050,7 @@ impl App {
                 layout_dirty: false,
                 tab_rename: None,
                 pointer_px: None,
+                touch_tap: touch_tap::TouchTap::default(),
                 hover_target: None,
                 hyperlink_hover: hyperlink::HoverPreview::default(),
                 hover_blend: self.file_config.hover_blend(),
@@ -7732,8 +7736,8 @@ fn rasterize_frame(
         // gaps and the padding ring around each terminal — starts as `default_bg`.
         // Each pane slot is repainted below at that pane's surface alpha, while
         // shared gaps keep `window_alpha`. `pane_backdrop` is painted again under
-        // each content rect as the blend target a dimmed pane recedes toward
-        // (PT-98). PT-87: the ground carries `window_alpha`.
+        // each content rect as the blend target a dimmed pane recedes toward.
+        // The ground carries `window_alpha`.
         let ground = if geom.chrome.graphite {
             graphite::bar_tokens(&host.theme, host.bar_color).ground
         } else {
@@ -8596,7 +8600,7 @@ fn rasterize_frame(
                     thumb,
                 );
             }
-            // Bell toast (PT-39): top-right HUD on the pane that rang, mirroring
+            // Bell toast: top-right HUD on the pane that rang, mirroring
             // the pmux-attach "session is attached" toast.
             let mut toast_rows = 0usize;
             if let Some(toast) = host.bell_toasts.iter().find(|toast| toast.pane == pane_id) {
@@ -8792,7 +8796,7 @@ fn rasterize_frame(
         }
     }
     // Chord cheat-sheet while Ctrl+Shift is held, then a short linger. It
-    // sits above a bottom spaces rail, never over it (PT-91). Graphite draws
+    // sits above a bottom spaces rail, never over it. Graphite draws
     // the same shortcuts as keycap chips; classic keeps the sentence.
     let footer_bottom = (height as usize).saturating_sub(host.mux.geom().chrome_bottom());
     if footer_visible {
@@ -8897,7 +8901,7 @@ fn rasterize_frame(
             );
         }
     }
-    // Drag toast (PT-79): "Moving tab NAME → tab OTHER" at the bottom-right,
+    // Drag toast: "Moving tab NAME → tab OTHER" at the bottom-right,
     // above a bottom rail, so it never covers the strip or the drop target.
     if host.drag_toaster {
         if let Some(label) = drag_toast_label(host, width as usize) {
@@ -9032,11 +9036,7 @@ fn rasterize_frame(
                 rows: &view.matches,
             },
         ];
-        let footer = match palette.awaiting_digit {
-            Some(palette::PaletteEntry::SelectTabFamily) => "press the tab digit 1–9 · Esc back",
-            Some(palette::PaletteEntry::LayoutFamily) => "press the column count 2–9 · Esc back",
-            _ => "Enter run · Esc close · ↑↓/wheel move · C-←/→ filter",
-        };
+        let footer = palette.footer();
         let frame = PaletteFrame {
             layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(&palette.query),
@@ -9396,11 +9396,10 @@ fn rasterize_frame(
                     |panel| panel.scroll,
                 ),
                 detail: settings_detail.as_ref(),
-                footer: if host.settings.is_some() {
-                    "↑/↓ rows · ←/→ section or value · Enter edit/reset · Escape back"
-                } else {
-                    "Enter select · Esc close · ↑↓ move"
-                },
+                footer: host.settings.as_ref().map_or(
+                    "Enter select · Esc close · ↑↓ move",
+                    settings::Panel::footer,
+                ),
             };
             paint_palette_overlay(
                 &host.font,
@@ -9426,7 +9425,7 @@ fn rasterize_frame(
         }
         host.palette_layout = Some(layout);
     }
-    // `+` / save_space: modal name prompt over the panes (PT-123). The
+    // `+` / save_space: modal name prompt over the panes. The
     // rail's inline editor is for renames; a new space asks first.
     let painted_save = if let Some(edit) = host
         .space_rail
@@ -9538,7 +9537,7 @@ fn rasterize_frame(
             &laid,
         );
     }
-    // Visual bell (PT-39): invert the whole frame while the flash is lit.
+    // Visual bell: invert the whole frame while the flash is lit.
     // A post-pass keeps every painter above unaware of the flash, and works
     // identically on the softbuffer and wgpu present paths.
     if host
@@ -9576,7 +9575,7 @@ impl App {
         Self::refit_geom(host, physical, None);
     }
 
-    /// PT-124: queue a font reload at a new compositor scale factor. The
+    /// Queue a font reload at a new compositor scale factor. The
     /// current font remains active until the loaded metrics and grid can swap
     /// together; the following `Resized` event still refits the current font.
     fn refit_font_for_scale(host: &mut HostState, scale_factor: f64) {
@@ -9757,7 +9756,7 @@ impl App {
         }
         let toasts = host.mux.take_pending_toasts();
         // Writer-death chips are not BEL. Show them even when bell_toaster is
-        // off (PT-119). Linger still uses bell_toaster_ms.
+        // off. Linger still uses bell_toaster_ms.
         if apply_write_fail_toasts(
             &mut host.bell_toasts,
             toasts,
@@ -9831,7 +9830,7 @@ impl App {
         }
         let active = host.mux.active_count();
         if prior_panes != host.mux.pane_count() || prior_tabs != host.mux.tab_count() {
-            // Tab records stay (PT-68). Persist only the new selection.
+            // Tab records stay. Persist only the new selection.
             persist_attach_selection(host);
             Self::refit_geom(host, host.window.inner_size(), Some("pane exit"));
         }
@@ -10009,7 +10008,7 @@ fn begin_tab_rename(host: &mut HostState, index: Option<usize>) {
     session_prompt::rename_local_tab(host, window, title);
 }
 
-/// Edit the focused pane's title in the tab chip (PT-148). Commit stores it
+/// Edit the focused pane's title in the tab chip. Commit stores it
 /// locally and, for an attach pane, runs `pmux rename-pane SESSION TITLE`.
 fn begin_pane_rename(host: &mut HostState) {
     let index = host
@@ -10436,8 +10435,8 @@ fn apply_windows_adoptions(host: &mut HostState, adoptions: &[attach_adopt::Adop
 }
 
 /// Once a second: mark panes whose shell runs a nested `pmux-attach` on
-/// this host's socket, and unmark adopted panes whose attach exited
-/// (PT-210). Without the mark, `pmux new` / `pmux attach` typed into a
+/// this host's socket, and unmark adopted panes whose attach exited.
+/// Without the mark, `pmux new` / `pmux attach` typed into a
 /// pane left the tab cache empty, `pmux space save` recorded no tabs, and
 /// `space open` fanned the sessions out one tab per session.
 ///
@@ -10678,7 +10677,7 @@ const fn may_write_shared_cache(cache_writer: bool) -> bool {
     cache_writer
 }
 
-/// Idle wake cadence for the registered host's cache poll (PT-171).
+/// Idle wake cadence for the registered host's cache poll.
 const CACHE_POLL_HEARTBEAT: Duration = Duration::from_secs(1);
 
 fn cache_stamp(path: &Path) -> Option<(SystemTime, u64)> {
@@ -10686,7 +10685,7 @@ fn cache_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// Child-exit must not drop tab records (PT-68). Update only the selection.
+/// Child-exit must not drop tab records. Update only the selection.
 fn persist_attach_selection(host: &mut HostState) {
     if host.restore_prompt.is_some() || host.space_opens.blocks_persist() {
         return;
@@ -11163,7 +11162,7 @@ fn pmux_capture_command() -> std::process::Command {
 /// picks. A bare launch (Dock, Finder, a recorder, `prismattyc-host` from a
 /// shell) therefore registers, acks, and opens spaces on the default
 /// instance instead of silently doing nothing, which let `pmux space open`
-/// spawn a second host beside a live one (PT-171).
+/// spawn a second host beside a live one.
 fn host_mux_socket() -> Option<PathBuf> {
     resolve_host_socket(std::env::var_os("PMUX_SOCKET"), || {
         prismattyc_mux::default_socket_path("default")
@@ -11242,7 +11241,7 @@ fn space_open_cli_args(name: &str, mode: SpaceOpenMode) -> Vec<String> {
 }
 
 /// Open a saved space in THIS host: `pmux space open NAME --no-attach`
-/// regroups the live tabs through the attach-tabs cache (PT-65) and the
+/// regroups the live tabs through the attach-tabs cache and the
 /// poll picks the new arrangement up. Only an applied layout sets the chip.
 fn open_space_from_host(host: &mut HostState, name: &str, mode: SpaceOpenMode) {
     if !host.space_opens.blocks_persist()
@@ -15238,7 +15237,7 @@ fn tab_strip_visible(mode: config::TabStripMode, tab_count: usize, multi_pane: b
     }
 }
 
-/// What a strip drag is holding (PT-79).
+/// What a strip drag is holding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DragSubject<'a> {
     Tab(&'a str),
@@ -15316,7 +15315,7 @@ fn drag_toast_label(host: &HostState, stride: usize) -> Option<String> {
     Some(format!(" {subject} {} ", drag_toast_target(hit, &titles)))
 }
 
-/// Pixels on each side of a pane gap that still grab the divider (PT-133).
+/// Pixels on each side of a pane gap that still grab the divider.
 const DIVIDER_SLOP_PX: usize = 3;
 
 fn pointer_cells(host: &HostState) -> Option<(usize, usize)> {
@@ -18836,7 +18835,7 @@ fn window_title(mux: &mux::MuxRuntime, show_tabs: bool) -> String {
 }
 
 /// `rail_longest_cells` is the longest saved space name; it sizes the chips
-/// when `space_rail_chip_cols` is 0 (auto, PT-123).
+/// when `space_rail_chip_cols` is 0 (auto).
 fn host_geom(
     font: &FontMetrics,
     multi_pane: bool,
@@ -19087,13 +19086,13 @@ enum MuxCommand {
     Split(prismattyc_mux::Axis),
     Close,
     Focus(mux::FocusDirection),
-    /// tmux `swap-pane` with the neighbour `delta` slots away (PT-125).
+    /// tmux `swap-pane` with the neighbour `delta` slots away.
     SwapPane(i32),
-    /// tmux `rotate-window` by `delta` slots (PT-125).
+    /// tmux `rotate-window` by `delta` slots.
     RotatePanes(i32),
-    /// tmux `last-pane` (PT-127).
+    /// tmux `last-pane`.
     FocusLastPane,
-    /// tmux `last-window` (PT-127).
+    /// tmux `last-window`.
     LastTab,
     /// Cycle focused-pane border through brand spectrum colors.
     CycleFocusBorder,
@@ -19106,9 +19105,9 @@ enum MuxCommand {
     /// Arrange single/split/2×2 (issue #107): grow spawns empty shells,
     /// shrink zooms the focused pane and never closes one.
     Arrange(mux::ArrangeTarget),
-    /// Retile existing panes (PT-70). Does not spawn or close.
+    /// Retile existing panes. Does not spawn or close.
     Preset(mux::LayoutPreset),
-    /// Toggle the focused pane's client-local zoom (PT-57).
+    /// Toggle the focused pane's client-local zoom.
     ZoomPane,
     /// Float the focused pane, or dock the floating one.
     FloatPane,
@@ -19123,13 +19122,13 @@ enum MuxCommand {
     PrevTab,
     SelectTab(usize),
     MovePaneToTab(i32),
-    /// Extract the focused pane into a new tab (PT-131).
+    /// Extract the focused pane into a new tab.
     BreakPane,
-    /// Join the focused pane into the previous tab (PT-131).
+    /// Join the focused pane into the previous tab.
     JoinPane,
     MoveTab(i32),
     RenameTab,
-    /// Edit the focused pane title (PT-148).
+    /// Edit the focused pane title.
     RenamePane,
     /// Leave the current mux session view. Last tab exits the host.
     Detach,
@@ -20678,7 +20677,7 @@ fn walkthrough_band(host: &HostState) -> Option<walkthrough::CaptionBand> {
     Some(band)
 }
 
-/// Box step (PT-295): write caption index and control rects when
+/// Box step: write caption index and control rects when
 /// `PRISMATTYC_WALKTHROUGH_DUMP` is set. Overwritten each layout.
 fn dump_walkthrough_caption(host: &HostState, band: &walkthrough::CaptionBand) {
     let Some(path) = std::env::var_os("PRISMATTYC_WALKTHROUGH_DUMP") else {
@@ -21450,7 +21449,7 @@ fn space_json_exists_in(dir: &Path, name: &str) -> bool {
 }
 
 /// `$PMUX_SPACE` when that space file still exists. A deleted name is
-/// dropped so attach children do not inherit a zombie label (PT-205).
+/// dropped so attach children do not inherit a zombie label.
 fn live_env_space() -> Option<String> {
     let name = std::env::var("PMUX_SPACE")
         .ok()
@@ -21738,7 +21737,7 @@ fn clear_guest_alt_selection_for_key(
     had
 }
 
-/// PT-124: effective font pixel size at a compositor scale factor, clamped
+/// Effective font pixel size at a compositor scale factor, clamped
 /// to the same floor used at window open and config reload.
 fn scaled_font_px(base_px: f32, scale_factor: f64) -> f32 {
     (base_px * scale_factor as f32).max(10.0)
@@ -21961,7 +21960,7 @@ fn palette_recent_path() -> Option<PathBuf> {
 }
 
 /// Remember an action for the palette's RECENT section and persist it.
-/// Called for every dispatched action, palette or chord (PT-92).
+/// Called for every dispatched action, palette or chord.
 fn record_recent(host: &mut HostState, action: keybind::Action) {
     if !palette::push_recent(&mut host.palette_recent, action) {
         return;
@@ -22914,6 +22913,9 @@ impl ApplicationHandler<UserAction> for App {
             return;
         }
 
+        if self.touch_as_click(event_loop, id, &event) {
+            return;
+        }
         if self.route_pointer_to_overlays(event_loop, id, &event) {
             return;
         }
@@ -23241,7 +23243,7 @@ fn main() -> Result<()> {
     #[cfg(unix)]
     prismattyc_mux::release_update::forward_installed("prismattyc-host")?;
     // Parse first so --help / --version / --write-config never create
-    // the default config path (PT-84 review).
+    // the default config path.
     let mut cli = Cli::parse(std::env::args().skip(1))?;
     if let Some(notice) = cli.removed_rich_notice() {
         eprintln!("{notice}");
@@ -25932,7 +25934,7 @@ mod tests {
         );
     }
 
-    /// PT-87/PT-203: request an alpha visual for transparency or native blur,
+    /// Request an alpha visual for transparency or native blur,
     /// so the default opaque path remains untouched.
     #[test]
     fn alpha_visual_is_requested_only_below_full_opacity() {
@@ -25970,7 +25972,7 @@ mod tests {
         }
     }
 
-    /// PT-124: font pixel size tracks the compositor scale factor and keeps
+    /// Font pixel size tracks the compositor scale factor and keeps
     /// the 10px floor shared with window open / config reload.
     #[test]
     fn scaled_font_px_tracks_scale_with_floor() {
@@ -25996,7 +25998,7 @@ mod tests {
         );
     }
 
-    /// PT-87: a dimmed pane's default background is more translucent than the
+    /// A dimmed pane's default background is more translucent than the
     /// focused pane's, so more desktop shows through it.
     #[test]
     fn pane_opacity_scales_the_window_alpha() {
@@ -27017,7 +27019,7 @@ mod tests {
             "remote chip is top-right; mail letter is top-left"
         );
 
-        // PT-190 title notice and attention badges live in the tab strip.
+        // The title notice and attention badges live in the tab strip.
         let title_notice = (content_x, 0, content_w, tab_h);
         let attention = (content_w.saturating_sub(12), 2, 6, 6);
         assert!(chip.1 >= guest_y);
@@ -30621,7 +30623,7 @@ session mail (id 15)
         );
     }
 
-    /// PT-171: a bare launch resolves the default instance instead of
+    /// A bare launch resolves the default instance instead of
     /// giving up; a set `PMUX_SOCKET` wins; an empty one is ignored.
     #[test]
     fn host_socket_resolves_env_then_default() {

@@ -1,4 +1,4 @@
-//! PT-114 state snapshots are pure, versioned DTOs with validated imports.
+//! State snapshots are pure, versioned DTOs with validated imports.
 
 use prismattyc_emulator::{Emulator, EmulatorStateV1, StateError, EMULATOR_STATE_FORMAT_VERSION};
 
@@ -173,7 +173,7 @@ fn ten_thousand_scrollback_snapshot_stays_compact() {
     }
     let state = emulator.export_state().expect("fixture ends at boundary");
     let encoded = serde_json::to_vec(&state).expect("state serializes");
-    println!("compact PT-114 snapshot: {} bytes", encoded.len());
+    println!("compact state snapshot: {} bytes", encoded.len());
     assert!(
         encoded.len() < 4 * 1024 * 1024,
         "compact snapshot is {} bytes",
@@ -316,7 +316,7 @@ fn last_column_wide_clusters_round_trip() {
 #[test]
 fn import_rejects_unknown_format_version() {
     let mut emulator = Emulator::new(COLS, ROWS, SCROLLBACK);
-    emulator.feed(b"PT-114");
+    emulator.feed(b"snapshot");
     let mut state = emulator.export_state().expect("ground state");
     state.format_version = EMULATOR_STATE_FORMAT_VERSION + 1;
     assert!(matches!(

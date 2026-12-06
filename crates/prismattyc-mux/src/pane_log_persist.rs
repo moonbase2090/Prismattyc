@@ -1,4 +1,4 @@
-//! Persist pane-log snapshot + tail next to `mail.db` (PT-115).
+//! Persist pane-log snapshot + tail next to `mail.db`.
 //!
 //! The file is instance-keyed (`pane-log-<instance>.json`). Restore matches
 //! session name and pane index, not pane slot order.
@@ -945,13 +945,13 @@ mod tests {
     fn codec_mismatch_is_a_reset() {
         let file = PersistFile {
             format: PERSIST_FORMAT,
-            codec: "pt-114-v1".into(),
+            codec: "other-codec-v1".into(),
             panes: Vec::new(),
         };
         assert_eq!(
             file.validate(PERSIST_FORMAT, ReplayCodec.id()),
             Err(RestoreFail::CodecMismatch {
-                found: "pt-114-v1".into()
+                found: "other-codec-v1".into()
             })
         );
         let replay = PersistFile::from_panes(Vec::new(), ReplayCodec.id());

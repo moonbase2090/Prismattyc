@@ -3,6 +3,31 @@
 use super::*;
 
 impl App {
+    /// A finger tap on Linux becomes the left click it stands for, sent back through
+    /// `window_event`, so it takes every click path a mouse does. True when the event was a touch
+    /// this handled.
+    pub(super) fn touch_as_click(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: &WindowEvent,
+    ) -> bool {
+        // A finger tap is handled as the left click it stands for, through every click path below.
+        // On Linux (Wayland and X11) a touchscreen sends no mouse buttons of its own. Other
+        // systems keep their touch handling as it is.
+        let (true, WindowEvent::Touch(touch)) = (cfg!(target_os = "linux"), event) else {
+            return false;
+        };
+        let Some(host) = self.windows.get_mut(&id) else {
+            return true;
+        };
+        let slop = touch_tap::TAP_SLOP * host.window.scale_factor();
+        for click in host.touch_tap.on_touch(touch, slop) {
+            self.window_event(event_loop, id, click);
+        }
+        true
+    }
+
     pub(super) fn on_redraw_requested(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         // Drain on the paint path so a child-EOF wake that only
         // produced a redraw still runs the exit cascade.

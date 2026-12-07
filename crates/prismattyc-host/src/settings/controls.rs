@@ -218,7 +218,7 @@ fn timing(key: &str) -> &'static str {
 
 pub(super) fn catalog() -> Vec<Control> {
     let mut rows = vec![
-        row(Section::Appearance, "settings_panel", Kind::Bool),
+        row(Section::Advanced, "settings_panel", Kind::Bool),
         row(Section::Appearance, "tab_strip", choice("tab_strip")),
         row(Section::Input, "link_click", choice("link_click")),
         row(Section::Input, "async_paste", Kind::Bool),
@@ -231,7 +231,11 @@ pub(super) fn catalog() -> Vec<Control> {
         row(Section::Layout, "sidebar_harness_icons", Kind::Bool),
         row(Section::Advanced, "render_timer", choice("render_timer")),
         row(Section::Advanced, "renderer", choice("renderer")),
-        row(Section::Advanced, "macos_present", Kind::Text),
+        row(
+            Section::Advanced,
+            "macos_present",
+            Kind::Choice(vec!["tiles".into(), "iosurface".into()]),
+        ),
         row(
             Section::Advanced,
             "pty_drain_budget_ms",

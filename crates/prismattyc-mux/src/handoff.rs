@@ -113,6 +113,10 @@ pub(crate) struct PaneHandoff {
     pub resume_record: Option<ResumeRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resume_times: BTreeMap<u32, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resume_distrust: Option<crate::program_resume::Distrust>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) resume_distrust_noted: bool,
 }
 
 /// pmuxd prints a [`ProbeReply`] as JSON and exits when started with this

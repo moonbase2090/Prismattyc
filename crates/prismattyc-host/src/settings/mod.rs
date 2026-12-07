@@ -106,6 +106,7 @@ pub(super) struct Panel {
     controls: Vec<Control>,
     section: usize,
     query: String,
+    search_row: usize,
     remembered: Vec<usize>,
     focus: Focus,
     pending: Option<Receiver<std::result::Result<crate::config_document::Receipt, String>>>,
@@ -143,6 +144,7 @@ impl Panel {
             controls: controls::catalog(),
             section: 0,
             query: String::new(),
+            search_row: 0,
             remembered: vec![0; Section::ALL.len()],
             focus: Focus::Sections,
             pending: None,
@@ -218,6 +220,19 @@ impl Panel {
 
     fn is_searching(&self) -> bool {
         !self.query.trim().is_empty()
+    }
+
+    fn restore_row_focus(&self) -> Focus {
+        if self.is_searching() {
+            let count = self.row_count();
+            if count == 0 {
+                Focus::Sections
+            } else {
+                Focus::Rows(self.search_row.min(count.saturating_sub(1)))
+            }
+        } else {
+            Focus::Rows(self.remembered[self.section])
+        }
     }
 
     fn search_indices(&self) -> Vec<usize> {
@@ -923,7 +938,9 @@ impl Panel {
             _ if searching => {
                 let count = self.row_count();
                 if count > 0 {
-                    self.focus = Focus::Rows(index.min(count.saturating_sub(1)));
+                    let clamped = index.min(count.saturating_sub(1));
+                    self.search_row = clamped;
+                    self.focus = Focus::Rows(clamped);
                 }
             }
             _ => {
@@ -1057,9 +1074,17 @@ impl Panel {
     ) -> bool {
         let focus = std::mem::replace(&mut self.focus, Focus::Sections);
         if !matches!(focus, Focus::Editing(_)) {
+            if action == Some("cancel") && !self.query.is_empty() {
+                self.query.clear();
+                self.scroll = 0;
+                self.search_row = 0;
+                self.focus = Focus::Sections;
+                return false;
+            }
             if text == Some("delete_back") && !self.query.is_empty() {
                 self.query.pop();
                 self.scroll = 0;
+                self.search_row = 0;
                 self.focus = if self.is_searching() {
                     Focus::Rows(0)
                 } else {
@@ -1068,20 +1093,27 @@ impl Panel {
                 return false;
             }
             if action.is_none() && !mods.control_key() && !mods.super_key() && !mods.alt_key() {
-                if let Key::Character(value) = key {
-                    let typed: String = value.chars().filter(|ch| !ch.is_control()).collect();
-                    if !typed.is_empty() {
-                        if self.query.len() + typed.len() <= 256 {
-                            self.query.push_str(&typed);
-                        }
-                        self.scroll = 0;
-                        self.focus = if self.is_searching() {
-                            Focus::Rows(0)
-                        } else {
-                            Focus::Sections
-                        };
-                        return false;
+                let typed: Option<String> = match key {
+                    Key::Character(value) => {
+                        let filtered: String =
+                            value.chars().filter(|ch| !ch.is_control()).collect();
+                        (!filtered.is_empty()).then_some(filtered)
                     }
+                    Key::Named(NamedKey::Space) => Some(" ".into()),
+                    _ => None,
+                };
+                if let Some(typed) = typed {
+                    if self.query.len() + typed.len() <= 256 {
+                        self.query.push_str(&typed);
+                    }
+                    self.scroll = 0;
+                    self.search_row = 0;
+                    self.focus = if self.is_searching() {
+                        Focus::Rows(0)
+                    } else {
+                        Focus::Sections
+                    };
+                    return false;
                 }
             }
             if self.is_searching() {
@@ -1091,18 +1123,24 @@ impl Panel {
                 };
                 let row_count = self.row_count();
                 let clamped = row.min(row_count.saturating_sub(1));
+                self.search_row = clamped;
                 self.focus = Focus::Rows(clamped);
                 match action {
                     Some("cancel") => {
                         self.query.clear();
                         self.scroll = 0;
+                        self.search_row = 0;
                         self.focus = Focus::Sections;
                     }
                     Some("up") => {
-                        self.focus = Focus::Rows(clamped.saturating_sub(1));
+                        let next = clamped.saturating_sub(1);
+                        self.search_row = next;
+                        self.focus = Focus::Rows(next);
                     }
                     Some("down") => {
-                        self.focus = Focus::Rows((clamped + 1).min(row_count.saturating_sub(1)));
+                        let next = (clamped + 1).min(row_count.saturating_sub(1));
+                        self.search_row = next;
+                        self.focus = Focus::Rows(next);
                     }
                     Some(step @ ("left" | "right")) if self.pending.is_none() => {
                         if let Some(index) = self.control_at(clamped) {
@@ -1498,7 +1536,7 @@ impl Panel {
                         .durability_warning
                         .map(|warning| format!("Saved; durability warning: {warning}"))
                         .unwrap_or_else(|| "Saved. Live options reload automatically.".into());
-                    self.focus = Focus::Rows(self.remembered[self.section]);
+                    self.focus = self.restore_row_focus();
                     if self.refresh_pending {
                         self.refresh_pending = false;
                         self.refresh();
@@ -1946,7 +1984,7 @@ impl Panel {
                 editor.cursor = EditorFocus::Row(row);
                 match action {
                     Some("cancel") => {
-                        self.focus = Focus::Rows(self.remembered[self.section]);
+                        self.focus = self.restore_row_focus();
                         self.notice.clear();
                     }
                     Some("up") => editor.cursor = EditorFocus::Row(row.saturating_sub(1)),
@@ -2113,7 +2151,7 @@ impl Panel {
                 self.notice = "Reloaded; draft discarded".into();
             }
             Command::Cancel => {
-                self.focus = Focus::Rows(self.remembered[self.section]);
+                self.focus = self.restore_row_focus();
                 self.notice.clear();
             }
         }

@@ -2571,3 +2571,104 @@ fn settings_panel_lives_in_advanced_and_macos_present_cycles_choices() {
     fixture.settle();
     assert_eq!(fixture.panel.config.macos_present.as_deref(), Some("tiles"));
 }
+
+#[test]
+fn live_search_accepts_named_space_for_multi_term_queries_and_clears_whitespace_on_escape() {
+    let mut fixture = Fixture::new("");
+    for ch in "focus".chars() {
+        fixture.panel.input_key(
+            &Key::Character(ch.to_string().into()),
+            ModifiersState::empty(),
+            false,
+        );
+    }
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Space), ModifiersState::empty(), false);
+    for ch in "border".chars() {
+        fixture.panel.input_key(
+            &Key::Character(ch.to_string().into()),
+            ModifiersState::empty(),
+            false,
+        );
+    }
+    assert_eq!(fixture.panel.query(), Some("focus border"));
+    let (_, rows) = fixture.panel.rows();
+    assert!(
+        rows.iter().any(|row| row.name == "Focus border"),
+        "multi-word query typed with NamedKey::Space must match Focus border"
+    );
+
+    // Clear with Escape, then type only spaces: Escape must clear the whitespace query
+    // rather than closing Full Settings.
+    assert_eq!(
+        fixture.panel.input_key(
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty(),
+            false
+        ),
+        InputResult::Consumed
+    );
+    assert_eq!(fixture.panel.query(), Some(""));
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Space), ModifiersState::empty(), false);
+    assert_eq!(fixture.panel.query(), Some(" "));
+    assert_eq!(
+        fixture.panel.input_key(
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty(),
+            false
+        ),
+        InputResult::Consumed
+    );
+    assert_eq!(fixture.panel.query(), Some(""));
+}
+
+#[test]
+fn search_focus_stays_on_active_match_after_cycling_and_canceling_editor() {
+    let mut fixture = Fixture::new("");
+    // Browse deep into Appearance so remembered[0] is larger than a single-match search result.
+    fixture.panel.select(9);
+    assert!(fixture.panel.remembered[0] >= 8);
+
+    // Search for a single boolean setting, then toggle it directly.
+    for ch in "reduced_motion".chars() {
+        fixture.panel.input_key(
+            &Key::Character(ch.to_string().into()),
+            ModifiersState::empty(),
+            false,
+        );
+    }
+    let (_, rows) = fixture.panel.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Reduced motion");
+    assert_eq!(fixture.panel.selected(), 0);
+
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    assert_eq!(
+        fixture.panel.selected(),
+        0,
+        "settling a save while searching must keep focus on the active search match"
+    );
+    assert_eq!(fixture.panel.detail().unwrap().config_key, "reduced_motion");
+
+    // Open the editor with Shift+Enter, then cancel with Escape: focus must stay on row 0.
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Enter), ModifiersState::SHIFT, false);
+    fixture.panel.input_key(
+        &Key::Named(NamedKey::Escape),
+        ModifiersState::empty(),
+        false,
+    );
+    assert_eq!(
+        fixture.panel.selected(),
+        0,
+        "canceling an editor while searching must keep focus on the active search match"
+    );
+    assert_eq!(fixture.panel.detail().unwrap().config_key, "reduced_motion");
+}

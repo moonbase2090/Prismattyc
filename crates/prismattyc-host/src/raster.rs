@@ -3838,9 +3838,6 @@ fn palette_filter_chips(
             chip_x = start_x;
             chip_y = chip_y.saturating_add(row_step);
         }
-        if chip_x.saturating_add(chip_width) > limit_x && row >= max_rows {
-            break;
-        }
         chips.push(PaletteLaidChip {
             index,
             x: chip_x,

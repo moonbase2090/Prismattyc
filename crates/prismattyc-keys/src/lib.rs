@@ -1682,7 +1682,7 @@ pub fn default_when(action: Action) -> &'static str {
 fn platform_default_chords(action: Action, mac_platform: bool) -> Vec<&'static str> {
     if mac_platform {
         match action {
-            Action::OpenConfig => return vec!["super+,"],
+            Action::FullSettings => return vec!["super+,"],
             Action::FocusLeft => return vec!["ctrl+alt+left"],
             Action::FocusRight => return vec!["ctrl+alt+right"],
             _ => {}

@@ -88,8 +88,11 @@ struct EditorRow {
 pub(super) enum InputResult {
     Consumed,
     Close,
+    OpenConfig,
     Paste,
 }
+
+const OPEN_CONFIG_LABEL: &str = "Open config.toml in editor";
 
 enum StopConfirmation {
     Counting(Receiver<Option<usize>>),
@@ -120,6 +123,7 @@ pub(super) struct Panel {
     server_busy: bool,
     server_socket: Option<PathBuf>,
     server_request: Option<CardAction>,
+    open_config_requested: bool,
     stop_confirmation: Option<StopConfirmation>,
     /// Live (sessions, Spaces) from the host's snapshot cache while the
     /// server runs. `None` hides the counts.
@@ -158,6 +162,7 @@ impl Panel {
             server_busy: false,
             server_socket: None,
             server_request: None,
+            open_config_requested: false,
             stop_confirmation: None,
             live: None,
             scroll: 0,
@@ -178,6 +183,7 @@ impl Panel {
                         .iter()
                         .map(|section| section.label().to_owned()),
                 )
+                .chain(std::iter::once(OPEN_CONFIG_LABEL.to_owned()))
                 .max_by_key(|label| crate::raster::text_cells(label))
                 .unwrap_or_default()
         })
@@ -315,14 +321,23 @@ impl Panel {
             .copied()
     }
 
+    fn open_config_row(&self) -> Option<usize> {
+        (Section::ALL[self.section] != Section::Plugins)
+            .then(|| self.indices().len() + self.control_offset())
+    }
+
     fn row_count(&self) -> usize {
         if self.is_searching() {
             self.search_indices().len()
         } else if Section::ALL[self.section] == Section::Plugins {
             self.plugins.action_count()
         } else {
-            self.indices().len() + self.control_offset()
+            self.indices().len() + self.control_offset() + 1
         }
+    }
+
+    pub fn take_open_config_request(&mut self) -> bool {
+        std::mem::take(&mut self.open_config_requested)
     }
 
     fn server_rows(&self, rows: &mut Vec<PaletteRow>) {
@@ -715,6 +730,15 @@ impl Panel {
                 if let Some(index) = self.control_at(*row) {
                     return Some(self.control_detail(&self.controls[index]));
                 }
+                if self.open_config_row() == Some(*row) {
+                    return Some(PaletteDetail {
+                        name: OPEN_CONFIG_LABEL.into(),
+                        text: "Open config.toml in $VISUAL or $EDITOR for raw TOML edits.".into(),
+                        chords: String::new(),
+                        config_key: "open_config".into(),
+                        meta_line: Some("Enter opens editor · Esc back · key: open_config".into()),
+                    });
+                }
                 if *row == 0 {
                     if let Some(action) = self.mux_action() {
                         let (name, text) = match action {
@@ -817,6 +841,11 @@ impl Panel {
             )
             .with_swatches(swatches)
         }));
+        rows.push(PaletteRow::plain(
+            OPEN_CONFIG_LABEL.into(),
+            "Edit config.toml directly in your editor".into(),
+            "Open".into(),
+        ));
         rows
     }
 
@@ -1049,7 +1078,11 @@ impl Panel {
         if text_focus && actions.1 == Some("paste") {
             InputResult::Paste
         } else if self.key_resolved(key, mods, repeat, actions) {
-            InputResult::Close
+            if std::mem::take(&mut self.open_config_requested) {
+                InputResult::OpenConfig
+            } else {
+                InputResult::Close
+            }
         } else {
             InputResult::Consumed
         }
@@ -1227,7 +1260,10 @@ impl Panel {
                         }
                     }
                     Some(how @ ("activate" | "edit")) if self.pending.is_none() => {
-                        if let Some(action) = self.mux_action().filter(|_| row == 0) {
+                        if self.open_config_row() == Some(row) {
+                            self.open_config_requested = true;
+                            return true;
+                        } else if let Some(action) = self.mux_action().filter(|_| row == 0) {
                             self.activate_server(action);
                         } else if let Some(index) = self.control_at(row) {
                             if how == "edit" || !self.controls[index].kind.cycles_on_enter() {
@@ -2434,18 +2470,23 @@ pub(super) fn select_section(host: &mut crate::HostState, section: usize) {
     host.window.request_redraw();
 }
 
-pub(super) fn activate(host: &mut crate::HostState, index: usize) -> bool {
-    let Some(panel) = host.settings.as_mut() else {
-        return false;
-    };
+pub(super) fn activate(host: &mut crate::HostState, index: usize) -> Option<crate::Dispatch> {
+    let panel = host.settings.as_mut()?;
     panel.activate(index);
-    if let Some(menu) = host.context_menu.as_mut() {
+    let open_config = panel.take_open_config_request();
+    if open_config {
+        crate::close_context_menu(host);
+    } else if let Some(menu) = host.context_menu.as_mut() {
         menu.selected = panel.selected();
     }
     follow_up(host);
     host.dirty = true;
     host.window.request_redraw();
-    true
+    Some(if open_config {
+        crate::Dispatch::OpenConfig
+    } else {
+        crate::Dispatch::Handled
+    })
 }
 
 pub(super) fn follow_up(host: &mut crate::HostState) {
@@ -2485,10 +2526,11 @@ fn default_actions(
     )
 }
 
-pub(super) fn handle_key(host: &mut crate::HostState, event: &winit::event::KeyEvent) -> bool {
-    if host.settings.is_none() {
-        return false;
-    }
+pub(super) fn handle_key(
+    host: &mut crate::HostState,
+    event: &winit::event::KeyEvent,
+) -> Option<crate::Dispatch> {
+    host.settings.as_ref()?;
     let logical = crate::palette::typed_character_key(
         &crate::overlay_key(event),
         &event.logical_key,
@@ -2499,21 +2541,21 @@ pub(super) fn handle_key(host: &mut crate::HostState, event: &winit::event::KeyE
         crate::overlay_action(host, crate::keybind::Context::Settings, event),
         crate::text_action(host, event),
     );
-    let Some(panel) = host.settings.as_mut() else {
-        return false;
-    };
-    let close = match panel.input_key_resolved(&logical, host.modifiers, event.repeat, actions) {
-        InputResult::Paste => {
-            if let Ok(text) =
-                crate::clipboard_open::open().and_then(|mut clipboard| clipboard.get_text())
-            {
-                panel.paste(&text);
+    let panel = host.settings.as_mut()?;
+    let (close, dispatch) =
+        match panel.input_key_resolved(&logical, host.modifiers, event.repeat, actions) {
+            InputResult::Paste => {
+                if let Ok(text) =
+                    crate::clipboard_open::open().and_then(|mut clipboard| clipboard.get_text())
+                {
+                    panel.paste(&text);
+                }
+                (false, crate::Dispatch::Handled)
             }
-            false
-        }
-        InputResult::Close => true,
-        InputResult::Consumed => false,
-    };
+            InputResult::Close => (true, crate::Dispatch::Handled),
+            InputResult::OpenConfig => (true, crate::Dispatch::OpenConfig),
+            InputResult::Consumed => (false, crate::Dispatch::Handled),
+        };
     if close {
         crate::close_context_menu(host);
     } else if let Some(menu) = host.context_menu.as_mut() {
@@ -2522,7 +2564,7 @@ pub(super) fn handle_key(host: &mut crate::HostState, event: &winit::event::KeyE
     follow_up(host);
     host.dirty = true;
     host.window.request_redraw();
-    true
+    Some(dispatch)
 }
 
 pub(super) fn poll(host: &mut crate::HostState) {

@@ -405,7 +405,13 @@ impl App {
             handle_space_name_key(host, event);
             return true;
         }
-        settings::handle_key(host, event) || ime_blocks_host_keyboard(&host.preedit)
+        if let Some(dispatch) = settings::handle_key(host, event) {
+            if dispatch == Dispatch::OpenConfig {
+                let _ = self.event_proxy.send_event(UserAction::OpenConfig);
+            }
+            return true;
+        }
+        ime_blocks_host_keyboard(&host.preedit)
     }
 
     /// A key for the transparency panel, the folder picker, the command palette or a context

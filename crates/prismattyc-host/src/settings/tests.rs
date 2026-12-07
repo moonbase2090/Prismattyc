@@ -611,6 +611,7 @@ fn enter_cycles_every_finite_choice_and_persists_immediately() {
         ("layout", &["bars", "sidebar"]),
         ("render_timer", &["off", "osd", "log", "both"]),
         ("renderer", &["gpu", "cpu"]),
+        ("macos_present", &["tiles", "iosurface"]),
         ("focus_border_animation", &["none", "light-cycle"]),
         ("space_rail", &["bottom", "left", "top", "right", "off"]),
         ("session_naming", &["ask", "auto", "blank"]),
@@ -2443,4 +2444,130 @@ fn live_search_matches_labels_toml_keys_and_keybindings_across_all_sections() {
     fixture.panel.select_section(1);
     assert_eq!(fixture.panel.query(), Some(""));
     assert_eq!(fixture.panel.rows().0, "SETTINGS — Fonts (2 / 14)");
+}
+
+#[test]
+fn settings_panel_lives_in_advanced_and_macos_present_cycles_choices() {
+    let mut fixture = Fixture::new("");
+    // Appearance row 1 is Tab strip, not Settings panel.
+    let (app_header, app_rows) = fixture.panel.rows();
+    assert_eq!(app_header, "SETTINGS — Appearance (1 / 14)");
+    assert_ne!(app_rows[1].name, "Settings panel");
+    assert_eq!(app_rows[1].name, "Tab strip");
+    assert!(
+        !app_rows.iter().any(|row| row.name == "Settings panel"),
+        "settings_panel must not appear in Appearance"
+    );
+
+    // Paint Appearance after relocation for screenshot proof.
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let (width, height) = (1280usize, 800usize);
+    fixture.panel.select(1);
+    let app_detail = fixture.panel.detail().unwrap();
+    let app_sections = [crate::PaletteSection {
+        header: &app_header,
+        subtitle: "",
+        rows: &app_rows,
+    }];
+    let app_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &app_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&app_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut app_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &app_frame,
+        crate::OverlaySurface::default(),
+        &mut app_pixels,
+        width,
+        height,
+    )
+    .expect("Appearance paints without settings_panel");
+    crate::overlay_fit_tests::write_png("after-appearance", &app_pixels, width, height);
+
+    // Switch to Advanced: both Settings panel and Macos present (Cycle) live here.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Advanced)
+        .expect("Advanced section");
+    let (adv_header, adv_rows) = fixture.panel.rows();
+    assert!(
+        adv_rows.iter().any(|row| row.name == "Settings panel"),
+        "settings_panel must appear in Advanced"
+    );
+    let macos_index = adv_rows
+        .iter()
+        .position(|row| row.name == "Macos present")
+        .expect("Macos present row in Advanced");
+    assert_eq!(
+        adv_rows[macos_index].chord_label, "Cycle",
+        "macos_present must be a Cycle choice, not free-form text"
+    );
+
+    // Select Macos present and paint Advanced for screenshot proof.
+    fixture.panel.select(macos_index);
+    let adv_detail = fixture.panel.detail().unwrap();
+    assert_eq!(adv_detail.config_key, "macos_present");
+    let adv_sections = [crate::PaletteSection {
+        header: &adv_header,
+        subtitle: "",
+        rows: &adv_rows,
+    }];
+    let adv_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &adv_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&adv_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut adv_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &adv_frame,
+        crate::OverlaySurface::default(),
+        &mut adv_pixels,
+        width,
+        height,
+    )
+    .expect("Advanced paints settings_panel and macos_present");
+    crate::overlay_fit_tests::write_png("after-advanced-macos-present", &adv_pixels, width, height);
+
+    // Pressing Enter cycles macos_present from tiles -> iosurface -> tiles without opening a text editor.
+    fixture
+        .panel
+        .key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    assert_eq!(
+        fixture.panel.config.macos_present.as_deref(),
+        Some("iosurface")
+    );
+    fixture
+        .panel
+        .key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    assert_eq!(fixture.panel.config.macos_present.as_deref(), Some("tiles"));
 }

@@ -5,6 +5,7 @@
 ### Changed
 
 - Graphite Command Palette filter chips now measure their pill width with proportional `Face::Regular` text width and center their labels tightly, long scrollable lists in the Command Palette and Full Settings now show a thin draggable scrollbar thumb, and short Full Settings sections such as **Fonts** and **Theme colors** now display a contextual live preview (font specimen or color swatches) above the detail card.
+- On macOS, `Cmd+,` and **Prismattyc → Settings…** now open Full Settings instead of spawning an external editor on `config.toml`. **Open config.toml in editor** is available inside Full Settings and via `open_config` in the command palette's **Settings** tab.
 - In Full Settings, `settings_panel` now lives under **Advanced** instead of row 1 of **Appearance** so pressing Enter on the first Appearance setting cannot disable Full Settings, and `macos_present` is now a Cycle choice (`tiles` or `iosurface`) instead of free-form text.
 
 ### Fixed

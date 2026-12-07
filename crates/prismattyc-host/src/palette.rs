@@ -264,6 +264,18 @@ impl PaletteRow {
     }
 }
 
+/// Contextual live preview shown above the detail card in short Full Settings sections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PalettePreview {
+    /// Monospace font specimen (for example `0O 1Il {} [] != ->`).
+    FontSpecimen { label: String, specimen: String },
+    /// Live color swatch strip (for example theme colors or 16 ANSI palette colors).
+    ColorSwatches {
+        label: String,
+        swatches: Vec<([u8; 3], String)>,
+    },
+}
+
 /// Detail box for the selected row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteDetail {
@@ -274,6 +286,8 @@ pub struct PaletteDetail {
     /// When set, painted directly as the metadata line in the detail card
     /// instead of formatting `chords` and `config_key` as a keybinding line.
     pub meta_line: Option<String>,
+    /// Optional contextual live preview rendered in the open area above the detail card.
+    pub preview: Option<PalettePreview>,
 }
 
 /// What the palette shows for the current query, chip, and recents.
@@ -321,6 +335,7 @@ impl PaletteView {
             chords,
             config_key: row.entry.config_key(),
             meta_line: None,
+            preview: None,
         })
     }
 }

@@ -13,7 +13,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::config;
 use crate::config_document::{Change, Destination, Edit};
-use crate::palette::{PaletteDetail, PaletteRow, StatusTone};
+use crate::palette::{PaletteDetail, PaletteRow, RowControl, StatusTone};
 use crate::server_state::{CardAction, ServerState};
 use controls::{Control, Kind, Section};
 
@@ -667,18 +667,80 @@ impl Panel {
             let control = &self.controls[index];
             let (value, swatches) =
                 self.effective_display(control, &theme, &keymap, &default_keymap);
-            PaletteRow::plain(
-                control.label.clone(),
-                value,
+            let (chord_label, affordance) = self.row_control(control);
+            PaletteRow::plain(control.label.clone(), value, chord_label)
+                .with_swatches(swatches)
+                .with_control(affordance)
+        }));
+        rows
+    }
+
+    fn row_control(&self, control: &Control) -> (String, Option<RowControl>) {
+        match &control.kind {
+            Kind::Bool => {
+                let on = self
+                    .configured(control)
+                    .as_ref()
+                    .or(control.default.as_ref())
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    if on { "ON" } else { "OFF" }.into(),
+                    Some(RowControl::Toggle { on }),
+                )
+            }
+            Kind::Choice(choices) => {
+                let active_str = if control.key() == "space_rail" {
+                    Some(self.config.space_rail().as_str().to_owned())
+                } else if let Some(val) =
+                    self.configured(control).or_else(|| control.default.clone())
+                {
+                    val.as_str().map(str::to_owned)
+                } else {
+                    match control.key().as_str() {
+                        "chrome_style" => Some("graphite".into()),
+                        "layout" => Some("bars".into()),
+                        _ => None,
+                    }
+                };
+                let active = active_str
+                    .as_deref()
+                    .and_then(|value| choices.iter().position(|choice| choice == value));
+                let chord = choices.join(" | ");
+                (
+                    chord,
+                    Some(RowControl::Segmented {
+                        options: choices.clone(),
+                        active,
+                    }),
+                )
+            }
+            Kind::Integer { .. } | Kind::Float { .. } => {
+                let value = self
+                    .configured(control)
+                    .or_else(|| control.default.clone())
+                    .map(|v| format_toml_value(&v))
+                    .unwrap_or_else(|| "0".into());
+                let chord = format!("− {value} +");
+                (chord, Some(RowControl::Stepper { value }))
+            }
+            Kind::ChipWidth => {
+                let value = self
+                    .configured(control)
+                    .map(|v| format_toml_value(&v))
+                    .unwrap_or_else(|| "auto".into());
+                let chord = format!("− {value} +");
+                (chord, Some(RowControl::Stepper { value }))
+            }
+            _ => (
                 if control.kind.cycles_on_enter() {
                     "Cycle".into()
                 } else {
                     "Enter".into()
                 },
-            )
-            .with_swatches(swatches)
-        }));
-        rows
+                None,
+            ),
+        }
     }
 
     pub fn rows(&self) -> (String, Vec<PaletteRow>) {

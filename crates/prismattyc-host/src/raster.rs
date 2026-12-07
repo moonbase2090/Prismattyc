@@ -3995,16 +3995,21 @@ pub(crate) fn palette_label_cells(
             .max()
             .unwrap_or(geom.name_cells),
     };
+    let chord_reserve = match frame.layout_mode {
+        // FixedPanel keeps one label column width across every section even when
+        // individual rows carry wider visual controls; narrow rows drop their
+        // right-hand control via `palette_chord_fits` instead of shifting labels.
+        PaletteLayoutMode::FixedPanel { .. } => 5,
+        _ => regular_rows
+            .iter()
+            .map(|row| text_cells(&row.chord_label))
+            .max()
+            .unwrap_or(0),
+    };
     wanted.min(
         inner_cells
             .saturating_sub(geom.name_x + geom.chord_gap_cells.saturating_mul(2) + 1)
-            .saturating_sub(
-                regular_rows
-                    .iter()
-                    .map(|row| text_cells(&row.chord_label))
-                    .max()
-                    .unwrap_or(0),
-            )
+            .saturating_sub(chord_reserve)
             .max(1),
     )
 }
@@ -4229,7 +4234,16 @@ pub fn rasterize_palette_with_hover(
                 } else {
                     theme.chrome_fg
                 };
-                let chord_ink = if is_selected { selected_fg } else { muted };
+                let chord_ink = if is_selected {
+                    selected_fg
+                } else if matches!(
+                    row.control,
+                    Some(crate::palette::RowControl::Toggle { on: true })
+                ) {
+                    focus_rgb
+                } else {
+                    muted
+                };
                 let chord_cells = text_cells(&row.chord_label);
                 let chord_shown = row.full_width
                     || palette_chord_fits(

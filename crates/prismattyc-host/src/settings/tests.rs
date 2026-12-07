@@ -2151,7 +2151,7 @@ fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate(
     let (_, layout_rows) = fixture.panel.rows();
     let layout_idx = layout_rows
         .iter()
-        .position(|row| row.name == "Layout" && row.chord_label == "Cycle")
+        .position(|row| row.name == "Layout" && row.chord_label == "bars | sidebar")
         .unwrap();
     assert_eq!(layout_rows[layout_idx].describe, "bars (default)");
     fixture.panel.select(layout_idx);
@@ -2323,8 +2323,8 @@ fn settings_panel_lives_in_advanced_and_macos_present_cycles_choices() {
         .position(|row| row.name == "Macos present")
         .expect("Macos present row in Advanced");
     assert_eq!(
-        adv_rows[macos_index].chord_label, "Cycle",
-        "macos_present must be a Cycle choice, not free-form text"
+        adv_rows[macos_index].chord_label, "tiles | iosurface",
+        "macos_present must be a segmented choice, not free-form text"
     );
 
     // Select Macos present and paint Advanced for screenshot proof.
@@ -2379,4 +2379,197 @@ fn settings_panel_lives_in_advanced_and_macos_present_cycles_choices() {
         .key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
     fixture.settle();
     assert_eq!(fixture.panel.config.macos_present.as_deref(), Some("tiles"));
+}
+
+#[test]
+fn settings_rows_show_toggle_pills_segmented_choices_and_numeric_steppers() {
+    use crate::palette::RowControl;
+
+    let mut fixture = Fixture::new("");
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Layout)
+        .expect("Layout section");
+
+    let (layout_header, layout_rows) = fixture.panel.rows();
+    let layout_idx = layout_rows
+        .iter()
+        .position(|row| row.name == "Layout" && row.control.is_some())
+        .expect("Layout setting row");
+    assert_eq!(layout_rows[layout_idx].chord_label, "bars | sidebar");
+    assert_eq!(
+        layout_rows[layout_idx].control,
+        Some(RowControl::Segmented {
+            options: vec!["bars".into(), "sidebar".into()],
+            active: Some(0),
+        })
+    );
+
+    let width_idx = layout_rows
+        .iter()
+        .position(|row| row.name == "Sidebar width px")
+        .expect("Sidebar width px row");
+    assert_eq!(layout_rows[width_idx].chord_label, "− 256 +");
+    assert_eq!(
+        layout_rows[width_idx].control,
+        Some(RowControl::Stepper {
+            value: "256".into(),
+        })
+    );
+
+    let collapsed_idx = layout_rows
+        .iter()
+        .position(|row| row.name == "Sidebar collapsed")
+        .expect("Sidebar collapsed row");
+    assert_eq!(layout_rows[collapsed_idx].chord_label, "OFF");
+    assert_eq!(
+        layout_rows[collapsed_idx].control,
+        Some(RowControl::Toggle { on: false })
+    );
+
+    let icons_idx = layout_rows
+        .iter()
+        .position(|row| row.name == "Sidebar harness icons")
+        .expect("Sidebar harness icons row");
+    assert_eq!(layout_rows[icons_idx].chord_label, "ON");
+    assert_eq!(
+        layout_rows[icons_idx].control,
+        Some(RowControl::Toggle { on: true })
+    );
+
+    // Paint Layout in both Graphite and Classic and verify active accent pixels appear.
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let (width, height) = (1280usize, 800usize);
+    fixture.panel.select(layout_idx);
+    let layout_detail = fixture.panel.detail().unwrap();
+    let layout_sections = [crate::PaletteSection {
+        header: &layout_header,
+        subtitle: "",
+        rows: &layout_rows,
+    }];
+    let layout_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &layout_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&layout_detail),
+        footer: fixture.panel.footer(),
+    };
+    let focus_rgb = [0x62, 0xa8, 0xff];
+    for graphite in [false, true] {
+        let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+        crate::paint_palette_overlay(
+            &font,
+            &theme,
+            crate::mux::ChromeGeom {
+                graphite,
+                scale_milli: 1000,
+            },
+            focus_rgb,
+            &layout_frame,
+            crate::OverlaySurface::default(),
+            &mut pixels,
+            width,
+            height,
+        )
+        .expect("Layout paints toggle pills, segmented choices, and numeric steppers");
+        if graphite {
+            let accent = crate::graphite::accent(crate::graphite::tokens(theme.variant), focus_rgb);
+            let accent_pixel = crate::raster::pack_argb(255, accent);
+            assert!(
+                pixels.contains(&accent_pixel),
+                "Graphite toggle/segmented controls must paint accent fill pixels"
+            );
+            crate::overlay_fit_tests::write_png("after-layout-controls", &pixels, width, height);
+        }
+    }
+
+    // Mutating each control updates its visual affordance immediately.
+    fixture.panel.select(layout_idx);
+    fixture
+        .panel
+        .key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    let (_, after_layout) = fixture.panel.rows();
+    assert_eq!(
+        after_layout[layout_idx].control,
+        Some(RowControl::Segmented {
+            options: vec!["bars".into(), "sidebar".into()],
+            active: Some(1),
+        })
+    );
+
+    fixture.panel.select(width_idx);
+    fixture.panel.key(
+        &Key::Named(NamedKey::ArrowRight),
+        ModifiersState::empty(),
+        false,
+    );
+    fixture.settle();
+    let (_, after_step) = fixture.panel.rows();
+    assert_eq!(
+        after_step[width_idx].control,
+        Some(RowControl::Stepper {
+            value: "266".into(),
+        })
+    );
+    assert_eq!(after_step[width_idx].chord_label, "− 266 +");
+
+    fixture.panel.select(collapsed_idx);
+    fixture
+        .panel
+        .key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    let (_, after_toggle) = fixture.panel.rows();
+    assert_eq!(
+        after_toggle[collapsed_idx].control,
+        Some(RowControl::Toggle { on: true })
+    );
+    assert_eq!(after_toggle[collapsed_idx].chord_label, "ON");
+
+    // Paint Appearance in Graphite for before/after comparison with bare Cycle/Enter labels.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Appearance)
+        .expect("Appearance section");
+    let (app_header, app_rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let app_detail = fixture.panel.detail().unwrap();
+    let app_sections = [crate::PaletteSection {
+        header: &app_header,
+        subtitle: "",
+        rows: &app_rows,
+    }];
+    let app_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &app_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&app_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut app_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &app_frame,
+        crate::OverlaySurface::default(),
+        &mut app_pixels,
+        width,
+        height,
+    )
+    .expect("Appearance paints with upgraded controls");
+    crate::overlay_fit_tests::write_png("after-appearance-controls", &app_pixels, width, height);
 }

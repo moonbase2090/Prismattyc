@@ -2573,3 +2573,57 @@ fn settings_rows_show_toggle_pills_segmented_choices_and_numeric_steppers() {
     .expect("Appearance paints with upgraded controls");
     crate::overlay_fit_tests::write_png("after-appearance-controls", &app_pixels, width, height);
 }
+
+#[test]
+fn graphite_palette_controls_never_panic_with_small_cell_height() {
+    let mut fixture = Fixture::new("");
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Layout)
+        .expect("Layout section");
+    let (header, rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let detail = fixture.panel.detail().unwrap();
+    let sections = [crate::PaletteSection {
+        header: &header,
+        subtitle: "",
+        rows: &rows,
+    }];
+    let theme = fixture.panel.config.loaded_theme();
+    let mut font = crate::FontMetrics::load_with(10.0, None, &[]).unwrap();
+    // Explicitly exercise cell_h = 13 (10px Menlo / SF Mono / Courier New on 1x displays)
+    // where cell_h + 4 = 17 < 18 previously panicked in usize::clamp.
+    font.cell_h = 13;
+    for (width, height) in [(1280usize, 800usize), (520usize, 320usize)] {
+        let frame = crate::PaletteFrame {
+            layout_mode: Panel::layout_mode(),
+            query: None,
+            query_focused: false,
+            chips: None,
+            sections: &sections,
+            selected: fixture.panel.selected(),
+            scroll: 0,
+            detail: Some(&detail),
+            footer: fixture.panel.footer(),
+        };
+        let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+        let layout = crate::paint_palette_overlay(
+            &font,
+            &theme,
+            crate::mux::ChromeGeom {
+                graphite: true,
+                scale_milli: 1000,
+            },
+            [0x62, 0xa8, 0xff],
+            &frame,
+            crate::OverlaySurface::default(),
+            &mut pixels,
+            width,
+            height,
+        );
+        assert!(
+            layout.is_some(),
+            "Graphite palette with cell_h=13 must paint cleanly at {width}x{height}"
+        );
+    }
+}

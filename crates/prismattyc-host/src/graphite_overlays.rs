@@ -659,16 +659,18 @@ fn paint_row_control(
                         255,
                     );
                 }
-                let text_x = seg_x.saturating_add(seg_w.saturating_sub(label_w) / 2);
+                let drawn_face = if is_active {
+                    Face::SemiBold
+                } else {
+                    Face::Regular
+                };
+                let drawn_w = graphite::text_width(drawn_face, px, option).ceil() as usize;
+                let text_x = seg_x.saturating_add(seg_w.saturating_sub(drawn_w) / 2);
                 draw_text(
                     buffer,
                     stride,
-                    Rect::new(text_x, rect.y, label_w.max(1), rect.h),
-                    if is_active {
-                        Face::SemiBold
-                    } else {
-                        Face::Regular
-                    },
+                    Rect::new(text_x, rect.y, drawn_w.max(1), rect.h),
+                    drawn_face,
                     px,
                     option,
                     if is_active {
@@ -1016,11 +1018,12 @@ pub(crate) fn palette(
                     );
                 }
                 let gap = chrome.px(14.0);
+                let max_pill_h = cell_h.saturating_add(4).min(row_rect.h).max(1);
                 let pill_h = layout
                     .geom
                     .row_pitch_px
                     .saturating_sub(chrome.px(6.0))
-                    .clamp(18, cell_h.saturating_add(4));
+                    .clamp(18.min(max_pill_h), max_pill_h);
                 let control_px = (small_px * 0.92).max(10.0);
                 let max_control_w = text_right.saturating_sub(text_x).saturating_sub(
                     natural_name_width

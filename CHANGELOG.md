@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Full Settings now shows persistent horizontal section tabs for all 14 sections (plus the current `N / 14` position in the header) so you can jump directly to any section in one click, and a live search bar at the top that filters setting labels, TOML keys, and keybinding actions across all 14 sections.
+
 ### Changed
 
 - On macOS, `Cmd+,` and **Prismattyc → Settings…** now open Full Settings instead of spawning an external editor on `config.toml`. **Open config.toml in editor** is available inside Full Settings and via `open_config` in the command palette's **Settings** tab.

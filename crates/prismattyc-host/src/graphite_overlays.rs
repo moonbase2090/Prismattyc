@@ -574,10 +574,11 @@ pub(crate) fn palette(
                 chip.x.saturating_add(chip.width),
             );
         }
-        let show_hint = layout
-            .filter_chips
-            .last()
-            .is_none_or(|chip| chip.x.saturating_add(chip.width).saturating_add(cell_w) <= hint_x);
+        let chips_h = raster::palette_filter_chips_height(&layout.filter_chips, cell_h);
+        let show_hint = chips_h <= cell_h
+            && layout.filter_chips.last().is_none_or(|chip| {
+                chip.x.saturating_add(chip.width).saturating_add(cell_w) <= hint_x
+            });
         if show_hint {
             draw_text(
                 buffer,
@@ -591,7 +592,7 @@ pub(crate) fn palette(
                 text_right,
             );
         }
-        row_y = row_y.saturating_add(cell_h).saturating_add(blank);
+        row_y = row_y.saturating_add(chips_h).saturating_add(blank);
     }
 
     let list_bottom = layout

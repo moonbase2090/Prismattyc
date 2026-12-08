@@ -16,6 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::Receiver;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use prismattyc_mux::update_record::{self, Loaded};
@@ -25,14 +26,37 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A short trial deadline, so a hung trial is decided quickly.
 const SHORT_TRIAL_MS: &str = "3000";
 
-struct Root(PathBuf);
+/// The many-pane tests load the machine enough to starve a test that gives
+/// its program a few seconds to start, so each of them runs alone: it holds
+/// this for writing, and every other test holds it for reading while its
+/// [`Root`] lives.
+static MACHINE: RwLock<()> = RwLock::new(());
+
+struct Root(
+    PathBuf,
+    #[expect(dead_code, reason = "held, not read: it keeps MACHINE shared")]
+    Option<RwLockReadGuard<'static, ()>>,
+);
 
 impl Root {
     fn new(tag: &str) -> Self {
+        let shared = MACHINE.read().unwrap_or_else(PoisonError::into_inner);
+        Self::create(tag, Some(shared))
+    }
+
+    /// A root for a test that already holds [`MACHINE`] for writing.
+    fn alone(tag: &str) -> Self {
+        Self::create(tag, None)
+    }
+
+    fn create(tag: &str, shared: Option<RwLockReadGuard<'static, ()>>) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
+        // Short: the socket path under it must fit a Unix socket address,
+        // which on macOS is 104 bytes with a long temporary directory.
+        let short_tag: String = tag.chars().take(10).collect();
         let root = std::env::temp_dir().join(format!(
-            "pmux-standby-{tag}-{}-{}",
+            "psb-{short_tag}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -44,7 +68,7 @@ impl Root {
         let host = root.join("host-stub");
         std::fs::write(&host, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Self(root)
+        Self(root, shared)
     }
 
     fn socket(&self) -> PathBuf {
@@ -876,7 +900,8 @@ const LOW_FILE_LIMIT: libc::rlim_t = 256;
 /// the restart reports.
 fn many_panes_rolled_back_under_a_low_file_limit(tag: &str, fault: &str) {
     use std::os::unix::process::CommandExt;
-    let root = Root::new(tag);
+    let _alone = MACHINE.write().unwrap_or_else(PoisonError::into_inner);
+    let root = Root::alone(tag);
     let mut command = root.server_command(Some(fault));
     // SAFETY: only setrlimit runs between fork and exec.
     unsafe {

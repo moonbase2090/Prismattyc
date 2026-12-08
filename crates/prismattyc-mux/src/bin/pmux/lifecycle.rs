@@ -156,6 +156,7 @@ fn shutdown_idle(paths: &Paths, client: &mut Client, client_id: u64) -> Result<(
 /// Wait long enough for one update from a legacy writer. Its on-disk pane
 /// records can take tens of minutes; individual operations remain bounded.
 const SESSION_READ_WAIT: Duration = Duration::from_secs(60 * 60);
+const BUSY_SESSION_READ_WAIT: Duration = Duration::from_secs(20);
 const SESSION_READ_QUIET: Duration = Duration::from_secs(5);
 
 fn session_read_wait() -> Duration {
@@ -213,12 +214,22 @@ impl From<anyhow::Error> for SessionReadError {
 }
 
 fn retry_session_read<T>(
-    wait: Duration,
+    mut wait: Duration,
     quiet: Duration,
     mut read: impl FnMut() -> Result<T, SessionReadError>,
     mut progress: impl FnMut(),
+    extend: impl FnOnce() -> Option<Duration>,
 ) -> Result<T> {
     let started = Instant::now();
+    let mut extend = Some(extend);
+    let mut remaining = |elapsed| {
+        if elapsed >= wait {
+            if let Some(extended) = extend.take().and_then(|extend| extend()) {
+                wait = extended.max(wait);
+            }
+        }
+        wait.saturating_sub(elapsed)
+    };
     let mut delay = Duration::from_millis(25);
     let mut reported = false;
     loop {
@@ -228,15 +239,15 @@ fn retry_session_read<T>(
             Err(SessionReadError::Retry(error)) => error,
         };
         let elapsed = started.elapsed();
-        if elapsed >= wait {
+        if remaining(elapsed).is_zero() {
             return Err(last);
         }
         if !reported && elapsed >= quiet {
             reported = true;
             progress();
         }
-        std::thread::sleep(delay.min(wait.saturating_sub(started.elapsed())));
-        if started.elapsed() >= wait {
+        std::thread::sleep(delay.min(remaining(started.elapsed())));
+        if remaining(started.elapsed()).is_zero() {
             return Err(last);
         }
         delay = (delay * 2).min(Duration::from_millis(250));
@@ -250,8 +261,12 @@ struct RunningSessions {
 
 fn running_sessions(paths: &Paths, wait: Duration) -> Result<RunningSessions> {
     use prismattyc_mux::daemon_lock::DaemonLock;
+    // An unresponsive daemon can be stalled for reasons other than a live
+    // hand-over. Only extend its normal budget when the lock holder has
+    // started writing the hand-over record.
+    let busy_wait = wait.min(BUSY_SESSION_READ_WAIT);
     let result = retry_session_read(
-        wait,
+        busy_wait,
         SESSION_READ_QUIET,
         || {
             let held = DaemonLock::is_held(&paths.socket).map_err(anyhow::Error::from)?;
@@ -286,7 +301,7 @@ fn running_sessions(paths: &Paths, wait: Duration) -> Result<RunningSessions> {
             let item = update_under_way(paths).unwrap_or_else(|| {
                 format!(
                     "The pmux server is busy; waiting up to {}s for its sessions",
-                    wait.as_secs()
+                    busy_wait.as_secs()
                 )
             });
             progress::emit(&Progress::Restart {
@@ -294,6 +309,10 @@ fn running_sessions(paths: &Paths, wait: Duration) -> Result<RunningSessions> {
                 index: 1,
                 count: 1,
             });
+        },
+        || {
+            (wait > busy_wait && DaemonLock::legacy_handoff_in_progress(&paths.socket))
+                .then_some(wait)
         },
     );
     result.map_err(|error| {
@@ -2084,6 +2103,7 @@ mod tests {
                     })
             },
             || reports += 1,
+            || None,
         )
         .expect("a transient read failure does not end the restart");
         assert_eq!(sessions, [(42, "kept".to_owned())]);
@@ -2101,6 +2121,7 @@ mod tests {
                 Err(anyhow::Error::new(io::Error::from(io::ErrorKind::WouldBlock)).into())
             },
             || panic!("no time to report progress"),
+            || None,
         )
         .unwrap_err();
         assert_eq!(attempts, 1);
@@ -2114,12 +2135,34 @@ mod tests {
             Duration::ZERO,
             || Err(anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied)).into()),
             || panic!("a permanent error must not be retried"),
+            || None,
         )
         .unwrap_err();
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn an_active_handoff_can_extend_the_session_read_budget() {
+        let mut replies = [
+            Err(anyhow::Error::new(io::Error::from(io::ErrorKind::WouldBlock)).into()),
+            Ok(42),
+        ]
+        .into_iter();
+        let result = retry_session_read(
+            Duration::ZERO,
+            Duration::from_secs(5),
+            || {
+                replies
+                    .next()
+                    .expect("one retry after extending the budget")
+            },
+            || panic!("the server answered before the progress interval"),
+            || Some(Duration::from_secs(3)),
+        );
+        assert_eq!(result.unwrap(), 42);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

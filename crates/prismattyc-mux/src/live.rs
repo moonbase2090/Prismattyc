@@ -3713,11 +3713,15 @@ mod handoff_tests {
         let mut old = one_pane("echo last-words");
         wait_for(&mut old, "last-words");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while old.panes[&1].child_alive() {
-            assert!(
-                await_output(&mut old, 1, deadline),
-                "the program never ended"
-            );
+        loop {
+            old.drain();
+            let pane = &old.panes[&1];
+            if !pane.child_alive() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the program never ended");
+            pane.watch.wait_output(left.min(EXIT_POLL_INTERVAL));
         }
         let new = hand_over(old);
         assert!(!new.panes[&1].child_alive());

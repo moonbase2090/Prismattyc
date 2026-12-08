@@ -25851,7 +25851,7 @@ mod tests {
             page: splash::Page::Main,
             tip: 3,
             shown_at: Instant::now(),
-            last_tick_ms: 40,
+            last_slot: 40,
             animated: true,
             resume: true,
         };
@@ -25920,7 +25920,7 @@ mod tests {
         let shown = splash.unwrap();
         assert_eq!(shown.page, splash::Page::Topic(Topic::Docs));
         assert_eq!(shown.tip, 3);
-        assert_eq!(shown.last_tick_ms, 40);
+        assert_eq!(shown.last_slot, 40);
         assert!(shown.animated);
         assert!(shown.resume);
 
@@ -29083,14 +29083,14 @@ session mail (id 15)
     fn a_late_first_paint_then_overrun_still_keeps_the_intro_moving() {
         // Deterministic race of the intermittent choppiness: window setup
         // takes 400 ms, so the first paint lands mid-intro; that paint then
-        // overruns the 33 ms deadline armed in pump(). A fast launch, where
+        // overruns the 17 ms deadline armed in pump(). A fast launch, where
         // the first paint beats the first tick, must still WaitUntil the
         // future frame and not spin.
         let t0 = Instant::now()
             .checked_sub(Duration::from_secs(10))
             .expect("epoch");
         let first_paint = t0 + Duration::from_millis(400);
-        let first_due = t0 + Duration::from_millis(33);
+        let first_due = t0 + Duration::from_millis(17);
         assert!(
             first_due < first_paint,
             "late first paint misses the first tick"
@@ -29116,7 +29116,7 @@ session mail (id 15)
             "later intro frames must present the whole window"
         );
 
-        let after_tick = t0 + Duration::from_millis(433);
+        let after_tick = t0 + Duration::from_millis(417);
         let after_paint = t0 + Duration::from_millis(450);
         assert!(
             splash_overran_frame_deadline(Some(after_tick), after_paint),

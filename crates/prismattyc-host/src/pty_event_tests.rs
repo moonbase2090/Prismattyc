@@ -268,7 +268,7 @@ fn verify_timers_and_hover(host: &mut HostState) {
         page: splash::Page::Main,
         tip: 0,
         shown_at: Instant::now() - Duration::from_secs(5),
-        last_tick_ms: 0,
+        last_slot: 0,
         animated: true,
         resume: false,
     });
@@ -283,13 +283,13 @@ fn verify_timers_and_hover(host: &mut HostState) {
         "an expired title notice leaves"
     );
     assert_ne!(
-        host.splash.as_ref().unwrap().last_tick_ms,
+        host.splash.as_ref().unwrap().last_slot,
         0,
         "a visible splash advances"
     );
     assert!(host.border_anim.is_none(), "a finished light cycle settles");
 
-    host.splash.as_mut().unwrap().last_tick_ms = 7;
+    host.splash.as_mut().unwrap().last_slot = 7;
     host.window_occluded = true;
     host.border_anim = Some(Instant::now());
     host.light_cycle_ms = 1_000_000;
@@ -310,7 +310,7 @@ fn verify_timers_and_hover(host: &mut HostState) {
         host,
         Instant::now() - Duration::from_millis(5)
     ));
-    assert_eq!(host.splash.as_ref().unwrap().last_tick_ms, 7);
+    assert_eq!(host.splash.as_ref().unwrap().last_slot, 7);
     assert_eq!(host.last_cycle_step, 0);
     assert!(
         host.hyperlink_hover.url() == Some("https://moonbase2090.com/"),

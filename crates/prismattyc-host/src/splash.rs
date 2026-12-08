@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use prismattyc_core::git_suffix;
 use prismattyc_core::splash::ART;
 use prismattyc_core::splash::{
-    art_frame, art_frame_width, art_static, day_of_year, in_hold, tip_index, Topic,
-    ART_MARGIN_LEFT, FRAME_MS, HOLD_FRAME_MS, INK, LINK, REPO_URL, TAGLINE, TIPS, WHATS_NEW,
+    art_frame, art_frame_width, art_static, day_of_year, frame_slot, slot_start_us, tip_index,
+    Topic, ART_MARGIN_LEFT, INK, LINK, REPO_URL, TAGLINE, TIPS, WHATS_NEW,
 };
 #[cfg(test)]
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -45,9 +45,10 @@ pub struct Splash {
     /// Animation clock origin: the art plays from the moment the splash
     /// appeared (`prismattyc_core::splash::art_frame`).
     pub shown_at: Instant,
-    /// Elapsed ms at the last frame that marked the window dirty. Frames
-    /// are quantized so the animation costs a bounded number of repaints.
-    pub last_tick_ms: u64,
+    /// The frame slot (`shown_at + slot * period`) of the last frame that
+    /// marked the window dirty. Deadlines are absolute slots, so a late wake
+    /// skips the slots it missed and never shifts the later ones.
+    pub last_slot: u64,
     /// Config `splash_animation` (default true). Off: static art, no timer.
     pub animated: bool,
     /// True when walkthrough.json exists. Set when the splash is shown.
@@ -61,16 +62,21 @@ impl Splash {
             page: Page::Main,
             tip: tip_index(day_of_year()),
             shown_at: Instant::now(),
-            last_tick_ms: 0,
+            last_slot: 0,
             animated,
             resume: false,
         }
     }
 
-    /// Milliseconds since the splash appeared.
+    /// Milliseconds since the splash appeared, rounded to nearest.
     #[must_use]
     pub fn elapsed_ms(&self) -> u64 {
-        self.shown_at.elapsed().as_millis() as u64
+        self.elapsed_us().saturating_add(500) / 1000
+    }
+
+    /// Microseconds since the splash appeared, on the monotonic clock.
+    fn elapsed_us(&self) -> u64 {
+        u64::try_from(self.shown_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
     /// The animation clock for the current frame: `Some(elapsed)` on an
@@ -88,9 +94,9 @@ impl Splash {
         if !self.animated || self.page != Page::Main {
             return false;
         }
-        let now = self.elapsed_ms();
-        if now.saturating_sub(self.last_tick_ms) >= frame_period_ms(self.last_tick_ms) {
-            self.last_tick_ms = now;
+        let slot = frame_slot(self.elapsed_us());
+        if slot > self.last_slot {
+            self.last_slot = slot;
             return true;
         }
         false
@@ -103,8 +109,7 @@ impl Splash {
         if !self.animated || self.page != Page::Main {
             return None;
         }
-        let next = self.last_tick_ms + frame_period_ms(self.last_tick_ms);
-        Some(self.shown_at + Duration::from_millis(next))
+        Some(self.shown_at + Duration::from_micros(slot_start_us(self.last_slot + 1)))
     }
 }
 
@@ -121,17 +126,6 @@ pub fn window_cells(base_cols: usize, base_rows: usize) -> (usize, usize) {
     let cols = art_frame_width() + 2 * WINDOW_SIDE_PAD_COLS;
     let rows = layout(Page::Main, "0.0.0", 0, None).len() + 2 * WINDOW_VERTICAL_PAD_ROWS;
     (cols.max(base_cols), rows.max(base_rows))
-}
-
-/// Frame period: full rate while the beam or a reflection moves, slower
-/// during a hold where only the flare twinkles.
-#[must_use]
-pub fn frame_period_ms(elapsed_ms: u64) -> u64 {
-    if in_hold(elapsed_ms) {
-        HOLD_FRAME_MS
-    } else {
-        FRAME_MS
-    }
 }
 
 impl Default for Splash {
@@ -935,7 +929,7 @@ mod tests {
     fn a_stale_tick_leaves_the_next_frame_already_due() {
         let mut splash = Splash::new(true);
         splash.shown_at = Instant::now() - Duration::from_millis(400);
-        splash.last_tick_ms = 0;
+        splash.last_slot = 0;
         let next = splash.next_frame_at().expect("main page animates");
         assert!(
             next <= Instant::now(),
@@ -944,19 +938,82 @@ mod tests {
     }
 
     #[test]
+    fn deadlines_are_absolute_slots_of_the_period() {
+        let mut splash = Splash::new(true);
+        for slot in [0u64, 1, 7, 600] {
+            splash.last_slot = slot;
+            assert_eq!(
+                splash.next_frame_at(),
+                Some(splash.shown_at + Duration::from_micros(slot_start_us(slot + 1))),
+            );
+        }
+        // One period is about 16.7 ms, in holds as in sweeps.
+        splash.last_slot = 0;
+        let first = splash.next_frame_at().unwrap() - splash.shown_at;
+        assert_eq!(first, Duration::from_micros(16_667));
+    }
+
+    #[test]
+    fn a_late_tick_does_not_shift_later_deadlines() {
+        let mut splash = Splash::new(true);
+        // The wake is 9 ms late for slot 3 (due at 50.0 ms, woken at ~59 ms).
+        splash.shown_at = Instant::now() - Duration::from_millis(59);
+        splash.last_slot = 2;
+        let before = splash.shown_at + Duration::from_micros(slot_start_us(4));
+        assert!(splash.tick(), "slot 3 is due");
+        assert_eq!(splash.last_slot, 3);
+        // The next deadline stays on the grid: slot 4, not wake time + period.
+        assert_eq!(splash.next_frame_at(), Some(before));
+    }
+
+    #[test]
+    fn missed_slots_are_skipped_not_replayed() {
+        let mut splash = Splash::new(true);
+        splash.shown_at = Instant::now() - Duration::from_millis(500);
+        splash.last_slot = 2;
+        assert!(splash.tick(), "one repaint for the whole stall");
+        let landed = splash.last_slot;
+        assert!(landed >= frame_slot(500_000), "jumps to the current slot");
+        assert!(landed > 3, "slots 3..landed are skipped");
+        assert!(!splash.tick(), "no catch-up burst");
+        assert!(splash.next_frame_at().unwrap() > Instant::now());
+    }
+
+    #[test]
     fn tick_quantizes_frames_and_only_on_main_page() {
         let mut splash = Splash::new(true);
-        splash.last_tick_ms = 0;
+        splash.last_slot = 0;
         // Immediately after a tick nothing is due; the deadline is one
         // frame out.
+        assert!(!splash.tick());
         let next = splash.next_frame_at().expect("main page animates");
         assert!(next > splash.shown_at);
-        assert!(next <= splash.shown_at + Duration::from_millis(frame_period_ms(0)));
+        assert!(next <= splash.shown_at + Duration::from_micros(slot_start_us(1)));
         splash.page = Page::Topic(Topic::Docs);
         assert!(!splash.tick());
         assert!(splash.next_frame_at().is_none());
-        // Hold frames are slower than motion frames.
-        assert!(frame_period_ms(SETTLED_MS) > frame_period_ms(0));
+    }
+
+    #[test]
+    fn no_deadline_when_the_animation_is_off() {
+        let mut off = Splash::new(false);
+        off.last_slot = 5;
+        assert!(off.next_frame_at().is_none());
+        off.shown_at = Instant::now() - Duration::from_secs(5);
+        assert!(!off.tick());
+        assert_eq!(off.last_slot, 5, "a static splash never advances");
+    }
+
+    #[test]
+    fn frame_clock_is_elapsed_time_not_a_frame_count() {
+        let mut splash = Splash::new(true);
+        splash.shown_at = Instant::now() - Duration::from_millis(1_234);
+        let clock = splash.frame_clock().expect("animated main page");
+        assert!((1_234..1_240).contains(&clock), "{clock}");
+        // A stalled paint does not slow the art: position follows the clock.
+        splash.last_slot = 3;
+        let later = splash.frame_clock().unwrap();
+        assert!(later >= clock);
     }
 
     #[test]

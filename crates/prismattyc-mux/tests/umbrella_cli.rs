@@ -5748,3 +5748,157 @@ fn space_rename_updates_the_attached_view_name() {
         "rename must update the attached view's Space name"
     );
 }
+
+#[test]
+fn pane_queries_report_child_exit_and_replay_only_metadata() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let mut ctl = TestClient::connect(&socket);
+    let snapshot = ctl.snapshot();
+    let session = &snapshot.sessions[0];
+    let pane = session.windows[0].panes[0].id;
+    let pane_arg = pane.to_string();
+
+    let query = |args: &[&str]| {
+        let out = umbrella(&socket, args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let list: serde_json::Value = serde_json::from_str(&query(&[
+        "pane",
+        "list",
+        "--session",
+        &session.name,
+        "--json",
+    ]))
+    .unwrap();
+    let live = &list[0];
+    assert_eq!(live["pane_id"], pane);
+    assert_eq!(live["child_alive"], true);
+    assert!(live["spawn_pid"].as_u64().unwrap() > 0);
+    assert!(live["cwd"]
+        .as_str()
+        .is_some_and(|cwd| Path::new(cwd).is_absolute()));
+    assert!(live["process"]
+        .as_str()
+        .is_some_and(|name| !name.is_empty() && !name.contains('/')));
+    assert!(live["last_exit"].is_null());
+
+    let client = register_client(&mut ctl);
+    write_pane_as(
+        &mut ctl,
+        client,
+        pane,
+        "printf 'private-output-marker\\n'; exit 7\n",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ended = loop {
+        let raw = query(&["pane", "inspect", &pane_arg, "--json"]);
+        assert!(!raw.contains("private-output-marker"));
+        let inspect: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        if inspect["last_exit"]["exit_code"] == 7 {
+            break inspect;
+        }
+        assert!(Instant::now() < deadline, "{inspect}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(ended["child_alive"], false);
+    assert_eq!(ended["last_exit"]["pid"], live["spawn_pid"]);
+    assert!(ended["last_exit"]["signal"].is_null());
+    let args = [
+        "events",
+        "--json",
+        "--after",
+        "0",
+        "--kind",
+        "child_exited",
+        "--session",
+        &session.name,
+        "--pane",
+        &pane_arg,
+        "--timeout",
+        "30",
+    ];
+    let replay = query(&args);
+    let event: serde_json::Value = serde_json::from_str(&replay).expect("exactly one exit");
+    assert_eq!(event["kind"], "child_exited");
+    assert_eq!(event["schema_version"], 1);
+    assert_eq!(event["session_id"], session.id);
+    assert_eq!(event["pane_id"], pane);
+    assert_eq!(event["exit_code"], 7);
+    assert_eq!(event["pid"], live["spawn_pid"]);
+    assert_eq!(event["exited_at_ms"], ended["last_exit"]["exited_at_ms"]);
+    assert!(event["boot_epoch"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(event["sequence"].as_u64().unwrap() > snapshot.sequence);
+    assert!(!replay.contains("private-output-marker"));
+}
+
+#[test]
+fn pane_events_report_explicit_and_dropped_clients_without_breaking_legacy_cursors() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let mut observer = TestClient::connect(&socket);
+    let cursor = observer.snapshot().sequence;
+    let mut explicit = TestClient::connect(&socket);
+    let first = register_client(&mut explicit);
+    explicit.request(|request_id| ControlRequest::DisconnectClient {
+        version: PROTOCOL_VERSION,
+        request_id,
+        client_id: first,
+    });
+    let mut dropped = TestClient::connect(&socket);
+    let second = register_client(&mut dropped);
+    drop(dropped);
+    let raw = umbrella(
+        &socket,
+        &[
+            "events",
+            "--json",
+            "--after",
+            &cursor.to_string(),
+            "--kind",
+            "client_connected",
+            "--kind",
+            "client_disconnected",
+            "--timeout",
+            "250",
+        ],
+    );
+    assert!(raw.status.success(), "{}", stderr(&raw));
+    let events: Vec<serde_json::Value> = stdout(&raw)
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let edges: Vec<_> = events
+        .iter()
+        .filter(|e| e["client_id"] == first || e["client_id"] == second)
+        .map(|e| {
+            (
+                e["client_id"].as_u64().unwrap(),
+                e["kind"].as_str().unwrap(),
+                e["reason"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        edges,
+        vec![
+            (first, "client_connected", None),
+            (first, "client_disconnected", Some("explicit")),
+            (second, "client_connected", None),
+            (second, "client_disconnected", Some("eof"))
+        ]
+    );
+    let ControlResponseData::Events { batch } =
+        observer.request(|request_id| ControlRequest::Events {
+            version: PROTOCOL_VERSION,
+            request_id,
+            after_sequence: cursor,
+            limit: None,
+        })
+    else {
+        panic!("expected legacy events");
+    };
+    assert!(batch.through_sequence >= events.last().unwrap()["sequence"].as_u64().unwrap());
+    assert!(!batch.has_more);
+}

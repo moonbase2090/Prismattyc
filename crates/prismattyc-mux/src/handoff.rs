@@ -88,6 +88,8 @@ pub(crate) struct PaneHandoff {
     /// The program already ended and was reaped: the pane shows its last
     /// screen, and `pid` must never be signalled.
     pub exited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<crate::live::PaneExit>,
     pub cols: u16,
     pub rows: u16,
     pub outer_rows: u16,

@@ -84,3 +84,13 @@ test and GPU adapter enumeration commands from `.github/workflows/ci.yml`.
 Record the runner OS and each job result. A macOS fallback pass does not prove
 the GNU executable path or Ubuntu preview. If that runner is unavailable,
 report Ubuntu coverage pending and retain the local targeted result.
+
+## Pane inspection and lifecycle events
+
+Run `cargo test -p prismattyc-mux --test umbrella_cli pane_queries_report_child_exit`
+and `cargo test -p prismattyc-mux --test umbrella_cli pane_events_report` on
+macOS or Linux. Each test starts a private daemon and stops it on exit.
+
+- List the shell with `pmux pane list --json --session NAME`. Its row includes the live PID, executable basename and working directory.
+- After the shell exits with status 7, `pmux pane inspect ID --json` retains the PID and status. Replaying `pmux events --json --after 0 --kind child_exited --pane ID --timeout 100` returns one matching event. The timeout is measured in idle milliseconds.
+- Register two clients, disconnect one explicitly and close the other's socket. The stream distinguishes both reasons. A legacy event poll can advance beyond both disconnects.

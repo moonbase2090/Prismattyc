@@ -130,6 +130,7 @@ pub(crate) struct OutputActivityTick {
     pub pane_id: u64,
     pub revision: u64,
     pub child_alive: bool,
+    pub child_exit: Option<PaneExit>,
     /// Latest validated agent-attention message drained this pass.
     pub attention: Option<String>,
     /// PTY payload bytes drained this pass. Spinner ticks are small;
@@ -152,6 +153,14 @@ pub struct CellExitNotice {
     pub pid: Option<u32>,
     pub exit_code: Option<u32>,
     pub signal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PaneExit {
+    pub pid: Option<u32>,
+    pub exit_code: Option<u32>,
+    pub signal: Option<String>,
+    pub exited_at_ms: u64,
 }
 
 enum ChildExitState {
@@ -192,6 +201,8 @@ struct LivePane {
     cell_h: u32,
     revision: u64,
     exit: ChildExitState,
+    last_exit: Option<PaneExit>,
+    exit_published: bool,
     /// `HIVE_CELL` from `SpawnSpec.env` at spawn, if present. Absent ⇒ not a Hive seat.
     hive_cell: Option<String>,
     /// PID captured at spawn (and kept for the exit notice). Diagnostic only.
@@ -761,6 +772,8 @@ impl LivePane {
             cell_w,
             cell_h,
             revision: 0,
+            last_exit: None,
+            exit_published: false,
             exit: ChildExitState::Running {
                 #[cfg(windows)]
                 next_poll: Instant::now() + EXIT_POLL_INTERVAL,
@@ -863,6 +876,7 @@ impl LivePane {
             holder: transport,
             pid: self.child_pid,
             exited: !self.child_alive(),
+            last_exit: self.last_exit.clone(),
             cols: u16::try_from(self.cols).unwrap_or(u16::MAX),
             rows: u16::try_from(self.rows).unwrap_or(u16::MAX),
             outer_rows: u16::try_from(self.outer_rows).unwrap_or(u16::MAX),
@@ -913,6 +927,8 @@ impl LivePane {
             } else {
                 ChildExitState::Running {}
             },
+            last_exit: record.last_exit,
+            exit_published: record.exited,
             hive_cell: record.hive_cell,
             child_pid: Some(pid),
             controller_id: None,
@@ -975,6 +991,8 @@ impl LivePane {
                     next_poll: Instant::now() + EXIT_POLL_INTERVAL,
                 }
             },
+            last_exit: record.last_exit,
+            exit_published: record.exited,
             hive_cell: record.hive_cell,
             child_pid,
             controller_id: None,
@@ -1054,6 +1072,12 @@ impl LivePane {
         // Non-blocking: never wait on the child here — drain must not stall the mux loop.
         let (exit_code, signal) = status.as_ref().map_or((None, None), |status| {
             (Some(status.exit_code()), status.signal().map(str::to_owned))
+        });
+        self.last_exit = Some(PaneExit {
+            pid: self.child_pid,
+            exit_code,
+            signal: signal.clone(),
+            exited_at_ms: crate::control::now_unix_ms(),
         });
         self.record(PaneEvent::Exited {
             code: exit_code,
@@ -1985,6 +2009,14 @@ impl LiveRuntime {
         }
     }
 
+    pub(crate) fn is_alive(&self, pane: u64) -> bool {
+        self.panes.get(&pane).is_some_and(LivePane::child_alive)
+    }
+
+    pub(crate) fn exit_info(&self, pane: u64) -> Option<&PaneExit> {
+        self.panes.get(&pane)?.last_exit.as_ref()
+    }
+
     pub(crate) fn child_pid(&self, pane_id: u64) -> Option<u32> {
         self.panes
             .get(&pane_id)
@@ -2088,18 +2120,40 @@ impl LiveRuntime {
             let before_revision = runtime.revision;
             let before_alive = runtime.child_alive();
             let (notice, nbytes, attention, pane_more) = runtime.drain(pane_id);
-            more |= pane_more;
+            // EOF can precede the child status. Retry on a later drain without
+            // waiting for the process while holding the control-plane lock.
+            let child_exit = if runtime.exit_published {
+                None
+            } else if let Some(exit) = &mut runtime.last_exit {
+                if !before_alive && exit.exit_code.is_none() {
+                    if let Ok(Some(status)) = runtime.session.try_wait() {
+                        exit.exit_code = Some(status.exit_code());
+                        exit.signal = status.signal().map(str::to_owned);
+                    }
+                }
+                if exit.exit_code.is_some() || !before_alive {
+                    runtime.exit_published = true;
+                    Some(exit.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            more |= pane_more || (runtime.last_exit.is_some() && !runtime.exit_published);
             if let Some(notice) = notice {
                 notices.push(notice);
             }
             if runtime.revision != before_revision
                 || runtime.child_alive() != before_alive
+                || child_exit.is_some()
                 || attention.is_some()
             {
                 activity.push(OutputActivityTick {
                     pane_id,
                     revision: runtime.revision,
                     child_alive: runtime.child_alive(),
+                    child_exit,
                     attention,
                     nbytes,
                 });

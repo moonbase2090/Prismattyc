@@ -8524,7 +8524,7 @@ when the session has one pane.
 /// Ask the daemon to sample, then read the published count before this
 /// connection closes. A key delivered to a pane does not come through here.
 fn sampled_fd_line(socket: &Path) -> Option<String> {
-    let mut client = Client::connect(socket).ok()?;
+    let mut client = Client::connect_once(socket).ok()?;
     match client.request(|request_id| ControlRequest::Ping {
         version: PROTOCOL_VERSION,
         request_id,
@@ -8571,7 +8571,8 @@ fn cmd_status(paths: &Paths) -> Result<()> {
 }
 
 fn try_shutdown_via_verb(socket: &Path) -> bool {
-    let mut client = match Client::connect(socket) {
+    // A server that does not answer at once is stopped another way.
+    let mut client = match Client::connect_once(socket) {
         Ok(client) => client,
         Err(_) => return false,
     };

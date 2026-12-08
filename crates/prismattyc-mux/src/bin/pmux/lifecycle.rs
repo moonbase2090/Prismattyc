@@ -987,7 +987,8 @@ impl NewServerWait {
     fn poll(&mut self, paths: &Paths, answer_counts: bool) -> Option<LiveUpdate> {
         let running = answer_counts
             .then(|| {
-                Client::connect(&paths.socket).and_then(|mut client| {
+                // The caller polls until its own deadline.
+                Client::connect_once(&paths.socket).and_then(|mut client| {
                     client.request(|request_id| ControlRequest::ServerInfo {
                         version: PROTOCOL_VERSION,
                         request_id,
@@ -1798,7 +1799,8 @@ fn fallback_stop(
 
 /// The package version of the server answering on the socket, if any.
 fn answering_server_version(paths: &Paths) -> Option<String> {
-    match Client::connect(&paths.socket)
+    // A probe: a server that does not answer now counts as stuck.
+    match Client::connect_once(&paths.socket)
         .ok()?
         .request(|request_id| ControlRequest::ServerInfo {
             version: PROTOCOL_VERSION,

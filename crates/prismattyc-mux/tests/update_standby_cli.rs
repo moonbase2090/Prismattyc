@@ -692,3 +692,171 @@ fn an_installation_that_changed_during_the_trial_is_not_started_and_the_standby_
     );
     assert!(!log.contains("pmuxd standby: starting"), "{log}");
 }
+
+/// The version a failing update moves to in the tests below.
+const NEXT: &str = "9.9.9";
+
+/// A stand-in for the next release's `pmuxd`: it answers the update's probe
+/// as [`NEXT`], fails as it takes the sessions over, and otherwise runs
+/// this build.
+fn failing_next_pmuxd() -> String {
+    format!(
+        "#!/bin/sh\ncase \" $* \" in\n*\" --handoff-fd \"*) exit 1;;\n*\" --handoff-probe \"*) '{real}' \"$@\" | sed 's/\"{VERSION}\"/\"{NEXT}\"/g'; exit 0;;\nesac\nexec '{real}' \"$@\"\n",
+        real = env!("CARGO_BIN_EXE_pmuxd")
+    )
+}
+
+/// The restart's daemon results, in order.
+fn daemon_results(stdout: &str) -> Vec<serde_json::Value> {
+    let receipt: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .rev()
+            .find(|line| line.starts_with('{'))
+            .unwrap_or("{}"),
+    )
+    .unwrap_or_else(|error| panic!("{error}: {stdout}"));
+    receipt["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|component| component["component"] == "daemon")
+        .cloned()
+        .collect()
+}
+
+/// A server whose update to [`NEXT`] loses its new server, with no standby
+/// keeping the sessions (as a release from before the standby). Returns the
+/// restart's daemon results, its stderr, and the session's program pid
+/// before and after.
+fn lose_the_new_server(root: &Root) -> (Vec<serde_json::Value>, String, u32, u32) {
+    let mut server = root.start(Some("no-standby"));
+    root.ok(&[
+        "new",
+        "--no-attach",
+        "work",
+        "/bin/sh",
+        "-c",
+        "exec sleep 999",
+    ]);
+    let before = root.program_pid("work");
+    let output = root.pmux_with(&["restart", "--daemon"], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    // The process that took the hand-over ended.
+    server.wait().unwrap();
+    let results = daemon_results(&stdout);
+    let after = root.program_pid("work");
+    (results, stderr, before, after)
+}
+
+/// An update to [`NEXT`] installed as the current release, with this build
+/// kept as the release before it. Returns this build's installation.
+#[cfg(not(target_os = "macos"))]
+fn install_a_failing_next_release(root: &Root) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let kept = install_this_build(root);
+    let target = prismattyc_mux::release_update::target().unwrap();
+    let name = format!("v{NEXT}-{target}-1");
+    let directory = root.updates().join(&name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut digests = serde_json::Map::new();
+    for binary in prismattyc_mux::release_update::BINARIES {
+        let path = directory.join(binary);
+        let body = match binary {
+            "pmux" => format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_pmux")),
+            "pmuxd" => failing_next_pmuxd(),
+            _ => format!("#!/bin/sh\necho {binary} {NEXT}\n"),
+        };
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = format!("sha256:{:x}", Sha256::digest(std::fs::read(&path).unwrap()));
+        digests.insert(binary.into(), digest.into());
+    }
+    std::fs::write(
+        directory.join("receipt.json"),
+        serde_json::json!({
+            "repository": prismattyc_mux::release_update::REPOSITORY,
+            "version": NEXT,
+            "target": target,
+            "bin_dir": root.0.join("bin"),
+            "digests": digests,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::remove_file(root.updates().join("current")).unwrap();
+    std::os::unix::fs::symlink(&name, root.updates().join("current")).unwrap();
+    std::os::unix::fs::symlink(kept.file_name().unwrap(), root.updates().join("previous")).unwrap();
+    std::fs::canonicalize(kept).unwrap()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_lost_hand_over_without_a_standby_goes_back_to_the_kept_release() {
+    let root = Root::new("lost-back");
+    let kept = install_a_failing_next_release(&root);
+    let (results, stderr, before, after) = lose_the_new_server(&root);
+    let rolled_back = results
+        .iter()
+        .find(|result| result["status"] == "rolled_back")
+        .unwrap_or_else(|| panic!("{results:?}\n{stderr}\n{}", root.log()));
+    assert_eq!(rolled_back["version"], VERSION, "{rolled_back}");
+    assert_eq!(rolled_back["attempted"], NEXT, "{rolled_back}");
+    assert_eq!(rolled_back["sessions"], "restored", "{rolled_back}");
+    let detail = rolled_back["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains(&format!(
+            "Your sessions were restored on {VERSION} from the saved workspace; their programs were started again"
+        )),
+        "{detail}"
+    );
+    assert!(stderr.contains("and was rolled back"), "{stderr}");
+    // The kept release is the installed one again, and serves the session,
+    // whose program was started again.
+    assert_eq!(
+        std::fs::canonicalize(root.updates().join("current")).unwrap(),
+        kept
+    );
+    assert_ne!(after, before);
+    root.ok(&["stop"]);
+}
+
+/// Without an installation kept by the updater there is nothing to go back
+/// to: the sessions are restored on the new release, and the limited
+/// protection is reported.
+#[test]
+fn a_lost_hand_over_on_an_unmanaged_build_restores_on_the_new_release_and_says_so() {
+    let root = Root::new("lost-unmanaged");
+    // The new release in the updater's place, with no receipt: this pmux
+    // was not installed by the updater.
+    let current = root.0.join("data/prismattyc/updates/current");
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::write(current.join("pmuxd"), failing_next_pmuxd()).unwrap();
+    std::fs::set_permissions(
+        current.join("pmuxd"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let (results, stderr, before, after) = lose_the_new_server(&root);
+    assert!(
+        !results
+            .iter()
+            .any(|result| result["status"] == "rolled_back"),
+        "{results:?}"
+    );
+    let limited = results
+        .iter()
+        .find(|result| result["status"] == "limited_protection")
+        .unwrap_or_else(|| panic!("{results:?}\n{stderr}\n{}", root.log()));
+    let detail = limited["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains(&format!(
+            "the sessions are restored on {NEXT} from the saved workspace"
+        )) && detail.contains("not installed by pmux update"),
+        "{detail}"
+    );
+    assert!(stderr.contains("limited update protection"), "{stderr}");
+    assert_ne!(after, before);
+    root.ok(&["stop"]);
+}

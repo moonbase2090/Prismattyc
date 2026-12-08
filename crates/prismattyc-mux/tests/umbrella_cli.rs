@@ -5750,6 +5750,60 @@ fn space_rename_updates_the_attached_view_name() {
 }
 
 #[test]
+fn pane_events_respect_the_registered_connections_space() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let mut ctl = TestClient::connect(&socket);
+    let session = ctl.snapshot().sessions[0].id;
+    let owner = "a".repeat(32);
+    let mut observer = TestClient::connect(&socket);
+    let client = register_client(&mut observer);
+    observer.request(|request_id| ControlRequest::SetClientSpace {
+        version: PROTOCOL_VERSION,
+        request_id,
+        client_id: client,
+        space_id: owner.clone(),
+    });
+    let rename = |ctl: &mut TestClient, name: &str| {
+        ctl.request(|request_id| ControlRequest::NameSession {
+            version: PROTOCOL_VERSION,
+            request_id,
+            session_id: session,
+            name: name.into(),
+            agent_id: None,
+        })
+    };
+    rename(&mut ctl, "before");
+    ctl.request(|request_id| ControlRequest::TransferSpaceSessions {
+        version: PROTOCOL_VERSION,
+        request_id,
+        session_ids: vec![session],
+        from: None,
+        to: Some(owner),
+    });
+    let ControlResponseData::Mutation { ack } = rename(&mut ctl, "after") else {
+        panic!("expected a rename acknowledgement")
+    };
+    let response = observer.request(|request_id| ControlRequest::SubscribeEvents {
+        version: PROTOCOL_VERSION,
+        request_id,
+        stream_version: 1,
+        after_sequence: Some(0),
+        filters: prismattyc_mux::EventFilter {
+            kinds: ["session_named".to_owned()].into(),
+            ..Default::default()
+        },
+        timeout_ms: 100,
+    });
+    let ControlResponseData::EventStream { frames, .. } = response else {
+        panic!("expected a stream batch")
+    };
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["session_id"], session);
+    assert_eq!(frames[0]["sequence"], ack.sequence);
+}
+
+#[test]
 fn pane_queries_report_child_exit_and_replay_only_metadata() {
     let socket = socket_path();
     let _server = start_server(&socket);

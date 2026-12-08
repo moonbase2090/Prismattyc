@@ -6256,7 +6256,7 @@ impl ControlPlane {
     fn destroy_session(&mut self, session_raw: u64) -> Result<ControlResponseData, ControlError> {
         self.ensure_sequence_capacity()?;
         let session = session_id(session_raw)?;
-        let (name, windows, panes) = {
+        let (name, windows, panes, former_space) = {
             let sess = self
                 .domain
                 .session(session)
@@ -6271,7 +6271,7 @@ impl ControlPlane {
                     .layout;
                 panes.extend(layout.panes());
             }
-            (sess.name.clone(), windows, panes)
+            (sess.name.clone(), windows, panes, sess.space_id.clone())
         };
         crate::mailbox::agents::unbind(&name);
         self.domain
@@ -6290,10 +6290,13 @@ impl ControlPlane {
             self.forget_pane_mail(pane.get());
         }
         self.client_views.retain(|_, selected| *selected != session);
-        let sequence = self.emit(Event::SessionDestroyed {
-            session_id: session_raw,
-            name,
-        });
+        let sequence = self.record_event_from_space(
+            HistoryEvent::Legacy(Event::SessionDestroyed {
+                session_id: session_raw,
+                name,
+            }),
+            former_space,
+        );
         Ok(ControlResponseData::Mutation {
             ack: MutationAck { sequence },
         })
@@ -6403,11 +6406,11 @@ impl ControlPlane {
             .layout
             .clone();
         let panes = layout.panes();
-        let session_raw = self
+        let (session_raw, former_space) = self
             .domain
             .sessions()
             .find(|session| session.windows.contains(&window))
-            .map(|session| session.id.get())
+            .map(|session| (session.id.get(), session.space_id.clone()))
             .ok_or_else(|| stale_id("window session", window_raw))?;
         self.domain
             .destroy_window(window)
@@ -6423,11 +6426,14 @@ impl ControlPlane {
         self.client_window_views
             .retain(|_, selected| *selected != window);
         let session_destroyed = self.domain.session(session_id(session_raw)?).is_none();
-        let sequence = self.emit(Event::WindowDestroyed {
-            session_id: session_raw,
-            window_id: window_raw,
-            session_destroyed,
-        });
+        let sequence = self.record_event_from_space(
+            HistoryEvent::Legacy(Event::WindowDestroyed {
+                session_id: session_raw,
+                window_id: window_raw,
+                session_destroyed,
+            }),
+            former_space,
+        );
         Ok(ControlResponseData::Mutation {
             ack: MutationAck { sequence },
         })
@@ -7466,12 +7472,24 @@ impl ControlPlane {
     }
 
     fn record_event(&mut self, event: HistoryEvent) -> u64 {
+        self.record_event_from_space(event, None)
+    }
+
+    fn record_event_from_space(
+        &mut self,
+        event: HistoryEvent,
+        former_space: Option<String>,
+    ) -> u64 {
         self.sequence += 1;
         if self.events.len() == self.event_capacity {
             self.events.pop_front();
         }
-        self.events
-            .push_back(EventHistoryEntry::new(self.sequence, event, &self.domain));
+        self.events.push_back(EventHistoryEntry::new(
+            self.sequence,
+            event,
+            &self.domain,
+            former_space,
+        ));
         self.event_watch.publish(self.sequence);
         self.sequence
     }
@@ -7507,7 +7525,7 @@ impl ControlPlane {
         total
     }
 
-    /// Keep at most one `OutputActivity` per pane in the ring. Busy PTYs must not
+    /// Coalesce `OutputActivity` while the pane keeps its session and Space. Busy PTYs must not
     /// evict topology events (control protocol sequence is for mutations; activity is
     /// a coalesced rising-edge hint — use `ReadPane` for content).
     fn emit_output_activity(
@@ -7522,15 +7540,21 @@ impl ControlPlane {
         // New output ends the quiet episode: re-arm the idle trigger.
         self.pane_idle_fired.remove(&pane_id);
         self.note_output_bytes(pane_id, nbytes, now);
-        if let Some(existing) = self.events.iter_mut().rev().find(|envelope| {
-            matches!(
-                &envelope.event,
-                HistoryEvent::Legacy(Event::OutputActivity {
-                    pane_id: id,
-                    ..
-                }) if *id == pane_id
-            )
-        }) {
+        if let Some(existing) = self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|envelope| {
+                matches!(
+                    &envelope.event,
+                    HistoryEvent::Legacy(Event::OutputActivity {
+                        pane_id: id,
+                        ..
+                    }) if *id == pane_id
+                )
+            })
+            .filter(|entry| entry.still_owns_pane(&self.domain, PaneId::from_raw(pane_id)))
+        {
             if let HistoryEvent::Legacy(Event::OutputActivity {
                 revision: last_revision,
                 child_alive: last_alive,
@@ -9766,7 +9790,7 @@ mod tests {
         }
         let mut cursor = 1;
         let filter = EventFilter::default();
-        let lag = plane.stream_batch(&mut cursor, &filter);
+        let lag = plane.stream_batch(&mut cursor, &filter, None);
         assert_eq!(lag.len(), 1);
         assert_eq!(lag[0]["kind"], "lagged");
         assert_eq!(lag[0]["resnapshot_required"], true);
@@ -9778,15 +9802,55 @@ mod tests {
             pane_id: pane,
             message: "private marker".into(),
         });
-        let next = plane.stream_batch(&mut cursor, &filter);
+        let next = plane.stream_batch(&mut cursor, &filter, None);
         assert_eq!(next.len(), 1);
         assert_eq!(next[0]["sequence"], 171);
         assert_eq!(next[0]["kind"], "pane_attention");
         assert!(!next[0].to_string().contains("private marker"));
         cursor = 21;
-        assert_eq!(plane.stream_batch(&mut cursor, &filter).len(), 128);
+        assert_eq!(plane.stream_batch(&mut cursor, &filter, None).len(), 128);
         assert_eq!(cursor, 149);
-        assert_eq!(plane.stream_batch(&mut cursor, &filter).len(), 22);
+        assert_eq!(plane.stream_batch(&mut cursor, &filter, None).len(), 22);
+    }
+
+    #[test]
+    fn event_stream_restarts_activity_accounting_when_space_changes() {
+        let (mut plane, _, pane) = fixture(32);
+        let session = plane.domain.sessions().next().unwrap().id;
+        let first = "a".repeat(32);
+        let second = "b".repeat(32);
+        plane
+            .domain
+            .transfer_space_sessions(&[session], None, Some(&first))
+            .unwrap();
+        plane.emit_output_activity(pane, 10, true, 1);
+        plane
+            .domain
+            .transfer_space_sessions(&[session], Some(&first), Some(&second))
+            .unwrap();
+        plane.emit_output_activity(pane, 11, true, 1);
+        plane.emit_output_activity(pane, 12, true, 1);
+        let filter = EventFilter::default();
+        let frames = plane.stream_batch(&mut 0, &filter, Some(&second));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["revision"], 12);
+        assert!(plane.stream_batch(&mut 0, &filter, Some(&first)).is_empty());
+        let frames = plane.stream_batch(&mut 0, &filter, None);
+        assert_eq!(
+            frames
+                .iter()
+                .map(|f| f["revision"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [10, 12]
+        );
+
+        plane.destroy_session(session.get()).unwrap();
+        let filter = EventFilter {
+            kinds: ["session_destroyed".to_owned()].into(),
+            ..Default::default()
+        };
+        assert_eq!(plane.stream_batch(&mut 0, &filter, Some(&second)).len(), 1);
+        assert!(plane.stream_batch(&mut 0, &filter, Some(&first)).is_empty());
     }
 
     fn socket_path() -> PathBuf {

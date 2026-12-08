@@ -84,11 +84,17 @@ pub(super) struct EventHistoryEntry {
     pub(super) sequence: u64,
     pub(super) event: HistoryEvent,
     session_id: Option<u64>,
+    space_id: Option<String>,
     ts_ms: u64,
 }
 
 impl EventHistoryEntry {
-    pub(super) fn new(sequence: u64, event: HistoryEvent, domain: &Domain) -> Self {
+    pub(super) fn new(
+        sequence: u64,
+        event: HistoryEvent,
+        domain: &Domain,
+        former_space: Option<String>,
+    ) -> Self {
         use Event::*;
         use HistoryEvent::Legacy;
         let mut window = None;
@@ -143,10 +149,25 @@ impl EventHistoryEntry {
                     .map(|s| s.id.get())
             })
         });
+        let mut space_id = session_id
+            .and_then(|id| domain.session(SessionId::from_raw(id)))
+            .and_then(|s| s.space_id.clone())
+            .or(former_space);
+        if let Legacy(PaneMoved { from_window_id, .. }) = &event {
+            let source = WindowId::from_raw(*from_window_id);
+            let source_space = domain
+                .sessions()
+                .find(|s| s.windows.contains(&source))
+                .and_then(|s| s.space_id.as_deref());
+            if source_space != space_id.as_deref() {
+                space_id = None;
+            }
+        }
         Self {
             sequence,
             event,
             session_id,
+            space_id,
             ts_ms: now_unix_ms(),
         }
     }
@@ -159,6 +180,38 @@ impl EventHistoryEntry {
             }),
             _ => None,
         }
+    }
+
+    pub(super) fn still_owns_pane(&self, domain: &Domain, pane: PaneId) -> bool {
+        let Some(window) = domain.pane_owner(pane) else {
+            return false;
+        };
+        self.session_id
+            .and_then(|id| domain.session(SessionId::from_raw(id)))
+            .is_some_and(|s| s.windows.contains(&window) && s.space_id == self.space_id)
+    }
+
+    fn visible_in(&self, space: &str, domain: &Domain) -> bool {
+        if let HistoryEvent::Legacy(Event::SpaceOwnershipChanged { from, to, .. }) = &self.event {
+            return from.as_deref() == Some(space) || to.as_deref() == Some(space);
+        }
+        // Both ends of a move appear in the frame. If the source vanished or
+        // moved outside this Space, its window ID cannot be disclosed.
+        if let HistoryEvent::Legacy(Event::PaneMoved { from_window_id, .. }) = &self.event {
+            let source = WindowId::from_raw(*from_window_id);
+            if !domain
+                .sessions()
+                .any(|s| s.windows.contains(&source) && s.space_id.as_deref() == Some(space))
+            {
+                return false;
+            }
+        }
+        self.space_id.as_deref() == Some(space)
+            && self.session_id.is_some_and(|id| {
+                domain
+                    .session(SessionId::from_raw(id))
+                    .is_none_or(|s| s.space_id.as_deref() == Some(space))
+            })
     }
 
     // Export only lifecycle metadata. In particular, spawn specs, terminal
@@ -343,7 +396,12 @@ impl EventHistoryEntry {
 }
 
 impl ControlPlane {
-    pub(super) fn stream_batch(&self, after: &mut u64, filters: &EventFilter) -> Vec<Value> {
+    pub(super) fn stream_batch(
+        &self,
+        after: &mut u64,
+        filters: &EventFilter,
+        space: Option<&str>,
+    ) -> Vec<Value> {
         if *after == self.sequence {
             return Vec::new();
         }
@@ -372,6 +430,9 @@ impl ControlPlane {
             .take(BATCH_LIMIT)
         {
             *after = entry.sequence;
+            if space.is_some_and(|space| !entry.visible_in(space, &self.domain)) {
+                continue;
+            }
             if let Some(frame) = entry.frame(&self.event_epoch, filters) {
                 frames.push(frame);
             }
@@ -502,7 +563,12 @@ pub(super) fn serve(
             ..
         } => {
             if stream_version == STREAM_VERSION {
-                return stream(plane, id, writer, stop, after_sequence, filters, timeout_ms);
+                let subscription = Subscription {
+                    after_sequence,
+                    filters,
+                    timeout_ms,
+                };
+                return stream(plane, id, writer, stop, client, subscription);
             }
             Err(ControlError::new(
                 ControlErrorCode::InvalidRequest,
@@ -518,18 +584,35 @@ pub(super) fn serve(
     write_response(writer, &response, stop)
 }
 
+struct Subscription {
+    after_sequence: Option<u64>,
+    filters: EventFilter,
+    timeout_ms: u32,
+}
+
 fn stream(
     plane: &Mutex<ControlPlane>,
     id: u64,
     writer: &mut UnixStream,
     stop: &Arc<AtomicBool>,
-    after: Option<u64>,
-    filters: EventFilter,
-    timeout_ms: u32,
+    client: Option<u64>,
+    subscription: Subscription,
 ) -> io::Result<()> {
-    let (mut cursor, watch) = {
+    let Subscription {
+        after_sequence,
+        filters,
+        timeout_ms,
+    } = subscription;
+    let (mut cursor, watch, space) = {
         let p = plane.lock().unwrap_or_else(|p| p.into_inner());
-        (after.unwrap_or(p.sequence), Arc::clone(&p.event_watch))
+        let space = client
+            .and_then(|id| p.client_spaces.get(&ClientId::from_raw(id)))
+            .cloned();
+        (
+            after_sequence.unwrap_or(p.sequence),
+            Arc::clone(&p.event_watch),
+            space,
+        )
     };
     let idle = Duration::from_millis(u64::from(timeout_ms));
     let mut last = Instant::now();
@@ -539,7 +622,7 @@ fn stream(
         }
         let (frames, caught_up) = {
             let plane = plane.lock().unwrap_or_else(|p| p.into_inner());
-            let frames = plane.stream_batch(&mut cursor, &filters);
+            let frames = plane.stream_batch(&mut cursor, &filters, space.as_deref());
             (frames, cursor == plane.sequence)
         };
         let done = caught_up && frames.is_empty() && timeout_ms != 0 && last.elapsed() >= idle;

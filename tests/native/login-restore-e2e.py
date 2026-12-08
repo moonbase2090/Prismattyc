@@ -791,6 +791,7 @@ def live_update(f):
 
 def live_update_load(f):
     """Run the real update coordinator against sixty full pane histories."""
+    import hashlib
     import resource
 
     # 45,000 lines of 97 bytes exceed the default 4 MiB pane log.
@@ -823,8 +824,16 @@ def live_update_load(f):
 
     names = ["default", *(f"load-{number:02}" for number in range(1, 60))]
     before = {name: start_pane(name) for name in names}
+
+    def history_digest(pane):
+        history = f.cli("save-buffer", pane, "-", "--history")
+        assert history.count("x" * 80) >= 1000, "expected a full history"
+        return hashlib.sha256(history.encode()).hexdigest()
+
+    histories = {pane: history_digest(pane) for _, pane, _ in before.values()}
     before_budget = f.socket.with_suffix(".fd-budget").read_text().strip()
-    assert int(before_budget.split()[0]) < int(before_budget.split()[1]), before_budget
+    used, limit = map(int, before_budget.split())
+    assert used < limit and limit > 256, before_budget
 
     # Separate executable paths make it possible to verify that the server
     # actually exec'd even when both binaries report the same version.
@@ -848,9 +857,7 @@ def live_update_load(f):
     assert after == before, "session IDs, pane IDs or child PIDs changed"
 
     for _, pane, pid in after.values():
-        history = f.cli("save-buffer", pane, "-", "--history")
-        assert f"load-ready-{pid}" in history, "the final frame was lost"
-        assert history.count("x" * 80) >= 1000, "buffer history was lost"
+        assert history_digest(pane) == histories[pane], f"history changed in pane {pane}"
         f.cli("send", pane, "echo ready-after-$$", "--enter")
         wait_for(lambda: f"ready-after-{pid}" in f.cli("save-buffer", pane, "-"),
                  f"pane {pane} answers after the hand-over")

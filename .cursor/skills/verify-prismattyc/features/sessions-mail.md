@@ -21,6 +21,14 @@ Preconditions: build and set the variables in the skill's Launch section; use a 
 - It sends body `literal-mail-proof`, claims exactly that letter, commits its returned ID, and requires the next claim to contain no letters.
 - Inspect `commands.jsonl`, `pane.txt`, and `result.json`. The final snapshot must preserve the session ID and child PID. Cleanup must preserve those evidence files.
 
+## OSC output and reattach
+
+Use the OSC terminal and attach checks in [testing policy](../../../../docs/testing-policy.md#verify-osc-handling).
+The attach test sends a child notification with an 8-bit ST terminator. It
+checks the daemon snapshot, the live client notification, and a second client's
+restored screen and notification. For a live capture, run `scripts/osc-demo.sh 99`
+in a private pane while a second client is attached.
+
 ## Directory listings (`pmux dir list`)
 
 The go-to-directory picker lists folders through `pmux dir list`, locally and over SSH. Run the helper with `--feature dir-list`:

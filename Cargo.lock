@@ -3575,6 +3575,8 @@ dependencies = [
  "anyhow",
  "flate2",
  "libc",
+ "log",
+ "memchr",
  "nix",
  "png 0.17.16",
  "portable-pty",

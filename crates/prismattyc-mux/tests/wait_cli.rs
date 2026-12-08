@@ -230,6 +230,7 @@ fn a_program_killed_by_a_signal_gives_128_plus_its_number() {
     assert_eq!(status, 128 + libc::SIGTERM, "{stderr}");
     let report = &json_lines(&stdout)[0];
     assert!(report["signal"].is_string(), "{report}");
+    assert!(report["exit_code"].is_null(), "{report}");
     assert_eq!(report["reason"], "exited");
     root.ok(&["stop"]);
     server.wait().unwrap();

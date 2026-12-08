@@ -494,8 +494,11 @@ fn report(panes: &[Pane], mode: Mode, json: bool) -> Result<i32> {
             first_failure = Some(code);
         }
         if json {
+            // A program ended by a signal has no exit code of its own; the
+            // code recorded beside the signal is a placeholder.
             let (exit_code, signal) = match outcome {
-                Outcome::Exited(exit) => (exit.exit_code, exit.signal.clone()),
+                Outcome::Exited(exit) if exit.signal.is_some() => (None, exit.signal.clone()),
+                Outcome::Exited(exit) => (exit.exit_code, None),
                 _ => (None, None),
             };
             println!(

@@ -5791,17 +5791,29 @@ fn pane_queries_report_child_exit_and_replay_only_metadata() {
         pane,
         "printf 'private-output-marker\\n'; exit 7\n",
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let ended = loop {
-        let raw = query(&["pane", "inspect", &pane_arg, "--json"]);
-        assert!(!raw.contains("private-output-marker"));
-        let inspect: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        if inspect["last_exit"]["exit_code"] == 7 {
-            break inspect;
-        }
-        assert!(Instant::now() < deadline, "{inspect}");
-        std::thread::sleep(Duration::from_millis(25));
+    let mut observer = TestClient::connect(&socket);
+    let ControlResponseData::EventStream { frames, .. } =
+        observer.request(|request_id| ControlRequest::SubscribeEvents {
+            version: PROTOCOL_VERSION,
+            request_id,
+            stream_version: 1,
+            after_sequence: Some(snapshot.sequence),
+            filters: prismattyc_mux::EventFilter {
+                kinds: ["child_exited".to_owned()].into(),
+                pane_id: Some(pane),
+                session_id: Some(session.id),
+            },
+            timeout_ms: 0,
+        })
+    else {
+        panic!("expected a child exit");
     };
+    assert_eq!(frames[0]["exit_code"], 7);
+    drop(observer);
+    let raw = query(&["pane", "inspect", &pane_arg, "--json"]);
+    assert!(!raw.contains("private-output-marker"));
+    let ended: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(ended["last_exit"]["exit_code"], 7);
     assert_eq!(ended["child_alive"], false);
     assert_eq!(ended["last_exit"]["pid"], live["spawn_pid"]);
     assert!(ended["last_exit"]["signal"].is_null());

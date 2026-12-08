@@ -124,9 +124,19 @@ launch_host() {
     echo $! >/tmp/pt290-host.pid )
 }
 
-# Bare launch so the splash shows. An explicit program skips it.
+# Attach the opaque window to a shell we can type into after the splash closes.
 launch_opaque_host() {
   mkdir -p "$HOME/work"
+  local created
+  opaque_session="wayland-splash-$$"
+  created="$(pmux --socket "$SOCK" new "$opaque_session" --no-agent --no-attach -- /bin/sh -i)"
+  if [[ ! "$created" =~ \(id\ ([0-9]+),\ pane\ ([0-9]+)\) ]]; then
+    fail "missing session and pane IDs in $created"
+    return 1
+  fi
+  local session_id="${BASH_REMATCH[1]}"
+  opaque_pane="${BASH_REMATCH[2]}"
+  trap 'pmux --socket "$SOCK" stop "$opaque_session" >/dev/null 2>&1 || true' EXIT
   : >"$OPAQUE_LOG"
   rm -f "${PRISMATTYC_DUMP_PRESENT:-/tmp/pt290-present.png}"
   ( cd "$HOME/work"
@@ -139,7 +149,7 @@ launch_opaque_host() {
       PRISMATTYC_DUMP_PRESENT="${PRISMATTYC_DUMP_PRESENT:-/tmp/pt290-present.png}" \
       PRISMATTYC_E2E_DISMISS_SPLASH_MS="${PRISMATTYC_E2E_DISMISS_SPLASH_MS:-1500}" \
       PMUX_SOCKET="$SOCK" \
-      prismattyc-host >"$OPAQUE_LOG" 2>&1 &
+      prismattyc-host --attach-session "$session_id" >"$OPAQUE_LOG" 2>&1 &
     echo $! >/tmp/pt290-host.pid )
 }
 
@@ -445,7 +455,7 @@ PY
 }
 
 assert_splash_then_gone() {
-  local dump sidecar seq0 seq1 seq2 pane ls_out
+  local dump sidecar seq0 seq1 seq2
   dump="${PRISMATTYC_DUMP_PRESENT:-/tmp/pt290-present.png}"
   sidecar="$(dump_sidecar)"
   # Wait until the dump exists and the exact SPECTRUM signature is on it.
@@ -491,28 +501,8 @@ assert_splash_then_gone() {
   fi
   log "present1 seq=$seq1 (splash gone)"
 
-  # weston has no zwp_virtual_keyboard_manager_v1, so wtype cannot type.
-  # Type through pmux send into the real session PTY.
-  ls_out="$(pmux --socket "$SOCK" ls 2>&1 || true)"
-  pane="$(printf '%s\n' "$ls_out" | awk '/^[[:space:]]*pane [0-9]+/ { print $2 }' | sort -n \
-    | comm -13 /tmp/pt290-panes-before - | tail -1)"
-  if [[ -z "$pane" ]]; then
-    pane="$(printf '%s\n' "$ls_out" | awk '/^[[:space:]]*pane [0-9]+/ { print $2 }' | tail -1)"
-  fi
-  log "send-keys pane=$pane ls=$(printf '%s' "$ls_out" | tr '\n' '|')"
-  if [[ -z "$pane" ]]; then
-    fail "no pane id from pmux ls for send-keys: $(printf '%s' "$ls_out" | tr '\n' ' ')"
-    return 1
-  fi
-  local p sent_ok=0
-  while read -r p; do
-    [[ -z "$p" ]] && continue
-    if pmux --socket "$SOCK" send "$p" PT290opaque --enter --force 2>/tmp/pt290-send.err; then
-      sent_ok=1
-    fi
-  done < <(printf '%s\n' "$ls_out" | awk '/^[[:space:]]*pane [0-9]+/ { print $2 }')
-  if [[ "$sent_ok" -ne 1 ]]; then
-    fail "pmux send PT290opaque failed: $(tr '\n' ' ' </tmp/pt290-send.err)"
+  if ! pmux --socket "$SOCK" send "$opaque_pane" "echo repaint" --enter --force; then
+    fail "could not type into the opaque window's pane $opaque_pane"
     return 1
   fi
   if ! seq2="$(wait_dump_seq_gt "$sidecar" "$seq1")"; then
@@ -573,9 +563,6 @@ fi
 
 stop_host
 write_opaque_config
-pmux --socket "$SOCK" ls 2>/dev/null \
-  | awk '/^[[:space:]]*pane [0-9]+/ { print $2 }' \
-  | sort -n >/tmp/pt290-panes-before || true
 log "launch opaque host (opacity 1.0, blur off) on $WAYLAND_DISPLAY"
 launch_opaque_host
 assert_shm_backend "$OPAQUE_LOG"

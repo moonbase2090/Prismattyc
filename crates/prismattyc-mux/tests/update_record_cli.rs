@@ -170,41 +170,59 @@ fn a_live_hand_over_runs_as_a_recorded_trial_and_leaves_no_record() {
 }
 
 #[test]
-fn a_start_retries_a_cut_off_trial_once_then_keeps_it_for_the_rollback() {
+fn a_retried_trial_commits_once_the_server_is_healthy() {
     // The machine stopped during a trial: no server is left, and the record
-    // says the new release (this build) was on trial.
+    // says the new release (this build) was on trial. It names the trial's
+    // standby, whose pid another process may have now: here a live `sleep`,
+    // which a SIGUSR1 would end.
     let root = Root::new("cut-off");
     let socket = root.socket();
+    let mut other =
+        prismattyc_process::spawn(Command::new("/bin/sleep").arg("999")).expect("spawn sleep");
     let cut_off = Record {
         phase: Phase::Trial,
         trial_deadline_ms: Some(update_record::now_ms()),
+        standby_pid: Some(other.id()),
         ..Record::new("0.0.1", env!("CARGO_PKG_VERSION"), None)
     };
     update_record::write(&socket, &cut_off).unwrap();
 
-    // The first start is the one retry, counted before it goes on.
+    // The first start is the one retry, counted before it goes on, and
+    // commits once it is healthy, so no later start rolls it back.
     let server = root.start();
-    assert_eq!(record(&socket).attempts, 1);
-    root.stop(server);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Each look also asks the server for its sessions; no fixed wait.
+    while record(&socket).phase != Phase::Committed {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retry did not commit: {:?}\n{}",
+            record(&socket),
+            root.log()
+        );
+        root.ok(&["ls"]);
+    }
+    let committed = record(&socket);
+    assert_eq!(committed.attempts, 1);
+    assert_eq!(committed.standby_pid, None);
     assert!(
-        root.log()
-            .contains("pending update: an update's trial was cut off; this start is its one retry"),
-        "{}",
-        root.log()
+        other.try_wait().unwrap().is_none(),
+        "the dead trial's standby pid was signalled"
     );
-
-    // A second cut-off start does not retry again: the update is to be
-    // rolled back, which a later release does, so the record stays.
-    let server = root.start();
     root.stop(server);
+    let log = root.log();
     assert!(
-        root.log()
-            .contains("the update is to be rolled back (record kept)"),
-        "{}",
-        root.log()
+        log.contains("pending update: an update's trial was cut off; this start is its one retry"),
+        "{log}"
     );
-    let kept = record(&socket);
-    assert_eq!((kept.phase, kept.attempts), (Phase::Trial, 1));
+    assert!(
+        log.contains(&format!(
+            "the update to {} is committed",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{log}"
+    );
+    let _ = other.kill();
+    let _ = other.wait();
 }
 
 #[test]

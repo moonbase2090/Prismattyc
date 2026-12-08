@@ -438,7 +438,8 @@ pub fn frozen_workspace(socket: &Path) -> Result<Option<crate::workspace::Worksp
 ///
 /// A start drops the record on [`Decision::Discard`] and [`Decision::Clear`],
 /// and on [`Decision::Retry`] counts the attempt durably before it goes on,
-/// so a second cut-off start rolls back instead of retrying again. Every
+/// so a second cut-off start rolls back instead of retrying again. The retry
+/// is a trial of its own, with no standby, and commits when healthy. Every
 /// other decision leaves the record as it is.
 pub fn on_start(socket: &Path, start: Start<'_>) -> Result<Decision> {
     let found = load(socket);
@@ -447,6 +448,12 @@ pub fn on_start(socket: &Path, start: Start<'_>) -> Result<Decision> {
         (Decision::Discard | Decision::Clear, _) => remove(socket)?,
         (Decision::Retry, Loaded::Record(mut record)) => {
             record.attempts += 1;
+            // The cut-off trial's standby went with it: its pid may belong
+            // to another process now, so it is never signalled. The retry
+            // has a deadline of its own.
+            record.standby_pid = None;
+            let deadline = u64::try_from(trial_deadline().as_millis()).unwrap_or(u64::MAX);
+            record.trial_deadline_ms = Some(start.now_ms.saturating_add(deadline));
             write(socket, &record)?;
         }
         _ => {}
@@ -675,7 +682,14 @@ mod tests {
         // it before going on; a second cut-off start rolls back.
         let dir = scratch("cut-off");
         let socket = dir.join("work.sock");
-        write(&socket, &record(Phase::Trial, 0)).unwrap();
+        write(
+            &socket,
+            &Record {
+                standby_pid: Some(4242),
+                ..record(Phase::Trial, 0)
+            },
+        )
+        .unwrap();
         let fresh = Start {
             version: "0.3.90",
             adopted: false,
@@ -687,6 +701,11 @@ mod tests {
         };
         assert_eq!(after_retry.attempts, 1);
         assert_eq!(after_retry.phase, Phase::Trial);
+        // The cut-off trial's standby is not this retry's, and the retry has
+        // its own deadline, counted from this start.
+        assert_eq!(after_retry.standby_pid, None);
+        let deadline = u64::try_from(trial_deadline().as_millis()).unwrap();
+        assert_eq!(after_retry.trial_deadline_ms, Some(LATE + deadline));
         assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
         assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
         // Rolling back is not done here, so the record stays for it.

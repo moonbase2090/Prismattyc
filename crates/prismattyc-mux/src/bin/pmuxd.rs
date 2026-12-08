@@ -559,9 +559,14 @@ fn main() -> Result<()> {
         let _ = writeln!(std::io::stdout(), "{}", server.path().display());
     }
     // A live update in trial: commit once this server is healthy, so the
-    // standby keeping the panes stands down.
+    // standby keeping the panes stands down. The retry of a cut-off trial
+    // commits the same way; it has no standby to wake.
     #[cfg(unix)]
-    if update_decision == prismattyc_mux::update_record::Decision::Trial {
+    if matches!(
+        update_decision,
+        prismattyc_mux::update_record::Decision::Trial
+            | prismattyc_mux::update_record::Decision::Retry
+    ) {
         let plane = server.plane();
         let socket = cli.socket.clone();
         prismattyc_mux::standby::commit_when_healthy(

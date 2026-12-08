@@ -47,6 +47,7 @@ Unit tests use a temp lock dir and do not append tokens to
 | Box e2e Wayland | `spaces-e2e-wayland` | `tests/native/spaces-e2e-wayland.sh`; weston headless `--socket=pt290-wayland`; native `wl_shm` ARGB8888 |
 | Render bench | `render-bench` | `tests/native/render-bench.sh` in the native test container; per-frame cells max/mean; archive under `build/render-bench/<version>` |
 | Test rules | `check` | `scripts/check-test-rules.py`: fixed sleeps in test code stay at or below the pinned per-file counts; no nextest retries; nextest kill timeouts only go down |
+| Busy-server I/O | `check` | `scripts/check-busy-io.py`: on the update path and in the CLI client, a match on `WouldBlock` also matches `TimedOut` and the other way round, or says why not with a `busy-io:` comment |
 CRAP and mutation are not merge gates. A new test must be able to fail:
 break the code it covers and watch it go red, and say so in the PR. The
 proof in the PR (commands run and their output, or a screenshot from a

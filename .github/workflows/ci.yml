@@ -364,6 +364,11 @@ jobs:
           python3 scripts/check-test-rules_test.py
           python3 scripts/check-test-rules.py
 
+      - name: Check busy-server handling on the update path
+        run: |
+          python3 scripts/check-busy-io_test.py
+          python3 scripts/check-busy-io.py
+
       - name: Check graphite-core dependency pin
         run: |
           set -euo pipefail

@@ -695,7 +695,7 @@ fn open_multiplexer(fixture: &mut Fixture) {
     for _ in 0..4 {
         fixture.press(NamedKey::ArrowLeft);
     }
-    assert_eq!(fixture.panel.rows().0, "SETTINGS — Multiplexer");
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Multiplexer (11 / 14)");
 }
 
 #[test]
@@ -1461,7 +1461,7 @@ fn appearance_rows_put_animation_controls_next_to_focus_border() {
     }
     let focused = focused.expect("animation control is reachable");
     let (header, rows) = fixture.panel.rows();
-    assert_eq!(header, "SETTINGS — Appearance");
+    assert_eq!(header, "SETTINGS — Appearance (1 / 14)");
     // Root row 0 is the section label; setting rows follow in control order.
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
     let border = names
@@ -2256,6 +2256,197 @@ fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate(
 }
 
 #[test]
+fn section_tabs_show_all_14_sections_and_jump_in_one_step() {
+    let mut fixture = Fixture::new("");
+    let (chips, active) = fixture.panel.section_chips().expect("section chips");
+    assert_eq!(chips.len(), 14);
+    assert_eq!(active, 0);
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Appearance (1 / 14)");
+
+    // Paint both Classic and Graphite and confirm all 14 tabs are laid out and hit-testable.
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let (header, rows) = fixture.panel.rows();
+    let detail = fixture.panel.detail().unwrap();
+    let sections = [crate::PaletteSection {
+        header: &header,
+        subtitle: "",
+        rows: &rows,
+    }];
+    let frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: fixture.panel.query(),
+        query_focused: fixture.panel.query_focused(),
+        chips: fixture.panel.section_chips(),
+        sections: &sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&detail),
+        footer: fixture.panel.footer(),
+    };
+    let (width, height) = (1280usize, 800usize);
+    for graphite in [false, true] {
+        let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+        let layout = crate::paint_palette_overlay(
+            &font,
+            &theme,
+            crate::mux::ChromeGeom {
+                graphite,
+                scale_milli: 1000,
+            },
+            [0x62, 0xa8, 0xff],
+            &frame,
+            crate::OverlaySurface::default(),
+            &mut pixels,
+            width,
+            height,
+        )
+        .expect("Full Settings with section tabs paints");
+        assert_eq!(
+            layout.filter_chips.len(),
+            14,
+            "all 14 section tabs must be laid out (graphite={graphite})"
+        );
+        for chip in &layout.filter_chips {
+            let hit = crate::raster::palette_pointer_hit(
+                &layout,
+                chip.x + chip.width / 2,
+                chip.y + chip.height / 2,
+            );
+            assert_eq!(
+                hit,
+                Some(crate::raster::PalettePointerTarget::Filter(chip.index)),
+                "tab {} must be clickable (graphite={graphite})",
+                chip.index
+            );
+        }
+        if graphite {
+            crate::overlay_fit_tests::write_png(
+                "after-full-settings-section-tabs",
+                &pixels,
+                width,
+                height,
+            );
+        }
+    }
+
+    // Clicking or selecting section 13 (Advanced) jumps in one step.
+    fixture.panel.select_section(13);
+    assert_eq!(fixture.panel.section_chips().unwrap().1, 13);
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Advanced (14 / 14)");
+}
+
+#[test]
+fn live_search_matches_labels_toml_keys_and_keybindings_across_all_sections() {
+    let mut fixture = Fixture::new("");
+
+    // Type a TOML key from Multiplexer while standing on Appearance (section 0).
+    for ch in "mux.socket".chars() {
+        let s = ch.to_string();
+        assert_eq!(
+            fixture
+                .panel
+                .input_key(&Key::Character(s.into()), ModifiersState::empty(), false),
+            InputResult::Consumed
+        );
+    }
+    assert_eq!(fixture.panel.query(), Some("mux.socket"));
+    let (header, rows) = fixture.panel.rows();
+    assert!(
+        header.contains("SETTINGS SEARCH") && header.contains("across 14 sections"),
+        "header: {header}"
+    );
+    assert!(!rows.is_empty(), "TOML key search must find mux.socket");
+    let detail = fixture.panel.detail().expect("search result detail");
+    assert_eq!(detail.config_key, "mux.socket");
+    assert!(
+        detail
+            .meta_line
+            .as_deref()
+            .is_some_and(|line| line.contains("Multiplexer") && line.contains("mux.socket")),
+        "detail meta should name section and key: {:?}",
+        detail.meta_line
+    );
+
+    // Escape clears search without closing Full Settings.
+    assert_eq!(
+        fixture.panel.input_key(
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty(),
+            false
+        ),
+        InputResult::Consumed
+    );
+    assert_eq!(fixture.panel.query(), Some(""));
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Appearance (1 / 14)");
+
+    // Type a keybinding action name from Keybindings.
+    for ch in "split_right".chars() {
+        let s = ch.to_string();
+        fixture
+            .panel
+            .input_key(&Key::Character(s.into()), ModifiersState::empty(), false);
+    }
+    let (search_header, key_rows) = fixture.panel.rows();
+    assert!(
+        key_rows.iter().any(|row| row.name == "Split right"),
+        "keybinding action search must find split_right"
+    );
+
+    // Paint the live search view in Graphite for screenshot proof.
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let search_detail = fixture.panel.detail();
+    let sections = [crate::PaletteSection {
+        header: &search_header,
+        subtitle: "",
+        rows: &key_rows,
+    }];
+    let frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: fixture.panel.query(),
+        query_focused: fixture.panel.query_focused(),
+        chips: fixture.panel.section_chips(),
+        sections: &sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: search_detail.as_ref(),
+        footer: fixture.panel.footer(),
+    };
+    let (width, height) = (1280usize, 800usize);
+    let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &frame,
+        crate::OverlaySurface::default(),
+        &mut pixels,
+        width,
+        height,
+    )
+    .expect("Full Settings live search paints");
+    crate::overlay_fit_tests::write_png("after-full-settings-live-search", &pixels, width, height);
+
+    // Backspace removes one character cleanly.
+    fixture.panel.input_key(
+        &Key::Named(NamedKey::Backspace),
+        ModifiersState::empty(),
+        false,
+    );
+    assert_eq!(fixture.panel.query(), Some("split_righ"));
+
+    // Selecting a section tab clears search and jumps straight to that section.
+    fixture.panel.select_section(1);
+    assert_eq!(fixture.panel.query(), Some(""));
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Fonts (2 / 14)");
+}
+
+#[test]
 fn open_config_action_row_appears_in_full_settings_and_dispatches_open_config() {
     let mut fixture = Fixture::new("");
     let (_, rows) = fixture.panel.rows();
@@ -2377,7 +2568,7 @@ fn settings_panel_lives_in_advanced_and_macos_present_cycles_choices() {
     let mut fixture = Fixture::new("");
     // Appearance row 1 is Tab strip, not Settings panel.
     let (app_header, app_rows) = fixture.panel.rows();
-    assert_eq!(app_header, "SETTINGS — Appearance");
+    assert_eq!(app_header, "SETTINGS — Appearance (1 / 14)");
     assert_ne!(app_rows[1].name, "Settings panel");
     assert_eq!(app_rows[1].name, "Tab strip");
     assert!(
@@ -2740,4 +2931,105 @@ fn graphite_chips_use_proportional_width_and_long_lists_have_draggable_scrollbar
         "live ANSI swatch preview must paint ANSI color pixels above detail_y"
     );
     crate::overlay_fit_tests::write_png("after-colors-live-preview", &colors_pixels, width, height);
+}
+
+#[test]
+fn live_search_accepts_named_space_for_multi_term_queries_and_clears_whitespace_on_escape() {
+    let mut fixture = Fixture::new("");
+    for ch in "focus".chars() {
+        fixture.panel.input_key(
+            &Key::Character(ch.to_string().into()),
+            ModifiersState::empty(),
+            false,
+        );
+    }
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Space), ModifiersState::empty(), false);
+    for ch in "border".chars() {
+        fixture.panel.input_key(
+            &Key::Character(ch.to_string().into()),
+            ModifiersState::empty(),
+            false,
+        );
+    }
+    assert_eq!(fixture.panel.query(), Some("focus border"));
+    let (_, rows) = fixture.panel.rows();
+    assert!(
+        rows.iter().any(|row| row.name == "Focus border"),
+        "multi-word query typed with NamedKey::Space must match Focus border"
+    );
+
+    // Clear with Escape, then type only spaces: Escape must clear the whitespace query
+    // rather than closing Full Settings.
+    assert_eq!(
+        fixture.panel.input_key(
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty(),
+            false
+        ),
+        InputResult::Consumed
+    );
+    assert_eq!(fixture.panel.query(), Some(""));
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Space), ModifiersState::empty(), false);
+    assert_eq!(fixture.panel.query(), Some(" "));
+    assert_eq!(
+        fixture.panel.input_key(
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty(),
+            false
+        ),
+        InputResult::Consumed
+    );
+    assert_eq!(fixture.panel.query(), Some(""));
+}
+
+#[test]
+fn search_focus_stays_on_active_match_after_cycling_and_canceling_editor() {
+    let mut fixture = Fixture::new("");
+    // Browse deep into Appearance so remembered[0] is larger than a single-match search result.
+    fixture.panel.select(9);
+    assert!(fixture.panel.remembered[0] >= 8);
+
+    // Search for a single boolean setting, then toggle it directly.
+    for ch in "reduced_motion".chars() {
+        fixture.panel.input_key(
+            &Key::Character(ch.to_string().into()),
+            ModifiersState::empty(),
+            false,
+        );
+    }
+    let (_, rows) = fixture.panel.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Reduced motion");
+    assert_eq!(fixture.panel.selected(), 0);
+
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    assert_eq!(
+        fixture.panel.selected(),
+        0,
+        "settling a save while searching must keep focus on the active search match"
+    );
+    assert_eq!(fixture.panel.detail().unwrap().config_key, "reduced_motion");
+
+    // Open the editor with Shift+Enter, then cancel with Escape: focus must stay on row 0.
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Enter), ModifiersState::SHIFT, false);
+    fixture.panel.input_key(
+        &Key::Named(NamedKey::Escape),
+        ModifiersState::empty(),
+        false,
+    );
+    assert_eq!(
+        fixture.panel.selected(),
+        0,
+        "canceling an editor while searching must keep focus on the active search match"
+    );
+    assert_eq!(fixture.panel.detail().unwrap().config_key, "reduced_motion");
 }

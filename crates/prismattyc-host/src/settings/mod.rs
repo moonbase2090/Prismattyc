@@ -108,6 +108,8 @@ pub(super) struct Panel {
     config: config::ConfigFile,
     controls: Vec<Control>,
     section: usize,
+    query: String,
+    search_row: usize,
     remembered: Vec<usize>,
     focus: Focus,
     pending: Option<Receiver<std::result::Result<crate::config_document::Receipt, String>>>,
@@ -145,6 +147,8 @@ impl Panel {
             config: config::parse(&raw, path)?,
             controls: controls::catalog(),
             section: 0,
+            query: String::new(),
+            search_row: 0,
             remembered: vec![0; Section::ALL.len()],
             focus: Focus::Sections,
             pending: None,
@@ -193,6 +197,89 @@ impl Panel {
         }
     }
 
+    /// Live search query for the top query bar (hidden while a sub-editor is open).
+    pub fn query(&self) -> Option<&str> {
+        (!matches!(self.focus, Focus::Editing(_))).then_some(self.query.as_str())
+    }
+
+    /// Whether the top search query bar is active.
+    pub fn query_focused(&self) -> bool {
+        !matches!(self.focus, Focus::Editing(_))
+    }
+
+    /// Persistent section tabs for the top chip bar (hidden while a sub-editor is open).
+    pub fn section_chips(&self) -> Option<(&'static [&'static str], usize)> {
+        (!matches!(self.focus, Focus::Editing(_))).then_some((Section::chip_labels(), self.section))
+    }
+
+    /// Jump directly to a section tab in one step.
+    pub fn select_section(&mut self, section: usize) {
+        self.section = section.min(Section::ALL.len().saturating_sub(1));
+        self.query.clear();
+        self.scroll = 0;
+        self.stop_confirmation = None;
+        self.focus = Focus::Sections;
+        if Section::ALL[self.section] == Section::Plugins {
+            self.plugins.enter();
+        }
+    }
+
+    fn is_searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    fn restore_row_focus(&self) -> Focus {
+        if self.is_searching() {
+            let count = self.row_count();
+            if count == 0 {
+                Focus::Sections
+            } else {
+                Focus::Rows(self.search_row.min(count.saturating_sub(1)))
+            }
+        } else {
+            Focus::Rows(self.remembered[self.section])
+        }
+    }
+
+    fn search_indices(&self) -> Vec<usize> {
+        let terms: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        self.controls
+            .iter()
+            .enumerate()
+            .filter(|(_, control)| {
+                let label = control.label.to_ascii_lowercase();
+                let key = control.key().to_ascii_lowercase();
+                let section = control.section.label().to_ascii_lowercase();
+                let help = control.help.to_ascii_lowercase();
+                let binding = match &control.kind {
+                    Kind::Binding(action) => Some((
+                        action.name().to_ascii_lowercase(),
+                        action.title().to_ascii_lowercase(),
+                        action.describe().to_ascii_lowercase(),
+                    )),
+                    _ => None,
+                };
+                terms.iter().all(|term| {
+                    label.contains(term)
+                        || key.contains(term)
+                        || section.contains(term)
+                        || help.contains(term)
+                        || binding.as_ref().is_some_and(|(name, title, desc)| {
+                            name.contains(term) || title.contains(term) || desc.contains(term)
+                        })
+                })
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     fn indices(&self) -> Vec<usize> {
         self.controls
             .iter()
@@ -226,6 +313,9 @@ impl Panel {
     }
 
     fn control_at(&self, row: usize) -> Option<usize> {
+        if self.is_searching() {
+            return self.search_indices().get(row).copied();
+        }
         self.indices()
             .get(row.checked_sub(self.control_offset())?)
             .copied()
@@ -237,7 +327,9 @@ impl Panel {
     }
 
     fn row_count(&self) -> usize {
-        if Section::ALL[self.section] == Section::Plugins {
+        if self.is_searching() {
+            self.search_indices().len()
+        } else if Section::ALL[self.section] == Section::Plugins {
             self.plugins.action_count()
         } else {
             self.indices().len() + self.control_offset() + 1
@@ -572,7 +664,17 @@ impl Panel {
             "Enter opens editor"
         };
         let key = control.key();
-        let meta = format!("{} · {} · key: {}", control.timing, interaction, key);
+        let meta = if self.is_searching() {
+            format!(
+                "{} · {} · {} · key: {}",
+                control.section.label(),
+                control.timing,
+                interaction,
+                key
+            )
+        } else {
+            format!("{} · {} · key: {}", control.timing, interaction, key)
+        };
         let preview = self.control_preview(control);
         PaletteDetail {
             name: control.label.clone(),
@@ -680,6 +782,11 @@ impl Panel {
                 })
             }
             Focus::Rows(row) => {
+                if self.is_searching() {
+                    return self
+                        .control_at(*row)
+                        .map(|index| self.control_detail(&self.controls[index]));
+                }
                 if Section::ALL[self.section] == Section::Plugins {
                     let rows = self.plugins.rows();
                     let selected = rows.get(*row)?;
@@ -734,6 +841,38 @@ impl Panel {
     }
 
     fn root_rows(&self) -> Vec<PaletteRow> {
+        if self.is_searching() {
+            let matches = self.search_indices();
+            if matches.is_empty() {
+                return vec![PaletteRow::status(
+                    StatusTone::Notice,
+                    "No matches".into(),
+                    format!("No settings match \"{}\"", self.query.trim()),
+                )];
+            }
+            let theme = self.config.loaded_theme();
+            let default_keymap = crate::keybind::KeyMap::default();
+            let keymap = crate::keybind::KeyMap::from_config(self.config.keys.as_ref())
+                .unwrap_or_else(|_| default_keymap.clone());
+            return matches
+                .into_iter()
+                .map(|index| {
+                    let control = &self.controls[index];
+                    let (value, swatches) =
+                        self.effective_display(control, &theme, &keymap, &default_keymap);
+                    PaletteRow::plain(
+                        control.label.clone(),
+                        value,
+                        if control.kind.cycles_on_enter() {
+                            "Cycle".into()
+                        } else {
+                            "Enter".into()
+                        },
+                    )
+                    .with_swatches(swatches)
+                })
+                .collect();
+        }
         if Section::ALL[self.section] == Section::Plugins {
             let notice = self.plugins.notice();
             let detail = if notice.is_empty() {
@@ -812,9 +951,24 @@ impl Panel {
                 format!("{} — {}", self.controls[editor.control].label, self.notice)
             };
             (header, rows)
+        } else if self.is_searching() {
+            let matches = self.search_indices().len();
+            let noun = if matches == 1 { "match" } else { "matches" };
+            (
+                format!(
+                    "SETTINGS SEARCH — {matches} {noun} across {} sections",
+                    Section::ALL.len()
+                ),
+                self.root_rows(),
+            )
         } else {
             (
-                format!("SETTINGS — {}", Section::ALL[self.section].label()),
+                format!(
+                    "SETTINGS — {} ({} / {})",
+                    Section::ALL[self.section].label(),
+                    self.section + 1,
+                    Section::ALL.len()
+                ),
                 self.root_rows(),
             )
         }
@@ -823,8 +977,11 @@ impl Panel {
     /// Context-aware footer hint for the active settings view and input mode.
     #[must_use]
     pub fn footer(&self) -> &'static str {
+        if self.is_searching() && !matches!(self.focus, Focus::Editing(_)) {
+            return "Type to filter · ↑/↓ rows · ←/→ value · Enter edit/cycle · Esc clear search";
+        }
         match &self.focus {
-            Focus::Sections => "←/→ sections · ↓/Enter settings · Escape close",
+            Focus::Sections => "Type to search · ←/→ sections · ↓/Enter settings · Escape close",
             Focus::Rows(_) if Section::ALL[self.section] == Section::Plugins => {
                 "↑/↓ rows · Enter select · Escape back"
             }
@@ -856,6 +1013,7 @@ impl Panel {
     pub fn selected(&self) -> usize {
         match &self.focus {
             Focus::Sections => 0,
+            Focus::Rows(row) if self.is_searching() => *row,
             Focus::Rows(row) => row + 1,
             Focus::Editing(editor) => match &editor.cursor {
                 EditorFocus::Row(row)
@@ -875,9 +1033,18 @@ impl Panel {
         } else {
             0
         };
+        let searching = self.is_searching();
         match &mut self.focus {
             Focus::Editing(editor) => {
                 editor.cursor = EditorFocus::Row(index.min(editor_len.saturating_sub(1)))
+            }
+            _ if searching => {
+                let count = self.row_count();
+                if count > 0 {
+                    let clamped = index.min(count.saturating_sub(1));
+                    self.search_row = clamped;
+                    self.focus = Focus::Rows(clamped);
+                }
             }
             _ => {
                 let row = (index.saturating_sub(1)).min(self.row_count().saturating_sub(1));
@@ -1013,6 +1180,94 @@ impl Panel {
         (action, text): (Option<&str>, Option<&str>),
     ) -> bool {
         let focus = std::mem::replace(&mut self.focus, Focus::Sections);
+        if !matches!(focus, Focus::Editing(_)) {
+            if action == Some("cancel") && !self.query.is_empty() {
+                self.query.clear();
+                self.scroll = 0;
+                self.search_row = 0;
+                self.focus = Focus::Sections;
+                return false;
+            }
+            if text == Some("delete_back") && !self.query.is_empty() {
+                self.query.pop();
+                self.scroll = 0;
+                self.search_row = 0;
+                self.focus = if self.is_searching() {
+                    Focus::Rows(0)
+                } else {
+                    Focus::Sections
+                };
+                return false;
+            }
+            if action.is_none() && !mods.control_key() && !mods.super_key() && !mods.alt_key() {
+                let typed: Option<String> = match key {
+                    Key::Character(value) => {
+                        let filtered: String =
+                            value.chars().filter(|ch| !ch.is_control()).collect();
+                        (!filtered.is_empty()).then_some(filtered)
+                    }
+                    Key::Named(NamedKey::Space) => Some(" ".into()),
+                    _ => None,
+                };
+                if let Some(typed) = typed {
+                    if self.query.len() + typed.len() <= 256 {
+                        self.query.push_str(&typed);
+                    }
+                    self.scroll = 0;
+                    self.search_row = 0;
+                    self.focus = if self.is_searching() {
+                        Focus::Rows(0)
+                    } else {
+                        Focus::Sections
+                    };
+                    return false;
+                }
+            }
+            if self.is_searching() {
+                let row = match focus {
+                    Focus::Rows(row) => row,
+                    _ => 0,
+                };
+                let row_count = self.row_count();
+                let clamped = row.min(row_count.saturating_sub(1));
+                self.search_row = clamped;
+                self.focus = Focus::Rows(clamped);
+                match action {
+                    Some("cancel") => {
+                        self.query.clear();
+                        self.scroll = 0;
+                        self.search_row = 0;
+                        self.focus = Focus::Sections;
+                    }
+                    Some("up") => {
+                        let next = clamped.saturating_sub(1);
+                        self.search_row = next;
+                        self.focus = Focus::Rows(next);
+                    }
+                    Some("down") => {
+                        let next = (clamped + 1).min(row_count.saturating_sub(1));
+                        self.search_row = next;
+                        self.focus = Focus::Rows(next);
+                    }
+                    Some(step @ ("left" | "right")) if self.pending.is_none() => {
+                        if let Some(index) = self.control_at(clamped) {
+                            self.step(index, step == "right");
+                        }
+                    }
+                    Some(how @ ("activate" | "edit")) if self.pending.is_none() => {
+                        if let Some(index) = self.control_at(clamped) {
+                            if how == "edit" || !self.controls[index].kind.cycles_on_enter() {
+                                self.edit(index);
+                            } else {
+                                self.cycle(index);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+        }
         match focus {
             Focus::Sections => match action {
                 Some("cancel") => return true,
@@ -1391,7 +1646,7 @@ impl Panel {
                         .durability_warning
                         .map(|warning| format!("Saved; durability warning: {warning}"))
                         .unwrap_or_else(|| "Saved. Live options reload automatically.".into());
-                    self.focus = Focus::Rows(self.remembered[self.section]);
+                    self.focus = self.restore_row_focus();
                     if self.refresh_pending {
                         self.refresh_pending = false;
                         self.refresh();
@@ -1839,7 +2094,7 @@ impl Panel {
                 editor.cursor = EditorFocus::Row(row);
                 match action {
                     Some("cancel") => {
-                        self.focus = Focus::Rows(self.remembered[self.section]);
+                        self.focus = self.restore_row_focus();
                         self.notice.clear();
                     }
                     Some("up") => editor.cursor = EditorFocus::Row(row.saturating_sub(1)),
@@ -2006,7 +2261,7 @@ impl Panel {
                 self.notice = "Reloaded; draft discarded".into();
             }
             Command::Cancel => {
-                self.focus = Focus::Rows(self.remembered[self.section]);
+                self.focus = self.restore_row_focus();
                 self.notice.clear();
             }
         }
@@ -2275,6 +2530,18 @@ pub(super) fn open_spaces(host: &mut crate::HostState) {
             menu.selected = panel.selected();
         }
     }
+}
+
+pub(super) fn select_section(host: &mut crate::HostState, section: usize) {
+    let Some(panel) = host.settings.as_mut() else {
+        return;
+    };
+    panel.select_section(section);
+    if let Some(menu) = host.context_menu.as_mut() {
+        menu.selected = panel.selected();
+    }
+    host.dirty = true;
+    host.window.request_redraw();
 }
 
 pub(super) fn activate(host: &mut crate::HostState, index: usize) -> Option<crate::Dispatch> {

@@ -9392,9 +9392,15 @@ fn rasterize_frame(
             let settings_detail = host.settings.as_ref().and_then(settings::Panel::detail);
             let frame = PaletteFrame {
                 layout_mode,
-                query: None,
-                query_focused: false,
-                chips: None,
+                query: host.settings.as_ref().and_then(settings::Panel::query),
+                query_focused: host
+                    .settings
+                    .as_ref()
+                    .is_some_and(settings::Panel::query_focused),
+                chips: host
+                    .settings
+                    .as_ref()
+                    .and_then(settings::Panel::section_chips),
                 sections: &sections,
                 selected,
                 scroll: host.settings.as_ref().map_or_else(
@@ -13932,9 +13938,10 @@ fn hover_target_at_pointer(host: &HostState) -> Option<HoverTarget> {
             .pointer_px
             .filter(|(x, y)| x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0)?;
         let layout = host.palette_layout.as_ref()?;
-        if let Some(row) = palette_hit(layout, x as usize, y as usize) {
-            return Some(HoverTarget::ContextMenuRow(row));
-        }
+        return match palette_pointer_hit(layout, x as usize, y as usize)? {
+            PalettePointerTarget::Filter(index) => Some(HoverTarget::PaletteFilter(index)),
+            PalettePointerTarget::Row(row) => Some(HoverTarget::ContextMenuRow(row)),
+        };
     }
     if let Some(button) = session_prompt::hover_button(host) {
         return Some(HoverTarget::DialogButton(button));

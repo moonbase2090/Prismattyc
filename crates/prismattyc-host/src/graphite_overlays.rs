@@ -727,34 +727,21 @@ pub(crate) fn palette(
         let hint_x = text_right.saturating_sub(hint_w);
         let chip_pad = chrome.px(10.0).max(8);
         let chip_gap = chrome.px(6.0).max(4);
-        let chip_start_x = layout.filter_chips.first().map_or(text_x, |chip| chip.x);
-        let chip_y = layout.filter_chips.first().map_or(row_y, |chip| chip.y);
-        let chip_h = layout
-            .filter_chips
-            .first()
-            .map_or(cell_h, |chip| chip.height);
-        let mut cursor_x = chip_start_x;
-        let mut proportional_chips = Vec::with_capacity(labels.len());
-        for (index, label) in labels.iter().enumerate() {
-            let label_w = graphite::text_width(Face::Regular, small_px, label).ceil() as usize;
-            let chip_w = label_w.saturating_add(chip_pad.saturating_mul(2));
-            if cursor_x > chip_start_x && cursor_x.saturating_add(chip_w) > text_right {
-                break;
+        // Keep the rows reserved by the shared layout so painting and hit testing agree.
+        for row in layout.filter_chips.chunk_by_mut(|a, b| a.y == b.y) {
+            let mut cursor_x = row[0].x;
+            for chip in row {
+                let label = labels[chip.index];
+                let label_w = graphite::text_width(Face::Regular, small_px, label).ceil() as usize;
+                chip.x = cursor_x;
+                chip.width = chip
+                    .width
+                    .min(label_w.saturating_add(chip_pad.saturating_mul(2)));
+                cursor_x = cursor_x
+                    .saturating_add(chip.width)
+                    .saturating_add(chip_gap.min(cell_w));
             }
-            let clamped_w = chip_w.min(text_right.saturating_sub(cursor_x));
-            if clamped_w == 0 {
-                break;
-            }
-            proportional_chips.push(raster::PaletteLaidChip {
-                index,
-                x: cursor_x,
-                y: chip_y,
-                width: clamped_w,
-                height: chip_h,
-            });
-            cursor_x = cursor_x.saturating_add(clamped_w).saturating_add(chip_gap);
         }
-        layout.filter_chips = proportional_chips;
         for chip in &layout.filter_chips {
             let Some(label) = labels.get(chip.index) else {
                 continue;
@@ -794,9 +781,11 @@ pub(crate) fn palette(
                 chip.x.saturating_add(chip.width),
             );
         }
-        let show_hint = layout.filter_chips.last().is_none_or(|chip| {
-            chip.x.saturating_add(chip.width).saturating_add(chip_gap) <= hint_x
-        });
+        let chips_h = raster::palette_filter_chips_height(&layout.filter_chips, cell_h);
+        let show_hint = chips_h <= cell_h
+            && layout.filter_chips.last().is_none_or(|chip| {
+                chip.x.saturating_add(chip.width).saturating_add(chip_gap) <= hint_x
+            });
         if show_hint {
             draw_text(
                 buffer,
@@ -810,7 +799,7 @@ pub(crate) fn palette(
                 text_right,
             );
         }
-        row_y = row_y.saturating_add(cell_h).saturating_add(blank);
+        row_y = row_y.saturating_add(chips_h).saturating_add(blank);
     }
 
     let list_bottom = layout

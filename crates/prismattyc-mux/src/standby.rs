@@ -473,18 +473,7 @@ fn previous_release(socket: &Path) -> std::result::Result<PathBuf, String> {
             {
                 tamper(&target.location);
             }
-            crate::release_update::recheck(target).map_err(|why| {
-                format!(
-                    "the installed {} failed its check at rollback: {why}",
-                    target.version
-                )
-            })?;
-            crate::release_update::reinstate(target).map_err(|error| {
-                format!(
-                    "the installed {} could not be put back: {error:#}",
-                    target.version
-                )
-            })
+            crate::release_update::put_back(target)
         }
         None => std::env::current_exe()
             .map_err(|error| format!("this standby's own executable cannot be found: {error}")),

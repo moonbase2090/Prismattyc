@@ -1658,6 +1658,34 @@ fn macos_rollback(root: &Path) -> Result<serde_json::Value> {
     )
 }
 
+/// Check the kept installation `target` again and put it back as the
+/// installed release, as a rollback does just before it starts it: its
+/// `pmuxd`, or why it cannot be started.
+#[cfg(unix)]
+pub fn put_back(target: &RollbackTarget) -> std::result::Result<PathBuf, String> {
+    recheck(target).map_err(|why| {
+        format!(
+            "the installed {} failed its check at rollback: {why}",
+            target.version
+        )
+    })?;
+    reinstate(target).map_err(|error| {
+        format!(
+            "the installed {} could not be put back: {error:#}",
+            target.version
+        )
+    })
+}
+
+/// [`put_back`] where a rollback cannot start another release in place.
+#[cfg(not(unix))]
+pub fn put_back(target: &RollbackTarget) -> std::result::Result<PathBuf, String> {
+    Err(format!(
+        "the installed {} cannot be started in place on this system",
+        target.version
+    ))
+}
+
 /// Put the checked installation `target` back as the installed release, for
 /// a live update that is being rolled back, and return its `pmuxd`. Nothing
 /// changes when it already is the installed release, as after a restart onto

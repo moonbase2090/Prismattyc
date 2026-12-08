@@ -643,3 +643,52 @@ fn a_start_cut_off_twice_goes_back_to_the_kept_release_with_the_frozen_workspace
         .unwrap()
         .contains("\"later\""));
 }
+
+/// A command sent to a busy server, as one taking many panes back after an
+/// update is, waits for it and says so, instead of failing when its first
+/// read times out.
+#[test]
+fn a_command_waits_for_a_busy_server_instead_of_failing() {
+    let root = Root::new("busy-command");
+    let server = root.start();
+    root.ok(&[
+        "new",
+        "--no-attach",
+        "work",
+        "/bin/sh",
+        "-c",
+        "exec sleep 999",
+    ]);
+    let paused = Paused::pause(&server);
+    let mut command = prismattyc_process::capture_command(env!("CARGO_BIN_EXE_pmux"));
+    root.isolate(&mut command);
+    command
+        .arg("--socket")
+        .arg(root.socket())
+        .arg("ls")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut ls = prismattyc_process::spawn(&mut command).expect("run pmux ls");
+    // The server is resumed only once the command has said it waits, so a
+    // command that gives up on its first timed-out read fails here.
+    let mut said = Vec::new();
+    let mut stderr = std::io::BufReader::new(ls.stderr.take().unwrap());
+    loop {
+        let mut line = String::new();
+        if stderr.read_line(&mut line).unwrap() == 0 {
+            panic!("pmux ls ended without waiting for the busy server: {said:?}");
+        }
+        let waiting = line.contains("the pmux server is busy; waiting for it to answer");
+        said.push(line);
+        if waiting {
+            break;
+        }
+    }
+    drop(paused);
+    let output = ls.wait_with_output().unwrap();
+    let listing = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said:?}\n{listing}");
+    assert!(listing.contains("session work "), "{listing}");
+    root.stop(server);
+}

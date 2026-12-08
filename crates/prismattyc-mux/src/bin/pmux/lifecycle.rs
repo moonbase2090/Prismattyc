@@ -279,7 +279,8 @@ fn running_sessions(paths: &Paths, wait: Duration) -> Result<RunningSessions> {
                             .map(|session| (session.id, session.name))
                             .collect()
                     } else {
-                        list_sessions(paths)?
+                        // This loop does its own waiting on a busy server.
+                        list_sessions_once(paths)?
                     };
                     Ok(RunningSessions { previous, sessions })
                 }

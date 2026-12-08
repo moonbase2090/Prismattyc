@@ -163,11 +163,21 @@ impl App {
         let Some(host) = self.windows.get_mut(&id) else {
             return true;
         };
+        if state == ElementState::Released && button == MouseButton::Left {
+            host.palette_thumb_drag = None;
+        }
         if sidebar_resize::button(host, state, button) || rail_resize::button(host, state, button) {
             return true;
         }
-        apply_palette_pointer(host);
         let left_press = state == ElementState::Pressed && button == MouseButton::Left;
+        if left_press {
+            if let Some((x, y)) = pointer_at(host) {
+                if start_palette_scrollbar_drag(host, x, y) {
+                    return true;
+                }
+            }
+        }
+        apply_palette_pointer(host);
         if host.dir_picker.is_some() {
             if left_press {
                 if let Some((x, y)) = pointer_at(host) {
@@ -215,12 +225,19 @@ impl App {
         if host.context_menu.is_none() {
             return false;
         }
-        let Some(row) = pointer_at(host).and_then(|(x, y)| {
+        let Some(target) = pointer_at(host).and_then(|(x, y)| {
             host.palette_layout
                 .as_ref()
-                .and_then(|layout| palette_hit(layout, x, y))
+                .and_then(|layout| palette_pointer_hit(layout, x, y))
         }) else {
             return false;
+        };
+        let row = match target {
+            PalettePointerTarget::Filter(index) => {
+                settings::select_section(host, index);
+                return false;
+            }
+            PalettePointerTarget::Row(row) => row,
         };
         let dispatch = activate_context_menu(host, row, &self.cli.program, &self.cli.child_args);
         follow_dispatch(event_loop, &self.event_proxy, dispatch)
@@ -398,7 +415,13 @@ impl App {
             handle_space_name_key(host, event);
             return true;
         }
-        settings::handle_key(host, event) || ime_blocks_host_keyboard(&host.preedit)
+        if let Some(dispatch) = settings::handle_key(host, event) {
+            if dispatch == Dispatch::OpenConfig {
+                let _ = self.event_proxy.send_event(UserAction::OpenConfig);
+            }
+            return true;
+        }
+        ime_blocks_host_keyboard(&host.preedit)
     }
 
     /// A key for the transparency panel, the folder picker, the command palette or a context
@@ -541,6 +564,9 @@ impl App {
         }
         host.pointer_px = Some((position.x, position.y));
         host.cursor_cell = cell_at_position(position, &host.font, &host.mux);
+        if drag_palette_scrollbar_thumb(host) {
+            return;
+        }
         if link_click_takes_motion(host, position) {
             return;
         }
@@ -609,6 +635,7 @@ impl App {
         if state == ElementState::Released && button == MouseButton::Left {
             host.rail_thumb_drag = None;
             host.sidebar_thumb_drag = None;
+            host.palette_thumb_drag = None;
         }
         if sidebar_resize::button(host, state, button) {
             return;

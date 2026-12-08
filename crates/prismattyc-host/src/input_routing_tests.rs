@@ -176,7 +176,7 @@ fn verify_full_settings_menus(host: &mut HostState) {
     );
     assert_eq!(
         host.settings.as_ref().unwrap().rows().0,
-        "SETTINGS — Spaces",
+        "SETTINGS — Spaces (4 / 14)",
         "space_settings must deep-link directly to the Spaces section"
     );
     assert!(host.space_panel.is_none());

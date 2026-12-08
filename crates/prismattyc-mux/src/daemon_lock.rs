@@ -48,10 +48,14 @@ impl DaemonLock {
     }
 
     /// The lock a previous server kept across a live update. Its flock is
-    /// already held by this process.
+    /// already held by this process. This process is recorded as its owner:
+    /// a rollback serves from the standby's process, not the one that took
+    /// the lock, and a dead owner makes the server look stopped.
     #[cfg(unix)]
-    pub(crate) fn inherited(fd: std::os::fd::OwnedFd) -> Self {
-        Self(File::from(fd))
+    pub(crate) fn inherited(fd: std::os::fd::OwnedFd, socket: &Path) -> io::Result<Self> {
+        let mut file = File::from(fd);
+        crate::process_lock::record_owner(&mut file, &socket.with_extension("lock"))?;
+        Ok(Self(file))
     }
 
     pub fn is_held(socket: &Path) -> io::Result<bool> {
@@ -90,6 +94,16 @@ impl DaemonLock {
             return None;
         }
         crate::process_lock::recorded_pid(&socket.with_extension("lock"))
+    }
+
+    /// Older servers leave no trial record. The lock holder's open private
+    /// hand-over file is evidence that it is transferring its live panes.
+    pub fn legacy_handoff_in_progress(socket: &Path) -> bool {
+        let Some(pid) = Self::recorded_holder_pid(socket) else {
+            return false;
+        };
+        let dir = socket.parent().filter(|dir| !dir.as_os_str().is_empty());
+        crate::procinfo::has_handoff_file(pid, dir.unwrap_or_else(|| Path::new(".")))
     }
 
     pub fn holder_description(socket: &Path) -> String {

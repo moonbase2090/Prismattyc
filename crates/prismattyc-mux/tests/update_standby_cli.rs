@@ -11,10 +11,11 @@
 
 mod support;
 
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use prismattyc_mux::update_record::{self, Loaded};
@@ -69,29 +70,67 @@ impl Root {
             .env_remove("PRISMATTYC_PANE_ID");
     }
 
-    /// Start pmuxd with `faults` for its update's trial, and wait until it
-    /// says it is ready.
-    fn start(&self, faults: Option<&str>) -> Child {
+    /// The command that starts pmuxd on this root, with `faults` for its
+    /// update's trial.
+    fn server_command(&self, faults: Option<&str>) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pmuxd"));
         self.isolate(&mut command);
         if let Some(faults) = faults {
             command.env(prismattyc_mux::update_fault::VAR, faults);
         }
+        command
+            .arg("--socket")
+            .arg(self.socket())
+            .args(["--", "/bin/sh", "-c", "exec sleep 999"])
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Start pmuxd with `faults` for its update's trial, and wait until it
+    /// says it is ready.
+    fn start(&self, faults: Option<&str>) -> Child {
         let stderr = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.0.join("pmuxd.stderr"))
             .unwrap();
-        let mut child = prismattyc_process::spawn(
-            command
-                .arg("--socket")
-                .arg(self.socket())
-                .args(["--", "/bin/sh", "-c", "exec sleep 999"])
-                .stdin(Stdio::null())
+        let child = prismattyc_process::spawn(
+            self.server_command(faults)
                 .stdout(Stdio::piped())
                 .stderr(stderr),
         )
         .expect("spawn pmuxd");
+        self.ready(child)
+    }
+
+    /// [`Root::start`], with each line the server and the processes that
+    /// share its log (the standby, a rolled-back server) write.
+    fn start_logged(&self, faults: Option<&str>) -> (Child, Receiver<String>) {
+        let mut child = prismattyc_process::spawn(
+            self.server_command(faults)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .expect("spawn pmuxd");
+        let lines = forward_lines(child.stderr.take().unwrap(), self.0.join("pmuxd.stderr"));
+        (self.ready(child), lines)
+    }
+
+    /// Start pmuxd again on this root, as the login service does when the
+    /// server it started ends, with each line it writes.
+    fn start_again(&self) -> (Child, Receiver<String>) {
+        let mut child = prismattyc_process::spawn(
+            self.server_command(None)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+        )
+        .expect("spawn pmuxd again");
+        let lines = forward_lines(child.stderr.take().unwrap(), self.0.join("again.stderr"));
+        (child, lines)
+    }
+
+    /// Wait until `child`, a pmuxd started on this root, says it is ready.
+    fn ready(&self, mut child: Child) -> Child {
         let mut ready = String::new();
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut ready)
@@ -135,9 +174,14 @@ impl Root {
     /// Restart the server as an update does, with a short trial deadline.
     /// Returns the daemon's result and the restart's stderr.
     fn restart(&self) -> (serde_json::Value, String) {
+        self.restart_with_deadline(SHORT_TRIAL_MS)
+    }
+
+    /// [`Root::restart`] with a trial deadline of `ms`.
+    fn restart_with_deadline(&self, ms: &str) -> (serde_json::Value, String) {
         let output = self.pmux_with(
             &["restart", "--daemon"],
-            &[("PMUX_TEST_TRIAL_DEADLINE_MS", SHORT_TRIAL_MS)],
+            &[("PMUX_TEST_TRIAL_DEADLINE_MS", ms)],
         );
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -261,6 +305,38 @@ impl Drop for Root {
             let _ = self.pmux_with(&["stop"], &[]);
         }
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Copy each line `from` writes to the file `log`, and send it on.
+fn forward_lines(from: std::process::ChildStderr, log: PathBuf) -> Receiver<String> {
+    let (sent, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .unwrap();
+        for line in std::io::BufReader::new(from).lines().map_while(Result::ok) {
+            let _ = writeln!(file, "{line}");
+            let _ = sent.send(line);
+        }
+    });
+    lines
+}
+
+/// Wait for a line in `lines` that contains `text`, and return it. Fails
+/// with every line seen when the writers end or 10 s pass first.
+fn said(lines: &Receiver<String>, text: &str) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) if line.contains(text) => return line,
+            Ok(line) => seen.push(line),
+            Err(why) => panic!("never said {text:?} ({why}):\n{}", seen.join("\n")),
+        }
     }
 }
 
@@ -465,6 +541,55 @@ fn a_program_that_ends_after_a_rollback_is_seen_to_end() {
             root.log()
         );
     }
+    root.ok(&["stop"]);
+}
+
+/// The login service starts pmuxd again when the server it started ends. If
+/// the new release ends during its trial, that start finds the standby
+/// holding the instance lock: it waits for the rollback and stands aside for
+/// the previous release, which owns the lock from then on.
+#[test]
+fn a_start_during_the_trial_waits_for_the_rollback_and_stands_aside() {
+    let root = Root::new("start-in-trial");
+    let (mut server, log) = root.start_logged(Some("hang-after-adopt"));
+    root.session_with_marker("work", "MARK-BEFORE-UPDATE");
+    let work_pid = root.program_pid("work");
+    std::thread::scope(|scope| {
+        // A deadline far off: the rollback below comes from the new server
+        // ending, not from the deadline.
+        let restart = scope.spawn(|| root.restart_with_deadline("30000"));
+        let standby: u32 = said(&log, "started the update standby (pid ")
+            .split("(pid ")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|pid| pid.parse().ok())
+            .expect("the standby's pid");
+        let (mut again, again_said) = root.start_again();
+        said(&again_said, "waiting for it to finish");
+        // The new server ends, as a crash or the service stopping it would.
+        // It is the process that took the hand-over.
+        // SAFETY: the server was started by this test.
+        assert_eq!(
+            unsafe { libc::kill(server.id() as libc::pid_t, libc::SIGKILL) },
+            0
+        );
+        server.wait().unwrap();
+        said(&again_said, "this start is not needed");
+        let status = again.wait().unwrap();
+        assert!(status.success(), "{status}\n{}", root.log());
+        let (result, _) = restart.join().unwrap();
+        assert_eq!(result["status"], "rolled_back", "{result}\n{}", root.log());
+        // The previous release serves the same program, in the standby's
+        // process, and is recorded as the lock's owner there.
+        assert_eq!(root.program_pid("work"), work_pid, "{}", root.log());
+        root.takes_input("work", "after-rollback");
+        assert_eq!(
+            prismattyc_mux::daemon_lock::DaemonLock::recorded_holder_pid(&root.socket()),
+            Some(standby),
+            "{}",
+            root.log()
+        );
+    });
     root.ok(&["stop"]);
 }
 

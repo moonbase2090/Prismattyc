@@ -3348,11 +3348,15 @@ fn cmd_resume_run(paths: &Paths, rest: Vec<String>) -> Result<()> {
         });
         anyhow::anyhow!(message)
     };
-    let Some(name) = argv.first() else {
+    if argv.is_empty() {
         return Err(fail("the resume command is empty".into()));
-    };
+    }
     // Run the file the server verified, not whatever the name finds now.
-    let program = program.unwrap_or_else(|| PathBuf::from(name));
+    let Some(program) = program.filter(|path| path.is_absolute()) else {
+        return Err(fail(
+            "the server did not verify an absolute resume executable".into(),
+        ));
+    };
     if let Some(cwd) = &cwd {
         if let Err(error) = std::env::set_current_dir(cwd) {
             return Err(fail(format!(
@@ -3365,7 +3369,7 @@ fn cmd_resume_run(paths: &Paths, rest: Vec<String>) -> Result<()> {
     {
         use std::os::unix::process::CommandExt as _;
         let mut command = std::process::Command::new(&program);
-        command.arg0(name).args(&argv[1..]);
+        command.arg0(&argv[0]).args(&argv[1..]);
         let error = prismattyc_process::exec(&mut command);
         Err(fail(format!("could not resume {shown}: {error}")))
     }
@@ -9332,8 +9336,8 @@ struct Client {
 
 impl Client {
     fn connect(path: &Path) -> Result<Self> {
-        let stream =
-            UnixStream::connect(path).with_context(|| format!("connect {}", path.display()))?;
+        let stream = prismattyc_mux::local_socket::connect_timeout(path, Duration::from_secs(2))
+            .with_context(|| format!("connect {}", path.display()))?;
         let socket_identity = prismattyc_mux::platform::socket_identity(path)?;
         let mut client = Self {
             socket: path.to_path_buf(),
@@ -9968,6 +9972,51 @@ mod tests {
             serve(stream);
         });
         (socket, server)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_run_reports_failure_if_the_server_omits_the_verified_program() {
+        let (socket, server) = fake_daemon("resume", |mut stream| {
+            let mut input = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            input.read_line(&mut line).unwrap();
+            let request: ControlRequest = serde_json::from_str(&line).unwrap();
+            let ControlRequest::ResumeStart {
+                request_id,
+                handoff,
+                ..
+            } = request
+            else {
+                panic!("expected resume start")
+            };
+            let reply = control_ok(
+                request_id,
+                ControlResponseData::ResumeCommand {
+                    argv: vec!["missing-resume-executable".into()],
+                    cwd: None,
+                    program: None,
+                },
+            );
+            writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            line.clear();
+            input.read_line(&mut line).unwrap();
+            let request: ControlRequest = serde_json::from_str(&line).unwrap();
+            let ControlRequest::ResumeFailed {
+                handoff: failed, ..
+            } = request
+            else {
+                panic!("expected failed handoff")
+            };
+            assert_eq!(failed, handoff);
+        });
+        let paths = Paths::resolve("default", Some(socket.clone())).unwrap();
+        let err = cmd_resume_run(&paths, vec!["one-time".into()]).unwrap_err();
+        server.join().unwrap();
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+        assert!(err
+            .to_string()
+            .contains("did not verify an absolute resume executable"));
     }
 
     #[cfg(unix)]

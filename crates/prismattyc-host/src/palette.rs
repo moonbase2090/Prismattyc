@@ -164,6 +164,21 @@ fn digit_range(label: &str, first: char) -> String {
     out
 }
 
+/// Visual affordance painted on the right side of a settings row in place of
+/// a bare verb label (`Cycle` / `Enter`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowControl {
+    /// Compact ON / OFF toggle pill for boolean settings.
+    Toggle { on: bool },
+    /// Segmented choice pill (e.g. `bars | sidebar`) with the active option highlighted.
+    Segmented {
+        options: Vec<String>,
+        active: Option<usize>,
+    },
+    /// Compact numeric stepper (`− value +`) for integer, float, and chip-width settings.
+    Stepper { value: String },
+}
+
 /// One row displayed by the command palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteRow {
@@ -178,6 +193,8 @@ pub struct PaletteRow {
     /// Optional color swatches (1 for a single color, 2 for a fg/bg pair)
     /// painted at the start of the middle value column.
     pub swatches: [Option<[u8; 3]>; 2],
+    /// Optional visual control affordance painted on the right side of the row.
+    pub control: Option<RowControl>,
 }
 
 /// What a palette row is. Only [`RowKind::Action`] takes focus.
@@ -220,6 +237,7 @@ impl PaletteRow {
             full_width: false,
             kind: RowKind::Action,
             swatches: [None, None],
+            control: None,
         }
     }
 
@@ -234,6 +252,7 @@ impl PaletteRow {
             full_width: false,
             kind: RowKind::Action,
             swatches: [None, None],
+            control: None,
         }
     }
 
@@ -241,6 +260,13 @@ impl PaletteRow {
     #[must_use]
     pub fn with_swatches(mut self, swatches: [Option<[u8; 3]>; 2]) -> Self {
         self.swatches = swatches;
+        self
+    }
+
+    /// Attach a visual control affordance painted on the right side of the row.
+    #[must_use]
+    pub fn with_control(mut self, control: Option<RowControl>) -> Self {
+        self.control = control;
         self
     }
 
@@ -264,6 +290,18 @@ impl PaletteRow {
     }
 }
 
+/// Contextual live preview shown above the detail card in short Full Settings sections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PalettePreview {
+    /// Monospace font specimen (for example `0O 1Il {} [] != ->`).
+    FontSpecimen { label: String, specimen: String },
+    /// Live color swatch strip (for example theme colors or 16 ANSI palette colors).
+    ColorSwatches {
+        label: String,
+        swatches: Vec<([u8; 3], String)>,
+    },
+}
+
 /// Detail box for the selected row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteDetail {
@@ -274,6 +312,8 @@ pub struct PaletteDetail {
     /// When set, painted directly as the metadata line in the detail card
     /// instead of formatting `chords` and `config_key` as a keybinding line.
     pub meta_line: Option<String>,
+    /// Optional contextual live preview rendered in the open area above the detail card.
+    pub preview: Option<PalettePreview>,
 }
 
 /// What the palette shows for the current query, chip, and recents.
@@ -321,6 +361,7 @@ impl PaletteView {
             chords,
             config_key: row.entry.config_key(),
             meta_line: None,
+            preview: None,
         })
     }
 }

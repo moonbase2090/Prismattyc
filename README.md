@@ -206,8 +206,8 @@ troubleshooting, compatibility, and application integration.
 
 ## Version
 
-The workspace package version is **`0.3.92`**.
-See the [0.3.92 changelog](CHANGELOG.md#0392---2026-12-06) for the changes
+The workspace package version is **`0.3.93`**.
+See the [0.3.93 changelog](CHANGELOG.md#0393---2026-12-06) for the changes
 and [GitHub Releases](https://github.com/moonbase2090/Prismattyc/releases)
 for published builds.
 

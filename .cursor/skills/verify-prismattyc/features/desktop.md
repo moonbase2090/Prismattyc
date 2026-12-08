@@ -93,6 +93,15 @@ only; record the failed capture command and missing display prerequisite.
 A Windows desktop and a separate Windows driver are required to prove the
 Windows replacement-host path; the CLI fixture above does not provide one.
 
+## Loaded live hand-over
+
+For changes to the hand-over record or restart wait, run the [loaded Update
+and Restart check](../../../../docs/release-smoke.md#macos-loaded-update-and-restart)
+from the exact revision in a clean Tart macOS VM. Keep the elapsed time,
+receipt, and pane identity, history and input checks. Run the lifecycle and
+`update_record_cli` tests for transient IPC errors and an older writer with
+no pending-update record.
+
 ## Update progress meter
 
 `tests/native/update-progress-e2e.py` drives Update and restart in a real

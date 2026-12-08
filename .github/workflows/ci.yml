@@ -138,6 +138,14 @@ jobs:
           cargo test -p prismattyc-mux --lib --locked fd_budget
           cargo test -p prismattyc-mux --lib --locked open_file_limit
 
+      - name: Guard daemon session reads against transient IPC errors
+        shell: bash
+        run: |
+          cargo test --locked -p prismattyc-mux --bin pmux lifecycle::tests::
+          if [ "$RUNNER_OS" != Windows ]; then
+            cargo test --locked -p prismattyc-mux --test update_record_cli
+          fi
+
       - name: Exercise production archives through native adapters
         run: python scripts/test-plugin-runtime.py --bundle target/native-plugin-bundle --feature production
 
@@ -347,6 +355,9 @@ jobs:
 
       - name: Check release checksum generation
         run: python3 scripts/release/write_checksums_test.py
+
+      - name: Check the launch limit for release executable checks
+        run: python3 scripts/release/launch_timeout_test.py
 
       - name: Check fixed sleeps and retries in tests
         run: |

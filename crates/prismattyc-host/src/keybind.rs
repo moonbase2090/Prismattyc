@@ -611,7 +611,7 @@ mod tests {
 
     #[test]
     fn chrome_layout_is_in_layout_and_full_settings_is_in_settings() {
-        let map = KeyMap::default();
+        let map = KeyMap::from_config_with_platform(None, false, false).unwrap();
         assert_eq!(Action::ChromeLayout.group(), ActionGroup::Layout);
         assert!(Action::ChromeLayout
             .describe()
@@ -1053,14 +1053,18 @@ mod tests {
     #[test]
     fn macos_settings_binding_respects_overrides_and_unbinding() {
         let mac = KeyMap::from_config_with_platform(None, false, true).unwrap();
-        assert_eq!(mac.spellings(Action::OpenConfig), vec!["super+,"]);
-        let custom =
-            KeyMap::from_config_with_platform(Some(&one("open_config", "ctrl+alt+,")), false, true)
-                .unwrap();
-        assert_eq!(custom.spellings(Action::OpenConfig), vec!["ctrl+alt+,"]);
-        let keys = BTreeMap::from([("open_config".into(), KeysValue::Many(vec![]))]);
+        assert_eq!(mac.spellings(Action::FullSettings), vec!["super+,"]);
+        assert!(mac.chords(Action::OpenConfig).is_empty());
+        let custom = KeyMap::from_config_with_platform(
+            Some(&one("full_settings", "ctrl+alt+,")),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(custom.spellings(Action::FullSettings), vec!["ctrl+alt+,"]);
+        let keys = BTreeMap::from([("full_settings".into(), KeysValue::Many(vec![]))]);
         let unbound = KeyMap::from_config_with_platform(Some(&keys), false, true).unwrap();
-        assert!(unbound.chords(Action::OpenConfig).is_empty());
+        assert!(unbound.chords(Action::FullSettings).is_empty());
     }
 
     #[test]

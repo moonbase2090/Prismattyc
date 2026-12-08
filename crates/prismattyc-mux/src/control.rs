@@ -448,10 +448,13 @@ pub enum MailInjectOutcome {
     SkippedNoMail,
     SkippedExhausted,
     SkippedStuck,
+    /// A verification found that the notice has left the composer.
+    Submitted,
 }
 
 #[derive(Clone, Copy)]
 struct MailInjectRecord {
+    staged_notice: bool,
     queue_rev: u64,
     stuck: bool,
     hide_until_ms: u64,
@@ -463,7 +466,7 @@ struct MailInjectRecord {
 struct MailNudge {
     queue_rev: u64,
     due_at_ms: u64,
-    /// A post-write verification retry. It is bounded to one extra write.
+    /// A post-write check. Only the current queue revision may retry.
     verification: bool,
 }
 
@@ -4271,6 +4274,12 @@ impl ControlPlane {
                 0,
             ));
         }
+        let agent = self.foreground_agent_for(pane_raw);
+        let guarded = agent == crate::InjectAgent::Codex;
+        if guarded {
+            // Include queued repaints before inspecting the cursor, draft and busy state.
+            self.drain_live();
+        }
         let ledger = self.pane_ledger(pane_raw);
         if ledger.dirty_input {
             return Ok(self.mail_inject_response(
@@ -4314,26 +4323,6 @@ impl ControlPlane {
                 ));
             }
         }
-        // A normal client-triggered inject remains one-shot. The only second
-        // write is the bounded verification nudge scheduled after Wrote.
-        if prior.is_some_and(|r| {
-            r.queue_rev == queue_rev
-                && r.writes > 0
-                && !r.stuck
-                && !(verification_retry && r.writes == 1)
-        }) {
-            return Ok(self.mail_inject_response(
-                pane_raw,
-                queue_rev,
-                MailInjectOutcome::SkippedExhausted,
-                0,
-            ));
-        }
-
-        // A plain shell has no composer to ring: keep the letter lit and let
-        // the nudge retry once an agent CLI is the terminal foreground. A
-        // background job is not the foreground.
-        let agent = self.foreground_agent_for(pane_raw);
         if agent == crate::InjectAgent::Unknown {
             return Ok(self.mail_inject_response(
                 pane_raw,
@@ -4342,6 +4331,48 @@ impl ControlPlane {
                 0,
             ));
         }
+        let previous_writes = prior
+            .filter(|r| r.queue_rev == queue_rev)
+            .map_or(0, |r| r.writes);
+        let max_writes = if guarded { 3 } else { 2 };
+        if previous_writes > 0 && (!verification_retry || previous_writes >= max_writes) {
+            return Ok(self.mail_inject_response(
+                pane_raw,
+                queue_rev,
+                MailInjectOutcome::SkippedExhausted,
+                0,
+            ));
+        }
+        let chunks = if guarded {
+            use crate::inject_submit::{mail_composer, MailComposer};
+            let composer = self
+                .live
+                .as_ref()
+                .and_then(|live| live.content(pane_raw))
+                .map(|content| mail_composer(&content))
+                .unwrap_or(MailComposer::Draft);
+            let input = match composer {
+                MailComposer::Notices => Ok(&b"\r"[..]),
+                MailComposer::Empty if !verification_retry => Ok(PMUX_MAIL_NOTIFICATION.as_bytes()),
+                MailComposer::Empty if prior.is_some_and(|record| record.staged_notice) => {
+                    Err(MailInjectOutcome::DeferredHide)
+                }
+                MailComposer::Empty => Err(MailInjectOutcome::Submitted),
+                MailComposer::Busy => Err(MailInjectOutcome::DeferredBusy),
+                MailComposer::Draft => Err(MailInjectOutcome::DeferredDirty),
+            };
+            match input {
+                Ok(bytes) => vec![bytes.to_vec()],
+                Err(outcome) => {
+                    return Ok(self.mail_inject_response(pane_raw, queue_rev, outcome, 0))
+                }
+            }
+        } else {
+            crate::inject_submit::inject_writes_for_mode(
+                agent,
+                self.guest_keyboard_flags_for(pane_raw),
+            )
+        };
 
         let held = self.domain.controller(pane).ok() == Some(Some(client));
         match self.domain.acquire_controller(pane, client) {
@@ -4359,11 +4390,6 @@ impl ControlPlane {
         let acquired_now = !held;
 
         let before = self.pane_revision(pane_raw);
-        // The same foreground agent picks the submit chord.
-        let chunks = crate::inject_submit::inject_writes_for_mode(
-            agent,
-            self.guest_keyboard_flags_for(pane_raw),
-        );
         let nbytes = match self.write_inject_chunks(pane_raw, &chunks) {
             Ok(n) => n,
             Err(LiveWriteError::Backpressure) => {
@@ -4385,8 +4411,10 @@ impl ControlPlane {
                 ));
             }
         };
-        // Submit consumed the line; do not leave dirty_input set.
-        self.write_ledger.insert(pane_raw, (now_unix_ms(), true));
+        let staged_notice = guarded && chunks[0] == PMUX_MAIL_NOTIFICATION.as_bytes();
+        if !staged_notice {
+            self.write_ledger.insert(pane_raw, (now_unix_ms(), true));
+        }
 
         let deadline = Instant::now() + Duration::from_millis(MAIL_INJECT_EPOCH_WAIT_MS);
         let mut bumped = false;
@@ -4407,18 +4435,21 @@ impl ControlPlane {
             let _ = self.domain.release_controller(pane, client);
         }
 
-        let writes = self
-            .mail_inject
-            .get(&pane_raw)
-            .map(|r| r.writes)
-            .unwrap_or(0)
-            + 1;
+        // Staging and submit share a budget for this queue revision. Other
+        // guests retain their existing per-pane write count.
+        let writes = if guarded {
+            previous_writes
+        } else {
+            prior.map_or(0, |record| record.writes)
+        }
+        .saturating_add(1);
         let after = self.pane_revision(pane_raw).unwrap_or(0);
-        if bumped {
+        if bumped || guarded {
             let hide_until_ms = now_unix_ms().saturating_add(MAIL_INJECT_HIDE_MS);
             self.mail_inject.insert(
                 pane_raw,
                 MailInjectRecord {
+                    staged_notice,
                     queue_rev,
                     stuck: false,
                     hide_until_ms,
@@ -4426,12 +4457,17 @@ impl ControlPlane {
                     writes,
                 },
             );
-            if writes == 1 {
+            if writes < max_writes {
+                let delay = if guarded && writes == 1 {
+                    MAIL_INJECT_NUDGE_DELAY_MS
+                } else {
+                    MAIL_INJECT_VERIFY_MS
+                };
                 self.mail_nudges.insert(
                     pane_raw,
                     MailNudge {
                         queue_rev,
-                        due_at_ms: now_unix_ms().saturating_add(MAIL_INJECT_VERIFY_MS),
+                        due_at_ms: now_unix_ms().saturating_add(delay),
                         verification: true,
                     },
                 );
@@ -4441,6 +4477,7 @@ impl ControlPlane {
             self.mail_inject.insert(
                 pane_raw,
                 MailInjectRecord {
+                    staged_notice,
                     queue_rev,
                     stuck: true,
                     hide_until_ms: 0,
@@ -4489,7 +4526,7 @@ impl ControlPlane {
             live.write(pane_raw, chunk.clone())?;
             n = n.saturating_add(chunk.len());
             if i + 1 < chunks.len() {
-                // Codex inserts on the first CR and submits on a later CR.
+                // Let the guest process a paste before sending its submit chord.
                 thread::sleep(Duration::from_millis(80));
             }
         }
@@ -4551,6 +4588,19 @@ impl ControlPlane {
         self.emit_mail_attention_changed(Some(&next), pane_raw, None);
         self.mail_awaiting_agent.remove(&pane_raw);
         if next.wake == Some(MailWake::Armed) {
+            // A second letter can arrive before the first notice is painted.
+            // Keep its pending verification instead of staging another token.
+            if let (Some(record), Some(nudge)) = (
+                self.mail_inject.get_mut(&pane_raw),
+                self.mail_nudges.get_mut(&pane_raw),
+            ) {
+                if record.staged_notice && nudge.verification && record.queue_rev == nudge.queue_rev
+                {
+                    record.queue_rev = queue_rev;
+                    nudge.queue_rev = queue_rev;
+                    return Ok(self.mail_attention_response(pane_raw));
+                }
+            }
             self.mail_nudges.insert(
                 pane_raw,
                 MailNudge {
@@ -4661,7 +4711,15 @@ impl ControlPlane {
         self.domain.spaces_owned().clone()
     }
 
+    /// Internal checkpoints include resume records for all panes.
     pub fn snapshot(&self) -> Result<Snapshot, ControlError> {
+        self.snapshot_with_records(|_| true)
+    }
+
+    fn snapshot_with_records(
+        &self,
+        include_resume: impl Fn(Option<u64>) -> bool,
+    ) -> Result<Snapshot, ControlError> {
         let mut sessions = Vec::new();
         for session in self.domain.sessions() {
             let mut windows = Vec::new();
@@ -4710,6 +4768,7 @@ impl ControlPlane {
                         resume: self
                             .live
                             .as_ref()
+                            .filter(|_| include_resume(pane.controller.map(|id| id.get())))
                             .and_then(|live| live.resume_record(pane_id.get())),
                     });
                 }
@@ -4837,21 +4896,29 @@ impl ControlPlane {
     /// failure the panes keep running here and the error says why.
     #[cfg(any(unix, windows))]
     fn prepare_handoff(&mut self, binary: &Path) -> Result<(), ControlError> {
+        self.prepare_handoff_within(binary, crate::handoff::ENCODE_LIMIT)
+    }
+
+    /// [`Self::prepare_handoff`], refused once encoding the panes for the
+    /// record takes longer than `encode_limit`.
+    #[cfg(any(unix, windows))]
+    fn prepare_handoff_within(
+        &mut self,
+        binary: &Path,
+        encode_limit: Duration,
+    ) -> Result<(), ControlError> {
         let refuse = |message: String| ControlError::new(ControlErrorCode::InvalidRequest, message);
         if self.live.is_none() {
             return Err(refuse("this server has no live panes to hand over".into()));
         }
         let probe = crate::handoff::probe(binary)
             .map_err(|error| refuse(format!("live update refused: {error}")))?;
-        if !probe
-            .handoff_formats
-            .contains(&crate::handoff::HANDOFF_FORMAT)
-        {
+        let Some(format) = crate::handoff::record_format(&probe.handoff_formats) else {
             return Err(refuse(format!(
                 "live update refused: pmuxd {} cannot read this server's record",
                 probe.package_version
             )));
-        }
+        };
         let live = self.live.as_mut().expect("checked above");
         if let Err(error) = live.quiesce_for_handoff(crate::handoff::QUIESCE_TIMEOUT) {
             let resumed = live.resume_after_handoff();
@@ -4875,8 +4942,13 @@ impl ControlPlane {
         // this scrollback.
         self.flush_pane_logs();
         let live = self.live.as_mut().expect("checked above");
-        let panes = match live.export_handoff() {
-            Ok(panes) => panes,
+        // Encoded before any pane is given up: if that is too slow, the
+        // update is refused and the panes carry on here.
+        let exported = live.export_handoff(|panes| {
+            crate::handoff::encode_panes(panes, format, encode_limit).map_err(anyhow::Error::from)
+        });
+        let (panes, encoded) = match exported {
+            Ok(exported) => exported,
             Err(error) => {
                 let _ = live.resume_after_handoff();
                 // The flush above stopped the checkpoint worker; the panes stay
@@ -4898,6 +4970,8 @@ impl ControlPlane {
             binary: binary.to_owned(),
             workspace,
             panes,
+            format,
+            encoded,
         });
         Ok(())
     }
@@ -4917,6 +4991,14 @@ impl ControlPlane {
     }
 
     pub fn handle(&mut self, request: ControlRequest) -> ControlResponse {
+        self.handle_for_connection(request, None)
+    }
+
+    fn handle_for_connection(
+        &mut self,
+        request: ControlRequest,
+        connection_client: Option<u64>,
+    ) -> ControlResponse {
         let (version, request_id) = request.header();
         if request_id == 0 {
             return ControlResponse::error(
@@ -4947,7 +5029,7 @@ impl ControlPlane {
                 ControlError::new(ControlErrorCode::InvalidRequest, "daemon is shutting down"),
             );
         }
-        match self.handle_compatible(request) {
+        match self.handle_compatible(request, connection_client) {
             Ok(response) => ControlResponse::ok(request_id, response),
             Err(error) => ControlResponse::error(request_id, error),
         }
@@ -4956,6 +5038,7 @@ impl ControlPlane {
     fn handle_compatible(
         &mut self,
         request: ControlRequest,
+        connection_client: Option<u64>,
     ) -> Result<ControlResponseData, ControlError> {
         match request {
             ControlRequest::Plugin { .. } => Err(ControlError::new(
@@ -4998,7 +5081,8 @@ impl ControlPlane {
                 Ok(ControlResponseData::PaneDirectory { directory })
             }
             ControlRequest::Snapshot { .. } => Ok(ControlResponseData::Snapshot {
-                snapshot: self.snapshot()?,
+                snapshot: self
+                    .snapshot_with_records(|owner| owner.is_some() && owner == connection_client)?,
             }),
             ControlRequest::Events {
                 after_sequence,
@@ -9164,7 +9248,7 @@ fn handle_client_loop(
                 let mut guard = plane
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.handle(request)
+                guard.handle_for_connection(request, state.connection_client)
             };
             // Wake watchers only after the plane lock drops: a waiter
             // holds the watch lock while its predicate takes the plane
@@ -14760,6 +14844,49 @@ function Read-Exact([int]$Count) {
                 None,
             )
             .expect("a handoff command");
+        let controller = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 3,
+        }));
+        let other = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 4,
+        }));
+        plane
+            .domain
+            .acquire_controller(
+                super::pane_id(pane_id).unwrap(),
+                client_id(controller).unwrap(),
+            )
+            .unwrap();
+        for client in [None, Some(other), Some(controller)] {
+            let response = plane.handle_for_connection(
+                ControlRequest::Snapshot {
+                    version: PROTOCOL_VERSION,
+                    request_id: 5,
+                },
+                client,
+            );
+            let ControlResponseBody::Ok {
+                response: ControlResponseData::Snapshot { snapshot },
+            } = response.body
+            else {
+                panic!("snapshot")
+            };
+            let json = serde_json::to_value(&snapshot).unwrap();
+            let wire = &json["sessions"][0]["windows"][0]["panes"][0];
+            if client == Some(controller) {
+                assert_eq!(wire["resume"]["argv"][0], "nvim");
+                assert_eq!(wire["resume"]["uid"], record.uid);
+            } else {
+                assert!(wire.get("resume").is_none());
+            }
+            let decoded: Snapshot = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                decoded.sessions[0].windows[0].panes[0].resume.is_some(),
+                client == Some(controller)
+            );
+        }
         let id = command
             .strip_prefix("'/opt/pmux it/pmux' resume-run ")
             .expect(&command)
@@ -18536,6 +18663,64 @@ function Read-Exact([int]$Count) {
         live_inject_plane(sh_c(script))
     }
 
+    /// A stand-in for the new pmuxd that only answers the live-update probe
+    /// as this build does.
+    #[cfg(unix)]
+    fn probe_only_pmuxd(tag: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pmuxd-probe-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("pmuxd");
+        let reply = serde_json::to_string(&crate::handoff::ProbeReply::current()).unwrap();
+        fs::write(&binary, format!("#!/bin/sh\nprintf '%s' '{reply}'\n")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, binary)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_too_slow_to_prepare_refuses_the_update_and_the_panes_keep_running() {
+        let (mut plane, pane) = live_inject_fixture(
+            "printf 'BEFORE\\n'; while read -r line; do printf 'got-%s\\n' \"$line\"; done",
+        );
+        wait_spawn_then_quiet(&mut plane, pane, "BEFORE");
+        let child = plane.live.as_ref().unwrap().child_pid(pane);
+        let (dir, binary) = probe_only_pmuxd("slow");
+
+        let error = plane
+            .prepare_handoff_within(&binary, Duration::ZERO)
+            .unwrap_err();
+        assert!(
+            error.message.contains("took longer than"),
+            "{}",
+            error.message
+        );
+        assert!(!plane.handed_over, "a refused update hands nothing over");
+        assert!(plane.take_handoff().is_none());
+
+        // The same program still runs in the pane and still answers.
+        let live = plane.live.as_ref().unwrap();
+        assert_eq!(live.child_pid(pane), child);
+        live.write(pane, b"after\r".to_vec()).unwrap();
+        wait_spawn_then_quiet(&mut plane, pane, "got-after");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prepared_update_writes_the_compact_format_for_a_binary_that_reads_it() {
+        let (mut plane, pane) = live_inject_fixture("printf 'READY\\n'; exec sleep 999");
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        let (dir, binary) = probe_only_pmuxd("compact");
+        plane.prepare_handoff(&binary).unwrap();
+        let prepared = plane.take_handoff().unwrap();
+        assert_eq!(prepared.format, crate::handoff::HANDOFF_FORMAT);
+        let encoded = prepared.encoded[0].get();
+        assert!(encoded.contains("\"compact_tail\""), "{encoded}");
+        assert!(encoded.contains("\"tail\":[]"), "{encoded}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn dropping_the_server_ends_panes_while_a_connection_still_holds_the_plane() {
@@ -18668,6 +18853,124 @@ function Read-Exact([int]$Count) {
             .as_ref()
             .expect("last mail inject diagnostic");
         assert_eq!(diagnostic.outcome, MailInjectOutcome::Stuck);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_mail_composer_receives_only_enter() {
+        let rule = "─".repeat(80);
+        let script = format!(
+            "stty raw -echo; printf '\\033[2J\\033[H{rule}\\r\\n› PMUX_MAIL\\r\\n\\r\\n  PMUX_MAIL\\r\\n{rule}\\033[4;12H'; \
+             byte=$(dd bs=1 count=1 2>/dev/null | od -An -tu1); printf '\\r\\nRECEIVED=%s' \"$((byte))\"; exec sleep 30"
+        );
+        let (mut plane, pane) = live_inject_fixture(&script);
+        plane.set_inject_agent_override(Some(crate::InjectAgent::Codex));
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        wait_spawn_then_quiet(&mut plane, pane, "PMUX_MAIL");
+        arm_mail(&mut plane, client, pane, 2);
+        let (outcome, nbytes) = mail_inject(inject_mail(&mut plane, client, pane, 3));
+        assert_eq!((outcome, nbytes), (MailInjectOutcome::Wrote, 1));
+        wait_spawn_then_quiet(&mut plane, pane, "RECEIVED=13");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_mail_composer_verifies_the_painted_notice_across_arrivals() {
+        let rule = "─".repeat(80);
+        let script = format!(
+            r#"
+            stty raw -echo
+            draw() {{ printf '\033[2J\033[H%s\r\n{rule}\r\n› %s\r\n{rule}\033[3;%sH' "$1" "$2" "$3"; }}
+            draw READY '' 3
+            notice=$(dd bs=1 count=9 2>/dev/null)
+            draw STAGED "$notice" 12
+            byte=$(dd bs=1 count=1 2>/dev/null | od -An -tu1)
+            draw "RECEIVED=$((byte))" '' 3
+            exec sleep 30
+        "#
+        );
+        let (mut plane, pane) = live_inject_fixture(&script);
+        plane.set_inject_agent_override(Some(crate::InjectAgent::Codex));
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        arm_mail(&mut plane, client, pane, 2);
+        let (outcome, bytes) = mail_inject(inject_mail(&mut plane, client, pane, 3));
+        assert_eq!((outcome, bytes), (MailInjectOutcome::Wrote, 9));
+        // A second arrival supersedes the revision while verification is pending.
+        plane
+            .arm_mail_attention(
+                pane,
+                MAIL_ATTENTION_CELL.into(),
+                0,
+                2,
+                2,
+                Some(MailWake::Armed),
+                None,
+            )
+            .unwrap();
+        wait_spawn_then_quiet(&mut plane, pane, "STAGED");
+        plane.mail_nudges.get_mut(&pane).unwrap().due_at_ms = 0;
+        plane.retry_mail_nudges();
+        wait_spawn_then_quiet(&mut plane, pane, "RECEIVED=13");
+        plane.mail_nudges.get_mut(&pane).unwrap().due_at_ms = 0;
+        plane.retry_mail_nudges();
+        assert_eq!(
+            plane.mail_inject_last[&pane].outcome,
+            MailInjectOutcome::Submitted
+        );
+        assert!(!plane.mail_nudges.contains_key(&pane));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_mail_composer_defers_busy_and_user_text() {
+        let rule = "─".repeat(80);
+        for (status, draft, footer, expected) in [
+            (
+                "",
+                "PMUX_MAIL",
+                "tab to queue message",
+                MailInjectOutcome::DeferredBusy,
+            ),
+            (
+                "• Working (2s • esc to interrupt)",
+                "PMUX_MAIL",
+                "",
+                MailInjectOutcome::DeferredBusy,
+            ),
+            (
+                "",
+                "PMUX_MAIL\\r\\n  finish this draft",
+                "",
+                MailInjectOutcome::DeferredDirty,
+            ),
+            (
+                "PMUX_MAIL",
+                "unsent text",
+                "",
+                MailInjectOutcome::DeferredDirty,
+            ),
+        ] {
+            let script = format!("stty raw -echo; printf '\\033[2J\\033[HREADY\\r\\n{status}\\r\\n{rule}\\r\\n› {draft}\\r\\n{rule}\\r\\n{footer}\\033[4;12H'; exec sleep 30");
+            let (mut plane, pane) = live_inject_fixture(&script);
+            plane.set_inject_agent_override(Some(crate::InjectAgent::Codex));
+            let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+                version: PROTOCOL_VERSION,
+                request_id: 1,
+            }));
+            wait_spawn_then_quiet(&mut plane, pane, "READY");
+            arm_mail(&mut plane, client, pane, 2);
+            assert_eq!(
+                mail_inject(inject_mail(&mut plane, client, pane, 3)),
+                (expected, 0)
+            );
+        }
     }
 
     #[test]
@@ -19571,7 +19874,7 @@ function Read-Exact([int]$Count) {
         let live = plane.live.as_mut().unwrap();
         live.quiesce_for_handoff(crate::handoff::QUIESCE_TIMEOUT)
             .unwrap();
-        let panes = live.export_handoff().unwrap();
+        let (panes, ()) = live.export_handoff(|_| Ok(())).unwrap();
         let record = crate::handoff::HandoffRecord {
             format: crate::handoff::HANDOFF_FORMAT,
             from_version: env!("CARGO_PKG_VERSION").into(),

@@ -20,6 +20,74 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::PMUX_MAIL_NOTIFICATION;
 
+/// The current input area, bounded by its two rules and containing the live cursor.
+/// Transcript text above the input area must never authorize an Enter.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MailComposer {
+    Empty,
+    Notices,
+    Busy,
+    Draft,
+}
+
+pub(crate) fn mail_composer(pane: &crate::PaneContent) -> MailComposer {
+    let lines = &pane.lines;
+    let cursor = pane.cursor_row as usize;
+    if !pane.cursor_visible || cursor >= lines.len() {
+        return MailComposer::Draft;
+    }
+    let rule = |line: &String| {
+        let line = line.trim_end();
+        line.chars().count() == pane.cols as usize && line.chars().all(|c| c == '─')
+    };
+    let Some(bottom) = lines.iter().rposition(rule) else {
+        return MailComposer::Draft;
+    };
+    let Some(top) = lines[..bottom].iter().rposition(rule) else {
+        return MailComposer::Draft;
+    };
+    if !(top < cursor && cursor < bottom) {
+        return MailComposer::Draft;
+    }
+    if lines[top + 1..]
+        .iter()
+        .any(|line| line.contains("tab to queue"))
+        || lines[..top]
+            .iter()
+            .rev()
+            .take_while(|line| !rule(line))
+            .any(|line| {
+                (line.trim_start().starts_with('•') && line.contains("esc to interrupt"))
+                    || line.trim_start().starts_with("tab to queue")
+            })
+    {
+        return MailComposer::Busy;
+    }
+    let Some(first) = lines[top + 1].trim_end().strip_prefix('›') else {
+        return MailComposer::Draft;
+    };
+    let mut words = first.split_whitespace().chain(
+        lines[top + 2..bottom]
+            .iter()
+            .flat_map(|line| line.split_whitespace()),
+    );
+    if words.next() == Some(PMUX_MAIL_NOTIFICATION)
+        && words.all(|word| word == PMUX_MAIL_NOTIFICATION)
+    {
+        return MailComposer::Notices;
+    }
+    if cursor == top + 1
+        && pane.cursor_col == 2
+        && matches!(first.trim(), "" | "Ask Codex to do anything")
+        && lines[top + 2..bottom]
+            .iter()
+            .all(|line| line.trim().is_empty())
+    {
+        return MailComposer::Empty;
+    }
+    MailComposer::Draft
+}
+
 /// Guest agent family for inject submit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectAgent {

@@ -2991,7 +2991,7 @@ fn live_search_accepts_named_space_for_multi_term_queries_and_clears_whitespace_
 
 #[test]
 fn search_focus_stays_on_active_match_after_cycling_and_canceling_editor() {
-    let mut fixture = Fixture::new("");
+    let mut fixture = Fixture::new("reduced_motion = false\n");
     // Browse deep into Appearance so remembered[0] is larger than a single-match search result.
     fixture.panel.select(9);
     assert!(fixture.panel.remembered[0] >= 8);
@@ -3007,6 +3007,8 @@ fn search_focus_stays_on_active_match_after_cycling_and_canceling_editor() {
     let (_, rows) = fixture.panel.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, "Reduced motion");
+    assert_eq!(rows[0].control, Some(RowControl::Toggle { on: false }));
+    assert_eq!(rows[0].chord_label, "OFF");
     assert_eq!(fixture.panel.selected(), 0);
 
     fixture
@@ -3019,6 +3021,10 @@ fn search_focus_stays_on_active_match_after_cycling_and_canceling_editor() {
         "settling a save while searching must keep focus on the active search match"
     );
     assert_eq!(fixture.panel.detail().unwrap().config_key, "reduced_motion");
+
+    let (_, rows) = fixture.panel.rows();
+    assert_eq!(rows[0].control, Some(RowControl::Toggle { on: true }));
+    assert_eq!(rows[0].chord_label, "ON");
 
     // Open the editor with Shift+Enter, then cancel with Escape: focus must stay on row 0.
     fixture

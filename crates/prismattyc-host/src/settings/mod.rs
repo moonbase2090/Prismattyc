@@ -776,28 +776,7 @@ impl Panel {
                     format!("No settings match \"{}\"", self.query.trim()),
                 )];
             }
-            let theme = self.config.loaded_theme();
-            let default_keymap = crate::keybind::KeyMap::default();
-            let keymap = crate::keybind::KeyMap::from_config(self.config.keys.as_ref())
-                .unwrap_or_else(|_| default_keymap.clone());
-            return matches
-                .into_iter()
-                .map(|index| {
-                    let control = &self.controls[index];
-                    let (value, swatches) =
-                        self.effective_display(control, &theme, &keymap, &default_keymap);
-                    PaletteRow::plain(
-                        control.label.clone(),
-                        value,
-                        if control.kind.cycles_on_enter() {
-                            "Cycle".into()
-                        } else {
-                            "Enter".into()
-                        },
-                    )
-                    .with_swatches(swatches)
-                })
-                .collect();
+            return self.control_rows(matches).collect();
         }
         if Section::ALL[self.section] == Section::Plugins {
             let notice = self.plugins.notice();
@@ -822,11 +801,21 @@ impl Panel {
         if Section::ALL[self.section] == Section::Mux {
             self.server_rows(&mut rows);
         }
+        rows.extend(self.control_rows(self.indices()));
+        rows.push(PaletteRow::plain(
+            OPEN_CONFIG_LABEL.into(),
+            "Edit config.toml directly in your editor".into(),
+            "Open".into(),
+        ));
+        rows
+    }
+
+    fn control_rows(&self, indices: Vec<usize>) -> impl Iterator<Item = PaletteRow> + '_ {
         let theme = self.config.loaded_theme();
         let default_keymap = crate::keybind::KeyMap::default();
         let keymap = crate::keybind::KeyMap::from_config(self.config.keys.as_ref())
             .unwrap_or_else(|_| default_keymap.clone());
-        rows.extend(self.indices().into_iter().map(|index| {
+        indices.into_iter().map(move |index| {
             let control = &self.controls[index];
             let (value, swatches) =
                 self.effective_display(control, &theme, &keymap, &default_keymap);
@@ -834,13 +823,7 @@ impl Panel {
             PaletteRow::plain(control.label.clone(), value, chord_label)
                 .with_swatches(swatches)
                 .with_control(affordance)
-        }));
-        rows.push(PaletteRow::plain(
-            OPEN_CONFIG_LABEL.into(),
-            "Edit config.toml directly in your editor".into(),
-            "Open".into(),
-        ));
-        rows
+        })
     }
 
     fn row_control(&self, control: &Control) -> (String, Option<RowControl>) {

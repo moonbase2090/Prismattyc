@@ -9,8 +9,8 @@
 # Then require an ordered full frame followed by a partial wl_shm
 # frame that uses the scroll blit path.
 #
-# Run 2: window_opacity 1.0, window_blur false. Opaque native Wayland
-# stays on softbuffer. Assert the startup line is not wl_shm. Dismiss
+# Run 2: window_opacity 1.0, window_blur false. Verify that the opaque
+# window also selects retained wl_shm. Dismiss
 # the splash, type, and assert splash pixels are gone across two
 # consecutive presents. That is the leftover-buffer catch.
 set -euo pipefail
@@ -80,8 +80,7 @@ assert_native_wayland_env() {
 }
 
 write_alpha_config() {
-  # want_alpha is window_opacity < 1. Without this the host stays on
-  # opaque softbuffer even on native Wayland.
+  # Exercise a translucent window on the same presenter as the opaque case.
   cat >"$WAYLAND_CONFIG" <<'EOF'
 window_opacity = 0.95
 render_timer = "log"
@@ -158,24 +157,24 @@ stop_host() {
 }
 
 assert_shm_backend() {
-  local i line
+  local i line logfile="$1"
   for i in $(seq 1 50); do
-    if grep -q 'prismattyc-host: wayland shm present (ARGB8888)' "$HOST_LOG" 2>/dev/null; then
-      line="$(grep 'prismattyc-host: wayland shm present (ARGB8888)' "$HOST_LOG" | head -1)"
-      if grep -q 'falling back to softbuffer' "$HOST_LOG"; then
-        fail "host fell back to softbuffer: $(tr '\n' ' ' <"$HOST_LOG" | tail -c 400)"
+    if grep -q 'prismattyc-host: wayland shm present (ARGB8888)' "$logfile" 2>/dev/null; then
+      line="$(grep 'prismattyc-host: wayland shm present (ARGB8888)' "$logfile" | head -1)"
+      if grep -q 'falling back to softbuffer' "$logfile"; then
+        fail "host fell back to softbuffer: $(tr '\n' ' ' <"$logfile" | tail -c 400)"
         return 1
       fi
       pass "host selected wl_shm: $line"
       return 0
     fi
-    if grep -q 'wayland shm init failed' "$HOST_LOG" 2>/dev/null; then
-      fail "wl_shm init failed: $(grep 'wayland shm' "$HOST_LOG" | tr '\n' ' ')"
+    if grep -q 'wayland shm init failed' "$logfile" 2>/dev/null; then
+      fail "wl_shm init failed: $(grep 'wayland shm' "$logfile" | tr '\n' ' ')"
       return 1
     fi
     sleep 0.2
   done
-  fail "host did not print wl_shm present line. log: $(tr '\n' ' ' <"$HOST_LOG" | tail -c 600)"
+  fail "host did not print wl_shm present line. log: $(tr '\n' ' ' <"$logfile" | tail -c 600)"
   return 1
 }
 
@@ -291,22 +290,6 @@ wait_dump_seq_gt() {
     sleep 0.2
   done
   return 1
-}
-
-assert_opaque_not_shm() {
-  if ! wait_presents "$OPAQUE_LOG" 1; then
-    fail "opaque host did not present. log: $(tr '\n' ' ' <"$OPAQUE_LOG" | tail -c 600)"
-    return 1
-  fi
-  if grep -q 'prismattyc-host: wayland shm present (ARGB8888)' "$OPAQUE_LOG"; then
-    fail "opaque window selected wl_shm: $(grep 'wayland shm present' "$OPAQUE_LOG" | head -1)"
-    return 1
-  fi
-  if grep -q 'falling back to softbuffer' "$OPAQUE_LOG"; then
-    fail "opaque host hit the shm-init fallback path: $(tr '\n' ' ' <"$OPAQUE_LOG" | tail -c 400)"
-    return 1
-  fi
-  pass "opaque native Wayland did not select wl_shm"
 }
 
 capture_compositor() {
@@ -577,7 +560,7 @@ assert_native_wayland_env
 write_alpha_config
 log "launch host on $WAYLAND_DISPLAY"
 launch_host
-assert_shm_backend
+assert_shm_backend "$HOST_LOG"
 assert_shm_partial_scroll
 
 if command -v grim >/dev/null 2>&1; then
@@ -595,7 +578,7 @@ pmux --socket "$SOCK" ls 2>/dev/null \
   | sort -n >/tmp/pt290-panes-before || true
 log "launch opaque host (opacity 1.0, blur off) on $WAYLAND_DISPLAY"
 launch_opaque_host
-assert_opaque_not_shm
+assert_shm_backend "$OPAQUE_LOG"
 assert_splash_then_gone || true
 stop_host
 

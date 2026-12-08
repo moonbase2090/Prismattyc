@@ -153,42 +153,176 @@ fn shutdown_idle(paths: &Paths, client: &mut Client, client_id: u64) -> Result<(
     Ok(())
 }
 
-fn running_sessions(paths: &Paths, previous: bool) -> Result<Vec<(u64, String)>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut delay = Duration::from_millis(25);
-    loop {
-        let held = prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket)?;
-        let result = match probe_socket_liveness(&paths.socket) {
-            SocketLiveness::Live if previous => previous_sessions(paths).map(|sessions| {
-                sessions
-                    .into_iter()
-                    .map(|session| (session.id, session.name))
-                    .collect()
-            }),
-            SocketLiveness::Live => list_sessions(paths),
-            SocketLiveness::Missing | SocketLiveness::Stale if !held => return Ok(Vec::new()),
-            SocketLiveness::Missing | SocketLiveness::Stale => Err(anyhow::anyhow!(
-                "the daemon instance lock is occupied but no control peer answers"
-            )),
-            SocketLiveness::Foreign => bail!("foreign control socket"),
-        };
-        match result {
-            Ok(sessions) => return Ok(sessions),
-            Err(error) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if !held || remaining.is_zero() {
-                    let holder = if held {
-                        prismattyc_mux::daemon_lock::DaemonLock::holder_description(&paths.socket)
-                    } else {
-                        "the daemon".into()
-                    };
-                    return Err(error).context(format!("Could not read running sessions from {holder}. Wait for the daemon to respond and retry. No sessions were stopped."));
-                }
-                std::thread::sleep(delay.min(remaining));
-                delay = (delay * 2).min(Duration::from_millis(250));
-            }
+/// Wait long enough for one update from a legacy writer. Its on-disk pane
+/// records can take tens of minutes; individual operations remain bounded.
+const SESSION_READ_WAIT: Duration = Duration::from_secs(60 * 60);
+const BUSY_SESSION_READ_WAIT: Duration = Duration::from_secs(20);
+const SESSION_READ_QUIET: Duration = Duration::from_secs(5);
+
+fn session_read_wait() -> Duration {
+    std::env::var("PMUX_SESSION_READ_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(SESSION_READ_WAIT, Duration::from_millis)
+}
+
+const LEGACY_HANDOFF: &str =
+    "A live hand-over is in progress. The pmux server keeps its sessions running while it hands them over.";
+
+fn update_under_way(paths: &Paths) -> Option<String> {
+    use prismattyc_mux::daemon_lock::DaemonLock;
+    use prismattyc_mux::update_record::{load, Loaded, Phase};
+    match load(&paths.socket) {
+        Loaded::Record(record) if record.phase == Phase::Trial => Some(format!(
+            "A live update of the pmux server from {} to {} is under way: the sessions keep running while they are handed over. Try again once it has finished.",
+            record.from_version, record.to_version
+        )),
+        _ if DaemonLock::legacy_handoff_in_progress(&paths.socket) => Some(LEGACY_HANDOFF.into()),
+        _ => None,
+    }
+}
+
+/// Only a read-only inspection can be attempted on another connection.
+enum SessionReadError {
+    Retry(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SessionReadError {
+    fn from(error: anyhow::Error) -> Self {
+        if error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::NotFound
+                )
+            })
+        }) {
+            Self::Retry(error)
+        } else {
+            Self::Fatal(error)
         }
     }
+}
+
+fn retry_session_read<T>(
+    mut wait: Duration,
+    quiet: Duration,
+    mut read: impl FnMut() -> Result<T, SessionReadError>,
+    mut progress: impl FnMut(),
+    extend: impl FnOnce() -> Option<Duration>,
+) -> Result<T> {
+    let started = Instant::now();
+    let mut extend = Some(extend);
+    let mut remaining = |elapsed| {
+        if elapsed >= wait {
+            if let Some(extended) = extend.take().and_then(|extend| extend()) {
+                wait = extended.max(wait);
+            }
+        }
+        wait.saturating_sub(elapsed)
+    };
+    let mut delay = Duration::from_millis(25);
+    let mut reported = false;
+    loop {
+        let last = match read() {
+            Ok(result) => return Ok(result),
+            Err(SessionReadError::Fatal(error)) => return Err(error),
+            Err(SessionReadError::Retry(error)) => error,
+        };
+        let elapsed = started.elapsed();
+        if remaining(elapsed).is_zero() {
+            return Err(last);
+        }
+        if !reported && elapsed >= quiet {
+            reported = true;
+            progress();
+        }
+        std::thread::sleep(delay.min(remaining(started.elapsed())));
+        if remaining(started.elapsed()).is_zero() {
+            return Err(last);
+        }
+        delay = (delay * 2).min(Duration::from_millis(250));
+    }
+}
+
+struct RunningSessions {
+    previous: bool,
+    sessions: Vec<(u64, String)>,
+}
+
+fn running_sessions(paths: &Paths, wait: Duration) -> Result<RunningSessions> {
+    use prismattyc_mux::daemon_lock::DaemonLock;
+    // An unresponsive daemon can be stalled for reasons other than a live
+    // hand-over. Only extend its normal budget when the lock holder has
+    // started writing the hand-over record.
+    let busy_wait = wait.min(BUSY_SESSION_READ_WAIT);
+    let result = retry_session_read(
+        busy_wait,
+        SESSION_READ_QUIET,
+        || {
+            let held = DaemonLock::is_held(&paths.socket).map_err(anyhow::Error::from)?;
+            match probe_socket_liveness(&paths.socket) {
+                SocketLiveness::Live => {
+                    let previous = previous_generation_after_probe(paths);
+                    let sessions = if previous {
+                        previous_sessions(paths)?
+                            .into_iter()
+                            .map(|session| (session.id, session.name))
+                            .collect()
+                    } else {
+                        list_sessions(paths)?
+                    };
+                    Ok(RunningSessions { previous, sessions })
+                }
+                SocketLiveness::Missing | SocketLiveness::Stale if !held => Ok(RunningSessions {
+                    previous: false,
+                    sessions: Vec::new(),
+                }),
+                SocketLiveness::Missing | SocketLiveness::Stale => {
+                    Err(SessionReadError::Retry(anyhow::anyhow!(
+                        "the daemon instance lock is occupied but no control peer answers"
+                    )))
+                }
+                SocketLiveness::Foreign => Err(SessionReadError::Fatal(anyhow::anyhow!(
+                    "foreign control socket"
+                ))),
+            }
+        },
+        || {
+            let item = update_under_way(paths).unwrap_or_else(|| {
+                format!(
+                    "The pmux server is busy; waiting up to {}s for its sessions",
+                    busy_wait.as_secs()
+                )
+            });
+            progress::emit(&Progress::Restart {
+                item,
+                index: 1,
+                count: 1,
+            });
+        },
+        || {
+            (wait > busy_wait && DaemonLock::legacy_handoff_in_progress(&paths.socket))
+                .then_some(wait)
+        },
+    );
+    result.map_err(|error| {
+        if let Some(under_way) = update_under_way(paths) {
+            anyhow::anyhow!(under_way)
+        } else {
+            let holder = DaemonLock::holder_description(&paths.socket);
+            error.context(format!("Could not read running sessions from {holder}. Wait for the daemon to respond and retry. No sessions were stopped."))
+        }
+    })
 }
 
 pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
@@ -212,8 +346,7 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
     }
     // A server one protocol generation behind is updated with requests in
     // its own generation's shapes (`compat::previous`).
-    let previous = previous_generation(paths);
-    let sessions = running_sessions(paths, previous)?;
+    let RunningSessions { previous, sessions } = running_sessions(paths, session_read_wait())?;
     let mut hosts = components::live_components(&paths.socket, "host");
     hosts.retain(|pid| !opts.except_pids.contains(pid));
     let adapters = components::live_components(&paths.socket, "mcp");
@@ -583,6 +716,17 @@ fn live_update(
             "the update could not be recorded, so the server was not asked to hand over: {error:#}"
         ));
     }
+    // The server probes the new binary, quiesces the panes, and prepares
+    // the record before acknowledging. The normal control timeout is for
+    // interactive requests, not this operation.
+    if let Err(error) = client
+        .writer
+        .set_read_timeout(Some(wait.max(Duration::from_secs(20))))
+    {
+        let outcome = refused(error.to_string());
+        end_trial(paths, &outcome);
+        return outcome;
+    }
     let accepted = client.request(|request_id| ControlRequest::HandoffUpgrade {
         version: PROTOCOL_VERSION,
         request_id,
@@ -592,7 +736,21 @@ fn live_update(
     let outcome = match accepted {
         Ok(ControlResponseData::ShutdownAccepted) => await_trial(paths, expected),
         Ok(other) => refused(format!("unexpected answer {other:?}")),
-        Err(error) => refused(format!("{error:#}")),
+        Err(error) => {
+            // A lost acknowledgement does not prove the request failed:
+            // the writer may already own the panes. Protocol refusals are
+            // explicit; ambiguous transport errors must never trigger stop.
+            if error
+                .downcast_ref::<prismattyc_mux::ControlError>()
+                .is_some()
+            {
+                refused(format!("{error:#}"))
+            } else {
+                LiveUpdate::Undecided(format!(
+                    "The pmux server did not confirm its hand-over. The sessions were left alone; run pmux versions to check the result. {error:#}"
+                ))
+            }
+        }
     };
     end_trial(paths, &outcome);
     outcome
@@ -764,6 +922,8 @@ struct NewServerWait {
     expected: String,
     wait: Duration,
     deadline: Instant,
+    legacy_deadline: Instant,
+    saw_legacy_handoff: bool,
     /// On Windows the new server takes the instance lock only after the old
     /// one exits, so the lock is briefly free during a good update.
     free_since: Option<Instant>,
@@ -772,10 +932,13 @@ struct NewServerWait {
 impl NewServerWait {
     fn new(expected: String) -> Self {
         let wait = live_update_wait();
+        let started = Instant::now();
         Self {
             expected,
             wait,
-            deadline: Instant::now() + wait,
+            deadline: started + wait,
+            legacy_deadline: started + session_read_wait(),
+            saw_legacy_handoff: false,
             free_since: None,
         }
     }
@@ -809,7 +972,23 @@ impl NewServerWait {
         } else if self.free_since.get_or_insert_with(Instant::now).elapsed() >= LOCK_GAP {
             return Some(LiveUpdate::Lost("the new pmux server did not start".into()));
         }
-        if Instant::now() >= self.deadline {
+        let now = Instant::now();
+        if now >= self.deadline {
+            use prismattyc_mux::daemon_lock::DaemonLock;
+            if held
+                && (self.saw_legacy_handoff
+                    || DaemonLock::legacy_handoff_in_progress(&paths.socket))
+            {
+                if !self.saw_legacy_handoff {
+                    self.saw_legacy_handoff = true;
+                    eprintln!("pmux: {LEGACY_HANDOFF}");
+                }
+                return if now < self.legacy_deadline {
+                    None
+                } else {
+                    Some(LiveUpdate::Undecided(LEGACY_HANDOFF.into()))
+                };
+            }
             return Some(LiveUpdate::Lost(format!(
                 "the new pmux server did not answer in {:?}",
                 self.wait
@@ -833,16 +1012,19 @@ fn rolled_back(from: &str, to: &str, reason: &str) -> serde_json::Value {
 /// one. Its update requests then go in that generation's shapes; it refuses
 /// this generation's.
 pub(super) fn previous_generation(paths: &Paths) -> bool {
+    probe_socket_liveness(&paths.socket) == SocketLiveness::Live
+        && previous_generation_after_probe(paths)
+}
+
+fn previous_generation_after_probe(paths: &Paths) -> bool {
     use prismattyc_mux::compat::{negotiate, previous, ServerCompat};
     // Before the first bump the previous generation is this one, so tests
     // drive the path against today's server.
     #[cfg(debug_assertions)]
     if std::env::var_os("PMUX_TEST_PREVIOUS_GENERATION").is_some() {
-        return probe_socket_liveness(&paths.socket) == SocketLiveness::Live;
+        return true;
     }
-    if previous::GENERATION == PROTOCOL_VERSION
-        || probe_socket_liveness(&paths.socket) != SocketLiveness::Live
-    {
+    if previous::GENERATION == PROTOCOL_VERSION {
         return false;
     }
     matches!(
@@ -1887,6 +2069,145 @@ pub(super) fn versions(paths: &Paths) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_reads_retry_each_transient_ipc_error_before_returning_sessions() {
+        let would_block = || io::Error::from(io::ErrorKind::WouldBlock);
+        #[cfg(unix)]
+        let (again, interrupted) = (
+            io::Error::from_raw_os_error(libc::EAGAIN),
+            io::Error::from_raw_os_error(libc::EINTR),
+        );
+        #[cfg(not(unix))]
+        let (again, interrupted) = (would_block(), io::Error::from(io::ErrorKind::Interrupted));
+        let mut replies = [
+            Err(would_block()),
+            Err(again),
+            Err(interrupted),
+            Err(io::Error::from(io::ErrorKind::TimedOut)),
+            Ok(vec![(42, "kept".to_owned())]),
+        ]
+        .into_iter();
+        let mut reports = 0;
+        let sessions = retry_session_read(
+            Duration::from_secs(3),
+            Duration::ZERO,
+            || {
+                replies
+                    .next()
+                    .expect("one request per result")
+                    .map_err(|error| {
+                        anyhow::Error::new(error)
+                            .context("read the running sessions")
+                            .into()
+                    })
+            },
+            || reports += 1,
+            || None,
+        )
+        .expect("a transient read failure does not end the restart");
+        assert_eq!(sessions, [(42, "kept".to_owned())]);
+        assert_eq!(reports, 1);
+    }
+
+    #[test]
+    fn session_reads_stop_at_the_budget_or_a_permanent_error() {
+        let mut attempts = 0;
+        let error = retry_session_read::<()>(
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                attempts += 1;
+                Err(anyhow::Error::new(io::Error::from(io::ErrorKind::WouldBlock)).into())
+            },
+            || panic!("no time to report progress"),
+            || None,
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let error = retry_session_read::<()>(
+            Duration::from_secs(3),
+            Duration::ZERO,
+            || Err(anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied)).into()),
+            || panic!("a permanent error must not be retried"),
+            || None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn an_active_handoff_can_extend_the_session_read_budget() {
+        let mut replies = [
+            Err(anyhow::Error::new(io::Error::from(io::ErrorKind::WouldBlock)).into()),
+            Ok(42),
+        ]
+        .into_iter();
+        let result = retry_session_read(
+            Duration::ZERO,
+            Duration::from_secs(5),
+            || {
+                replies
+                    .next()
+                    .expect("one retry after extending the budget")
+            },
+            || panic!("the server answered before the progress interval"),
+            || Some(Duration::from_secs(3)),
+        );
+        assert_eq!(result.unwrap(), 42);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_legacy_handoff_is_reported_from_the_lock_holders_open_file() {
+        use prismattyc_mux::daemon_lock::DaemonLock;
+        use prismattyc_mux::update_record::{load, Loaded};
+
+        let dir = std::env::temp_dir().join(format!("pmux-legacy-handoff-{}", std::process::id()));
+        let socket = dir.join("pmux.sock");
+        let paths = Paths {
+            view_path: None,
+            target_is_explicit: true,
+            pidfile: socket.with_extension("pid"),
+            logfile: socket.with_extension("log"),
+            socket,
+        };
+        let lock = DaemonLock::acquire(&paths.socket).unwrap();
+        let record = dir.join(format!(".pmuxd-handoff-{}", std::process::id()));
+        let mut writing = std::fs::File::create(&record).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        assert!(matches!(load(&paths.socket), Loaded::Missing));
+        assert!(
+            update_under_way(&paths).is_none(),
+            "an untouched descriptor may have been inherited"
+        );
+        writing.write_all(b"some record data").unwrap();
+        let error = running_sessions(&paths, Duration::ZERO).err().unwrap();
+        assert_eq!(error.to_string(), LEGACY_HANDOFF);
+
+        let mut wait = NewServerWait::new("new-version".into());
+        wait.deadline = Instant::now();
+        assert!(
+            wait.poll(&paths, false).is_none(),
+            "the startup deadline must not stop an old writer"
+        );
+        wait.legacy_deadline = Instant::now();
+        assert!(
+            matches!(wait.poll(&paths, false), Some(LiveUpdate::Undecided(message)) if message == LEGACY_HANDOFF)
+        );
+        drop(writing);
+        assert!(update_under_way(&paths).is_none());
+        drop(lock);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn except_pid_is_collected_and_must_be_a_process_id() {

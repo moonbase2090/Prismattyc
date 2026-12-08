@@ -96,6 +96,16 @@ impl DaemonLock {
         crate::process_lock::recorded_pid(&socket.with_extension("lock"))
     }
 
+    /// Older servers leave no trial record. The lock holder's open private
+    /// hand-over file is evidence that it is transferring its live panes.
+    pub fn legacy_handoff_in_progress(socket: &Path) -> bool {
+        let Some(pid) = Self::recorded_holder_pid(socket) else {
+            return false;
+        };
+        let dir = socket.parent().filter(|dir| !dir.as_os_str().is_empty());
+        crate::procinfo::has_handoff_file(pid, dir.unwrap_or_else(|| Path::new(".")))
+    }
+
     pub fn holder_description(socket: &Path) -> String {
         crate::process_lock::holder(&socket.with_extension("lock"))
     }

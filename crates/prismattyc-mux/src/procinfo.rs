@@ -1799,6 +1799,59 @@ fn open_fd_paths(_pid: u32) -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Recognize the unlinked record while the lock holder is still writing it.
+/// The descriptor is rewound before exec, so an unread record inherited by
+/// an unresponsive replacement is not evidence that the old writer is busy.
+pub(crate) fn has_handoff_file(pid: u32, dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    let name = format!(".pmuxd-handoff-{pid}");
+    let unlinked = format!("{name} (deleted)");
+    let matches_record = |path: &Path| {
+        path.file_name()
+            .is_some_and(|file| file == name.as_str() || file == unlinked.as_str())
+            && path
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .as_ref()
+                == Some(&dir)
+    };
+    handoff_fd_is_writing(pid, matches_record)
+}
+
+#[cfg(target_os = "linux")]
+fn handoff_fd_is_writing(pid: u32, matches_record: impl Fn(&Path) -> bool) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    fds.flatten().any(|fd| {
+        if !std::fs::read_link(fd.path()).is_ok_and(|path| matches_record(&path)) {
+            return false;
+        }
+        let info = PathBuf::from(format!("/proc/{pid}/fdinfo")).join(fd.file_name());
+        std::fs::read_to_string(info).is_ok_and(|info| {
+            info.lines().any(|line| {
+                line.strip_prefix("pos:")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .is_some_and(|offset| offset > 0)
+            })
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn handoff_fd_is_writing(pid: u32, matches_record: impl Fn(&Path) -> bool) -> bool {
+    macos::open_fd_paths_and_offsets(pid)
+        .into_iter()
+        .any(|(path, offset)| offset > 0 && matches_record(&path))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn handoff_fd_is_writing(_pid: u32, _matches_record: impl Fn(&Path) -> bool) -> bool {
+    false
+}
+
 fn is_shell_argv(args: &[String]) -> bool {
     let Some(argv0) = args.first() else {
         return false;
@@ -2480,6 +2533,13 @@ pub(crate) mod macos {
     }
 
     pub(super) fn open_fd_paths(pid: u32) -> Vec<PathBuf> {
+        open_fd_paths_and_offsets(pid)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    pub(super) fn open_fd_paths_and_offsets(pid: u32) -> Vec<(PathBuf, libc::off_t)> {
         const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 
         #[repr(C)]
@@ -2554,7 +2614,7 @@ pub(crate) mod macos {
             if let Ok(text) = std::str::from_utf8(&bytes[..nul]) {
                 let path = PathBuf::from(text);
                 if path.is_absolute() {
-                    out.push(path);
+                    out.push((path, info.pfi.fi_offset));
                 }
             }
         }

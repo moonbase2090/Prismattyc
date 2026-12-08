@@ -8945,8 +8945,8 @@ struct Client {
 
 impl Client {
     fn connect(path: &Path) -> Result<Self> {
-        let stream =
-            UnixStream::connect(path).with_context(|| format!("connect {}", path.display()))?;
+        let stream = prismattyc_mux::local_socket::connect_timeout(path, Duration::from_secs(2))
+            .with_context(|| format!("connect {}", path.display()))?;
         let socket_identity = prismattyc_mux::platform::socket_identity(path)?;
         let mut client = Self {
             socket: path.to_path_buf(),

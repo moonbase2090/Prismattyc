@@ -18,7 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// The record format this build writes and acts on. A start never acts on a
@@ -76,7 +76,8 @@ pub struct Record {
     /// server answering on the socket is the new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub handed_over: bool,
-    /// Why the update was rolled back, once it was.
+    /// Why the update was rolled back, once it was, or why a new release
+    /// that failed was kept because there was nothing to go back to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -334,7 +335,8 @@ pub enum Decision {
     /// once more, restoring from the saved workspace.
     Retry,
     /// The new release was already retried, and is starting fresh again: go
-    /// back to the previous release and restore the saved workspace there.
+    /// back to the previous release and restore the saved workspace there
+    /// (see [`roll_back_at_start`]).
     RollBack,
     /// This server is the previous release after a trial: the update was
     /// rolled back.
@@ -400,7 +402,7 @@ impl std::fmt::Display for Decision {
             ),
             Self::RollBack => write!(
                 f,
-                "the new release was already retried; the update is to be rolled back (record kept)"
+                "the new release was already retried; the update is rolled back"
             ),
             Self::RolledBack => write!(f, "the previous release is serving again (record kept)"),
             Self::Keep(why) => write!(f, "the update record was left as it is: {why}"),
@@ -431,6 +433,78 @@ pub fn frozen_workspace(socket: &Path) -> Result<Option<crate::workspace::Worksp
     };
     crate::workspace::load_from(&path)
         .with_context(|| format!("read the saved workspace {}", path.display()))
+}
+
+/// What a start of the new release does on [`Decision::RollBack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartRollback {
+    /// Start this `pmuxd` of the previous release in place of this server.
+    /// It was checked again and put back as the installed release, the
+    /// workspace saved before the update is the one it restores, and the
+    /// record says rolled back.
+    Previous(PathBuf),
+    /// There is nothing to go back to: this release starts once more from
+    /// the workspace saved before the update. The record ends with this
+    /// reason, so the start is never retried.
+    KeepThis(String),
+}
+
+/// Go back to the previous release at a start of the new release that
+/// failed its trial and its one retry: put the workspace saved before the
+/// update in place, check the kept installation again and put it back, and
+/// record the rollback. When any of it cannot be done, the record ends with
+/// the reason instead ([`keep_at_start`]).
+pub fn roll_back_at_start(socket: &Path, now_ms: u64) -> Result<StartRollback> {
+    let Loaded::Record(mut record) = load(socket) else {
+        bail!("the update record cannot be read");
+    };
+    let previous = (|| {
+        let target = record.rollback.as_ref().ok_or_else(|| {
+            "this pmux was not installed by pmux update, so no release was kept to go back to"
+                .to_owned()
+        })?;
+        if let Some(saved) = &record.workspace {
+            crate::workspace::put_in_place(socket, saved).map_err(|error| {
+                format!(
+                    "the workspace saved before the update could not be put in place: {error:#}"
+                )
+            })?;
+        }
+        crate::release_update::put_back(target).map(|binary| (binary, target.version.clone()))
+    })();
+    let (binary, version) = match previous {
+        Ok(found) => found,
+        Err(why) => return keep_at_start(socket, &why, now_ms).map(StartRollback::KeepThis),
+    };
+    record.phase = Phase::RolledBack;
+    record.reason = Some(format!(
+        "the new release stopped twice before it was found healthy, so {version} was started again from the workspace saved before the update"
+    ));
+    // A start reports the rollback from now, not from the trial's deadline.
+    record.trial_deadline_ms = Some(now_ms);
+    record.standby_pid = None;
+    write(socket, &record)?;
+    Ok(StartRollback::Previous(binary))
+}
+
+/// End the record of an update whose new release failed its trial and its
+/// one retry and cannot be rolled back, for `why`: the release is kept, and
+/// the reason says it was started once more and is never retried. Returns
+/// the reason.
+pub fn keep_at_start(socket: &Path, why: &str, now_ms: u64) -> Result<String> {
+    let Loaded::Record(mut record) = load(socket) else {
+        bail!("the update record cannot be read");
+    };
+    let reason = format!(
+        "the new release {} stopped twice before it was found healthy and could not be rolled back: {why}. It was started once more from the workspace saved before the update and is not retried again",
+        record.to_version
+    );
+    record.phase = Phase::Committed;
+    record.reason = Some(reason.clone());
+    record.trial_deadline_ms = Some(now_ms);
+    record.standby_pid = None;
+    write(socket, &record)?;
+    Ok(reason)
 }
 
 /// Read the record at a server start, act on what this release acts on, and
@@ -710,6 +784,49 @@ mod tests {
         assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
         // Rolling back is not done here, so the record stays for it.
         assert_eq!(load(&socket), Loaded::Record(after_retry));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rollback_at_start_with_nothing_to_go_back_to_ends_the_update_once() {
+        // The trial and its retry were cut off, and this pmux was not
+        // installed by the updater, so no release was kept to go back to.
+        let dir = scratch("nothing-kept");
+        let socket = dir.join("work.sock");
+        write(
+            &socket,
+            &Record {
+                standby_pid: Some(4242),
+                ..record(Phase::Trial, 1)
+            },
+        )
+        .unwrap();
+        let fresh = Start {
+            version: "0.3.90",
+            adopted: false,
+            now_ms: LATE,
+        };
+        assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
+        let StartRollback::KeepThis(reason) = roll_back_at_start(&socket, LATE).unwrap() else {
+            panic!("there was nothing to go back to");
+        };
+        assert!(reason.contains("not installed by pmux update"), "{reason}");
+        assert!(reason.contains("is not retried again"), "{reason}");
+        let Loaded::Record(ended) = load(&socket) else {
+            panic!("the record went away");
+        };
+        assert_eq!(ended.phase, Phase::Committed);
+        assert_eq!(ended.reason.as_deref(), Some(reason.as_str()));
+        assert_eq!(ended.standby_pid, None);
+        // Later starts report the outcome, then drop it: never another retry
+        // or rollback.
+        assert_eq!(on_start(&socket, fresh).unwrap(), Decision::Reporting);
+        let grace = u64::try_from(REPORT_GRACE.as_millis()).unwrap();
+        let later = Start {
+            now_ms: LATE + grace + 1,
+            ..fresh
+        };
+        assert_eq!(on_start(&socket, later).unwrap(), Decision::Clear);
         fs::remove_dir_all(dir).unwrap();
     }
 

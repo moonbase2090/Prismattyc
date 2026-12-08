@@ -388,9 +388,26 @@ fn main() -> Result<()> {
             prismattyc_mux::update_record::Decision::Normal
         }
     };
+    #[cfg(all(unix, debug_assertions))]
+    if update_decision == prismattyc_mux::update_record::Decision::Retry
+        && prismattyc_mux::update_fault::in_trial(&cli.socket)
+            .contains(&prismattyc_mux::update_fault::Fault::KillAtStart)
+    {
+        prismattyc_mux::update_fault::crash();
+    }
+    // The new release failed its trial and its one retry: go back to the
+    // previous release, which takes this process over. When it cannot, this
+    // release starts once more, as a retry does.
+    if update_decision == prismattyc_mux::update_record::Decision::RollBack {
+        roll_back_at_start(&cli, supervised);
+    }
     // The retry of a cut-off trial starts from the workspace frozen before
     // the hand-over, not from a later checkpoint.
-    let frozen = if update_decision == prismattyc_mux::update_record::Decision::Retry {
+    let frozen = if matches!(
+        update_decision,
+        prismattyc_mux::update_record::Decision::Retry
+            | prismattyc_mux::update_record::Decision::RollBack
+    ) {
         match prismattyc_mux::update_record::frozen_workspace(&cli.socket) {
             Ok(frozen) => frozen,
             Err(error) => {
@@ -677,6 +694,50 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     prismattyc_mux::session_end::saved();
     Ok(())
+}
+
+/// Go back to the previous release at a start that rolls the update back
+/// ([`Decision::RollBack`](prismattyc_mux::update_record::Decision::RollBack)):
+/// replace this process with the previous release's `pmuxd`, which restores
+/// the workspace saved before the update. Returns only when that cannot be
+/// done, once the record says why this release starts once more instead.
+fn roll_back_at_start(cli: &Cli, supervised: prismattyc_mux::workspace::Supervised) {
+    use prismattyc_mux::update_record::{self, StartRollback};
+    let now = update_record::now_ms();
+    let reason = match update_record::roll_back_at_start(&cli.socket, now) {
+        Ok(StartRollback::Previous(binary)) => {
+            eprintln!(
+                "pmuxd: pending update: going back to the previous release: starting {}",
+                binary.display()
+            );
+            let error = exec_previous(&binary, cli, supervised);
+            let why = format!("{} could not be started: {error}", binary.display());
+            update_record::keep_at_start(&cli.socket, &why, now).unwrap_or_else(|error| {
+                format!("{why}; and the update record could not say so: {error:#}")
+            })
+        }
+        Ok(StartRollback::KeepThis(reason)) => reason,
+        Err(error) => format!("the update could not be rolled back: {error:#}"),
+    };
+    eprintln!("pmuxd: pending update: {reason}");
+}
+
+/// Replace this process with the previous release's `binary`, started as
+/// this server was and restoring its workspace. Returns only on failure.
+fn exec_previous(
+    binary: &std::path::Path,
+    cli: &Cli,
+    supervised: prismattyc_mux::workspace::Supervised,
+) -> std::io::Error {
+    let mut command = std::process::Command::new(binary);
+    // A supervised server restores at start, and keeps doing so with the
+    // mark handed back; any other start is asked to.
+    if !supervised.checkpoints() && !cli.restore_workspace {
+        command.arg("--restore-workspace");
+    }
+    command.args(std::env::args_os().skip(1));
+    prismattyc_mux::workspace::restore_supervised_mark(supervised);
+    prismattyc_process::exec(&mut command)
 }
 
 /// Take the instance lock for a start that was handed nothing, or `None`

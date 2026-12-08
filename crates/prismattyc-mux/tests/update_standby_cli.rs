@@ -860,3 +860,79 @@ fn a_lost_hand_over_on_an_unmanaged_build_restores_on_the_new_release_and_says_s
     assert_ne!(after, before);
     root.ok(&["stop"]);
 }
+
+/// Panes in the open-file test: each takes descriptors in every server that
+/// holds it, the standby included.
+const MANY_PANES: usize = 60;
+
+/// The open-file soft limit the test runs the servers under, as a login
+/// session may have.
+const LOW_FILE_LIMIT: libc::rlim_t = 256;
+
+/// A failed trial with [`MANY_PANES`] panes, the server started under a soft
+/// limit of [`LOW_FILE_LIMIT`] open files (inherited by the new server and
+/// the standby): it is rolled back, and every program keeps running.
+fn many_panes_rolled_back_under_a_low_file_limit(tag: &str, fault: &str) {
+    use std::os::unix::process::CommandExt;
+    let root = Root::new(tag);
+    let mut command = root.server_command(Some(fault));
+    // SAFETY: only setrlimit runs between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = LOW_FILE_LIMIT.min(limit.rlim_max);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.0.join("pmuxd.stderr"))
+        .unwrap();
+    let child =
+        prismattyc_process::spawn(command.stdout(Stdio::piped()).stderr(stderr)).expect("spawn");
+    let mut server = root.ready(child);
+    let names: Vec<String> = (0..MANY_PANES).map(|n| format!("s{n}")).collect();
+    for name in &names {
+        root.ok(&[
+            "new",
+            "--no-attach",
+            name,
+            "/bin/sh",
+            "-c",
+            "exec sleep 999",
+        ]);
+    }
+    let before: Vec<u32> = names.iter().map(|name| root.program_pid(name)).collect();
+    let (result, _) = root.restart();
+    assert_eq!(result["status"], "rolled_back", "{result}\n{}", root.log());
+    let after: Vec<u32> = names.iter().map(|name| root.program_pid(name)).collect();
+    assert_eq!(after, before, "{}", root.log());
+    let log = root.log();
+    assert!(!log.contains("Too many open files"), "{log}");
+    assert!(
+        !log.contains("taking the panes back in this process"),
+        "{log}"
+    );
+    server.wait().unwrap();
+    root.ok(&["stop"]);
+}
+
+#[test]
+fn many_panes_under_a_low_file_limit_are_kept_when_the_new_server_is_killed_as_it_starts() {
+    many_panes_rolled_back_under_a_low_file_limit("fd-start", "kill-at-start");
+}
+
+#[test]
+fn many_panes_under_a_low_file_limit_are_kept_when_the_new_server_is_killed_after_adopting() {
+    many_panes_rolled_back_under_a_low_file_limit("fd-adopt", "kill-after-adopt");
+}

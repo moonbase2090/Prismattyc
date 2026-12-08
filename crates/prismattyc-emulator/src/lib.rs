@@ -734,6 +734,11 @@ impl Emulator {
         &self.screen
     }
 
+    /// Limit allocated scrollback bytes and evict the oldest rows that exceed the limit.
+    pub fn set_scrollback_byte_budget(&mut self, bytes: usize) {
+        self.screen.set_scrollback_byte_budget(bytes);
+    }
+
     /// Consume this frame's grid damage. The host calls this each paint.
     pub fn take_damage(&mut self) -> GridDamage {
         self.screen.take_damage()

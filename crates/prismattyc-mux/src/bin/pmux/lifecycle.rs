@@ -870,6 +870,24 @@ fn forget_reported_update(paths: &Paths) {
     }
 }
 
+/// Wait for the release a standby rolled back to to answer: it takes every
+/// pane back before it serves, which takes a while with many panes and
+/// long scrollback. The rollback is reported once it serves, so the result
+/// is true when it arrives and the next command finds the server. Waits at
+/// most the report grace, then says the sessions are still coming back.
+fn previous_release_answers(paths: &Paths) {
+    let until = Instant::now() + prismattyc_mux::update_record::REPORT_GRACE;
+    while prismattyc_mux::standby::answering_version(&paths.socket).is_none() {
+        if Instant::now() >= until {
+            eprintln!(
+                "pmux: the previous release is still taking the sessions back; it serves them once it has"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// After the old server accepted a live update, wait for its outcome.
 ///
 /// With a standby keeping the panes, the record decides: `committed`, or
@@ -895,13 +913,14 @@ fn await_trial(paths: &Paths, expected: String) -> LiveUpdate {
                     }
                 }
                 Phase::RolledBack => {
+                    previous_release_answers(paths);
                     return LiveUpdate::RolledBack {
                         from: record.from_version,
                         to: record.to_version,
                         reason: record
                             .reason
                             .unwrap_or_else(|| "no reason was recorded".into()),
-                    }
+                    };
                 }
                 Phase::Trial if record.standby_pid.is_some() => {
                     let decide_by = record.trial_deadline_ms.unwrap_or(0).saturating_add(grace);

@@ -869,9 +869,11 @@ const MANY_PANES: usize = 60;
 /// session may have.
 const LOW_FILE_LIMIT: libc::rlim_t = 256;
 
-/// A failed trial with [`MANY_PANES`] panes, the server started under a soft
-/// limit of [`LOW_FILE_LIMIT`] open files (inherited by the new server and
-/// the standby): it is rolled back, and every program keeps running.
+/// A failed trial with [`MANY_PANES`] panes, each with a full scrollback,
+/// the server started under a soft limit of [`LOW_FILE_LIMIT`] open files
+/// (inherited by the new server and the standby): it is rolled back, every
+/// program keeps running, and the server answers the first command after
+/// the restart reports.
 fn many_panes_rolled_back_under_a_low_file_limit(tag: &str, fault: &str) {
     use std::os::unix::process::CommandExt;
     let root = Root::new(tag);
@@ -909,8 +911,19 @@ fn many_panes_rolled_back_under_a_low_file_limit(tag: &str, fault: &str) {
             name,
             "/bin/sh",
             "-c",
-            "exec sleep 999",
+            "seq 1 20000; exec sleep 999",
         ]);
+    }
+    // Every scrollback is full before the update. Each look reads a pane;
+    // no fixed wait.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    for name in &names {
+        while !root.screen(name).contains("\n20000") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name} never filled its scrollback"
+            );
+        }
     }
     let before: Vec<u32> = names.iter().map(|name| root.program_pid(name)).collect();
     let (result, _) = root.restart();

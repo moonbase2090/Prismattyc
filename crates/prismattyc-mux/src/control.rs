@@ -49,7 +49,7 @@ pub const PROTOCOL_VERSION: u16 = if cfg!(feature = "test-next-generation") {
 } else {
     1
 };
-const DEFAULT_EVENT_CAPACITY: usize = 256;
+const DEFAULT_EVENT_CAPACITY: usize = 1024;
 const MAX_EVENT_CAPACITY: usize = 4096;
 const MAX_EVENT_BATCH: usize = 256;
 pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -62,8 +62,11 @@ const _: () = assert!(
 /// Pane-state recovery is streamed in bounded response frames.
 const PANE_STATE_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_PANE_STATE_BYTES: usize = 256 * 1024 * 1024;
+mod event_stream;
 mod pane_stream;
 mod pane_write;
+pub use event_stream::{EventFilter, PaneInspection};
+use event_stream::{EventHistoryEntry, EventWatch, HistoryEvent};
 pub use pane_write::PaneWriteSubmit;
 
 const MAX_SPAWN_BYTES: usize = 64 * 1024;
@@ -574,7 +577,7 @@ pub struct PaneInputLedger {
     pub last_input_at_ms: Option<u64>,
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -651,6 +654,27 @@ pub enum ControlRequest {
         request_id: u64,
         after_sequence: u64,
         limit: Option<usize>,
+    },
+    SubscribeEvents {
+        version: u16,
+        request_id: u64,
+        stream_version: u16,
+        #[serde(default)]
+        after_sequence: Option<u64>,
+        #[serde(default)]
+        filters: EventFilter,
+        #[serde(default)]
+        timeout_ms: u32,
+    },
+    InspectPane {
+        version: u16,
+        request_id: u64,
+        pane_id: u64,
+    },
+    ListPanes {
+        version: u16,
+        request_id: u64,
+        session_id: Option<u64>,
     },
     /// Stream pane-log frames on this connection. Served on the
     /// client thread like `MailWait`. `from_seq` is "I have through this
@@ -1240,6 +1264,21 @@ impl ControlRequest {
                 request_id,
                 ..
             }
+            | Self::SubscribeEvents {
+                version,
+                request_id,
+                ..
+            }
+            | Self::InspectPane {
+                version,
+                request_id,
+                ..
+            }
+            | Self::ListPanes {
+                version,
+                request_id,
+                ..
+            }
             | Self::SubscribePane {
                 version,
                 request_id,
@@ -1590,6 +1629,9 @@ impl ControlRequest {
             | Self::Ping { .. }
             | Self::Snapshot { .. }
             | Self::Events { .. }
+            | Self::SubscribeEvents { .. }
+            | Self::ListPanes { .. }
+            | Self::InspectPane { .. }
             | Self::SuggestFocus { .. }
             | Self::RegisterClient { .. }
             | Self::SessionNames { .. }
@@ -1677,6 +1719,16 @@ pub struct MailPeer {
 // variant was larger still until it lost its rich fields.
 #[allow(clippy::large_enum_variant)]
 pub enum ControlResponseData {
+    EventStream {
+        frames: Vec<serde_json::Value>,
+        done: bool,
+    },
+    PaneInspection {
+        pane: PaneInspection,
+    },
+    PaneList {
+        panes: Vec<PaneInspection>,
+    },
     Plugin {
         reply: crate::plugins::Reply,
     },
@@ -2486,7 +2538,7 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventBatch {
     pub after_sequence: u64,
-    /// Last sequence included in this batch (or `after_sequence` when empty).
+    /// Last sequence examined, including lifecycle records omitted from this protocol.
     pub through_sequence: u64,
     pub current_sequence: u64,
     pub has_more: bool,
@@ -2537,7 +2589,9 @@ pub struct ControlPlane {
     bounds: HashMap<u64, WindowBounds>,
     spawn: HashMap<u64, SpawnSpec>,
     sequence: u64,
-    events: VecDeque<EventEnvelope>,
+    events: VecDeque<EventHistoryEntry>,
+    event_watch: Arc<EventWatch>,
+    event_epoch: String,
     event_capacity: usize,
     live: Option<LiveRuntime>,
     /// Wakes SubscribePane waiters. Shared with `LiveRuntime`.
@@ -2701,6 +2755,8 @@ impl ControlPlane {
             spawn: HashMap::new(),
             sequence: 0,
             events: VecDeque::with_capacity(event_capacity),
+            event_watch: Arc::default(),
+            event_epoch: event_stream::new_epoch()?,
             event_capacity,
             live: None,
             pane_log_watch: PaneLogWatch::new(),
@@ -3273,6 +3329,12 @@ impl ControlPlane {
             }
         }
         for tick in activity {
+            if let Some(exit) = tick.child_exit {
+                self.record_event(HistoryEvent::ChildExited {
+                    pane_id: tick.pane_id,
+                    exit,
+                });
+            }
             if let Some(message) = tick.attention {
                 self.attention.insert(tick.pane_id, message.clone());
                 let _ = self.emit(Event::PaneAttention {
@@ -5067,6 +5129,12 @@ impl ControlPlane {
             } => Ok(ControlResponseData::Events {
                 batch: self.events_after(after_sequence, limit)?,
             }),
+            ControlRequest::SubscribeEvents { .. }
+            | ControlRequest::InspectPane { .. }
+            | ControlRequest::ListPanes { .. } => Err(ControlError::new(
+                ControlErrorCode::InvalidRequest,
+                "request requires a control connection",
+            )),
             ControlRequest::SubscribePane { .. } => Err(ControlError::new(
                 ControlErrorCode::Internal,
                 "SubscribePane is served on the client thread, never under the plane lock",
@@ -5080,8 +5148,12 @@ impl ControlPlane {
                 "a pane stream is served on the client thread, never under the plane lock",
             )),
             ControlRequest::RegisterClient { .. } => {
+                self.ensure_sequence_capacity()?;
                 let client = self.domain.mint_client().map_err(control_domain_error)?;
                 self.active_clients.insert(client);
+                self.record_event(HistoryEvent::ClientConnected {
+                    client_id: client.get(),
+                });
                 if let Some(session) = self.domain.sessions().next() {
                     self.client_views.insert(client, session.id);
                 }
@@ -5173,47 +5245,7 @@ impl ControlPlane {
             ControlRequest::DisconnectClient {
                 client_id: client_raw,
                 ..
-            } => {
-                self.ensure_sequence_capacity()?;
-                let client = self.require_active_client(client_raw)?;
-                let released = self.domain.release_all_controller_leases(client);
-                for pane in &released {
-                    let _ = self.emit(Event::LeaseChanged {
-                        pane_id: pane.get(),
-                        controller_id: None,
-                        previous_controller_id: Some(client_raw),
-                    });
-                }
-                let viewport_windows: Vec<u64> = self
-                    .client_viewports
-                    .get(&client)
-                    .map(|views| views.keys().copied().collect())
-                    .unwrap_or_default();
-                self.active_clients.remove(&client);
-                self.client_spaces.remove(&client);
-                self.client_views.remove(&client);
-                self.client_window_views.remove(&client);
-                self.client_pane_focus.remove(&client);
-                self.client_viewports.remove(&client);
-                self.client_agents.remove(&client);
-                self.host_clients.remove(&client);
-                self.stream_clients.retain(|stream| *stream != client);
-                for window_raw in viewport_windows {
-                    let owner_before = self.size_owner_for(window_raw);
-                    if self.latest_client.get(&window_raw) == Some(&client) {
-                        self.latest_client.remove(&window_raw);
-                        if let Some(host) = self.host_clients.iter().copied().next() {
-                            self.latest_client.insert(window_raw, host);
-                        }
-                    }
-                    let _ = self.apply_disconnect_viewport(window_raw);
-                    self.publish_size_owner(window_raw, owner_before);
-                }
-                Ok(ControlResponseData::LeasesReleased {
-                    client_id: client_raw,
-                    pane_ids: released.iter().map(|id| id.get()).collect(),
-                })
-            }
+            } => self.disconnect_registered(client_raw, "explicit"),
             ControlRequest::PaneWrite {
                 client_id,
                 pane_id,
@@ -6239,7 +6271,7 @@ impl ControlPlane {
     fn destroy_session(&mut self, session_raw: u64) -> Result<ControlResponseData, ControlError> {
         self.ensure_sequence_capacity()?;
         let session = session_id(session_raw)?;
-        let (name, windows, panes) = {
+        let (name, windows, panes, former_space) = {
             let sess = self
                 .domain
                 .session(session)
@@ -6254,7 +6286,7 @@ impl ControlPlane {
                     .layout;
                 panes.extend(layout.panes());
             }
-            (sess.name.clone(), windows, panes)
+            (sess.name.clone(), windows, panes, sess.space_id.clone())
         };
         crate::mailbox::agents::unbind(&name);
         self.domain
@@ -6273,10 +6305,13 @@ impl ControlPlane {
             self.forget_pane_mail(pane.get());
         }
         self.client_views.retain(|_, selected| *selected != session);
-        let sequence = self.emit(Event::SessionDestroyed {
-            session_id: session_raw,
-            name,
-        });
+        let sequence = self.record_event_from_space(
+            HistoryEvent::Legacy(Event::SessionDestroyed {
+                session_id: session_raw,
+                name,
+            }),
+            former_space,
+        );
         Ok(ControlResponseData::Mutation {
             ack: MutationAck { sequence },
         })
@@ -6386,11 +6421,11 @@ impl ControlPlane {
             .layout
             .clone();
         let panes = layout.panes();
-        let session_raw = self
+        let (session_raw, former_space) = self
             .domain
             .sessions()
             .find(|session| session.windows.contains(&window))
-            .map(|session| session.id.get())
+            .map(|session| (session.id.get(), session.space_id.clone()))
             .ok_or_else(|| stale_id("window session", window_raw))?;
         self.domain
             .destroy_window(window)
@@ -6406,11 +6441,14 @@ impl ControlPlane {
         self.client_window_views
             .retain(|_, selected| *selected != window);
         let session_destroyed = self.domain.session(session_id(session_raw)?).is_none();
-        let sequence = self.emit(Event::WindowDestroyed {
-            session_id: session_raw,
-            window_id: window_raw,
-            session_destroyed,
-        });
+        let sequence = self.record_event_from_space(
+            HistoryEvent::Legacy(Event::WindowDestroyed {
+                session_id: session_raw,
+                window_id: window_raw,
+                session_destroyed,
+            }),
+            former_space,
+        );
         Ok(ControlResponseData::Mutation {
             ack: MutationAck { sequence },
         })
@@ -7115,6 +7153,56 @@ impl ControlPlane {
         Ok(geometry)
     }
 
+    fn disconnect_registered(
+        &mut self,
+        client_raw: u64,
+        reason: &'static str,
+    ) -> Result<ControlResponseData, ControlError> {
+        self.ensure_sequence_capacity()?;
+        let client = self.require_active_client(client_raw)?;
+        let released = self.domain.release_all_controller_leases(client);
+        for pane in &released {
+            let _ = self.emit(Event::LeaseChanged {
+                pane_id: pane.get(),
+                controller_id: None,
+                previous_controller_id: Some(client_raw),
+            });
+        }
+        let viewport_windows: Vec<u64> = self
+            .client_viewports
+            .get(&client)
+            .map(|views| views.keys().copied().collect())
+            .unwrap_or_default();
+        self.active_clients.remove(&client);
+        self.record_event(HistoryEvent::ClientDisconnected {
+            client_id: client_raw,
+            reason,
+        });
+        self.client_spaces.remove(&client);
+        self.client_views.remove(&client);
+        self.client_window_views.remove(&client);
+        self.client_pane_focus.remove(&client);
+        self.client_viewports.remove(&client);
+        self.client_agents.remove(&client);
+        self.host_clients.remove(&client);
+        self.stream_clients.retain(|stream| *stream != client);
+        for window_raw in viewport_windows {
+            let owner_before = self.size_owner_for(window_raw);
+            if self.latest_client.get(&window_raw) == Some(&client) {
+                self.latest_client.remove(&window_raw);
+                if let Some(host) = self.host_clients.iter().copied().next() {
+                    self.latest_client.insert(window_raw, host);
+                }
+            }
+            let _ = self.apply_disconnect_viewport(window_raw);
+            self.publish_size_owner(window_raw, owner_before);
+        }
+        Ok(ControlResponseData::LeasesReleased {
+            client_id: client_raw,
+            pane_ids: released.iter().map(|id| id.get()).collect(),
+        })
+    }
+
     fn events_after(
         &self,
         after_sequence: u64,
@@ -7147,14 +7235,17 @@ impl ControlPlane {
                 self.sequence,
             ));
         }
+        let mut through_sequence = after_sequence;
         let events: Vec<_> = self
             .events
             .iter()
-            .filter(|event| event.sequence > after_sequence)
+            .filter(|entry| entry.sequence > after_sequence)
+            .filter_map(|entry| {
+                through_sequence = entry.sequence;
+                entry.legacy()
+            })
             .take(limit)
-            .cloned()
             .collect();
-        let through_sequence = events.last().map_or(after_sequence, |event| event.sequence);
         Ok(EventBatch {
             after_sequence,
             through_sequence,
@@ -7392,14 +7483,29 @@ impl ControlPlane {
     }
 
     fn emit(&mut self, event: Event) -> u64 {
+        self.record_event(HistoryEvent::Legacy(event))
+    }
+
+    fn record_event(&mut self, event: HistoryEvent) -> u64 {
+        self.record_event_from_space(event, None)
+    }
+
+    fn record_event_from_space(
+        &mut self,
+        event: HistoryEvent,
+        former_space: Option<String>,
+    ) -> u64 {
         self.sequence += 1;
         if self.events.len() == self.event_capacity {
             self.events.pop_front();
         }
-        self.events.push_back(EventEnvelope {
-            sequence: self.sequence,
+        self.events.push_back(EventHistoryEntry::new(
+            self.sequence,
             event,
-        });
+            &self.domain,
+            former_space,
+        ));
+        self.event_watch.publish(self.sequence);
         self.sequence
     }
 
@@ -7434,7 +7540,7 @@ impl ControlPlane {
         total
     }
 
-    /// Keep at most one `OutputActivity` per pane in the ring. Busy PTYs must not
+    /// Coalesce `OutputActivity` while the pane keeps its session and Space. Busy PTYs must not
     /// evict topology events (control protocol sequence is for mutations; activity is
     /// a coalesced rising-edge hint — use `ReadPane` for content).
     fn emit_output_activity(
@@ -7449,20 +7555,26 @@ impl ControlPlane {
         // New output ends the quiet episode: re-arm the idle trigger.
         self.pane_idle_fired.remove(&pane_id);
         self.note_output_bytes(pane_id, nbytes, now);
-        if let Some(existing) = self.events.iter_mut().rev().find(|envelope| {
-            matches!(
-                &envelope.event,
-                Event::OutputActivity {
-                    pane_id: id,
-                    ..
-                } if *id == pane_id
-            )
-        }) {
-            if let Event::OutputActivity {
+        if let Some(existing) = self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|envelope| {
+                matches!(
+                    &envelope.event,
+                    HistoryEvent::Legacy(Event::OutputActivity {
+                        pane_id: id,
+                        ..
+                    }) if *id == pane_id
+                )
+            })
+            .filter(|entry| entry.still_owns_pane(&self.domain, PaneId::from_raw(pane_id)))
+        {
+            if let HistoryEvent::Legacy(Event::OutputActivity {
                 revision: last_revision,
                 child_alive: last_alive,
                 ..
-            } = &mut existing.event
+            }) = &mut existing.event
             {
                 *last_revision = revision;
                 *last_alive = child_alive;
@@ -8551,11 +8663,7 @@ fn handle_client(
     }
     if let Some(client_raw) = state.connection_client {
         if let Ok(mut guard) = plane.lock() {
-            let _ = guard.handle(ControlRequest::DisconnectClient {
-                version: PROTOCOL_VERSION,
-                request_id: state.last_request_id.saturating_add(1).max(1),
-                client_id: client_raw,
-            });
+            let _ = guard.disconnect_registered(client_raw, "eof");
         }
     }
     result
@@ -9076,6 +9184,18 @@ fn handle_client_loop(
                     ),
                 }
             }
+        } else if version == PROTOCOL_VERSION
+            && request_id != 0
+            && matches!(
+                &request,
+                ControlRequest::SubscribeEvents { .. }
+                    | ControlRequest::InspectPane { .. }
+                    | ControlRequest::ListPanes { .. }
+            )
+        {
+            state.last_request_id = request_id;
+            event_stream::serve(plane, request, writer, stop, state.connection_client)?;
+            continue;
         } else if is_mail_wait {
             if request_id != 0 {
                 state.last_request_id = request_id;
@@ -9675,6 +9795,77 @@ mod tests {
         )
         .unwrap();
         (plane, window.get(), pane.get())
+    }
+
+    #[test]
+    fn event_stream_recovers_after_eviction_and_bounds_replay() {
+        let (mut plane, _, pane) = fixture(150);
+        for _ in 0..170 {
+            plane.emit(Event::PaneAttentionCleared { pane_id: pane });
+        }
+        let mut cursor = 1;
+        let filter = EventFilter::default();
+        let lag = plane.stream_batch(&mut cursor, &filter, None);
+        assert_eq!(lag.len(), 1);
+        assert_eq!(lag[0]["kind"], "lagged");
+        assert_eq!(lag[0]["resnapshot_required"], true);
+        assert_eq!(lag[0]["oldest_available"], 21);
+        assert_eq!(lag[0]["missed_from"], 2);
+        assert_eq!(cursor, 170);
+
+        plane.emit(Event::PaneAttention {
+            pane_id: pane,
+            message: "private marker".into(),
+        });
+        let next = plane.stream_batch(&mut cursor, &filter, None);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["sequence"], 171);
+        assert_eq!(next[0]["kind"], "pane_attention");
+        assert!(!next[0].to_string().contains("private marker"));
+        cursor = 21;
+        assert_eq!(plane.stream_batch(&mut cursor, &filter, None).len(), 128);
+        assert_eq!(cursor, 149);
+        assert_eq!(plane.stream_batch(&mut cursor, &filter, None).len(), 22);
+    }
+
+    #[test]
+    fn event_stream_restarts_activity_accounting_when_space_changes() {
+        let (mut plane, _, pane) = fixture(32);
+        let session = plane.domain.sessions().next().unwrap().id;
+        let first = "a".repeat(32);
+        let second = "b".repeat(32);
+        plane
+            .domain
+            .transfer_space_sessions(&[session], None, Some(&first))
+            .unwrap();
+        plane.emit_output_activity(pane, 10, true, 1);
+        plane
+            .domain
+            .transfer_space_sessions(&[session], Some(&first), Some(&second))
+            .unwrap();
+        plane.emit_output_activity(pane, 11, true, 1);
+        plane.emit_output_activity(pane, 12, true, 1);
+        let filter = EventFilter::default();
+        let frames = plane.stream_batch(&mut 0, &filter, Some(&second));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["revision"], 12);
+        assert!(plane.stream_batch(&mut 0, &filter, Some(&first)).is_empty());
+        let frames = plane.stream_batch(&mut 0, &filter, None);
+        assert_eq!(
+            frames
+                .iter()
+                .map(|f| f["revision"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [10, 12]
+        );
+
+        plane.destroy_session(session.get()).unwrap();
+        let filter = EventFilter {
+            kinds: ["session_destroyed".to_owned()].into(),
+            ..Default::default()
+        };
+        assert_eq!(plane.stream_batch(&mut 0, &filter, Some(&second)).len(), 1);
+        assert!(plane.stream_batch(&mut 0, &filter, Some(&first)).is_empty());
     }
 
     fn socket_path() -> PathBuf {
@@ -12639,6 +12830,8 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 2,
         }));
+
+        let registered = plane.sequence();
         let accepted = plane.handle(ControlRequest::ShutdownServer {
             version: PROTOCOL_VERSION,
             request_id: 3,
@@ -12650,7 +12843,11 @@ function Read-Exact([int]$Count) {
                 response: ControlResponseData::ShutdownAccepted
             }
         ));
-        assert_eq!(plane.sequence(), 0, "shutdown must not emit an event");
+        assert_eq!(
+            plane.sequence(),
+            registered,
+            "shutdown must not emit an event"
+        );
     }
 
     #[test]
@@ -13940,6 +14137,7 @@ function Read-Exact([int]$Count) {
             other => panic!("register c2: {other:?}"),
         };
 
+        let registered = plane.sequence();
         let acquire = plane.handle(ControlRequest::AcquireLease {
             version: PROTOCOL_VERSION,
             request_id: 3,
@@ -13988,7 +14186,7 @@ function Read-Exact([int]$Count) {
             error_code(&controller_write),
             ControlErrorCode::InputRouteUnavailable
         );
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
 
         let takeover = plane.handle(ControlRequest::TakeoverLease {
             version: PROTOCOL_VERSION,
@@ -15897,6 +16095,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let encoded = serde_json::to_string(&ControlRequest::SetSyncInput {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -15915,7 +16114,7 @@ function Read-Exact([int]$Count) {
             }
         ));
         assert!(plane.snapshot().unwrap().sessions[0].windows[0].sync_input);
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
 
         let off = plane.handle(ControlRequest::SetSyncInput {
             version: PROTOCOL_VERSION,
@@ -15926,7 +16125,7 @@ function Read-Exact([int]$Count) {
         });
         assert!(matches!(off.body, ControlResponseBody::Ok { .. }));
         assert!(!plane.snapshot().unwrap().sessions[0].windows[0].sync_input);
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let stale = plane.handle(ControlRequest::SetSyncInput {
             version: PROTOCOL_VERSION,
@@ -15936,7 +16135,7 @@ function Read-Exact([int]$Count) {
             enabled: true,
         });
         assert_eq!(error_code(&stale), ControlErrorCode::StaleId);
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
     }
 
     fn wait_live_echo(plane: &mut ControlPlane, pane: u64, needle: &str) {
@@ -16986,6 +17185,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let first = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -17007,9 +17207,9 @@ function Read-Exact([int]$Count) {
         assert_eq!(attention.bound_pid, Some(4242));
         assert!(!ledger.focused);
         assert!(!ledger.dirty_input);
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
         assert!(matches!(
-            &mail_events(&plane, 0)[0],
+            &mail_events(&plane, registered)[0],
             Event::MailAttentionChanged {
                 pane_id: id,
                 depth: 2,
@@ -17036,7 +17236,11 @@ function Read-Exact([int]$Count) {
                 response: ControlResponseData::MailAttention { .. }
             }
         ));
-        assert_eq!(plane.sequence(), 1, "identical set must not emit");
+        assert_eq!(
+            plane.sequence(),
+            registered + 1,
+            "identical set must not emit"
+        );
 
         let mismatch = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -17057,7 +17261,7 @@ function Read-Exact([int]$Count) {
         assert_eq!(attention.bound_pid, Some(4242));
         assert_eq!(
             plane.sequence(),
-            1,
+            registered + 1,
             "same-rev payload mismatch must not emit"
         );
     }
@@ -17069,6 +17273,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let _ = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -17100,7 +17305,7 @@ function Read-Exact([int]$Count) {
                 .depth,
             1
         );
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
 
         let cleared = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -17116,8 +17321,8 @@ function Read-Exact([int]$Count) {
         });
         let (_, attention, _) = mail_attention(cleared);
         assert!(attention.is_none());
-        assert_eq!(plane.sequence(), 2);
-        let last = mail_events(&plane, 1);
+        assert_eq!(plane.sequence(), registered + 2);
+        let last = mail_events(&plane, registered + 1);
         assert!(matches!(
             last.last(),
             Some(Event::MailAttentionChanged {
@@ -17135,7 +17340,11 @@ function Read-Exact([int]$Count) {
             queue_rev: 2,
         });
         assert!(mail_attention(again).1.is_none());
-        assert_eq!(plane.sequence(), 2, "equal-rev clear of empty is silent");
+        assert_eq!(
+            plane.sequence(),
+            registered + 2,
+            "equal-rev clear of empty is silent"
+        );
     }
 
     #[test]
@@ -17145,6 +17354,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let _ = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -17170,7 +17380,7 @@ function Read-Exact([int]$Count) {
             bound_pid: None,
         });
         assert_eq!(mail_attention(newer).1.expect("rev 9").queue_rev, 9);
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let stale_set = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -17189,7 +17399,7 @@ function Read-Exact([int]$Count) {
             attention.expect("stale depth-0 must not clear").queue_rev,
             9
         );
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let stale_clear = plane.handle(ControlRequest::MailAttentionClear {
             version: PROTOCOL_VERSION,
@@ -17205,7 +17415,7 @@ function Read-Exact([int]$Count) {
                 .queue_rev,
             9
         );
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
     }
 
     #[test]
@@ -17215,6 +17425,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let _ = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -17235,7 +17446,7 @@ function Read-Exact([int]$Count) {
             queue_rev: 51,
         });
         assert!(mail_attention(cleared).1.is_none());
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let resurrect = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -17253,7 +17464,7 @@ function Read-Exact([int]$Count) {
             mail_attention(resurrect).1.is_none(),
             "older Set after newer Clear must not resurrect"
         );
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let same_as_clear = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -17278,6 +17489,7 @@ function Read-Exact([int]$Count) {
                 version: PROTOCOL_VERSION,
                 request_id: 1,
             }));
+            let registered = plane.sequence();
             let _ = plane.handle(ControlRequest::MailAttentionClear {
                 version: PROTOCOL_VERSION,
                 request_id: 2,
@@ -17285,7 +17497,11 @@ function Read-Exact([int]$Count) {
                 pane_id: pane,
                 queue_rev: 51,
             });
-            assert_eq!(plane.sequence(), 0, "empty-pane Clear only sets watermark");
+            assert_eq!(
+                plane.sequence(),
+                registered,
+                "empty-pane Clear only sets watermark"
+            );
             let stale = plane.handle(ControlRequest::MailAttentionSet {
                 version: PROTOCOL_VERSION,
                 request_id: 3,
@@ -17324,6 +17540,8 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 2,
         }));
+
+        let registered = plane.sequence();
         let missing_pane = plane.handle(ControlRequest::MailAttentionClear {
             version: PROTOCOL_VERSION,
             request_id: 3,
@@ -17332,7 +17550,7 @@ function Read-Exact([int]$Count) {
             queue_rev: 1,
         });
         assert_eq!(error_code(&missing_pane), ControlErrorCode::StaleId);
-        assert_eq!(plane.sequence(), 0);
+        assert_eq!(plane.sequence(), registered);
     }
 
     #[test]
@@ -17366,6 +17584,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let reported = plane.handle(ControlRequest::ReportFocus {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -17375,7 +17594,7 @@ function Read-Exact([int]$Count) {
         });
         let (_, _, ledger) = mail_attention(reported);
         assert!(ledger.focused);
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
         let again = plane.handle(ControlRequest::ReportFocus {
             version: PROTOCOL_VERSION,
             request_id: 3,
@@ -17384,7 +17603,11 @@ function Read-Exact([int]$Count) {
             pane_id: pane,
         });
         assert!(mail_attention(again).2.focused);
-        assert_eq!(plane.sequence(), 1, "same focus report is idempotent");
+        assert_eq!(
+            plane.sequence(),
+            registered + 1,
+            "same focus report is idempotent"
+        );
     }
 
     #[test]

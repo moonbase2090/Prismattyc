@@ -106,7 +106,7 @@ launch_host() {
   mkdir -p "$HOME/work"
   : >"$HOST_LOG"
   ( cd "$HOME/work"
-    env -u DISPLAY -u WINIT_UNIX_BACKEND \
+    env -u DISPLAY -u WINIT_UNIX_BACKEND WAYLAND_DEBUG=client \
       WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
       XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
       COLORTERM=truecolor \
@@ -217,6 +217,29 @@ print(
 raise SystemExit(1)
 PY
   pass "wl_shm presented a partial scroll-blit frame after a full frame"
+  python3 - "$HOST_LOG" <<'PY'
+"""Check damage on an application surface, excluding frame decorations."""
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8", errors="replace") as trace:
+    surfaces = set()
+    for line in trace:
+        role = re.search(r"\.get_xdg_surface\([^,]+, wl_surface[@#](\d+)\)", line)
+        if role:
+            surfaces.add(role[1])
+        rect = re.search(
+            r"wl_surface[@#](\d+)\.damage_buffer\((\d+), (\d+), (\d+), (\d+)\)", line
+        )
+        if rect and rect[1] in surfaces:
+            x, y, width, height = map(int, rect.groups()[1:])
+            if (x or y) and width > 0 and height > 0:
+                print(f"Terminal buffer damage at ({x}, {y}), {width} × {height}")
+                break
+    else:
+        sys.exit("No offset buffer damage on an application surface")
+PY
+  pass "the terminal reported bounded damage in buffer coordinates"
 }
 
 present_count() {

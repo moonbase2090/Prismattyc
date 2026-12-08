@@ -2801,7 +2801,7 @@ mod tests {
                 break notice;
             }
             assert!(Instant::now() < deadline, "child status never arrived");
-            thread::sleep(EXIT_POLL_INTERVAL);
+            pane.watch.wait_output(EXIT_POLL_INTERVAL);
         };
         assert_eq!(notice.exit_code, Some(7));
         assert_eq!(pane.last_exit.as_ref().unwrap().exit_code, Some(7));

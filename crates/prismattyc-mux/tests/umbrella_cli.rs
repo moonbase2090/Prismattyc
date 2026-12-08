@@ -3336,6 +3336,37 @@ fn pane_labels_address_panes_and_round_trip_through_a_space() {
     );
 }
 
+/// `new --headless --label` is refused before a session is created, and
+/// `ls --json` never prints plain text: with no server it fails.
+#[test]
+fn headless_label_creates_nothing_and_ls_json_fails_without_a_server() {
+    let socket = socket_path();
+    let down = umbrella(&socket, &["ls", "--json"]);
+    assert!(!down.status.success(), "ls --json with no server must fail");
+    assert!(
+        stdout(&down).trim().is_empty()
+            || serde_json::from_str::<serde_json::Value>(&stdout(&down)).is_ok(),
+        "stdout must be empty or valid JSON: {}",
+        stdout(&down)
+    );
+
+    let _guard = start_server(&socket);
+    let refused = umbrella(&socket, &["new", "--headless", "--label", "x", "ghost"]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("--headless"),
+        "{}",
+        stderr(&refused)
+    );
+    let listed = umbrella(&socket, &["ls", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert!(
+        !stdout(&listed).contains("ghost"),
+        "no orphaned headless session: {}",
+        stdout(&listed)
+    );
+}
+
 /// A leftover all-digit word with `--session` is a pane id, not a title.
 #[test]
 fn rename_pane_rejects_pane_id_with_session_flag() {

@@ -73,7 +73,7 @@ pmux attention work "needs input" # send OSC 9 to the session pane
 pmux attention work                  # default message: needs your attention
 pmux new work            # create a named session (TTY: attach)
 pmux new work --no-attach  # create only; print the attach hint
-pmux new --label build work  # label the session's first pane
+pmux new --label build work  # label the session's first pane (not with --headless: no pane)
 pmux doctor              # pane shell, child pid, lease, VIEWER vs NESTED attach
 pmux doctor work         # same, one session
 pmux render-status --json # live host render guards, frame age, and pane state
@@ -963,7 +963,7 @@ a label and a session name) is an error that lists the qualified candidates,
 for example `work:build (pane 4), play:build (pane 9)`. Nothing is guessed.
 
 `pmux ls` prints `— label NAME` after the pane state. `pmux ls --json`
-prints sessions, windows and panes as JSON; a pane has `id`, `title`,
+prints sessions, windows and panes as JSON (it fails when no server is running rather than printing text); a pane has `id`, `title`,
 `cols`, `rows` and, when set, `label`.
 
 ## Shared attach

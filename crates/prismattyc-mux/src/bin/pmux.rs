@@ -2575,6 +2575,20 @@ fn resolve_agent_id(agent: Option<String>, saw_no_agent: bool) -> (Option<String
     }
 }
 
+/// A headless session has no pane to label, so the pair is refused before
+/// anything is created.
+fn check_new_flags(headless: bool, attach: Option<bool>, label: Option<&str>) -> Result<()> {
+    if headless && attach == Some(true) {
+        bail!("--headless cannot be combined with --attach");
+    }
+    if headless && label.is_some() {
+        bail!(
+            "--headless cannot be combined with --label: a headless session has no pane to label"
+        );
+    }
+    Ok(())
+}
+
 fn parse_new_args(rest: Vec<String>) -> Result<NewArgs> {
     let mut attach = None;
     let mut agent = None;
@@ -2619,9 +2633,7 @@ fn parse_new_args(rest: Vec<String>) -> Result<NewArgs> {
             }
             "--" => {
                 let name = name.context(NEW_USAGE)?;
-                if headless && attach == Some(true) {
-                    bail!("--headless cannot be combined with --attach");
-                }
+                check_new_flags(headless, attach, label.as_deref())?;
                 let (agent_id, derive_agent_id) = resolve_agent_id(agent, saw_no_agent);
                 return Ok(NewArgs {
                     name,
@@ -2640,9 +2652,7 @@ fn parse_new_args(rest: Vec<String>) -> Result<NewArgs> {
                 let mut program = vec![arg];
                 program.extend(iter);
                 let name = name.expect("name is set");
-                if headless && attach == Some(true) {
-                    bail!("--headless cannot be combined with --attach");
-                }
+                check_new_flags(headless, attach, label.as_deref())?;
                 let (agent_id, derive_agent_id) = resolve_agent_id(agent, saw_no_agent);
                 return Ok(NewArgs {
                     name,
@@ -2658,9 +2668,7 @@ fn parse_new_args(rest: Vec<String>) -> Result<NewArgs> {
         }
     }
     let name = name.context(NEW_USAGE)?;
-    if headless && attach == Some(true) {
-        bail!("--headless cannot be combined with --attach");
-    }
+    check_new_flags(headless, attach, label.as_deref())?;
     let (agent_id, derive_agent_id) = resolve_agent_id(agent, saw_no_agent);
     Ok(NewArgs {
         name,
@@ -3143,6 +3151,9 @@ fn cmd_ls(paths: &Paths, rest: Vec<String>) -> Result<()> {
         _ => bail!("usage: pmux ls [--json]"),
     };
     if probe_socket_liveness(&paths.socket) != SocketLiveness::Live {
+        if json {
+            bail!("no pmux server is running; start one with `pmux up`");
+        }
         return cmd_status(paths);
     }
     let mut client = Client::connect(&paths.socket)?;
@@ -12292,6 +12303,26 @@ mod tests {
             assert!(!input.contains(InputModes::ICRNL));
             assert!(input.contains(InputModes::IXON));
         }
+    }
+
+    #[test]
+    fn a_label_cannot_be_combined_with_headless_in_any_argument_order() {
+        for args in [
+            vec!["--headless", "--label", "x", "work"],
+            vec!["--label", "x", "--headless", "work"],
+            vec!["--headless", "--label", "x", "work", "--", "/bin/sh"],
+            vec!["--headless", "work", "--label", "x"],
+        ] {
+            let error = parse_new_args(args.iter().map(|a| a.to_string()).collect())
+                .err()
+                .unwrap_or_else(|| panic!("{args:?} should be refused"));
+            assert!(
+                error.to_string().contains("--headless"),
+                "{args:?}: {error}"
+            );
+        }
+        assert!(parse_new_args(vec!["--label".into(), "x".into(), "work".into()]).is_ok());
+        assert!(parse_new_args(vec!["--headless".into(), "work".into()]).is_ok());
     }
 
     #[test]

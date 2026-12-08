@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Full Settings now shows persistent horizontal section tabs for all 14 sections (plus the current `N / 14` position in the header) so you can jump directly to any section in one click, and a live search bar at the top that filters setting labels, TOML keys, and keybinding actions across all 14 sections.
+
 ### Changed
 
 - In Full Settings, boolean, choice, and numeric settings now render compact toggle pills (`ON` / `OFF`), segmented choices (such as `bars | sidebar`), and numeric steppers (`− value +`) in place of bare `Cycle` / `Enter` labels.

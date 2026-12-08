@@ -448,10 +448,13 @@ pub enum MailInjectOutcome {
     SkippedNoMail,
     SkippedExhausted,
     SkippedStuck,
+    /// A verification found that the notice has left the composer.
+    Submitted,
 }
 
 #[derive(Clone, Copy)]
 struct MailInjectRecord {
+    staged_notice: bool,
     queue_rev: u64,
     stuck: bool,
     hide_until_ms: u64,
@@ -463,7 +466,7 @@ struct MailInjectRecord {
 struct MailNudge {
     queue_rev: u64,
     due_at_ms: u64,
-    /// A post-write verification retry. It is bounded to one extra write.
+    /// A post-write check. Only the current queue revision may retry.
     verification: bool,
 }
 
@@ -4248,6 +4251,12 @@ impl ControlPlane {
                 0,
             ));
         }
+        let agent = self.foreground_agent_for(pane_raw);
+        let guarded = agent == crate::InjectAgent::Codex;
+        if guarded {
+            // Include queued repaints before inspecting the cursor, draft and busy state.
+            self.drain_live();
+        }
         let ledger = self.pane_ledger(pane_raw);
         if ledger.dirty_input {
             return Ok(self.mail_inject_response(
@@ -4291,26 +4300,6 @@ impl ControlPlane {
                 ));
             }
         }
-        // A normal client-triggered inject remains one-shot. The only second
-        // write is the bounded verification nudge scheduled after Wrote.
-        if prior.is_some_and(|r| {
-            r.queue_rev == queue_rev
-                && r.writes > 0
-                && !r.stuck
-                && !(verification_retry && r.writes == 1)
-        }) {
-            return Ok(self.mail_inject_response(
-                pane_raw,
-                queue_rev,
-                MailInjectOutcome::SkippedExhausted,
-                0,
-            ));
-        }
-
-        // A plain shell has no composer to ring: keep the letter lit and let
-        // the nudge retry once an agent CLI is the terminal foreground. A
-        // background job is not the foreground.
-        let agent = self.foreground_agent_for(pane_raw);
         if agent == crate::InjectAgent::Unknown {
             return Ok(self.mail_inject_response(
                 pane_raw,
@@ -4319,6 +4308,48 @@ impl ControlPlane {
                 0,
             ));
         }
+        let previous_writes = prior
+            .filter(|r| r.queue_rev == queue_rev)
+            .map_or(0, |r| r.writes);
+        let max_writes = if guarded { 3 } else { 2 };
+        if previous_writes > 0 && (!verification_retry || previous_writes >= max_writes) {
+            return Ok(self.mail_inject_response(
+                pane_raw,
+                queue_rev,
+                MailInjectOutcome::SkippedExhausted,
+                0,
+            ));
+        }
+        let chunks = if guarded {
+            use crate::inject_submit::{mail_composer, MailComposer};
+            let composer = self
+                .live
+                .as_ref()
+                .and_then(|live| live.content(pane_raw))
+                .map(|content| mail_composer(&content))
+                .unwrap_or(MailComposer::Draft);
+            let input = match composer {
+                MailComposer::Notices => Ok(&b"\r"[..]),
+                MailComposer::Empty if !verification_retry => Ok(PMUX_MAIL_NOTIFICATION.as_bytes()),
+                MailComposer::Empty if prior.is_some_and(|record| record.staged_notice) => {
+                    Err(MailInjectOutcome::DeferredHide)
+                }
+                MailComposer::Empty => Err(MailInjectOutcome::Submitted),
+                MailComposer::Busy => Err(MailInjectOutcome::DeferredBusy),
+                MailComposer::Draft => Err(MailInjectOutcome::DeferredDirty),
+            };
+            match input {
+                Ok(bytes) => vec![bytes.to_vec()],
+                Err(outcome) => {
+                    return Ok(self.mail_inject_response(pane_raw, queue_rev, outcome, 0))
+                }
+            }
+        } else {
+            crate::inject_submit::inject_writes_for_mode(
+                agent,
+                self.guest_keyboard_flags_for(pane_raw),
+            )
+        };
 
         let held = self.domain.controller(pane).ok() == Some(Some(client));
         match self.domain.acquire_controller(pane, client) {
@@ -4336,11 +4367,6 @@ impl ControlPlane {
         let acquired_now = !held;
 
         let before = self.pane_revision(pane_raw);
-        // The same foreground agent picks the submit chord.
-        let chunks = crate::inject_submit::inject_writes_for_mode(
-            agent,
-            self.guest_keyboard_flags_for(pane_raw),
-        );
         let nbytes = match self.write_inject_chunks(pane_raw, &chunks) {
             Ok(n) => n,
             Err(LiveWriteError::Backpressure) => {
@@ -4362,8 +4388,10 @@ impl ControlPlane {
                 ));
             }
         };
-        // Submit consumed the line; do not leave dirty_input set.
-        self.write_ledger.insert(pane_raw, (now_unix_ms(), true));
+        let staged_notice = guarded && chunks[0] == PMUX_MAIL_NOTIFICATION.as_bytes();
+        if !staged_notice {
+            self.write_ledger.insert(pane_raw, (now_unix_ms(), true));
+        }
 
         let deadline = Instant::now() + Duration::from_millis(MAIL_INJECT_EPOCH_WAIT_MS);
         let mut bumped = false;
@@ -4384,18 +4412,21 @@ impl ControlPlane {
             let _ = self.domain.release_controller(pane, client);
         }
 
-        let writes = self
-            .mail_inject
-            .get(&pane_raw)
-            .map(|r| r.writes)
-            .unwrap_or(0)
-            + 1;
+        // Staging and submit share a budget for this queue revision. Other
+        // guests retain their existing per-pane write count.
+        let writes = if guarded {
+            previous_writes
+        } else {
+            prior.map_or(0, |record| record.writes)
+        }
+        .saturating_add(1);
         let after = self.pane_revision(pane_raw).unwrap_or(0);
-        if bumped {
+        if bumped || guarded {
             let hide_until_ms = now_unix_ms().saturating_add(MAIL_INJECT_HIDE_MS);
             self.mail_inject.insert(
                 pane_raw,
                 MailInjectRecord {
+                    staged_notice,
                     queue_rev,
                     stuck: false,
                     hide_until_ms,
@@ -4403,12 +4434,17 @@ impl ControlPlane {
                     writes,
                 },
             );
-            if writes == 1 {
+            if writes < max_writes {
+                let delay = if guarded && writes == 1 {
+                    MAIL_INJECT_NUDGE_DELAY_MS
+                } else {
+                    MAIL_INJECT_VERIFY_MS
+                };
                 self.mail_nudges.insert(
                     pane_raw,
                     MailNudge {
                         queue_rev,
-                        due_at_ms: now_unix_ms().saturating_add(MAIL_INJECT_VERIFY_MS),
+                        due_at_ms: now_unix_ms().saturating_add(delay),
                         verification: true,
                     },
                 );
@@ -4418,6 +4454,7 @@ impl ControlPlane {
             self.mail_inject.insert(
                 pane_raw,
                 MailInjectRecord {
+                    staged_notice,
                     queue_rev,
                     stuck: true,
                     hide_until_ms: 0,
@@ -4466,7 +4503,7 @@ impl ControlPlane {
             live.write(pane_raw, chunk.clone())?;
             n = n.saturating_add(chunk.len());
             if i + 1 < chunks.len() {
-                // Codex inserts on the first CR and submits on a later CR.
+                // Let the guest process a paste before sending its submit chord.
                 thread::sleep(Duration::from_millis(80));
             }
         }
@@ -4528,6 +4565,19 @@ impl ControlPlane {
         self.emit_mail_attention_changed(Some(&next), pane_raw, None);
         self.mail_awaiting_agent.remove(&pane_raw);
         if next.wake == Some(MailWake::Armed) {
+            // A second letter can arrive before the first notice is painted.
+            // Keep its pending verification instead of staging another token.
+            if let (Some(record), Some(nudge)) = (
+                self.mail_inject.get_mut(&pane_raw),
+                self.mail_nudges.get_mut(&pane_raw),
+            ) {
+                if record.staged_notice && nudge.verification && record.queue_rev == nudge.queue_rev
+                {
+                    record.queue_rev = queue_rev;
+                    nudge.queue_rev = queue_rev;
+                    return Ok(self.mail_attention_response(pane_raw));
+                }
+            }
             self.mail_nudges.insert(
                 pane_raw,
                 MailNudge {
@@ -18609,6 +18659,124 @@ function Read-Exact([int]$Count) {
             .as_ref()
             .expect("last mail inject diagnostic");
         assert_eq!(diagnostic.outcome, MailInjectOutcome::Stuck);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_mail_composer_receives_only_enter() {
+        let rule = "─".repeat(80);
+        let script = format!(
+            "stty raw -echo; printf '\\033[2J\\033[H{rule}\\r\\n› PMUX_MAIL\\r\\n\\r\\n  PMUX_MAIL\\r\\n{rule}\\033[4;12H'; \
+             byte=$(dd bs=1 count=1 2>/dev/null | od -An -tu1); printf '\\r\\nRECEIVED=%s' \"$((byte))\"; exec sleep 30"
+        );
+        let (mut plane, pane) = live_inject_fixture(&script);
+        plane.set_inject_agent_override(Some(crate::InjectAgent::Codex));
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        wait_spawn_then_quiet(&mut plane, pane, "PMUX_MAIL");
+        arm_mail(&mut plane, client, pane, 2);
+        let (outcome, nbytes) = mail_inject(inject_mail(&mut plane, client, pane, 3));
+        assert_eq!((outcome, nbytes), (MailInjectOutcome::Wrote, 1));
+        wait_spawn_then_quiet(&mut plane, pane, "RECEIVED=13");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_mail_composer_verifies_the_painted_notice_across_arrivals() {
+        let rule = "─".repeat(80);
+        let script = format!(
+            r#"
+            stty raw -echo
+            draw() {{ printf '\033[2J\033[H%s\r\n{rule}\r\n› %s\r\n{rule}\033[3;%sH' "$1" "$2" "$3"; }}
+            draw READY '' 3
+            notice=$(dd bs=1 count=9 2>/dev/null)
+            draw STAGED "$notice" 12
+            byte=$(dd bs=1 count=1 2>/dev/null | od -An -tu1)
+            draw "RECEIVED=$((byte))" '' 3
+            exec sleep 30
+        "#
+        );
+        let (mut plane, pane) = live_inject_fixture(&script);
+        plane.set_inject_agent_override(Some(crate::InjectAgent::Codex));
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        arm_mail(&mut plane, client, pane, 2);
+        let (outcome, bytes) = mail_inject(inject_mail(&mut plane, client, pane, 3));
+        assert_eq!((outcome, bytes), (MailInjectOutcome::Wrote, 9));
+        // A second arrival supersedes the revision while verification is pending.
+        plane
+            .arm_mail_attention(
+                pane,
+                MAIL_ATTENTION_CELL.into(),
+                0,
+                2,
+                2,
+                Some(MailWake::Armed),
+                None,
+            )
+            .unwrap();
+        wait_spawn_then_quiet(&mut plane, pane, "STAGED");
+        plane.mail_nudges.get_mut(&pane).unwrap().due_at_ms = 0;
+        plane.retry_mail_nudges();
+        wait_spawn_then_quiet(&mut plane, pane, "RECEIVED=13");
+        plane.mail_nudges.get_mut(&pane).unwrap().due_at_ms = 0;
+        plane.retry_mail_nudges();
+        assert_eq!(
+            plane.mail_inject_last[&pane].outcome,
+            MailInjectOutcome::Submitted
+        );
+        assert!(!plane.mail_nudges.contains_key(&pane));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_mail_composer_defers_busy_and_user_text() {
+        let rule = "─".repeat(80);
+        for (status, draft, footer, expected) in [
+            (
+                "",
+                "PMUX_MAIL",
+                "tab to queue message",
+                MailInjectOutcome::DeferredBusy,
+            ),
+            (
+                "• Working (2s • esc to interrupt)",
+                "PMUX_MAIL",
+                "",
+                MailInjectOutcome::DeferredBusy,
+            ),
+            (
+                "",
+                "PMUX_MAIL\\r\\n  finish this draft",
+                "",
+                MailInjectOutcome::DeferredDirty,
+            ),
+            (
+                "PMUX_MAIL",
+                "unsent text",
+                "",
+                MailInjectOutcome::DeferredDirty,
+            ),
+        ] {
+            let script = format!("stty raw -echo; printf '\\033[2J\\033[HREADY\\r\\n{status}\\r\\n{rule}\\r\\n› {draft}\\r\\n{rule}\\r\\n{footer}\\033[4;12H'; exec sleep 30");
+            let (mut plane, pane) = live_inject_fixture(&script);
+            plane.set_inject_agent_override(Some(crate::InjectAgent::Codex));
+            let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+                version: PROTOCOL_VERSION,
+                request_id: 1,
+            }));
+            wait_spawn_then_quiet(&mut plane, pane, "READY");
+            arm_mail(&mut plane, client, pane, 2);
+            assert_eq!(
+                mail_inject(inject_mail(&mut plane, client, pane, 3)),
+                (expected, 0)
+            );
+        }
     }
 
     #[test]

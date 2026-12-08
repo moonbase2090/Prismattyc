@@ -3732,7 +3732,8 @@ pub fn palette_layout(
     });
     let filter_chips = palette_filter_chips(font, frame, geom, x, width, row_y);
     if frame.chips.is_some() {
-        row_y = row_y.saturating_add(font.cell_h).saturating_add(blank);
+        let chips_h = palette_filter_chips_height(&filter_chips, font.cell_h);
+        row_y = row_y.saturating_add(chips_h).saturating_add(blank);
     }
     let list_y = row_y;
     let mut rows = Vec::new();
@@ -3775,6 +3776,18 @@ pub fn palette_layout(
     })
 }
 
+pub(crate) fn palette_filter_chips_height(chips: &[PaletteLaidChip], fallback_h: usize) -> usize {
+    let Some(first) = chips.first() else {
+        return fallback_h;
+    };
+    let bottom = chips
+        .iter()
+        .map(|chip| chip.y.saturating_add(chip.height))
+        .max()
+        .unwrap_or(first.y.saturating_add(fallback_h));
+    bottom.saturating_sub(first.y).max(fallback_h)
+}
+
 fn palette_filter_chips(
     font: &FontMetrics,
     frame: &PaletteFrame<'_>,
@@ -3801,28 +3814,35 @@ fn palette_filter_chips(
                 .saturating_mul(font.cell_w)
         })
         .sum();
-    let limit_x = if text_x
-        .saturating_add(font.cell_w)
-        .saturating_add(total_chips_w)
-        <= hint_x
-    {
+    let start_x = text_x.saturating_add(font.cell_w);
+    let single_row_with_hint = start_x.saturating_add(total_chips_w) <= hint_x;
+    let limit_x = if single_row_with_hint {
         hint_x
     } else {
         text_right
     };
-    let mut chip_x = text_x.saturating_add(font.cell_w);
+    let row_step = font.cell_h.saturating_add(2);
+    let max_rows = 3usize;
+    let mut row = 0usize;
+    let mut chip_x = start_x;
+    let mut chip_y = y;
     for (index, label) in labels.iter().enumerate() {
         let chip_width = text_cells(label)
             .saturating_add(2)
             .saturating_mul(font.cell_w);
-        if chip_x.saturating_add(chip_width) > limit_x {
-            break;
+        if chip_x > start_x && chip_x.saturating_add(chip_width) > limit_x {
+            row += 1;
+            if row >= max_rows {
+                break;
+            }
+            chip_x = start_x;
+            chip_y = chip_y.saturating_add(row_step);
         }
         chips.push(PaletteLaidChip {
             index,
             x: chip_x,
-            y,
-            width: chip_width,
+            y: chip_y,
+            width: chip_width.min(limit_x.saturating_sub(chip_x)),
             height: font.cell_h,
         });
         chip_x = chip_x
@@ -3865,7 +3885,8 @@ fn palette_fixed_layout(
     });
     let filter_chips = palette_filter_chips(font, frame, geom, x, width, list_y);
     if frame.chips.is_some() {
-        list_y = list_y.saturating_add(font.cell_h).saturating_add(blank);
+        let chips_h = palette_filter_chips_height(&filter_chips, font.cell_h);
+        list_y = list_y.saturating_add(chips_h).saturating_add(blank);
     }
 
     let footer_y = bottom.saturating_sub(font.cell_h.saturating_mul(3) / 2);
@@ -4154,18 +4175,20 @@ pub fn rasterize_palette_with_hover(
                 chip.x.saturating_add(chip.width),
             );
         }
-        let show_hint = layout.filter_chips.last().is_none_or(|chip| {
-            chip.x
-                .saturating_add(chip.width)
-                .saturating_add(font.cell_w)
-                <= hint_x
-        });
+        let chips_h = palette_filter_chips_height(&layout.filter_chips, font.cell_h);
+        let show_hint = chips_h <= font.cell_h
+            && layout.filter_chips.last().is_none_or(|chip| {
+                chip.x
+                    .saturating_add(chip.width)
+                    .saturating_add(font.cell_w)
+                    <= hint_x
+            });
         if show_hint {
             draw_theme_text(
                 buffer, stride_px, font, hint, hint_x, row_y, muted, text_right,
             );
         }
-        row_y = row_y.saturating_add(font.cell_h).saturating_add(blank);
+        row_y = row_y.saturating_add(chips_h).saturating_add(blank);
     }
 
     let mut global = 0;

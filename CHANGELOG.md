@@ -4,6 +4,7 @@
 
 ### Added
 
+- `pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]` waits for the programs in the given panes to exit and returns their status: the exit code, 128 plus the signal number for a program killed by a signal, 124 on timeout, and 1 when the pane is closed or the server stops first. A wait carries on through a live update of the server.
 - Full Settings now shows persistent horizontal section tabs for all 14 sections (plus the current `N / 14` position in the header) so you can jump directly to any section in one click, and a live search bar at the top that filters setting labels, TOML keys, and keybinding actions across all 14 sections.
 
 ### Changed

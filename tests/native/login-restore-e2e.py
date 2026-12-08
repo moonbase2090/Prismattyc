@@ -861,6 +861,8 @@ def live_update_load(f):
         f.cli("send", pane, "echo ready-after-$$", "--enter")
         wait_for(lambda: f"ready-after-{pid}" in f.cli("save-buffer", pane, "-"),
                  f"pane {pane} answers after the hand-over")
+    f.cli("stop", timeout=60)
+    assert daemon.wait(timeout=60) == 0, "the private daemon did not shut down cleanly"
     return {"case": "live-update-load", "sessions": len(before), "bytes_per_pane": lines * bytes_per_line,
             "session_ids_pane_ids_and_pids": "kept", "history_and_input": "kept",
             "initial_soft_limit": 256, "open_file_budget": before_budget,

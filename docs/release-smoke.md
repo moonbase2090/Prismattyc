@@ -94,7 +94,7 @@ candidate's `pmux` and `pmuxd`. Copy
 
 ```sh
 python3 login-restore-e2e.py --bins candidate/Prismattyc.app/Contents/MacOS \
-  --case live-update-load --out smoke/loaded-update | tee smoke-loaded-update.json
+  --case live-update-load --out smoke/loaded-update > smoke-loaded-update.json
 ```
 
 The fixture starts a private daemon with a soft open-file limit of 256

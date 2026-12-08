@@ -163,11 +163,21 @@ impl App {
         let Some(host) = self.windows.get_mut(&id) else {
             return true;
         };
+        if state == ElementState::Released && button == MouseButton::Left {
+            host.palette_thumb_drag = None;
+        }
         if sidebar_resize::button(host, state, button) || rail_resize::button(host, state, button) {
             return true;
         }
-        apply_palette_pointer(host);
         let left_press = state == ElementState::Pressed && button == MouseButton::Left;
+        if left_press {
+            if let Some((x, y)) = pointer_at(host) {
+                if start_palette_scrollbar_drag(host, x, y) {
+                    return true;
+                }
+            }
+        }
+        apply_palette_pointer(host);
         if host.dir_picker.is_some() {
             if left_press {
                 if let Some((x, y)) = pointer_at(host) {
@@ -554,6 +564,9 @@ impl App {
         }
         host.pointer_px = Some((position.x, position.y));
         host.cursor_cell = cell_at_position(position, &host.font, &host.mux);
+        if drag_palette_scrollbar_thumb(host) {
+            return;
+        }
         if link_click_takes_motion(host, position) {
             return;
         }
@@ -622,6 +635,7 @@ impl App {
         if state == ElementState::Released && button == MouseButton::Left {
             host.rail_thumb_drag = None;
             host.sidebar_thumb_drag = None;
+            host.palette_thumb_drag = None;
         }
         if sidebar_resize::button(host, state, button) {
             return;

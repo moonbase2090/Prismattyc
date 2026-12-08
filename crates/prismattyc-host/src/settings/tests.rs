@@ -2690,6 +2690,250 @@ fn settings_panel_lives_in_advanced_and_macos_present_cycles_choices() {
 }
 
 #[test]
+fn graphite_chips_use_proportional_width_and_long_lists_have_draggable_scrollbar_and_previews() {
+    use crate::palette::PalettePreview;
+
+    let mut fixture = Fixture::new("");
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let (width, height) = (1280usize, 800usize);
+    let focus_rgb = [0x62, 0xa8, 0xff];
+
+    // 1. Graphite Command Palette filter chips use proportional Face::Regular width (no extra right-side padding).
+    let keymap = crate::keybind::KeyMap::default();
+    let palette = crate::palette::Palette::default();
+    let view = palette.view(&keymap);
+    let pal_detail = view.detail(0);
+    let pal_sections = [crate::PaletteSection {
+        header: "COMMANDS",
+        subtitle: "",
+        rows: &view.matches,
+    }];
+    let chips = crate::palette::Palette::chip_labels();
+    let pal_frame = crate::PaletteFrame {
+        layout_mode: crate::raster::PaletteLayoutMode::FixedSize,
+        query: Some(""),
+        query_focused: true,
+        chips: Some((&chips, palette.chip_index())),
+        sections: &pal_sections,
+        selected: 0,
+        scroll: 0,
+        detail: pal_detail.as_ref(),
+        footer: palette.footer(),
+    };
+    let mut pal_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    let pal_layout = crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &pal_frame,
+        crate::OverlaySurface::default(),
+        &mut pal_pixels,
+        width,
+        height,
+    )
+    .expect("Graphite palette paints with proportional chips");
+    assert!(!pal_layout.filter_chips.is_empty());
+    for laid in &pal_layout.filter_chips {
+        let label = chips[laid.index];
+        let mono_pill_w = (crate::raster::text_cells(label) + 2) * font.cell_w;
+        assert!(
+            laid.width < mono_pill_w,
+            "Graphite chip {label:?} width ({}) must be narrower than monospace pill width ({mono_pill_w})",
+            laid.width
+        );
+        assert!(
+            laid.width >= 24,
+            "Graphite chip {label:?} width ({}) must include symmetric horizontal padding",
+            laid.width
+        );
+    }
+    crate::overlay_fit_tests::write_png("after-palette-chips", &pal_pixels, width, height);
+
+    // 2. Long scrollable list (Keybindings) paints a scrollbar thumb whose drag math maps across the full range.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Keybindings)
+        .expect("Keybindings section");
+    let (kb_header, kb_rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let kb_detail = fixture.panel.detail().unwrap();
+    let kb_sections = [crate::PaletteSection {
+        header: &kb_header,
+        subtitle: "",
+        rows: &kb_rows,
+    }];
+    let kb_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &kb_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&kb_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut kb_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    let kb_layout = crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &kb_frame,
+        crate::OverlaySurface::default(),
+        &mut kb_pixels,
+        width,
+        height,
+    )
+    .expect("Keybindings paints with scrollbar");
+    let sb = kb_layout
+        .scrollbar
+        .expect("Keybindings list overflows and must expose a draggable scrollbar");
+    assert!(sb.total > sb.shown);
+    assert!(sb.thumb.height >= 20 && sb.thumb.height < sb.track.height);
+    let max_scroll = sb.total - sb.shown;
+    let travel = (sb.track.height - sb.thumb.height) as f64;
+    let dragged_mid = sb.scroll_from_drag(sb.thumb.y as f64, sb.thumb.y as f64 + travel / 2.0, 0);
+    assert!(
+        dragged_mid > 0 && dragged_mid < max_scroll,
+        "midpoint drag must scroll to middle: {dragged_mid} (max {max_scroll})"
+    );
+    let dragged_end = sb.scroll_from_drag(sb.thumb.y as f64, sb.thumb.y as f64 + travel, 0);
+    assert_eq!(dragged_end, max_scroll);
+    assert!(sb.scroll_from_track_y(sb.track.y + sb.track.height) == max_scroll);
+    crate::overlay_fit_tests::write_png("after-keybindings-scrollbar", &kb_pixels, width, height);
+
+    // 3. Short Full Settings section (Fonts) shows live font specimen preview above detail card.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Fonts)
+        .expect("Fonts section");
+    let (fonts_header, fonts_rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let fonts_detail = fixture.panel.detail().unwrap();
+    match fonts_detail.preview.as_ref() {
+        Some(PalettePreview::FontSpecimen { label, specimen }) => {
+            assert!(label.contains("Live font preview"), "{label}");
+            assert!(specimen.contains("0O 1Il {} [] != ->"), "{specimen}");
+        }
+        other => panic!("Fonts detail must include FontSpecimen preview, got {other:?}"),
+    }
+    let fonts_sections = [crate::PaletteSection {
+        header: &fonts_header,
+        subtitle: "",
+        rows: &fonts_rows,
+    }];
+    let fonts_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &fonts_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&fonts_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut fonts_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &fonts_frame,
+        crate::OverlaySurface::default(),
+        &mut fonts_pixels,
+        width,
+        height,
+    )
+    .expect("Fonts paints with live specimen preview");
+    crate::overlay_fit_tests::write_png("after-fonts-live-preview", &fonts_pixels, width, height);
+
+    // 4. Theme colors section exposes live color swatch preview (including 16 ANSI swatches).
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Colors)
+        .expect("Colors section");
+    let (colors_header, colors_rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let colors_detail = fixture.panel.detail().unwrap();
+    match colors_detail.preview.as_ref() {
+        Some(PalettePreview::ColorSwatches { label, swatches }) => {
+            assert!(label.contains("Live theme swatches"), "{label}");
+            assert!(swatches.len() >= 6);
+        }
+        other => panic!("Colors detail must include ColorSwatches preview, got {other:?}"),
+    }
+    let ansi_idx = colors_rows
+        .iter()
+        .position(|row| row.name == "Ansi")
+        .expect("Ansi row");
+    fixture.panel.select(ansi_idx);
+    let ansi_detail = fixture.panel.detail().unwrap();
+    match ansi_detail.preview.as_ref() {
+        Some(PalettePreview::ColorSwatches { swatches, .. }) => {
+            assert_eq!(
+                swatches.len(),
+                16,
+                "ANSI preview must include all 16 swatches"
+            );
+        }
+        other => panic!("Ansi detail must include 16 ColorSwatches, got {other:?}"),
+    }
+    let colors_sections = [crate::PaletteSection {
+        header: &colors_header,
+        subtitle: "",
+        rows: &colors_rows,
+    }];
+    let colors_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &colors_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&ansi_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut colors_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    let colors_layout = crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &colors_frame,
+        crate::OverlaySurface::default(),
+        &mut colors_pixels,
+        width,
+        height,
+    )
+    .expect("Colors paints with live ANSI swatch preview");
+    let ansi_red = crate::raster::pack_argb(255, theme.ansi[1]);
+    let detail_top = colors_layout.detail_y.expect("detail_y");
+    let preview_band = &colors_pixels[..detail_top * width];
+    assert!(
+        preview_band.contains(&ansi_red),
+        "live ANSI swatch preview must paint ANSI color pixels above detail_y"
+    );
+    crate::overlay_fit_tests::write_png("after-colors-live-preview", &colors_pixels, width, height);
+}
+
+#[test]
 fn live_search_accepts_named_space_for_multi_term_queries_and_clears_whitespace_on_escape() {
     let mut fixture = Fixture::new("");
     for ch in "focus".chars() {

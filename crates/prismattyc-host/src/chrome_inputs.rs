@@ -136,6 +136,7 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         sidebar_icons: _,
         server_card_buttons: _,
         palette_layout: _,
+        palette_thumb_drag: _,
         dump_present: _,
         dump_present_seq: _,
         last_pulse_step: _,

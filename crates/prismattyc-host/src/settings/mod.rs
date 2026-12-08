@@ -13,7 +13,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::config;
 use crate::config_document::{Change, Destination, Edit};
-use crate::palette::{PaletteDetail, PaletteRow, StatusTone};
+use crate::palette::{PaletteDetail, PalettePreview, PaletteRow, StatusTone};
 use crate::server_state::{CardAction, ServerState};
 use controls::{Control, Kind, Section};
 
@@ -675,12 +675,82 @@ impl Panel {
         } else {
             format!("{} · {} · key: {}", control.timing, interaction, key)
         };
+        let preview = self.control_preview(control);
         PaletteDetail {
             name: control.label.clone(),
             text,
             chords: String::new(),
             config_key: key,
             meta_line: Some(meta),
+            preview,
+        }
+    }
+
+    fn control_preview(&self, control: &Control) -> Option<PalettePreview> {
+        match control.section {
+            Section::Fonts => {
+                let font_name = self
+                    .config
+                    .font
+                    .as_deref()
+                    .and_then(|path| path.file_name().or(Some(path.as_os_str())))
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        (!self.effective_font.is_empty()).then(|| self.effective_font.clone())
+                    })
+                    .unwrap_or_else(|| "JetBrains Mono NF".into());
+                let px = self
+                    .config
+                    .font_px
+                    .unwrap_or(crate::config_template::DEFAULT_FONT_PX);
+                let ligatures = if self.config.font_ligatures.unwrap_or(false) {
+                    "ligatures on"
+                } else {
+                    "ligatures off"
+                };
+                Some(PalettePreview::FontSpecimen {
+                    label: format!("Live font preview · {font_name} · {px:.1}px · {ligatures}"),
+                    specimen: "0O 1Il {} [] != -> === <= >=  The quick brown fox 0123456789".into(),
+                })
+            }
+            Section::Colors => {
+                let theme = self.config.loaded_theme();
+                if matches!(control.kind, Kind::Ansi) {
+                    let swatches = theme
+                        .ansi
+                        .iter()
+                        .enumerate()
+                        .map(|(i, rgb)| (*rgb, format!("{i}")))
+                        .collect();
+                    Some(PalettePreview::ColorSwatches {
+                        label: format!("Live ANSI 16 preview · {}", theme.id),
+                        swatches,
+                    })
+                } else {
+                    let mut swatches = vec![
+                        (theme.default_fg, "fg".into()),
+                        (theme.default_bg, "bg".into()),
+                        (theme.chrome_fg, "chrome".into()),
+                        (theme.chrome_bg, "bar".into()),
+                        (theme.tab_active_bg, "tab".into()),
+                        (theme.overlay_bg, "overlay".into()),
+                    ];
+                    if let Some(rgb) = theme.cursor_bg.or(theme.cursor_fg) {
+                        swatches.push((rgb, "cursor".into()));
+                    }
+                    if let Some(rgb) = theme.selection_bg {
+                        swatches.push((rgb, "select".into()));
+                    }
+                    swatches.push((theme.active_badge, "active".into()));
+                    swatches.push((theme.attention_badge, "alert".into()));
+                    Some(PalettePreview::ColorSwatches {
+                        label: format!("Live theme swatches · {}", theme.id),
+                        swatches,
+                    })
+                }
+            }
+            _ => None,
         }
     }
 
@@ -708,6 +778,7 @@ impl Panel {
                         self.section + 1,
                         Section::ALL.len(),
                     )),
+                    preview: None,
                 })
             }
             Focus::Rows(row) => {
@@ -725,6 +796,7 @@ impl Panel {
                         chords: String::new(),
                         config_key: String::new(),
                         meta_line: Some(self.plugins.notice().into()),
+                        preview: None,
                     });
                 }
                 if let Some(index) = self.control_at(*row) {
@@ -737,6 +809,7 @@ impl Panel {
                         chords: String::new(),
                         config_key: "open_config".into(),
                         meta_line: Some("Enter opens editor · Esc back · key: open_config".into()),
+                        preview: None,
                     });
                 }
                 if *row == 0 {
@@ -758,6 +831,7 @@ impl Panel {
                             chords: String::new(),
                             config_key: String::new(),
                             meta_line: Some("Enter activates · Esc cancels".into()),
+                            preview: None,
                         });
                     }
                 }

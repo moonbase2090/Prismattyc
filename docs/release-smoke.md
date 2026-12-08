@@ -86,6 +86,28 @@ In the guest:
 Pass: every command above succeeds, the app opens to a working pane, and
 `smoke.json` says PASS. Record the macOS version and the guest architecture.
 
+### macOS loaded Update and Restart
+
+Run this check before every tag in a clean Tart macOS guest with the
+candidate's `pmux` and `pmuxd`. Copy
+`tests/native/login-restore-e2e.py` from the release commit into the guest.
+
+```sh
+python3 login-restore-e2e.py --bins candidate/Prismattyc.app/Contents/MacOS \
+  --case live-update-load --out smoke/loaded-update > smoke-loaded-update.json
+```
+
+The fixture starts a private daemon with a soft open-file limit of 256
+and fills the scrollback of 60 sessions. It runs the same restart
+coordinator as Update and Restart with all sessions selected. Pass when the
+JSON reports `PASS` and `updated_live` appears in the restart receipt. All
+session IDs, pane IDs and program PIDs must survive, all histories must
+retain their output, and every pane must respond to another command. The
+hand-over must finish in under 30 seconds.
+
+Record the candidate SHA, macOS version, JSON result and restart receipt
+on the release pull request. Stop the guest when the check finishes.
+
 ## Windows (package)
 
 Use a clean Windows account or VM that has never had Prismattyc installed. Do not use

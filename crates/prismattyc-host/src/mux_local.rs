@@ -174,7 +174,7 @@ impl MuxRuntime {
                                 self.mux.cols.max(1),
                                 self.mux.rows.max(1),
                                 cwd.as_deref(),
-                                self.mux.experimental_rich,
+                                self.mux.experimental,
                                 self.mux.alt_screen_scrollback,
                                 self.mux.wake.clone(),
                                 self.mux.geom.cell_w,
@@ -266,7 +266,7 @@ impl MuxRuntime {
             }
         }
         let window = view.window.context("restored view has no tabs")?;
-        let rects = rects_for(&domain, window, self.cols, self.rows, self.geom, None)?;
+        let rects = rects_for(&domain, window, self.cols, self.rows, self.geom, None, None)?;
         let mut panes = HashMap::new();
         for (id, source, runtime) in staged {
             panes.insert(

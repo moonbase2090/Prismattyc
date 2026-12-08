@@ -31,9 +31,9 @@ pub struct MuxSection {
     /// When true (default), `pmux new` attaches in a TTY after create.
     /// Set false to keep the old create-and-print behavior.
     pub attach_on_new: Option<bool>,
-    /// Which saved pane commands `pmux space open` re-runs (PT-93).
+    /// Which saved pane commands `pmux space open` re-runs.
     pub space_open_runs_commands: Option<SpaceOpenRunsCommands>,
-    /// Who sets pane size when a TTY attach and the host share a window (PT-200).
+    /// Who sets pane size when a TTY attach and the host share a window.
     pub remote_size: Option<RemoteSizePolicy>,
     /// Pane program. Empty uses the platform default.
     pub shell: Option<String>,
@@ -53,9 +53,33 @@ pub struct MuxSection {
     pub activity_webhook_secret_file: Option<PathBuf>,
     /// Unsupported by design: present only so inline secrets can be rejected.
     pub activity_webhook_secret: Option<String>,
+    /// Commands a program may ask the pmux server to resume after a restart
+    /// (OSC 7577), matched on the command's file name. `*` trusts every
+    /// command. Unset uses a short list of editors and Git interfaces.
+    pub resume_trusted: Option<Vec<String>>,
+    /// Take program resume reports and resume programs while the pmux server
+    /// runs as root. Default false.
+    pub resume_allow_elevated: Option<bool>,
+    /// Keep sessions running through a pmux server update: the old server
+    /// hands its panes to the new one instead of restarting them. Default true.
+    pub live_update: Option<bool>,
+    /// Windows: run each pane's pseudoconsole and program in a pane holder
+    /// process, so a pmux server update can hand them over. Default true.
+    pub pty_holder: Option<bool>,
 }
 
 impl MuxSection {
+    /// Updates hand running panes to the new pmux server unless the key is
+    /// `false`.
+    pub fn live_update(&self) -> bool {
+        self.live_update.unwrap_or(true)
+    }
+
+    /// Windows panes run in pane holders unless the key is `false`.
+    pub fn pty_holder(&self) -> bool {
+        self.pty_holder.unwrap_or(true)
+    }
+
     /// The activity feed is on unless the key is `false`.
     /// `pmuxd --experimental-activity` keeps it on whatever the key says.
     pub fn experimental_activity(&self) -> bool {
@@ -180,7 +204,7 @@ pub fn mux_unknown_key_warnings(raw: &str) -> Result<Vec<String>> {
 ///
 /// A CLI `--instance` names the socket by itself: it drops the `PMUX_SOCKET`
 /// / `[mux] socket` override, which every pmux pane exports for its own
-/// server (PT-61). Only an explicit `--socket` still wins over it.
+/// server. Only an explicit `--socket` still wins over it.
 pub fn resolve_mux_target(
     cli_instance: Option<String>,
     cli_socket: Option<PathBuf>,
@@ -279,7 +303,7 @@ fn parse_bool_env(key: &str, raw: &str) -> Result<bool> {
     }
 }
 
-/// One `[mux]` key for the shared config template (PT-84).
+/// One `[mux]` key for the shared config template.
 #[derive(Debug, Clone, Copy)]
 pub struct MuxKeySpec {
     pub name: &'static str,
@@ -294,6 +318,8 @@ pub enum MuxKeyKind {
     String(&'static str),
     CommentedPath(&'static str),
     CommentedString(&'static str),
+    /// A commented-out example written as a TOML value (such as an array).
+    CommentedValue(&'static str),
     Bool(bool),
 }
 
@@ -365,6 +391,30 @@ pub const MUX_KEYS: &[MuxKeySpec] = &[
         range: "braille|block|ascii; default braille",
         kind: MuxKeyKind::String("braille"),
     },
+    MuxKeySpec {
+        name: "resume_trusted",
+        doc: "Commands a program may ask the pmux server to resume after a restart (OSC 7577), by file name; \"*\" trusts all",
+        range: "list of names; default common editors and Git interfaces",
+        kind: MuxKeyKind::CommentedValue("[\"nvim\", \"lazygit\"]"),
+    },
+    MuxKeySpec {
+        name: "resume_allow_elevated",
+        doc: "Take program resume reports and resume programs while the pmux server runs as root",
+        range: "true|false; default false",
+        kind: MuxKeyKind::Bool(false),
+    },
+    MuxKeySpec {
+        name: "live_update",
+        doc: "Keep sessions running through a pmux server update (macOS and Linux); false restarts them",
+        range: "true|false; default true",
+        kind: MuxKeyKind::Bool(true),
+    },
+    MuxKeySpec {
+        name: "pty_holder",
+        doc: "Windows: run each pane's console in its own pane holder process, so a pmux server update can keep it; false keeps panes in the server",
+        range: "true|false; default true",
+        kind: MuxKeyKind::Bool(true),
+    },
 ];
 
 /// Render the `[mux]` table with comments.
@@ -387,6 +437,9 @@ pub fn render_mux_section() -> String {
             }
             MuxKeyKind::CommentedString(value) => {
                 out.push_str(&format!("# {} = \"{value}\"\n", key.name));
+            }
+            MuxKeyKind::CommentedValue(value) => {
+                out.push_str(&format!("# {} = {value}\n", key.name));
             }
             MuxKeyKind::Bool(value) => {
                 out.push_str(&format!("{} = {value}\n", key.name));
@@ -424,6 +477,14 @@ pub fn merge_mux_section(document: &mut toml_edit::DocumentMut) {
             }
             MuxKeyKind::CommentedString(value) => {
                 insert_commented_path(table, key.name, value);
+            }
+            MuxKeyKind::CommentedValue(value) => {
+                if let Ok(parsed) = value.parse::<toml_edit::Value>() {
+                    table.insert(key.name, toml_edit::Item::Value(parsed));
+                    if let Some(mut key) = table.key_mut(key.name) {
+                        key.leaf_decor_mut().set_prefix("# ");
+                    }
+                }
             }
             MuxKeyKind::Bool(value) => {
                 table.insert(key.name, toml_edit::value(value));
@@ -1085,6 +1146,10 @@ mod tests {
                 activity_webhook_secret_file: None,
                 activity_webhook_secret: None,
                 shell: None,
+                resume_trusted: None,
+                resume_allow_elevated: None,
+                live_update: None,
+                pty_holder: None,
             };
             let (instance, socket) = resolve_mux_target(Some("other".into()), None, &file).unwrap();
             assert_eq!(instance, "other");
@@ -1121,6 +1186,10 @@ mod tests {
                 activity_webhook_secret_file: None,
                 activity_webhook_secret: None,
                 shell: None,
+                resume_trusted: None,
+                resume_allow_elevated: None,
+                live_update: None,
+                pty_holder: None,
             };
             let (instance, socket) =
                 resolve_mux_target(Some("cli".into()), Some(cli_socket.clone()), &file).unwrap();
@@ -1145,6 +1214,10 @@ mod tests {
                 activity_webhook_secret_file: None,
                 activity_webhook_secret: None,
                 shell: None,
+                resume_trusted: None,
+                resume_allow_elevated: None,
+                live_update: None,
+                pty_holder: None,
             };
             let (instance, socket) = resolve_mux_target(None, None, &file).unwrap();
             assert_eq!(instance, "work");
@@ -1169,6 +1242,10 @@ mod tests {
                 activity_webhook_secret_file: None,
                 activity_webhook_secret: None,
                 shell: None,
+                resume_trusted: None,
+                resume_allow_elevated: None,
+                live_update: None,
+                pty_holder: None,
             };
             let (instance, socket) = resolve_mux_target(None, None, &file).unwrap();
             assert_eq!(instance, "from-env");
@@ -1192,6 +1269,10 @@ mod tests {
                 activity_webhook_secret_file: None,
                 activity_webhook_secret: None,
                 shell: None,
+                resume_trusted: None,
+                resume_allow_elevated: None,
+                live_update: None,
+                pty_holder: None,
             };
             assert!(resolve_mux_target(None, None, &file).is_err());
         });

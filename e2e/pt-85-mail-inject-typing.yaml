@@ -1,4 +1,4 @@
-# PT-85: PMUX_MAIL must not land in a partial composer line.
+# PMUX_MAIL must not land in a partial composer line.
 # Not in the default termwright-e2e.sh list: that runner rewrites
 # command to nested prismattyc. Drive this with a real pmuxd +
 # pmux-attach PTY (see crates/prismattyc-mux tests for the

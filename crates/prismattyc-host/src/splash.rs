@@ -1,9 +1,10 @@
-//! In-window launch splash for bare `prismattyc-host` launches — the same
-//! content as the `prismattyc` CLI splash (shared via `prismattyc_core::splash`),
-//! rasterized into the window instead of printed to a terminal. Shown on
-//! the first window only; `--no-splash`, `PRISMATTYC_NO_SPLASH=1`, and config
-//! `splash = false` opt out. Attach launches skip it (attaching drops you
-//! into live sessions, the same way an explicit PROGRAM skips the CLI splash).
+//! In-window launch splash for `prismattyc-host` — the same content as the
+//! `prismattyc` CLI splash (shared via `prismattyc_core::splash`), rasterized
+//! into the window instead of printed to a terminal. Shown on the first
+//! window, including when sessions are already running or a workspace is
+//! restored. Later windows skip it. `--no-splash`, `PRISMATTYC_NO_SPLASH=1`,
+//! and config `splash = false` opt out. An explicit PROGRAM skips it, matching
+//! the CLI splash.
 
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use prismattyc_core::splash::{
     art_frame, art_frame_width, art_static, day_of_year, in_hold, tip_index, Topic,
     ART_MARGIN_LEFT, FRAME_MS, HOLD_FRAME_MS, INK, LINK, REPO_URL, TAGLINE, TIPS, WHATS_NEW,
 };
+#[cfg(test)]
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 /// Which page the splash is showing.
@@ -142,16 +144,43 @@ impl Default for Splash {
 ///
 /// CLI `--no-splash` and `PRISMATTYC_NO_SPLASH` hide the splash even when
 /// config `splash` is true. Config `splash = false` hides it when CLI and
-/// env do not suppress. An explicit PROGRAM or `--attach-session` always
-/// skips the splash.
+/// env do not suppress. An explicit PROGRAM skips the splash. Running
+/// sessions, a restore choice, and a startup Space do not.
 #[must_use]
 pub fn should_show(
     no_splash_flag: bool,
-    explicit_target: bool,
+    explicit_program: bool,
     env_no_splash: bool,
     config_splash: bool,
 ) -> bool {
-    !no_splash_flag && !explicit_target && !env_no_splash && config_splash
+    !no_splash_flag && !explicit_program && !env_no_splash && config_splash
+}
+
+/// Whether this launch shows the splash.
+///
+/// A first window shows it by default. Later windows, the config editor, and
+/// the complete-update flow skip it. [`should_show`] applies the program and
+/// opt-out gates. Session count is not an input: a launch with sessions
+/// running uses the same decision as a launch with none.
+#[must_use]
+pub fn show_on_launch(
+    first_window: bool,
+    config_editor: bool,
+    complete_update: bool,
+    no_splash_flag: bool,
+    explicit_program: bool,
+    env_no_splash: bool,
+    config_splash: bool,
+) -> bool {
+    first_window
+        && !config_editor
+        && !complete_update
+        && should_show(
+            no_splash_flag,
+            explicit_program,
+            env_no_splash,
+            config_splash,
+        )
 }
 
 /// Map a keypress given the current page. Mirrors the CLI keymap: on the
@@ -159,29 +188,28 @@ pub fn should_show(
 /// quit; on a topic page any key goes back and the quit keys still quit.
 /// Unmapped main-page keys return None (ignored, not forwarded).
 #[must_use]
+/// The splash action for a key under the default keymap (tests).
+#[cfg(test)]
 pub fn key_action(page: Page, key: &Key, modifiers: ModifiersState) -> Option<Action> {
-    if modifiers.control_key() {
-        if let Key::Character(s) = key {
-            if s.eq_ignore_ascii_case("c") || s.eq_ignore_ascii_case("d") {
-                return Some(Action::Quit);
-            }
-        }
+    let overlay =
+        crate::keybind::default_overlay_action(crate::keybind::Context::Splash, key, modifiers);
+    action_for(page, overlay)
+}
+
+/// The splash action for the splash context's `overlay` action. On a topic
+/// page every key but quit goes back.
+pub fn action_for(page: Page, overlay: Option<&str>) -> Option<Action> {
+    if overlay == Some("quit") {
+        return Some(Action::Quit);
     }
     match page {
-        Page::Topic(_) => Some(match key {
-            Key::Character(s) if s.eq_ignore_ascii_case("q") => Action::Quit,
-            _ => Action::Back,
-        }),
-        Page::Main => match key {
-            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => Some(Action::Dismiss),
-            Key::Character(s) => match s.as_str() {
-                "q" | "Q" => Some(Action::Quit),
-                "1" => Some(Action::Show(Topic::WhatsNew)),
-                "2" => Some(Action::Show(Topic::Docs)),
-                "3" => Some(Action::Show(Topic::Changelog)),
-                "4" => Some(Action::Show(Topic::Walkthrough)),
-                _ => None,
-            },
+        Page::Topic(_) => Some(Action::Back),
+        Page::Main => match overlay? {
+            "dismiss" => Some(Action::Dismiss),
+            "topic_1" => Some(Action::Show(Topic::WhatsNew)),
+            "topic_2" => Some(Action::Show(Topic::Docs)),
+            "topic_3" => Some(Action::Show(Topic::Changelog)),
+            "topic_4" => Some(Action::Show(Topic::Walkthrough)),
             _ => None,
         },
     }
@@ -663,6 +691,23 @@ pub fn layout_fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remapped_splash_keys_act_and_the_old_keys_do_not() {
+        use crate::keybind::{action_in, keymap_from_contexts, Context};
+        let keymap =
+            keymap_from_contexts("[key_contexts.splash]\ndismiss = \"space\"\ntopic_2 = \"d\"\n");
+        let none = ModifiersState::empty();
+        let on_main =
+            |key: Key| action_for(Page::Main, action_in(&keymap, Context::Splash, &key, none));
+        assert_eq!(on_main(Key::Named(NamedKey::Space)), Some(Action::Dismiss));
+        assert_eq!(on_main(Key::Named(NamedKey::Enter)), None);
+        assert_eq!(
+            on_main(Key::Character("d".into())),
+            Some(Action::Show(Topic::Docs))
+        );
+        assert_eq!(on_main(Key::Character("2".into())), None);
+    }
     use prismattyc_core::splash::{FLARE_GLYPH, FLARE_PEAK_GLYPH, SETTLED_MS, SPECTRUM};
 
     fn char_key(s: &str) -> Key {
@@ -747,7 +792,7 @@ mod tests {
         assert!(should_show(false, false, false, true));
         // CLI `--no-splash` hides even when config splash is on.
         assert!(!should_show(true, false, false, true));
-        // Explicit PROGRAM / attach skips the splash.
+        // An explicit PROGRAM skips the splash. Running sessions are not a gate.
         assert!(!should_show(false, true, false, true));
         // `PRISMATTYC_NO_SPLASH` hides even when config splash is on.
         assert!(!should_show(false, false, true, true));
@@ -756,6 +801,38 @@ mod tests {
         // Config on does not override CLI or env suppressors.
         assert!(!should_show(true, false, false, true));
         assert!(!should_show(false, false, true, true));
+    }
+
+    #[test]
+    fn first_window_shows_the_splash() {
+        assert!(show_on_launch(
+            true, false, false, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn later_windows_editor_update_program_and_opt_outs_skip_the_splash() {
+        assert!(!show_on_launch(
+            false, false, false, false, false, false, true
+        ));
+        assert!(!show_on_launch(
+            true, true, false, false, false, false, true
+        ));
+        assert!(!show_on_launch(
+            true, false, true, false, false, false, true
+        ));
+        assert!(!show_on_launch(
+            true, false, false, true, false, false, true
+        ));
+        assert!(!show_on_launch(
+            true, false, false, false, true, false, true
+        ));
+        assert!(!show_on_launch(
+            true, false, false, false, false, true, true
+        ));
+        assert!(!show_on_launch(
+            true, false, false, false, false, false, false
+        ));
     }
 
     #[test]
@@ -852,6 +929,18 @@ mod tests {
         assert!(live.frame_clock().is_some());
         live.page = Page::Topic(Topic::Docs);
         assert!(live.frame_clock().is_none());
+    }
+
+    #[test]
+    fn a_stale_tick_leaves_the_next_frame_already_due() {
+        let mut splash = Splash::new(true);
+        splash.shown_at = Instant::now() - Duration::from_millis(400);
+        splash.last_tick_ms = 0;
+        let next = splash.next_frame_at().expect("main page animates");
+        assert!(
+            next <= Instant::now(),
+            "a late first paint must still wake, not sit in Wait"
+        );
     }
 
     #[test]

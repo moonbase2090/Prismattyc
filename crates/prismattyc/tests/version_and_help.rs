@@ -4,13 +4,14 @@
 
 #![cfg(unix)]
 
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn prism(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_prismattyc"))
-        .args(args)
-        .output()
-        .expect("run prism")
+    prismattyc_process::spawn(
+        prismattyc_process::capture_command(env!("CARGO_BIN_EXE_prismattyc")).args(args),
+    )
+    .and_then(std::process::Child::wait_with_output)
+    .expect("run prism")
 }
 
 fn stdout(o: &Output) -> String {
@@ -44,7 +45,7 @@ fn help_flag_prints_synopsis_and_exits_zero() {
         let text = stdout(&out);
         assert!(text.contains("prism"), "{flag}: {text:?}");
         assert!(
-            text.contains("--experimental-rich"),
+            text.contains("--no-splash"),
             "{flag}: help must list the real flag: {text:?}"
         );
         assert!(

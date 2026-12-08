@@ -35,13 +35,12 @@ Requires `termwright` 0.2+ (`cargo install termwright --locked --version 0.2.0`)
 | `classic-reflow.py` | Narrow and widen the interactive emulator; preserve a logical output line |
 | `classic-keys.yaml` | Enter, arrows leave usable shell (no stuck raw) |
 | `a6-nested-marker.yaml` | Nested-only §5.6.1 step-3 analog (unique marker). Not a mux-pane proof |
-| `rich-attach.yaml` | Nested 0.1 capability grant and cell-rect attachment |
 | `pt-176-key-burst.yaml` | A 60+ byte typed command reaches a nested shell without key loss |
 | `pt-85-mail-inject-typing.yaml` | Mux attach: partial line must not receive `PMUX_MAIL` (not in the default runner list) |
 | `pt-99-space-attach.yaml` | Mux `space attach` then `C-\\ n` chrome switch (not in the default runner list; gated by `interactive_attach`) |
 | `pt-130-copy-search.yaml` | Mux attach copy-mode `/` search (not in the default runner list; gated by `pmux-attach` unit tests) |
 
-`pmux send` (PT-126/139/140) has no Termwright scenario on purpose: the
+`pmux send` has no Termwright scenario on purpose: the
 default runner rewrites `command` to the nested `prismattyc` binary, which
 has no mux pane to write to. Its proof is `crates/prismattyc-mux/tests/umbrella_cli.rs`
 (`send_keys_*`, `write_pane_lease_free_*`) and
@@ -49,7 +48,7 @@ has no mux pane to write to. Its proof is `crates/prismattyc-mux/tests/umbrella_
 (`send_force_over_live_attach_keeps_attach_alive_and_reacquires`, a real
 `pmux-attach` on a PTY).
 
-Copy-mode search (PT-130) is the same class: the runner cannot drive
+Copy-mode search is the same class: the runner cannot drive
 `pmux-attach` copy mode. Proof is `pmux-attach` unit tests
 (`copy_mode_search_*`).
 

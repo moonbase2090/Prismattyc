@@ -44,14 +44,15 @@ impl Fixture {
             server: None,
         };
         f.server = Some(
-            f.command(env!("CARGO_BIN_EXE_pmuxd"))
-                .arg("--socket")
-                .arg(&f.socket)
-                .args(["--", "/bin/sh", "-c", "exec sleep 999"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
+            prismattyc_process::spawn(
+                f.command(env!("CARGO_BIN_EXE_pmuxd"))
+                    .arg("--socket")
+                    .arg(&f.socket)
+                    .args(["--", "/bin/sh", "-c", "exec sleep 999"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            )
+            .unwrap(),
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         while UnixStream::connect(&f.socket).is_err() {
@@ -69,7 +70,7 @@ impl Fixture {
     }
 
     fn command(&self, binary: &str) -> Command {
-        let mut cmd = Command::new(binary);
+        let mut cmd = prismattyc_process::capture_command(binary);
         support::clear_command_env(&mut cmd);
         cmd.env("XDG_DATA_HOME", &self.dir)
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
@@ -81,9 +82,8 @@ impl Fixture {
     }
 
     fn cli(&self, args: &[&str]) -> Output {
-        self.command(env!("CARGO_BIN_EXE_pmux"))
-            .args(args)
-            .output()
+        prismattyc_process::spawn(self.command(env!("CARGO_BIN_EXE_pmux")).args(args))
+            .and_then(std::process::Child::wait_with_output)
             .unwrap()
     }
 
@@ -213,6 +213,188 @@ fn catalog_lists_owned_live_sessions_and_explains_the_rest_without_side_effects(
     );
 }
 
+fn dir_list(f: &Fixture, args: &[&str], stdin: Option<&str>) -> serde_json::Value {
+    let mut command = f.command(env!("CARGO_BIN_EXE_pmux"));
+    command.args(["dir", "list"]).args(args);
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = prismattyc_process::spawn(&mut command).unwrap();
+    if let Some(text) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "one reply line: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+fn entry_names(reply: &serde_json::Value) -> Vec<String> {
+    reply["listing"]["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no listing in {reply}"))
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn dir_list_answers_for_a_pane_a_path_and_bad_requests_as_json() {
+    let mut f = Fixture::new();
+    let project = f.dir.join("project");
+    for dir in ["src", "docs", ".git"] {
+        std::fs::create_dir_all(project.join(dir)).unwrap();
+    }
+    std::fs::write(project.join("README"), b"x").unwrap();
+    let created = prismattyc_process::spawn(
+        f.command(env!("CARGO_BIN_EXE_pmux"))
+            .current_dir(&project)
+            .args([
+                "new",
+                "--no-attach",
+                "work",
+                "--",
+                "/bin/sh",
+                "-c",
+                "exec sleep 999",
+            ]),
+    )
+    .and_then(std::process::Child::wait_with_output)
+    .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let text = String::from_utf8_lossy(&created.stdout);
+    let pane = text
+        .split("pane ")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .unwrap_or_else(|| panic!("no pane id in {text}"))
+        .to_string();
+    let canonical = project.canonicalize().unwrap();
+
+    // The pane's working directory, from its pmux server.
+    let by_pane = dir_list(&f, &["--pane", &pane], None);
+    assert_eq!(by_pane["version"], 1);
+    assert_eq!(
+        PathBuf::from(by_pane["listing"]["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        canonical
+    );
+    assert_eq!(entry_names(&by_pane), ["docs", "src"]);
+
+    // The machine-readable form the picker sends over SSH.
+    let request = format!(r#"{{"version":1,"pane":{pane},"hidden":true}}"#);
+    assert_eq!(
+        entry_names(&dir_list(&f, &[], Some(&request))),
+        [".git", "docs", "src"]
+    );
+    let by_path = format!(
+        r#"{{"version":1,"path":{}}}"#,
+        serde_json::to_string(&project.join("src").join("..")).unwrap()
+    );
+    assert_eq!(
+        entry_names(&dir_list(&f, &[], Some(&by_path))),
+        ["docs", "src"]
+    );
+
+    let error_kind =
+        |reply: serde_json::Value| reply["error"]["kind"].as_str().unwrap().to_string();
+    assert_eq!(
+        error_kind(dir_list(&f, &["--pane", "999"], None)),
+        "not_found"
+    );
+    assert_eq!(
+        error_kind(dir_list(
+            &f,
+            &[],
+            Some(r#"{"version":1,"path":"/tmp","then":"rm -rf"}"#)
+        )),
+        "invalid"
+    );
+    assert_eq!(
+        error_kind(dir_list(&f, &[], Some(r#"{"version":9,"path":"/tmp"}"#))),
+        "unsupported"
+    );
+
+    // A path needs no server; a pane does, and none is started for it.
+    f.stop_daemon();
+    assert_eq!(
+        entry_names(&dir_list(&f, &["--path", project.to_str().unwrap()], None)),
+        ["docs", "src"]
+    );
+    assert_eq!(
+        error_kind(dir_list(&f, &["--pane", &pane], None)),
+        "no_server"
+    );
+    assert!(
+        !support::accepts_connections(&f.socket),
+        "dir list must not start a server"
+    );
+}
+
+#[test]
+fn space_add_starts_a_new_session_in_the_requested_directory() {
+    let f = Fixture::new();
+    let project = f.dir.join("picked");
+    std::fs::create_dir_all(project.join("inside")).unwrap();
+    f.ok(&["space", "create", "work", "--no-attach"]);
+    f.ok(&[
+        "space",
+        "add",
+        "work",
+        "--name",
+        "picked",
+        "--cwd",
+        project.to_str().unwrap(),
+    ]);
+    let snapshot = f.snapshot();
+    let session = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.name == "picked")
+        .expect("the new session runs");
+    let pane = session.windows[0].panes[0].id.to_string();
+    let listing = dir_list(&f, &["--pane", &pane], None);
+    assert_eq!(
+        PathBuf::from(listing["listing"]["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        project.canonicalize().unwrap()
+    );
+    assert_eq!(entry_names(&listing), ["inside"]);
+
+    let relative = f.cli(&["space", "add", "work", "--name", "rel", "--cwd", "relative"]);
+    assert!(!relative.status.success());
+    let existing = f.cli(&[
+        "space",
+        "add",
+        "work",
+        "--session",
+        "picked",
+        "--cwd",
+        project.to_str().unwrap(),
+    ]);
+    assert!(
+        !existing.status.success(),
+        "--cwd only applies to a new session"
+    );
+}
+
 #[test]
 fn catalog_reports_a_stopped_daemon_as_an_error() {
     let mut f = Fixture::new();
@@ -244,18 +426,20 @@ fn space_id_attach_requires_ownership_and_never_starts_a_daemon() {
     let other = space("other").clone();
     let session = work.active_session.0.to_string();
     fn attach(f: &Fixture, session: &str, space_id: &str) -> Output {
-        f.command(env!("CARGO_BIN_EXE_pmux"))
-            .env("PMUX_ATTACH", env!("CARGO_BIN_EXE_pmux-attach"))
-            .args([
-                "attach",
-                "--session-id",
-                session,
-                "--space-id",
-                space_id,
-                "--json",
-            ])
-            .output()
-            .unwrap()
+        prismattyc_process::spawn(
+            f.command(env!("CARGO_BIN_EXE_pmux"))
+                .env("PMUX_ATTACH", env!("CARGO_BIN_EXE_pmux-attach"))
+                .args([
+                    "attach",
+                    "--session-id",
+                    session,
+                    "--space-id",
+                    space_id,
+                    "--json",
+                ]),
+        )
+        .and_then(std::process::Child::wait_with_output)
+        .unwrap()
     }
 
     let owned = attach(&f, &session, work.id.as_str());

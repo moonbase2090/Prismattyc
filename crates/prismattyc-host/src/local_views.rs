@@ -87,7 +87,6 @@ pub(super) fn switch(host: &mut HostState, owner: Option<String>) -> Result<bool
     host.scrollbar_drag = None;
     host.left_button_down = false;
     host.app_mouse_button = None;
-    host.rich_pointer = None;
     host.cursor_cell = None;
     host.last_app_mouse_cell = None;
     host.hover_target = None;
@@ -245,7 +244,7 @@ fn incoming(host: &HostState, owner: &Option<String>) -> Result<Parked> {
         observed: Default::default(),
     })
 }
-fn owner_name(owner: &Option<String>) -> Result<Option<String>> {
+pub(super) fn owner_name(owner: &Option<String>) -> Result<Option<String>> {
     if owner.is_none() {
         return Ok(None);
     }

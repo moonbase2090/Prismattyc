@@ -1,4 +1,4 @@
-//! Pane-size arbitration for shared attach (PT-200).
+//! Pane-size arbitration for shared attach.
 //!
 //! The most recently active client sets the pane size (tmux `window-size
 //! latest`). `--fit` always wins. On a remote detach, restore the last
@@ -25,7 +25,7 @@ pub enum ClientRole {
     Remote,
 }
 
-/// Who last set the pane size (PT-202). Additive on snapshots and log frames.
+/// Who last set the pane size. Additive on snapshots and log frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SizeOwnerKind {
@@ -96,7 +96,7 @@ pub fn disconnect_decision(
 
 /// Show a `remote WxH` chip when someone other than this client owns the size.
 ///
-/// The server is the source of truth (PT-202). Do not infer from replica vs
+/// The server is the source of truth. Do not infer from replica vs
 /// last host request: an echo of a clamped size would stick the chip.
 pub fn remote_size_chip(
     owner: Option<SizeOwner>,

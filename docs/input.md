@@ -64,8 +64,21 @@ wide characters, and combining marks within the configured history budget.
 ## Encode keyboard input
 
 Host shortcuts take priority over application keyboard encoding. Applications
-can enable supported Kitty CSI-u progressive keyboard flags. The primary
-and alternate screens keep separate flag stacks. Each stack holds at most
-16 entries. A full terminal reset clears both stacks.
+can set, push, pop and query Kitty CSI-u progressive keyboard flags. The
+primary and alternate screens keep separate flag stacks. Each stack holds at
+most 16 entries. A full terminal reset clears both stacks.
+
+What the flags change depends on the program:
+
+- The terminal (`prismattyc`) encodes keys by all five flags: disambiguate,
+  event types (repeat and release), report alternate keys, report all keys,
+  and report associated text.
+- The desktop app (`prismattyc-host`) keeps the same flag stacks but applies
+  only two flags today. With report all keys, Enter is sent as `ESC [ 13 u`
+  (`ESC [ 13 ; mod u` with modifiers). With disambiguate, Enter stays legacy,
+  and unmodified Home, End and arrow keys keep the CSI form even in
+  application cursor mode. Every other key, including Escape and Ctrl+letter,
+  uses the legacy xterm encoding. A held key repeats as ordinary presses, and
+  the desktop app does not report Kitty repeat or release event types.
 
 The compatibility matrix lists the supported flags and remaining limits.

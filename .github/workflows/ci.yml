@@ -18,7 +18,7 @@ concurrency:
 # Split into a few jobs so local-actions can queue/run them independently
 # (and GHA can parallelize when it is turned back on).
 # On the 32 GiB Nexus host, do not fire the full matrix in one shot.
-# Use scripts/la-staged-pr.sh (PT-305).
+# Use scripts/la-staged-pr.sh.
 env:
   RUSTUP_TOOLCHAIN: "1.90.0"
 
@@ -38,7 +38,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-26, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,11 +114,56 @@ jobs:
       - name: Install Linux native adapter dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
+
+      - name: Check process launch behavior and bypass controls
+        run: |
+          rustup component add clippy
+          cargo fetch --locked
+          python scripts/check-process-boundary_test.py
+          cargo test -p prismattyc-process --locked
+
+      - name: Check native process launch boundary
+        if: runner.os != 'Linux'
+        run: python scripts/check-process-boundary.py
+
+      # The Wine "Windows test" job builds five portable crates and does not
+      # build prismattyc-mux. These runners do. Linux runs the same tests in
+      # the workspace Test job.
+      - name: Test the open-file budget
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cargo test -p prismattyc-mux --lib --locked fd_budget
+          cargo test -p prismattyc-mux --lib --locked open_file_limit
+
+      - name: Guard daemon session reads against transient IPC errors
+        shell: bash
+        run: |
+          cargo test --locked -p prismattyc-mux --bin pmux lifecycle::tests::
+          if [ "$RUNNER_OS" != Windows ]; then
+            cargo test --locked -p prismattyc-mux --test update_record_cli
+          fi
 
       - name: Exercise production archives through native adapters
         run: python scripts/test-plugin-runtime.py --bundle target/native-plugin-bundle --feature production
+
+      # Native runtime proof on each OS: a daemon started by plain `pmux up`
+      # comes back after it is killed, with its session and a crash record.
+      - name: Prove the supervised daemon comes back after a crash
+        run: python scripts/test-supervised-daemon.py --bins target/plugin-proof/release
+
+      # Native proof on each OS: the server saves when the system ends it
+      # (SIGTERM on Linux and macOS, WM_ENDSESSION on Windows).
+      # Same release binaries as the crash-recovery step.
+      - name: Prove the server saves when the system ends it
+        run: python scripts/test-save-on-shutdown.py --bins target/plugin-proof/release
+
+      # Native proof on each OS: an app pane's input follows the server
+      # through a restart instead of dropping every key.
+      - name: Prove pane input follows a restarted server
+        run: cargo test --locked -p prismattyc-host --bin prismattyc-host -- --exact attach_log::tests::writer_follows_the_server_through_a_restart attach_log::tests::a_write_whose_reply_was_lost_is_never_sent_twice
 
       - name: Build the complete matched native installation
         if: runner.os != 'macOS'
@@ -236,8 +281,8 @@ jobs:
 
       - name: Prepare the verified CI candidate
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install --yes --no-install-recommends pkg-config libfontconfig1-dev libfreetype6-dev
           directory="$(python3 scripts/release/prepare-plugin-bundle.py --candidate target/native-plugin-bundle --target-dir target)"
           printf 'PRISMATTYC_PLUGIN_BUNDLE_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
 
@@ -253,6 +298,31 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: scripts/release/smoke-linux-al2023.sh "target/$TARGET/release"
+
+  workspace-version:
+    name: Workspace version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The drift check needs the merge-base with the base branch.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the base branch
+        env:
+          BASE: ${{ github.base_ref || 'main' }}
+        run: git fetch --no-tags origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+
+      - name: Test the workspace version check
+        run: python3 scripts/check-workspace-version_test.py
+
+      - name: Check the workspace version
+        env:
+          VERSION_BASE_REF: origin/${{ github.base_ref || 'main' }}
+        run: scripts/check-workspace-version.sh
 
   check:
     name: Check
@@ -286,11 +356,28 @@ jobs:
       - name: Check release checksum generation
         run: python3 scripts/release/write_checksums_test.py
 
+      - name: Check the launch limit for release executable checks
+        run: python3 scripts/release/launch_timeout_test.py
+
+      - name: Check fixed sleeps and retries in tests
+        run: |
+          python3 scripts/check-test-rules_test.py
+          python3 scripts/check-test-rules.py
+
       - name: Check graphite-core dependency pin
         run: |
           set -euo pipefail
           cargo tree -p prismattyc-host -i graphite-core | tee /tmp/graphite-core-tree.txt
           grep -F 'rev=2a59b055c72fe1a91379ffc0f071c85f5d81a284#2a59b05' /tmp/graphite-core-tree.txt
+
+      - name: Check the install download time limit
+        run: bash scripts/fetch-with-time-limit_test.sh
+
+      - name: Check the cached package install
+        run: bash scripts/apt-install-cached_test.sh
+
+      - name: Check the saved package list verification
+        run: bash scripts/verify-saved-apt-lists_test.sh
 
       - name: Check workspace
         run: |
@@ -314,10 +401,48 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo check -p prismattyc-labs --target wasm32-unknown-unknown --locked
 
+      - name: Check the pane renderer on wasm32
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-gpu --target wasm32-unknown-unknown --no-default-features --features web --locked
+
+      - name: Check the emulator's parser and screen state on wasm32
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-emulator --target wasm32-unknown-unknown --no-default-features --locked
+
+      - name: Test the emulator's parser and screen state without the PTY
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          cargo test -p prismattyc-emulator --no-default-features --locked --no-fail-fast
+
+      - name: Check the page terminal core on wasm32
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown
+          cargo check -p prismattyc-web --target wasm32-unknown-unknown --locked
+
   test:
     name: Test
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # A normal run takes 13-17 minutes; the rest covers one slow install retry.
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -345,16 +470,28 @@ jobs:
             tmux -V
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tmux
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq tmux
+
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v3-render-deps-test-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
 
       - name: Install real-window test display
+        env:
+          APT_DEBS_DIR: ${{ runner.temp }}/apt-debs
         run: ./scripts/install-render-test-deps.sh
 
       - name: Install CJK test font
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk mesa-vulkan-drivers
           fc-cache -f
 
       - name: Test workspace
@@ -364,6 +501,18 @@ jobs:
           [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           cargo test --workspace --locked
 
+      - name: Measure a one-row update through the CPU and GPU presenters
+        run: |
+          cargo build --locked -p prismattyc-host -p prismattyc-mux --bins
+          xvfb-run -a python3 tests/native/pane-latency.py --bins target/debug --rounds 1 --samples 8
+
+      - name: Measure keystroke latency without a GPU
+        run: |
+          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+          [ -f "$cargo_env" ] && . "$cargo_env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          cargo run --release --locked -p prismattyc-mux --example key-latency
+
       - name: Show the real-window Escape check
         run: |
           cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
@@ -372,7 +521,10 @@ jobs:
           cargo test -p prismattyc-host --locked --bin prismattyc-host escape_closes_overlays_in_a_real_window -- --nocapture --test-threads=1
 
       - name: Test GPU adapter enumeration without hardware
-        run: cargo test -p prismattyc-host --features gpu,wgpu/noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+        run: cargo test -p prismattyc-host --features noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+
+      - name: GPU frame bench
+        run: cargo test -p prismattyc-host --bin prismattyc-host bench_pane_frame_against_the_cpu_rasterizer -- --nocapture
 
       - name: Update and restart end to end
         run: |
@@ -416,16 +568,28 @@ jobs:
             tmux -V
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tmux
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq tmux
+
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v3-render-deps-preview-${{ hashFiles('scripts/install-render-test-deps.sh') }}-${{ steps.apt_week.outputs.week }}
 
       - name: Install real-window test display
+        env:
+          APT_DEBS_DIR: ${{ runner.temp }}/apt-debs
         run: ./scripts/install-render-test-deps.sh
 
       - name: Install CJK test font
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq fonts-noto-cjk mesa-vulkan-drivers
           fc-cache -f
 
       - name: Test workspace
@@ -436,13 +600,18 @@ jobs:
           cargo test --workspace --locked
 
       - name: Test GPU adapter enumeration without hardware
-        run: cargo test -p prismattyc-host --features gpu,wgpu/noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
+        run: cargo test -p prismattyc-host --features noop --bin prismattyc-host instance_enumerates_adapters_without_a_window
 
-  # Frozen rich harness pin. Not a light-stage / PRD §5.6 / A-6 gate.
-  # Hand / Local Actions: --event pull_request --job phase3-rich
-  # Periodic: .github/workflows/phase3-rich-nightly.yml
-  phase3-rich:
-    name: Phase 3 rich harness
+      - name: GPU frame bench
+        run: cargo test -p prismattyc-host --bin prismattyc-host bench_pane_frame_against_the_cpu_rasterizer -- --nocapture
+
+  # Classic host transport rows T2/T3/T6: capability messages never reach
+  # the grid through tmux or a nested host. Not a light-stage gate.
+  # Hand / Local Actions: --event pull_request --job phase3-transport
+  # Runs on every push, including each commit to main, so it needs no
+  # separate schedule.
+  phase3-transport:
+    name: Capability transport rows
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -471,15 +640,8 @@ jobs:
             tmux -V
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tmux
-
-      - name: Run test-phase3-rich.sh
-        run: |
-          cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
-          [ -f "$cargo_env" ] && . "$cargo_env"
-          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
-          ./scripts/test-phase3-rich.sh
+          ./scripts/fetch-with-time-limit.sh 60 3 sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          ./scripts/fetch-with-time-limit.sh 180 3 sudo apt-get install -y -qq tmux
 
       - name: Run test-phase3-transport.sh
         run: |
@@ -517,7 +679,7 @@ jobs:
           cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
           [ -f "$cargo_env" ] && . "$cargo_env"
           [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
-          cargo clippy --workspace --all-targets --locked -- -D warnings
+          python3 scripts/check-process-boundary.py
 
   # The activity monitor ships in release builds but keeps its own lockfile
   # outside the workspace. --locked also fails when a version bump leaves its
@@ -559,11 +721,10 @@ jobs:
           cargo build --manifest-path "$manifest" --release --locked
           tools/activity-monitor/target/release/pmux-activity-monitor --version
 
-  # Windows CI guard (PT-101). Cross-compile + Wine. Not a Windows container.
+  # Windows CI guard. Cross-compile + Wine. Not a Windows container.
   # Portable set (named with -p below): prismattyc-core, prismattyc-protocol,
-  # prismattyc-emulator, prismattyc-render, prismattyc-labs,
-  # prismattyc-rich-client.
-  # Excluded (lift crate-by-crate in PT-180; no stubs here):
+  # prismattyc-emulator, prismattyc-render, prismattyc-labs.
+  # Excluded (lift crate by crate later; no stubs here):
   # - prismattyc-mux: pmux/pmuxd/pmux-attach import Unix sockets and PTY types
   # - prismattyc-host: attach_log uses UnixStream; main.rs names unix-only mux symbols
   # - prismattyc: classic expand_empty_paste is a unix-only mux export
@@ -575,6 +736,18 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # The runner's package mirror stalls now and then. Keep the downloaded
+      # .deb files for a week at a time so a warm run installs without it.
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v3-windows-check-gcc-mingw-w64-x86-64-${{ steps.apt_week.outputs.week }}
 
       - name: Install Rust toolchain and MinGW
         run: |
@@ -594,8 +767,7 @@ jobs:
           rustup toolchain install 1.90.0 --profile minimal
           rustup default 1.90.0
           rustup target add x86_64-pc-windows-gnu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          ./scripts/apt-install-cached.sh "$RUNNER_TEMP/apt-debs" gcc-mingw-w64-x86-64
           if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
             echo "error: x86_64-w64-mingw32-gcc is missing after install" >&2
             exit 1
@@ -620,8 +792,7 @@ jobs:
             -p prismattyc-protocol \
             -p prismattyc-emulator \
             -p prismattyc-render \
-            -p prismattyc-labs \
-            -p prismattyc-rich-client
+            -p prismattyc-labs
 
   windows-test:
     name: Windows test
@@ -630,6 +801,18 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # The runner's package mirror stalls now and then. Keep the downloaded
+      # .deb files for a week at a time so a warm run installs without it.
+      - name: Name the week for the package cache
+        id: apt_week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore saved packages
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-debs-v3-windows-test-gcc-mingw-w64-x86-64-wine64-${{ steps.apt_week.outputs.week }}
 
       - name: Install Rust toolchain, MinGW, and Wine
         run: |
@@ -648,9 +831,10 @@ jobs:
           fi
           rustup toolchain install 1.90.0 --profile minimal
           rustup default 1.90.0
-          rustup target add x86_64-pc-windows-gnu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 wine64
+          # A stalled download here used to hang until the job limit.
+          fetch=./scripts/fetch-with-time-limit.sh
+          "$fetch" 180 3 rustup target add x86_64-pc-windows-gnu
+          ./scripts/apt-install-cached.sh "$RUNNER_TEMP/apt-debs" gcc-mingw-w64-x86-64 wine64
           if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
             echo "error: x86_64-w64-mingw32-gcc is missing after install" >&2
             exit 1
@@ -691,7 +875,6 @@ jobs:
             -p prismattyc-emulator \
             -p prismattyc-render \
             -p prismattyc-labs \
-            -p prismattyc-rich-client \
             > "${RUNNER_TEMP:-/tmp}/windows-gnu-test-build.json"
 
       - name: Run Windows GNU test binaries under Wine
@@ -818,7 +1001,7 @@ jobs:
           fi
           # Act copies the workspace; host docker does not see overlay files.
           # Stage bins and scripts onto a host path, then run run.sh in a
-          # sidecar that bind-mounts that same path (PT-219).
+          # sidecar that bind-mounts that same path.
           host_root="/tmp/prismattyc-spaces-e2e-$$"
           trap "dkr run --rm -v /tmp:/tmp alpine:latest rm -rf '$host_root'" EXIT
           dkr run --rm -v "$host_root:$host_root" alpine:latest \
@@ -943,11 +1126,11 @@ jobs:
         run: python3 scripts/la-heavy-serial.py --release --job walkthrough-caption-e2e
 
   spaces-e2e-wayland:
-    # PT-290: weston headless --socket=pt290-wayland.
+    # Weston headless --socket=pt290-wayland.
     # Run 1: window_opacity 0.95, native wl_shm. Fail on XWayland or
     # softbuffer. Run 2: opacity 1.0, blur off; startup line is not
     # wl_shm; dismiss splash, type, no splash pixels across two
-    # presents (PT-294). Not --privileged (PT-278). See
+    # presents. Not --privileged. See
     # docs/testing-policy.md.
     name: Spaces e2e Wayland (PT-290)
     if: ${{ github.actor == 'nektos/act' }}

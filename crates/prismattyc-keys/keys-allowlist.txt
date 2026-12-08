@@ -1,0 +1,93 @@
+# Bypass-guard allowlist: file<TAB>function (* = whole file)<TAB>permanent|temporary<TAB>reason.
+# Permanent entries translate or classify events; they bind nothing.
+# Temporary entries are handlers a later slice moves onto the keymap; remove them as they move.
+crates/prismattyc/src/main.rs	handle_host_key_with_pending	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc/src/main.rs	is_mark_key	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc/src/main.rs	is_scrollback_key	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc/src/main.rs	is_find_chord	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc/src/main.rs	handle_find_key	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc/src/main.rs	is_copy_chord	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc/src/main.rs	is_select_all_chord	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc/src/main.rs	is_selection_motion_code	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc/src/main.rs	extend_selection_keyboard	permanent	moves the selection by a motion; matches no key events
+crates/prismattyc/src/main.rs	encode_key_legacy	permanent	byte encoder of the terminal program
+crates/prismattyc/src/main.rs	encode_key_kitty	permanent	byte encoder of the terminal program
+crates/prismattyc/src/main.rs	encode_key_kitty_disambiguate	permanent	byte encoder of the terminal program
+crates/prismattyc/src/main.rs	encode_key_kitty_report_all	permanent	byte encoder of the terminal program
+crates/prismattyc/src/main.rs	encode_key_kitty_functional_or_u	permanent	byte encoder of the terminal program
+crates/prismattyc/src/splash.rs	key_action	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc-host/src/dir_picker.rs	handle_key	permanent	passes typed text and the event to the dir_picker context
+crates/prismattyc-host/src/keybind.rs	*	permanent	converts winit key events into keymap types; binds nothing
+crates/prismattyc-host/src/keys.rs	encode_key_event_with_modes	permanent	byte encoder: converts a winit key event for the shared encoder
+crates/prismattyc-host/src/keys.rs	logical_key	permanent	byte encoder: converts a winit logical key into the shared encoder's key
+crates/prismattyc-host/src/keys.rs	named_key	permanent	byte encoder: converts a winit named key into the shared encoder's key
+crates/prismattyc-host/src/keys.rs	physical_code	permanent	byte encoder: converts a winit physical key into the shared encoder's code
+crates/prismattyc-host/src/keys.rs	is_modifier_only	permanent	classifies modifier-only events so they never reach the program
+crates/prismattyc-host/src/main.rs	rasterize_frame	permanent	shows the chord strip while modifiers are held; display only
+crates/prismattyc-host/src/main.rs	rename_stroke_from_logical	permanent	typed text: the stroke a key types into a name field; bound keys resolve through the rename, prompt and text contexts
+crates/prismattyc-host/src/main.rs	handle_rename_key	permanent	passes the event to the rename and text contexts; other keys type into the name
+crates/prismattyc-host/src/main.rs	is_escape_press	permanent	event normalisation: every spelling of Escape becomes one key
+crates/prismattyc-host/src/main.rs	is_escape_event	permanent	event normalisation: every spelling of Escape becomes one key
+crates/prismattyc-host/src/main.rs	overlay_key	permanent	event normalisation for overlays (Escape spelling)
+crates/prismattyc-host/src/main.rs	command_modifier_blocks_text	permanent	typing gate: Ctrl, Alt and Super never type into a name field (Escape is exempt so it reaches the field)
+crates/prismattyc-host/src/main.rs	handle_context_menu_key	permanent	passes the event and its unmodified key to the menu context, whose cancel closes menus first
+crates/prismattyc-host/src/main.rs	handle_space_rail_key	permanent	passes the event to the rail and text contexts
+crates/prismattyc-host/src/main.rs	handle_space_name_key	permanent	typing gate for the Space name field: Ctrl or Super select or paste through the text context, Alt does not type
+crates/prismattyc-host/src/main.rs	handle_palette_key	permanent	passes typed text and the event to the palette context
+crates/prismattyc-host/src/main.rs	find_key_try_open	permanent	passes the event's physical key to the terminal context's find chords
+crates/prismattyc-host/src/main.rs	find_key_while_open	permanent	typed query text and its modifier gate; find keys resolve through the find context
+crates/prismattyc-host/src/main.rs	transparency_key_input	permanent	typed digits; Transparency keys resolve through the dialog context
+crates/prismattyc-host/src/main.rs	event_action	permanent	the keymap dispatch itself: hands the event to the keymap
+crates/prismattyc-host/src/main.rs	event_action_from_keys	permanent	converts a key event for the global keymap lookup
+crates/prismattyc-host/src/main.rs	apply_modifier_key_event	permanent	event normalisation: folds modifier keys into modifier state
+crates/prismattyc-host/src/main.rs	apply_modifier_physical	permanent	event normalisation: folds modifier keys into modifier state
+crates/prismattyc-host/src/main.rs	extend_selection_keyboard	permanent	moves the selection by a motion; matches no key events
+crates/prismattyc-host/src/main.rs	terminal_facts	permanent	computes condition facts for terminal bindings; matches no keys
+crates/prismattyc-host/src/main.rs	terminal_action	permanent	the keymap dispatch for the terminal context
+crates/prismattyc-host/src/main.rs	extend_motion	permanent	maps a terminal action to a selection motion; matches no key events
+crates/prismattyc-host/src/main.rs	handle_selection_key	permanent	passes the event's physical key to the terminal context
+crates/prismattyc-host/src/main.rs	clear_guest_alt_selection_for_key	permanent	classifies modifier-only events so a selection survives them
+crates/prismattyc-host/src/window_events.rs	on_keyboard_input	permanent	event conversion only: one spelling of Escape, then the event passes to the keymap stages
+crates/prismattyc-host/src/window_events.rs	key_to_prompt	permanent	passes the event to the prompt context; typed name text goes to the prompt
+crates/prismattyc-host/src/window_events.rs	key_to_binding	permanent	passes the event to the global keymap and the terminal context for the paste fallback
+crates/prismattyc-host/src/window_events.rs	on_modifiers_changed	permanent	the Ctrl+Shift chord footer: display only
+crates/prismattyc-host/src/window_events.rs	track_modifier_keys	permanent	event normalisation: folds modifier keys into modifier state for the chord footer
+crates/prismattyc-host/src/window_events.rs	splash_key	permanent	passes the event to the splash context
+crates/prismattyc-host/src/window_events.rs	key_to_terminal	permanent	passes the event to the terminal context, key_sends chords and the byte encoder of the terminal program
+crates/prismattyc-host/src/window_events.rs	report_button_to_app	permanent	modifier state for mouse reports to the terminal program
+crates/prismattyc-host/src/window_events.rs	report_motion_to_app	permanent	modifier state for mouse reports to the terminal program
+crates/prismattyc-host/src/window_events.rs	wheel_report_to_pane	permanent	modifier state for mouse reports to the terminal program
+crates/prismattyc-host/src/window_events.rs	wheel_report_to_focused	permanent	modifier state for mouse reports to the terminal program
+crates/prismattyc-host/src/palette.rs	is_escape	permanent	event normalisation: Escape delivered as its control character
+crates/prismattyc-host/src/palette.rs	typed_character_key	permanent	chooses the typed character for query text
+crates/prismattyc-host/src/render_diagnostics.rs	publish_render_status	permanent	reports modifier state in render status; display only
+crates/prismattyc-host/src/session_prompt.rs	dispatch_resolved	permanent	typed name text and its modifier gate; prompt keys resolve through the prompt context
+crates/prismattyc-host/src/settings/mod.rs	editor_key	permanent	key capture records the raw key (plain Escape always cancels it) and typed text; Settings and text keys resolve through their contexts
+crates/prismattyc-host/src/settings/mod.rs	key_resolved	permanent	typed search query text and its modifier gate; settings keys resolve through the settings and text contexts
+crates/prismattyc-host/src/settings/mod.rs	handle_key	permanent	passes the event and its typed character to the settings and text contexts
+crates/prismattyc-host/src/space_panel.rs	input_key	permanent	passes the event to the space_field context
+crates/prismattyc-host/src/tab_overview.rs	dispatch_key	permanent	global overview toggle lookup and typed filter text; overview keys resolve through the overview context
+crates/prismattyc-mux/src/bin/pmux-attach.rs	<item>	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc-mux/src/bin/pmux-attach.rs	drain_keys	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc-mux/src/bin/pmux-attach.rs	attach_key_bytes	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc-mux/src/bin/pmux-attach.rs	route_enter_scroll	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc-mux/src/bin/pmux.rs	read_play_key	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc-mux/src/plugins/input.rs	key	permanent	converts terminal key events into plug-in frame keys
+crates/prismattyc-mux/src/plugins/presenter.rs	drive	temporary	not yet a keymap context; attach, terminal program and plug-in keys move in slice 2b
+crates/prismattyc-host/src/dir_picker.rs	key_resolved	permanent	typed query text and its modifier gate; the picker's keys resolve through the dir_picker context
+crates/prismattyc-host/src/palette.rs	key_resolved	permanent	typed query text and its modifier gate; palette and picker keys resolve through their contexts
+crates/prismattyc-host/src/main.rs	overlay_action_with	permanent	converts a winit key event for the keymap's overlay contexts
+crates/prismattyc-host/src/main.rs	handle_find_key	permanent	passes the event's physical key to find, which resolves through the find context
+crates/prismattyc-host/src/main.rs	handle_find_key_at	permanent	passes the event's physical key to find, which resolves through the find context
+crates/prismattyc-host/src/main.rs	escape_dismisses_overlay	permanent	passes the key to the menu and settings contexts, whose cancel closes them before other handling
+crates/prismattyc-host/src/main.rs	space_rail_key_resolved	permanent	typed name text and the rule that a Ctrl, Alt or Super key leaves the rail; rail keys resolve through the rail context
+crates/prismattyc-host/src/space_panel.rs	input_key_resolved	permanent	typed text and its modifier gate; the field's keys resolve through the space_field context
+crates/pmux-plugin-runtime/src/component.rs	action_for	permanent	passes a view's key to the keymap for pmux:keys/actions
+crates/pmux-plugin-runtime/src/component.rs	key_action	permanent	passes a view's key to the keymap for pmux:keys/actions
+crates/prismattyc-mux/src/plugins/keys.rs	action	permanent	resolves a view's key against its plug-in key context
+crates/prismattyc-mux/src/plugins/keys.rs	event	permanent	converts a plug-in frame key for the keymap
+crates/prismattyc-mux/src/plugins/manager.rs	key_action	permanent	passes a view's key to its plug-in key context
+crates/prismattyc-mux/src/plugins/worker.rs	key_action	permanent	carries a view's key to the daemon for pmux:keys/actions
+crates/prismattyc-mux/src/plugins/wire.rs	<item>	permanent	the worker wire carries a view's key for pmux:keys/actions
+crates/prismattyc-mux/src/plugins/keys.rs	answer	permanent	resolves a view's key against its plug-in key context and the user's config
+crates/prismattyc-mux/src/plugins/keys.rs	worker_answer	permanent	resolves a view worker's key against its own view's key context and the user's config

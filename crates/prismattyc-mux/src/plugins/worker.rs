@@ -13,6 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use pmux_plugin_api::host::pmux::{
     activity::{manage, read},
     plugin::lifecycle,
+    theme::colors,
 };
 use pmux_plugin_runtime::{ActivityProvider, Runtime};
 use prismattyc_core::activity::{ActivityCursor, ActivityPage};
@@ -46,6 +47,23 @@ impl Drop for OwnedChild {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Interruption {
+    OutOfFuel,
+    Stopped,
+}
+
+impl std::fmt::Display for Interruption {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::OutOfFuel => "the plug-in ran out of its compute budget",
+            Self::Stopped => "the plug-in worker stopped (timed out or closed unexpectedly)",
+        })
+    }
+}
+
+impl std::error::Error for Interruption {}
+
 struct Pipes {
     input: BufReader<ChildStdout>,
     output: BufWriter<ChildStdin>,
@@ -76,19 +94,20 @@ impl Process {
         // open an empty console window for this console-subsystem child.
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-        let mut child = command
-            .arg(super::INTERNAL_WORKER_ARG)
-            .env_clear()
-            .current_dir(
-                executable
-                    .parent()
-                    .context("worker executable has no directory")?,
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn private plug-in worker")?;
+        let mut child = prismattyc_process::spawn(
+            command
+                .arg(super::INTERNAL_WORKER_ARG)
+                .env_clear()
+                .current_dir(
+                    executable
+                        .parent()
+                        .context("worker executable has no directory")?,
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .context("spawn private plug-in worker")?;
         let input = BufReader::new(child.stdout.take().context("missing worker output")?);
         let output = BufWriter::new(child.stdin.take().context("missing worker input")?);
         Ok(Self {
@@ -122,12 +141,17 @@ impl Process {
             loop {
                 ensure!(
                     Instant::now() < deadline && !self.child.cancelled.load(Ordering::Acquire),
-                    "plug-in worker deadline exceeded or revoked"
+                    Interruption::Stopped
                 );
                 let response = wire::read(&mut pipes.input)?;
                 if matches!(
                     &response,
-                    Response::Endpoints | Response::Poll { .. } | Response::RemoveStopped { .. }
+                    Response::Endpoints
+                        | Response::Poll { .. }
+                        | Response::RemoveStopped { .. }
+                        | Response::Theme
+                        | Response::KeyAction { .. }
+                        | Response::KeyBindings { .. }
                 ) {
                     imports += 1;
                     ensure!(
@@ -146,26 +170,53 @@ impl Process {
                         endpoint,
                         session_id,
                     } => Request::RemovedStopped(provider.remove_stopped(endpoint, session_id)),
+                    Response::Theme => Request::Theme(provider.theme()),
+                    Response::KeyAction { view, key } => {
+                        Request::KeyAction(provider.key_action(view, key))
+                    }
+                    Response::KeyBindings { view } => {
+                        Request::KeyBindings(provider.key_bindings(view))
+                    }
+                    Response::OutOfFuel => return Err(Interruption::OutOfFuel.into()),
+                    Response::DeadlineExceeded => return Err(Interruption::Stopped.into()),
                     Response::Failed(message) => bail!("plug-in worker failed: {message}"),
                     response => return Ok(response),
                 };
                 ensure!(
                     Instant::now() < deadline && !self.child.cancelled.load(Ordering::Acquire),
-                    "plug-in worker deadline exceeded or revoked"
+                    Interruption::Stopped
                 );
                 wire::write(&mut pipes.output, &request)?;
             }
         })();
         drop(watchdog);
-        if result.is_err()
-            || Instant::now() >= deadline
-            || self.child.cancelled.load(Ordering::Acquire)
-        {
+        if Instant::now() >= deadline {
             self.child.cancel();
-            return result.and_then(|_| bail!("plug-in worker deadline exceeded or revoked"));
+            return Err(Interruption::Stopped.into());
+        }
+        if self.child.cancelled.load(Ordering::Acquire) || result.is_err() {
+            self.child.cancel();
+            return match result {
+                Err(error) if pipe_closed(&error) => Err(Interruption::Stopped.into()),
+                Ok(_) => Err(Interruption::Stopped.into()),
+                other => other,
+            };
         }
         result
     }
+}
+
+fn pipe_closed(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::NotConnected
+        )
+    })
 }
 
 pub(super) fn validate(
@@ -240,6 +291,23 @@ impl PendingWorker {
 }
 
 impl ActiveWorker {
+    #[cfg(all(test, unix))]
+    pub(super) fn with_epoch_interrupt(directory: &Path) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        // Deliver the same framed error as the child, without relying on scheduler timing.
+        let trap =
+            anyhow::Error::new(pmux_plugin_runtime::Trap::Interrupt).context("component call");
+        let mut reply = std::fs::File::create(directory.join("reply"))?;
+        wire::write(&mut reply, &failure_response(&trap))?;
+        let script = directory.join("interrupted-worker");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n/bin/dd bs=1 count=4 of=/dev/null 2>/dev/null\nexec /bin/cat reply\n",
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        Ok(Self(Process::spawn(&script)?))
+    }
+
     pub(super) fn failed(&self) -> bool {
         self.0.child.cancelled.load(Ordering::Acquire)
     }
@@ -380,6 +448,45 @@ impl ActivityProvider for Broker {
             _ => Err("invalid session cleanup response".into()),
         }
     }
+
+    fn theme(&mut self) -> Option<colors::Theme> {
+        wire::write(&mut std::io::stdout().lock(), &Response::Theme).ok()?;
+        match self.receive().ok()? {
+            Request::Theme(theme) => theme,
+            _ => None,
+        }
+    }
+
+    fn key_action(
+        &mut self,
+        view: u64,
+        key: pmux_plugin_api::host::pmux::view::frame::Key,
+    ) -> Option<String> {
+        wire::write(
+            &mut std::io::stdout().lock(),
+            &Response::KeyAction { view, key },
+        )
+        .ok()?;
+        match self.receive().ok()? {
+            Request::KeyAction(action) => action,
+            _ => None,
+        }
+    }
+
+    fn key_bindings(
+        &mut self,
+        view: u64,
+    ) -> Option<Vec<pmux_plugin_api::host::pmux::keys::bindings::Binding>> {
+        wire::write(
+            &mut std::io::stdout().lock(),
+            &Response::KeyBindings { view },
+        )
+        .ok()?;
+        match self.receive().ok()? {
+            Request::KeyBindings(bindings) => bindings,
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn run() -> Result<()> {
@@ -403,19 +510,27 @@ pub(super) fn run() -> Result<()> {
     let receiver = Arc::new(Mutex::new(receiver));
     let result = run_requests(receiver);
     if let Err(error) = &result {
-        let root = error.root_cause().to_string();
-        let context = error.to_string();
-        let message = if root == context {
-            root
-        } else {
-            format!("{root}: {context}")
-        };
-        let _ = wire::write(
-            &mut std::io::stdout().lock(),
-            &Response::Failed(wire::error_message(&message)),
-        );
+        let response = failure_response(error);
+        let _ = wire::write(&mut std::io::stdout().lock(), &response);
     }
     result
+}
+
+fn failure_response(error: &anyhow::Error) -> Response {
+    use pmux_plugin_runtime::Trap;
+    match error.downcast_ref::<Trap>() {
+        Some(Trap::OutOfFuel) => return Response::OutOfFuel,
+        Some(Trap::Interrupt) => return Response::DeadlineExceeded,
+        _ => {}
+    }
+    let root = error.root_cause().to_string();
+    let context = error.to_string();
+    let message = if root == context {
+        root
+    } else {
+        format!("{root}: {context}")
+    };
+    Response::Failed(wire::error_message(&message))
 }
 
 fn run_requests(receiver: Arc<Mutex<mpsc::Receiver<Request>>>) -> Result<()> {
@@ -497,6 +612,36 @@ fn run_requests(receiver: Arc<Mutex<mpsc::Receiver<Request>>>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn worker_exiting_halfway_through_a_reply_reports_an_interruption() -> Result<()> {
+        let script = std::env::temp_dir().join(format!(
+            "pmux-short-reply-{}",
+            getrandom::u64().map_err(|error| anyhow::anyhow!("{error}"))?
+        ));
+        // Consume the one-byte activation request and leave a partial reply header.
+        let mut options = std::fs::OpenOptions::new();
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = options
+            .create_new(true)
+            .write(true)
+            .mode(0o700)
+            .open(&script)?;
+        use std::io::Write;
+        file.write_all(b"#!/bin/sh\n/bin/dd bs=1 count=5 of=/dev/null 2>/dev/null\nprintf 'xx'\n")?;
+        drop(file);
+        let process = Process::spawn(&script)?;
+        let result = process.exchange(Request::Activate, INVOKE_TIMEOUT, &mut Denied);
+        std::fs::remove_file(script)?;
+        let error = result.err().context("accepted a partial worker reply")?;
+        assert_eq!(
+            error.downcast_ref::<Interruption>(),
+            Some(&Interruption::Stopped)
+        );
+        assert!(error.to_string().contains("worker stopped"));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "subprocess target for watchdog_terminates_a_blocked_native_child"]
     fn blocked_native_child() {
@@ -505,14 +650,15 @@ mod tests {
 
     #[test]
     fn watchdog_terminates_a_blocked_native_child() {
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args(["tests::blocked_native_child", "--ignored"])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = prismattyc_process::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["tests::blocked_native_child", "--ignored"])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
         let child = Arc::new(OwnedChild {
             child: Mutex::new(child),
             cancelled: AtomicBool::new(false),

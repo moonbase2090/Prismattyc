@@ -12,6 +12,7 @@ sidebar_collapsed = true
 sidebar_harness_icons = true
 render_timer = "both"
 macos_present = "tiles"
+renderer = "cpu"
 pty_drain_budget_ms = 7
 render_timer_log_every_frame = true
 async_file_writes = true
@@ -111,6 +112,10 @@ activity_webhook_url = "https://example.invalid/activity"
 activity_webhook_secret_file = "/tmp/settings-example.key"
 experimental_activity = true
 activity_graph_style = "ascii"
+resume_trusted = ["nvim", "lazygit"]
+resume_allow_elevated = true
+live_update = false
+pty_holder = false
 
 [[remote]]
 id = "sample-box"

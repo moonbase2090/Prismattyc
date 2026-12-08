@@ -421,6 +421,53 @@ impl CellRange {
     }
 }
 
+/// Cells whose selection coverage changed between two paints.
+///
+/// Selection is paint-only, so a cursor move inside a selection must not
+/// leave the cells that entered or left the selection stale.
+pub fn selection_diff_cells(
+    columns: usize,
+    rows: usize,
+    previous: Option<CellRange>,
+    current: Option<CellRange>,
+) -> Vec<(usize, usize)> {
+    let mut changed = Vec::new();
+    for row in 0..rows {
+        for col in 0..columns {
+            let was = previous.is_some_and(|range| range.contains(row, col));
+            let now = current.is_some_and(|range| range.contains(row, col));
+            if was != now {
+                changed.push((row, col));
+            }
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod selection_diff_tests {
+    use super::{selection_diff_cells, CellRange};
+
+    #[test]
+    fn selection_move_dirties_only_cells_that_entered_or_left() {
+        let previous = CellRange {
+            start_row: 0,
+            start_col: 0,
+            end_row: 0,
+            end_col: 2,
+        };
+        let current = CellRange {
+            start_row: 0,
+            start_col: 1,
+            end_row: 0,
+            end_col: 3,
+        };
+        let changed = selection_diff_cells(6, 2, Some(previous), Some(current));
+        assert_eq!(changed, vec![(0, 0), (0, 3)]);
+        assert!(selection_diff_cells(6, 2, Some(current), Some(current)).is_empty());
+    }
+}
+
 /// Active grid-native selection (Phase 1 / US-2). Does not mutate cell storage.
 ///
 /// A plain click (down+up without moving) must **not** leave a sticky one-cell
@@ -599,7 +646,7 @@ fn cells_equal(a: &[Cell], b: &[Cell], a_store: &ClusterStore, b_store: &Cluster
 /// A bounded primary terminal grid, optional alternate buffer, and scrollback.
 ///
 /// [`PartialEq`] ignores [`GridDamage`]: damage is transient paint state, not
-/// snapshot state (PT-242). [`ScreenStateV1`] also omits it. Import starts from
+/// snapshot state. [`ScreenStateV1`] also omits it. Import starts from
 /// [`GridDamage::full`].
 #[derive(Debug, Clone)]
 pub struct Screen {
@@ -622,6 +669,10 @@ pub struct Screen {
     /// Monotonic epoch for selection invalidation: any region scroll, alt
     /// enter/leave, or resize bumps this even when final alt_active is unchanged.
     content_epoch: u64,
+    /// Times the alternate screen was entered or left, so a caller can see a
+    /// switch even when a feed starts and ends on the same screen. It does not
+    /// affect logical equality or snapshots.
+    alt_switches: u64,
     /// DECOM (CSI ? 6): CUP/VPA/etc. are relative to the scroll region; cursor
     /// is confined to the margins. Default off (absolute addressing).
     origin_mode: bool,
@@ -646,7 +697,7 @@ pub struct Screen {
     active_hyperlink: Option<HyperlinkId>,
     /// Bounded, append-only table. Handles remain valid while cells are in history.
     hyperlinks: Vec<Hyperlink>,
-    /// Per-frame cell/row dirty bits and scroll events (PT-242).
+    /// Per-frame cell/row dirty bits and scroll events.
     damage: GridDamage,
     /// While set, cursor motions do not mark cells. `Emulator::feed` marks
     /// the net move once so a rewrite that returns home leaves no damage.
@@ -830,6 +881,7 @@ impl Screen {
             scrollback_budget_warned: false,
             scrolled_lines: 0,
             content_epoch: 0,
+            alt_switches: 0,
             origin_mode: false,
             autowrap: true,
             retain_alt_history: false,
@@ -963,6 +1015,7 @@ impl Screen {
             scrollback_budget_warned: false,
             scrolled_lines: state.scrolled_lines,
             content_epoch: state.content_epoch,
+            alt_switches: 0,
             origin_mode: state.origin_mode,
             autowrap: state.autowrap,
             retain_alt_history: state.retain_alt_history,
@@ -1076,11 +1129,16 @@ impl Screen {
         self.content_epoch
     }
 
+    /// Times the alternate screen was entered or left.
+    pub const fn alt_switches(&self) -> u64 {
+        self.alt_switches
+    }
+
     fn bump_epoch(&mut self) {
         self.content_epoch = self.content_epoch.saturating_add(1);
     }
 
-    /// Damage since the last take. PT-243 reads dirty rows + scroll list.
+    /// Damage since the last take. The partial raster reads dirty rows + scroll list.
     pub fn damage(&self) -> &GridDamage {
         &self.damage
     }
@@ -1090,7 +1148,7 @@ impl Screen {
         self.damage.take()
     }
 
-    /// Rebuild this screen from `src` using only `damage` (PT-242/PT-243).
+    /// Rebuild this screen from `src` using only `damage`.
     ///
     /// Apply scroll events as row moves first, then copy dirty cells.
     pub fn apply_damage(&mut self, src: &Screen, damage: &GridDamage) {
@@ -1918,6 +1976,7 @@ impl Screen {
             }
         }
         self.alt_active = true;
+        self.alt_switches = self.alt_switches.wrapping_add(1);
         self.alt_history_rows = 0;
         self.damage.mark_all();
         self.bump_epoch();
@@ -1936,6 +1995,7 @@ impl Screen {
         // Capture active (alt) pen before switching buffers (reverse path).
         let alt_pen = self.active().style;
         self.alt_active = false;
+        self.alt_switches = self.alt_switches.wrapping_add(1);
         self.alt_history_rows = 0;
         if matches!(mode, AltScreenMode::Mode1049) {
             // Active is primary again: same restore as ESC 8 / DECRC (saved pen).
@@ -2201,6 +2261,9 @@ impl Screen {
             buf.cursor
         };
         self.mark_written_cells(old_cursor, new_cursor);
+        if width == 2 && col + 1 < columns {
+            self.damage.mark_cell(row, col + 1);
+        }
         // Cell mutation: epoch consumers see put_char, not only scroll/alt.
         self.bump_epoch();
     }
@@ -2364,19 +2427,32 @@ impl Screen {
         if row >= self.rows || col >= columns {
             return;
         }
-        let buf = self.active_mut();
-        let cells = buf.cells.row_mut(row);
-        if cells[col].wide_cont {
-            if col > 0 && !cells[col - 1].wide_cont {
-                cells[col - 1] = Cell::default();
+        let mut cleared_lead = None;
+        let mut cleared_tail = None;
+        {
+            let cells = self.active_mut().cells.row_mut(row);
+            if cells[col].wide_cont {
+                if col > 0 && !cells[col - 1].wide_cont {
+                    cells[col - 1] = Cell::default();
+                    cleared_lead = Some(col - 1);
+                }
+                cells[col] = Cell::default();
+                cleared_tail = Some(col);
+            } else {
+                if col + 1 < columns && cells[col + 1].wide_cont {
+                    cells[col + 1] = Cell::default();
+                    cleared_tail = Some(col + 1);
+                }
+                cells[col] = Cell::default();
+                cleared_lead = Some(col);
             }
-            cells[col] = Cell::default();
-            return;
         }
-        if col + 1 < columns && cells[col + 1].wide_cont {
-            cells[col + 1] = Cell::default();
+        if let Some(column) = cleared_lead {
+            self.damage.mark_cell(row, column);
         }
-        cells[col] = Cell::default();
+        if let Some(column) = cleared_tail {
+            self.damage.mark_cell(row, column);
+        }
     }
 
     pub fn carriage_return(&mut self) {
@@ -4165,7 +4241,7 @@ mod tests {
             .collect()
     }
 
-    /// PT-122: a line that ended because autowrap ran out of columns is one
+    /// A line that ended because autowrap ran out of columns is one
     /// logical line. Copy must not put a newline at the wrap point.
     #[test]
     fn copy_joins_soft_wrapped_rows_and_keeps_hard_newlines() {
@@ -4242,6 +4318,26 @@ mod tests {
         screen.set_cursor_position(0, 0);
         screen.erase_line(0);
         assert!(!screen.history_line_wrapped(0));
+    }
+
+    #[test]
+    fn alt_switches_count_only_real_switches() {
+        let mut screen = Screen::new(3, 2, 10);
+        screen.leave_alt_screen(AltScreenMode::Mode1049);
+        assert_eq!(screen.alt_switches(), 0, "leaving the primary is no switch");
+        screen.enter_alt_screen(AltScreenMode::Mode1049);
+        screen.enter_alt_screen(AltScreenMode::Mode1047);
+        assert_eq!(
+            screen.alt_switches(),
+            1,
+            "re-entering clears but is no switch"
+        );
+        screen.leave_alt_screen(AltScreenMode::Mode1049);
+        screen.enter_alt_screen(AltScreenMode::Mode47);
+        assert_eq!(screen.alt_switches(), 3);
+        let restored = Screen::import_state(screen.export_state()).unwrap();
+        assert_eq!(restored.alt_switches(), 0, "not part of the saved state");
+        assert!(restored == screen, "nor of equality");
     }
 
     #[test]

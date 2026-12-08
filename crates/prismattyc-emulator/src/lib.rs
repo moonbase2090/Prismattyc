@@ -1,17 +1,24 @@
 //! Classic VT parsing and PTY integration for Prismattyc.
 //!
-//! Rich document models stay out of this crate. A dependency-light
-//! [`prismattyc_protocol::ApcCollector`] sidecar recovers APC bodies because VTE
-//! 0.15 swallows APC without delivering the payload to [`vte::Perform`].
-//! The collector is constructed only when experimental rich collection is
-//! enabled so the classic path pays about one null check, not a scan.
+//! A dependency-light [`prismattyc_protocol::ApcCollector`] sidecar recovers
+//! APC bodies because VTE 0.15 swallows APC without delivering the payload to
+//! [`vte::Perform`]. The collector is constructed only for a pane with native
+//! sessions on, so the classic path pays about one null check, not a scan.
 
+#[cfg(feature = "pty")]
 use std::collections::BTreeMap;
+#[cfg(feature = "pty")]
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+#[cfg(feature = "pty")]
+use std::io::Read;
+#[cfg(feature = "pty")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+#[cfg(feature = "pty")]
+use anyhow::anyhow;
+use anyhow::Result;
+#[cfg(feature = "pty")]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use prismattyc_core::{
     Color, Screen, ScreenStateV1, Style, UnderlineStyle, MAX_HYPERLINK_URI_BYTES,
@@ -59,6 +66,7 @@ impl CursorShape {
 ///
 /// Producers (Claude Code Kitty graphics) divide by `cols`/`rows` to get cell
 /// size; `0×0` made them emit a postage-stamp PNG. Zero cell metrics clamp to 1.
+#[cfg(feature = "pty")]
 pub fn pty_size_with_cell_pixels(cols: usize, rows: usize, cell_w: u32, cell_h: u32) -> PtySize {
     let cols = cols.min(u16::MAX as usize);
     let rows = rows.min(u16::MAX as usize);
@@ -231,6 +239,10 @@ pub struct EmulatorStateV1 {
     #[serde(default)]
     pub cursor_keys_app: bool,
     pub cwd: Option<PathBuf>,
+    /// The host named in the OSC 7 report, when it named one. Older
+    /// snapshots omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_host: Option<String>,
     pub cell_width_px: u32,
     pub cell_height_px: u32,
     pub graphics: GraphicsStateV1,
@@ -405,13 +417,18 @@ pub struct Emulator {
     pending_replies: Vec<Vec<u8>>,
     /// Last OSC 7 working directory reported by the child (if any).
     cwd: Option<PathBuf>,
+    /// The host part of that OSC 7 report (`file://HOST/path`), if any.
+    cwd_host: Option<String>,
     /// BEL (0x07) seen since the last [`Self::take_pending_bell`].
     pending_bell: bool,
     /// Latest validated agent-attention message since the last take.
     pending_attention: Option<String>,
     /// Window title from OSC 0/2 since the last [`Self::take_pending_title`].
     pending_title: Option<String>,
-    /// Kitty graphics decoder state (always active; independent of rich mode).
+    /// Complete OSC 7577 program resume report bodies since the last
+    /// [`Self::take_resume_reports`]. Unverified; never painted.
+    pending_resume_reports: Vec<Vec<u8>>,
+    /// Kitty graphics decoder state (always active; independent of APC collection).
     graphics: graphics::GraphicsState,
     /// Graphics APC sidecar (independent of the Prismattyc `apc` collector).
     graphics_apc: prismattyc_protocol::GraphicsApcCollector,
@@ -442,9 +459,11 @@ impl Emulator {
             cursor_keys_app: false,
             pending_replies: Vec::new(),
             cwd: None,
+            cwd_host: None,
             pending_bell: false,
             pending_attention: None,
             pending_title: None,
+            pending_resume_reports: Vec::new(),
             graphics: graphics::GraphicsState::new(),
             graphics_apc: prismattyc_protocol::GraphicsApcCollector::new(),
             cell_width_px: graphics::NOMINAL_CELL_W_PX,
@@ -471,9 +490,11 @@ impl Emulator {
             cursor_keys_app: false,
             pending_replies: Vec::new(),
             cwd: None,
+            cwd_host: None,
             pending_bell: false,
             pending_attention: None,
             pending_title: None,
+            pending_resume_reports: Vec::new(),
             graphics: graphics::GraphicsState::new(),
             graphics_apc: prismattyc_protocol::GraphicsApcCollector::new(),
             cell_width_px: graphics::NOMINAL_CELL_W_PX,
@@ -526,6 +547,7 @@ impl Emulator {
             modify_other_keys: self.modify_other_keys,
             cursor_keys_app: self.cursor_keys_app,
             cwd: self.cwd.clone(),
+            cwd_host: self.cwd_host.clone(),
             cell_width_px: self.cell_width_px,
             cell_height_px: self.cell_height_px,
             graphics,
@@ -580,9 +602,11 @@ impl Emulator {
             cursor_keys_app: state.cursor_keys_app,
             pending_replies: Vec::new(),
             cwd: state.cwd,
+            cwd_host: state.cwd_host,
             pending_bell: false,
             pending_attention: None,
             pending_title: None,
+            pending_resume_reports: Vec::new(),
             graphics,
             graphics_apc: prismattyc_protocol::GraphicsApcCollector::new(),
             cell_width_px: state.cell_width_px.max(1),
@@ -731,6 +755,14 @@ impl Emulator {
         self.cwd.as_deref()
     }
 
+    /// The host the last OSC 7 report named (`file://HOST/path`). `None` for
+    /// `file:///path`, a bare path, or no report. A host other than this
+    /// machine means [`Emulator::cwd`] is a path on that host, such as a
+    /// shell reached over SSH.
+    pub fn cwd_host(&self) -> Option<&str> {
+        self.cwd_host.as_deref()
+    }
+
     /// Take host→child reply bytes queued during the last feed(s) (DSR/CPR, DA1, …).
     pub fn take_pending_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.pending_replies)
@@ -749,6 +781,14 @@ impl Emulator {
     /// Take the window title from OSC 0/2, if one arrived since the last take.
     pub fn take_pending_title(&mut self) -> Option<String> {
         self.pending_title.take()
+    }
+
+    /// Take the OSC 7577 program resume report bodies received since the
+    /// last take, oldest first. Each is the raw text between `7577;` and the
+    /// terminator. They are unverified: the caller checks each one's MAC
+    /// against the pane's token before acting on it.
+    pub fn take_resume_reports(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_resume_reports)
     }
 
     /// Feed child output into the classic VT parser and optional APC sidecar.
@@ -817,9 +857,11 @@ impl Emulator {
             cursor_keys_app,
             pending_replies,
             cwd,
+            cwd_host,
             pending_bell,
             pending_attention,
             pending_title,
+            pending_resume_reports,
             cell_width_px,
             cell_height_px,
             ..
@@ -839,9 +881,11 @@ impl Emulator {
                 cursor_keys_app,
                 pending_replies,
                 cwd,
+                cwd_host,
                 pending_bell,
                 pending_attention,
                 pending_title,
+                pending_resume_reports,
                 cell_width_px: *cell_width_px,
                 cell_height_px: *cell_height_px,
             },
@@ -885,9 +929,11 @@ struct ScreenPerformer<'a> {
     cursor_keys_app: &'a mut bool,
     pending_replies: &'a mut Vec<Vec<u8>>,
     cwd: &'a mut Option<PathBuf>,
+    cwd_host: &'a mut Option<String>,
     pending_bell: &'a mut bool,
     pending_attention: &'a mut Option<String>,
     pending_title: &'a mut Option<String>,
+    pending_resume_reports: &'a mut Vec<Vec<u8>>,
     cell_width_px: u32,
     cell_height_px: u32,
 }
@@ -924,9 +970,26 @@ impl Perform for ScreenPerformer<'_> {
 
     fn unhook(&mut self) {}
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        // OSC 7577 ; body — program resume report. Kept whole for the mux to
+        // verify; a report over the protocol's size limit is ignored.
+        if params.first().is_some_and(|p| *p == b"7577") {
+            if let Some(body) = resume_report_body(params, bell_terminated) {
+                if self.pending_resume_reports.len() >= MAX_PENDING_RESUME_REPORTS {
+                    self.pending_resume_reports.remove(0);
+                }
+                self.pending_resume_reports.push(body);
+            }
+            return;
+        }
         // OSC 9 ; body — agent attention (iTerm2-compatible producer path).
         if params.first().is_some_and(|p| *p == b"9") {
+            // OSC 9 ; 4 ; state ; percent is a progress report (ConEmu,
+            // Windows Terminal), not a message: a first field of exactly
+            // `4`. Text that only starts with 4 is still a message.
+            if params.get(1).is_some_and(|p| *p == b"4") {
+                return;
+            }
             if let Some(message) = join_attention_parts(params.get(1..).unwrap_or_default()) {
                 *self.pending_attention = Some(message);
             }
@@ -1007,8 +1070,9 @@ impl Perform for ScreenPerformer<'_> {
         // OSC 7 ; file://host/path — shell working directory (VTE / many prompts).
         if params.first().is_some_and(|p| *p == b"7") {
             if let Some(uri) = params.get(1) {
-                if let Some(path) = parse_osc7_cwd(uri) {
+                if let Some((host, path)) = parse_osc7_location(uri) {
                     *self.cwd = Some(path);
+                    *self.cwd_host = host;
                 }
             }
             return;
@@ -1333,6 +1397,33 @@ fn join_attention_parts(parts: &[&[u8]]) -> Option<String> {
         bytes.extend_from_slice(part);
     }
     validated_attention(&bytes)
+}
+
+/// Largest whole OSC 7577 report, counting `ESC ]`, `7577`, `;` and the
+/// terminator, that the program resume protocol requires a terminal to take.
+pub const MAX_RESUME_REPORT_BYTES: usize = 2048;
+/// Reports kept between takes. A burst past this keeps the newest.
+const MAX_PENDING_RESUME_REPORTS: usize = 8;
+/// The parser splits OSC text into at most this many `;` fields and drops
+/// the rest, so a report that reaches it may have lost bytes.
+const MAX_OSC_FIELDS: usize = 16;
+
+/// The exact body bytes of an OSC 7577 report, or `None` when it is over the
+/// size limit or may have been cut short. The value alphabet has no `;`, so
+/// a valid body is one field; the fields are rejoined so the MAC still sees
+/// the bytes as sent and the mux rejects such a body itself.
+fn resume_report_body(params: &[&[u8]], bell_terminated: bool) -> Option<Vec<u8>> {
+    let fields = params.get(1..).filter(|fields| !fields.is_empty())?;
+    if params.len() >= MAX_OSC_FIELDS {
+        return None;
+    }
+    let body_len = fields.iter().map(|field| field.len()).sum::<usize>() + fields.len() - 1;
+    // ESC ] + "7577" + ";" + body + BEL or ESC \.
+    let total = 2 + 4 + 1 + body_len + if bell_terminated { 1 } else { 2 };
+    if total > MAX_RESUME_REPORT_BYTES {
+        return None;
+    }
+    Some(fields.join(&b';'))
 }
 
 fn osc8_id(params: &[u8]) -> Option<&str> {
@@ -1729,6 +1820,7 @@ pub struct ChildTermIdentity {
 /// Apps probe these to enable kitty graphics, VTE-specific behavior, etc.
 /// Leaving them set while forcing a Prismattyc `TERM` would still leak the outer
 /// host's richer identity.
+#[cfg(feature = "pty")]
 const CHILD_ENV_STRIP: &[&str] = &[
     "ALACRITTY_LOG",
     "ALACRITTY_SOCKET",
@@ -1758,6 +1850,7 @@ const CHILD_ENV_STRIP: &[&str] = &[
 /// Agent sandboxes and CI shells export these so tool output stays plain; a
 /// daemon started from such a shell would pass them to every pane. Shell
 /// profiles run after spawn, so users who want them keep them.
+#[cfg(feature = "pty")]
 const CHILD_ENV_COLOR_STRIP: &[&str] = &[
     "CARGO_TERM_COLOR",
     "CLICOLOR",
@@ -2018,6 +2111,7 @@ pub fn child_term_identity() -> ChildTermIdentity {
 /// truecolor and 256 (not 16), points `TERMINFO` at the bundled database when
 /// found, and removes outer-host identity variables in [`CHILD_ENV_STRIP`]
 /// plus inherited color suppressors in [`CHILD_ENV_COLOR_STRIP`].
+#[cfg(feature = "pty")]
 pub fn apply_child_term_env(command: &mut CommandBuilder) {
     let identity = child_term_identity();
     command.env("TERM", identity.term);
@@ -2069,15 +2163,23 @@ pub struct TtyModes {
 }
 
 /// A child process connected to a native pseudo-terminal.
+#[cfg(feature = "pty")]
 pub struct PtySession {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     /// Output reader; `None` after [`take_reader`] (one-shot).
     reader: Option<Box<dyn Read + Send>>,
-    writer: Option<Box<dyn Write + Send>>,
     /// True after a successful `wait` / `try_wait` / kill+wait so Drop must not
-    /// signal a recycled PID (dual-sign).
+    /// signal a recycled PID (dual-sign). An exited child is still this
+    /// process's pane: only [`Self::handed_off`] means another owner has it.
     reaped: bool,
+    /// The program was given to another process. Distinct from `reaped`.
+    handed_off: bool,
+    /// The program is a child of this process, so it may be signalled by
+    /// pid. False for a program that lives elsewhere ([`Self::from_parts`]),
+    /// whose pid means nothing here.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    own_child: bool,
 }
 
 /// Parse OSC 0/2 title params. Semicolons in the title are rejoined.
@@ -2105,19 +2207,25 @@ fn parse_osc_title(params: &[&[u8]]) -> Option<String> {
 /// Accepts `file://hostname/abs/path`, `file:///abs/path`, or a bare absolute
 /// path. Percent-encoding is decoded. Non-local schemes are ignored.
 pub fn parse_osc7_cwd(uri: &[u8]) -> Option<PathBuf> {
+    parse_osc7_location(uri).map(|(_, path)| path)
+}
+
+/// Like [`parse_osc7_cwd`], with the URI's host: `None` for `file:///path`
+/// or a bare path, `Some(host)` for `file://host/path`.
+pub fn parse_osc7_location(uri: &[u8]) -> Option<(Option<String>, PathBuf)> {
     let raw = std::str::from_utf8(uri).ok()?.trim();
     if raw.is_empty() {
         return None;
     }
-    let path_part = if let Some(rest) = raw.strip_prefix("file://") {
+    let (host, path_part) = if let Some(rest) = raw.strip_prefix("file://") {
         if rest.starts_with('/') {
-            rest
+            (None, rest)
         } else {
-            // file://hostname/path → skip host
-            rest.find('/').map(|i| &rest[i..])?
+            let slash = rest.find('/')?;
+            (Some(rest[..slash].to_string()), &rest[slash..])
         }
     } else if raw.starts_with('/') {
-        raw
+        (None, raw)
     } else {
         return None;
     };
@@ -2125,7 +2233,7 @@ pub fn parse_osc7_cwd(uri: &[u8]) -> Option<PathBuf> {
     if decoded.is_empty() {
         return None;
     }
-    Some(PathBuf::from(decoded))
+    Some((host, PathBuf::from(decoded)))
 }
 
 fn percent_decode_path(input: &str) -> Option<String> {
@@ -2151,11 +2259,12 @@ fn percent_decode_path(input: &str) -> Option<String> {
 
 /// Descriptors mapped into a child: owned parent descriptor and child target number.
 /// Off unix there are no descriptor mappings, so the list can only be empty.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pty"))]
 pub type ChildFdList = Vec<(std::os::fd::OwnedFd, std::os::fd::RawFd)>;
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "pty"))]
 pub type ChildFdList = Vec<(std::convert::Infallible, i32)>;
 
+#[cfg(feature = "pty")]
 impl PtySession {
     pub fn spawn<I, S>(program: &str, arguments: I, size: PtySize) -> Result<Self>
     where
@@ -2261,6 +2370,11 @@ impl PtySession {
         command.env_remove("PRISMATTYC_SESSION_ID");
         command.env_remove("PMUX_AGENT");
         command.env_remove("PMUX_TUTORIAL_PACK");
+        command.env_remove("PRISMATTYC_NATIVE_FD");
+        // A terminal sets its own program resume token for each pane and never
+        // passes down the one it was given (OSC 7577). The mux adds a fresh one
+        // through `environment`; host in-process PTYs get none.
+        command.env_remove("OSC7577_TOKEN");
         for (key, value) in environment {
             command.env(key, value);
         }
@@ -2277,15 +2391,122 @@ impl PtySession {
         let child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
         let reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
 
         Ok(Self {
             master: pair.master,
             child,
             reader: Some(reader),
-            writer: Some(writer),
             reaped: false,
+            handed_off: false,
+            own_child: true,
         })
+    }
+
+    /// A session over a master and program that live somewhere else, such as
+    /// a Windows pane holder that owns the pseudoconsole. Output comes from
+    /// the master's reader; dropping the session kills the program through
+    /// `child` unless the session is abandoned first.
+    pub fn from_parts(
+        master: Box<dyn MasterPty + Send>,
+        child: Box<dyn Child + Send + Sync>,
+    ) -> Result<Self> {
+        let reader = master.try_clone_reader()?;
+        Ok(Self {
+            master,
+            child,
+            reader: Some(reader),
+            reaped: false,
+            handed_off: false,
+            own_child: false,
+        })
+    }
+
+    /// Take over a PTY master and the program on its slave from a process that
+    /// kept the master open across an exec of itself (pmux server live update).
+    ///
+    /// `pid` must be a child of this process, so its exit can be reaped and
+    /// its status read. When `exited` is set the program was already reaped by
+    /// the previous owner: the session never signals or waits for that pid,
+    /// which may belong to another process by now. The descriptor becomes
+    /// close-on-exec.
+    #[cfg(unix)]
+    pub fn adopt(master: std::os::fd::OwnedFd, pid: u32, exited: bool) -> Result<Self> {
+        let master = portable_pty::unix::adopt_master(master)?;
+        let reader = master.try_clone_reader()?;
+        Ok(Self {
+            master,
+            child: Box::new(AdoptedChild::new(pid)),
+            reader: Some(reader),
+            reaped: exited,
+            handed_off: false,
+            own_child: true,
+        })
+    }
+
+    /// A close-on-exec duplicate of the PTY master. A reader or writer thread
+    /// that owns one can stop without closing the session's own master.
+    #[cfg(unix)]
+    pub fn dup_master(&self) -> Result<std::os::fd::OwnedFd> {
+        use std::os::fd::BorrowedFd;
+
+        let raw = self
+            .master
+            .as_raw_fd()
+            .ok_or_else(|| anyhow!("PTY master has no descriptor"))?;
+        // SAFETY: `raw` is the master this session owns and keeps open here.
+        Ok(unsafe { BorrowedFd::borrow_raw(raw) }.try_clone_to_owned()?)
+    }
+
+    /// Give up this session without ending its program, for a live update.
+    ///
+    /// Returns a close-on-exec duplicate of the master and the program's pid.
+    /// The program is not signalled, and no end-of-file is written to it. The
+    /// caller must have stopped the reader and released the input writer
+    /// (see [`release_writer`]) first.
+    #[cfg(unix)]
+    pub fn release(self) -> Result<(std::os::fd::OwnedFd, Option<u32>)> {
+        let master = self.dup_master()?;
+        let pid = self.abandon();
+        Ok((master, pid))
+    }
+
+    /// Drop this session without ending its program or writing it end of file,
+    /// once another owner holds a duplicate of the master
+    /// ([`PtySession::dup_master`]). Returns the program's pid. Cannot fail, so
+    /// a caller can duplicate every master first and abandon only when all
+    /// duplicates exist.
+    pub fn abandon(mut self) -> Option<u32> {
+        let pid = self.child.process_id();
+        // The program lives on in the next owner: Drop must not end it.
+        self.reaped = true;
+        self.handed_off = true;
+        pid
+    }
+
+    /// Like [`PtySession::abandon`] for a session that cannot be moved out of
+    /// its owner: dropping it later leaves the program running.
+    pub fn release_program(&mut self) -> Option<u32> {
+        self.reaped = true;
+        self.handed_off = true;
+        self.child.process_id()
+    }
+
+    /// The program was given to another owner. An exited child is not handed
+    /// off: its threads still have to be joined.
+    pub fn handed_off(&self) -> bool {
+        self.handed_off
+    }
+
+    /// A close-on-exec duplicate of the master for reading output, in place of
+    /// [`take_reader`]. Unlike the boxed reader it can be polled, so a reader
+    /// thread can wait on it and on a stop signal together. Reads that fail with
+    /// `EIO` (every slave closed) should be treated as end of file.
+    #[cfg(unix)]
+    pub fn take_reader_fd(&mut self) -> Result<std::os::fd::OwnedFd> {
+        self.reader
+            .take()
+            .ok_or_else(|| anyhow!("PTY output reader was already taken"))?;
+        self.dup_master()
     }
 
     pub fn read_output(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -2306,10 +2527,15 @@ impl PtySession {
             .ok_or_else(|| anyhow!("PTY output reader was already taken"))
     }
 
+    /// The PTY's input writer, made on the first call. Dropping it writes the
+    /// program end of file. A session never made one unless asked, so a pane
+    /// that writes through its own duplicate of the master
+    /// ([`PtySession::dup_master`]) can be released without that end of file
+    /// and without leaking a descriptor.
     pub fn take_input_writer(&mut self) -> Result<Box<dyn Write + Send>> {
-        self.writer
-            .take()
-            .ok_or_else(|| anyhow!("PTY input writer was already taken"))
+        self.master
+            .take_writer()
+            .map_err(|_| anyhow!("PTY input writer was already taken"))
     }
 
     pub fn resize(&self, size: PtySize) -> Result<()> {
@@ -2343,6 +2569,25 @@ impl PtySession {
             canonical: termios.local_flags.contains(LocalFlags::ICANON),
             echo: termios.local_flags.contains(LocalFlags::ECHO),
         })
+    }
+
+    /// Number of input bytes written to the host side of the PTY that the child
+    /// has not yet read from the slave side (`FIONREAD` / `TIOCINQ` on the
+    /// slave device), or `None` when the kernel cannot say (such as on non-Unix
+    /// platforms or after the session has been reaped). Read-only.
+    pub fn unread_input_bytes(&self) -> Option<usize> {
+        #[cfg(unix)]
+        {
+            if self.reaped {
+                return None;
+            }
+            let tty_name = self.master.tty_name()?;
+            unread_input_bytes_on_tty(&tty_name)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     pub fn wait(&mut self) -> Result<portable_pty::ExitStatus> {
@@ -2381,17 +2626,402 @@ impl PtySession {
             self.reaped = true;
             return;
         }
+        #[cfg(unix)]
+        if self.own_child && self.hang_up_then_kill() {
+            self.reaped = true;
+            return;
+        }
+        #[cfg(unix)]
+        if !self.own_child {
+            let _ = self.child.kill();
+        }
+        #[cfg(not(unix))]
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.reaped = true;
     }
+
+    /// Hang up on the child, give it [`HANGUP_GRACE`] to exit, then kill it.
+    /// True when it exited within the grace and has been reaped. Only for a
+    /// program that is a child of this process.
+    ///
+    /// The PTY library's own kill checks only every 50 ms, so even a shell
+    /// that exits on the hangup held a shutdown for 50 ms. These checks start
+    /// a tenth of a millisecond apart and back off.
+    #[cfg(unix)]
+    fn hang_up_then_kill(&mut self) -> bool {
+        let Some(pid) = self
+            .child
+            .process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        else {
+            let _ = self.child.kill();
+            return false;
+        };
+        // SAFETY: plain signal sends. The child is not reaped yet, so the pid
+        // is still this process's child.
+        unsafe { libc::kill(pid, libc::SIGHUP) };
+        let deadline = std::time::Instant::now() + HANGUP_GRACE;
+        let mut pause = std::time::Duration::from_micros(100);
+        loop {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: as above; the child is still unreaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        false
+    }
 }
 
+/// How long a hung-up child may take to exit before it is killed: the grace
+/// the PTY library's kill gave it.
+#[cfg(all(unix, feature = "pty"))]
+const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Drop a PTY input writer without its end-of-file.
+///
+/// portable-pty's writer sends a newline and EOF when dropped, which would end
+/// a shell that a live update hands to the next pmux server. The descriptor it
+/// holds is a duplicate, so leaking the writer leaks one descriptor until exec
+/// closes it.
+#[cfg(feature = "pty")]
+pub fn release_writer(writer: Box<dyn Write + Send>) {
+    std::mem::forget(writer);
+}
+
+/// A program adopted after a live update: a child of this process known only
+/// by pid.
+#[cfg(all(unix, feature = "pty"))]
+#[derive(Debug)]
+struct AdoptedChild {
+    pid: u32,
+    status: Option<portable_pty::ExitStatus>,
+}
+
+#[cfg(all(unix, feature = "pty"))]
+impl AdoptedChild {
+    fn new(pid: u32) -> Self {
+        Self { pid, status: None }
+    }
+
+    fn raw_pid(&self) -> std::io::Result<libc::pid_t> {
+        libc::pid_t::try_from(self.pid).map_err(|_| std::io::Error::other("child pid out of range"))
+    }
+
+    fn reap(&mut self, flags: libc::c_int) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+
+        if let Some(status) = &self.status {
+            return Ok(Some(status.clone()));
+        }
+        let pid = self.raw_pid()?;
+        let mut raw = 0;
+        loop {
+            // SAFETY: waitpid writes the status into `raw`.
+            let result = unsafe { libc::waitpid(pid, &mut raw, flags) };
+            if result == 0 {
+                return Ok(None);
+            }
+            if result == pid {
+                let status: portable_pty::ExitStatus =
+                    std::process::ExitStatus::from_raw(raw).into();
+                self.status = Some(status.clone());
+                return Ok(Some(status));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "pty"))]
+impl portable_pty::ChildKiller for AdoptedChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        if self.status.is_some() {
+            return Ok(());
+        }
+        let pid = self.raw_pid()?;
+        // The same order as a spawned child: hang up, give it a moment, then kill.
+        // SAFETY: plain signal sends to a pid this process owns as a child.
+        unsafe { libc::kill(pid, libc::SIGHUP) };
+        for _ in 0..10 {
+            if self.reap(libc::WNOHANG)?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(AdoptedKiller { pid: self.pid })
+    }
+}
+
+#[cfg(all(unix, feature = "pty"))]
+impl Child for AdoptedChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        self.reap(libc::WNOHANG)
+    }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        loop {
+            if let Some(status) = self.reap(0)? {
+                return Ok(status);
+            }
+        }
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+}
+
+#[cfg(all(unix, feature = "pty"))]
+#[derive(Debug)]
+struct AdoptedKiller {
+    pid: u32,
+}
+
+#[cfg(all(unix, feature = "pty"))]
+impl portable_pty::ChildKiller for AdoptedKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        let pid = libc::pid_t::try_from(self.pid)
+            .map_err(|_| std::io::Error::other("child pid out of range"))?;
+        // SAFETY: plain signal send.
+        if unsafe { libc::kill(pid, libc::SIGHUP) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(AdoptedKiller { pid: self.pid })
+    }
+}
+
+#[cfg(feature = "pty")]
 impl Drop for PtySession {
     fn drop(&mut self) {
         // Only kill if not already reaped (wait-then-Drop must not
         // signal a recycled PID).
         self.kill_and_reap();
+    }
+}
+
+#[cfg(all(unix, feature = "pty"))]
+fn unread_input_bytes_on_tty(tty_name: &Path) -> Option<usize> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(tty_name.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a NUL-terminated path; `O_NOCTTY` avoids acquiring a
+    // controlling terminal, `O_NONBLOCK` avoids carrier waits, and `O_CLOEXEC`
+    // avoids descriptor leaks across concurrent spawns.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    // SAFETY: `raw_fd` is a newly opened descriptor owned exclusively here.
+    let slave_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut queued: libc::c_int = 0;
+    // SAFETY: `slave_fd` is an open descriptor and `queued` matches `FIONREAD`'s `c_int*` arg.
+    let rc = unsafe { libc::ioctl(slave_fd.as_raw_fd(), libc::FIONREAD as _, &mut queued) };
+    if rc != 0 {
+        return None;
+    }
+    usize::try_from(queued).ok()
+}
+
+#[cfg(all(test, feature = "pty"))]
+mod from_parts_tests {
+    use super::PtySession;
+    use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Shared {
+        output: Vec<u8>,
+        input: Vec<u8>,
+        size: Option<PtySize>,
+        kills: u32,
+        /// The pid the program reports; 4242 when unset.
+        pid: Option<u32>,
+    }
+
+    struct FakeMaster(Arc<Mutex<Shared>>);
+
+    struct SharedWriter(Arc<Mutex<Shared>>);
+    impl Write for SharedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().input.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl MasterPty for FakeMaster {
+        fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
+            self.0.lock().unwrap().size = Some(size);
+            Ok(())
+        }
+        fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+            Ok(self.0.lock().unwrap().size.unwrap_or_default())
+        }
+        fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+            Ok(Box::new(std::io::Cursor::new(
+                self.0.lock().unwrap().output.clone(),
+            )))
+        }
+        fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+            Ok(Box::new(SharedWriter(self.0.clone())))
+        }
+        #[cfg(unix)]
+        fn process_group_leader(&self) -> Option<libc::pid_t> {
+            None
+        }
+        #[cfg(unix)]
+        fn as_raw_fd(&self) -> Option<portable_pty::unix::RawFd> {
+            None
+        }
+        #[cfg(unix)]
+        fn tty_name(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeChild(Arc<Mutex<Shared>>);
+    impl std::fmt::Debug for Shared {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Shared")
+        }
+    }
+    impl ChildKiller for FakeChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.0.lock().unwrap().kills += 1;
+            Ok(())
+        }
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(FakeChild(self.0.clone()))
+        }
+    }
+    impl Child for FakeChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            let killed = self.0.lock().unwrap().kills > 0;
+            Ok(killed.then(|| ExitStatus::with_exit_code(1)))
+        }
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            Ok(ExitStatus::with_exit_code(1))
+        }
+        fn process_id(&self) -> Option<u32> {
+            Some(self.0.lock().unwrap().pid.unwrap_or(4242))
+        }
+        #[cfg(windows)]
+        fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+            None
+        }
+    }
+
+    fn session(shared: &Arc<Mutex<Shared>>) -> PtySession {
+        PtySession::from_parts(
+            Box::new(FakeMaster(shared.clone())),
+            Box::new(FakeChild(shared.clone())),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_session_from_parts_reads_writes_and_resizes_through_them() {
+        let shared = Arc::new(Mutex::new(Shared {
+            output: b"from the holder".to_vec(),
+            ..Shared::default()
+        }));
+        let mut pty = session(&shared);
+        let mut read = Vec::new();
+        pty.take_reader().unwrap().read_to_end(&mut read).unwrap();
+        assert_eq!(read, b"from the holder");
+        pty.take_input_writer().unwrap().write_all(b"ls\r").unwrap();
+        assert_eq!(shared.lock().unwrap().input, b"ls\r");
+        let size = PtySize {
+            rows: 30,
+            cols: 100,
+            pixel_width: 800,
+            pixel_height: 600,
+        };
+        pty.resize(size).unwrap();
+        assert_eq!(shared.lock().unwrap().size, Some(size));
+        assert_eq!(pty.process_id(), Some(4242));
+    }
+
+    /// The pid of a program that lives elsewhere means nothing here and may be
+    /// any local process. Ending the session must go through the program's own
+    /// kill, never a signal to that pid.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_session_from_parts_never_signals_the_pid_it_reports() {
+        let mut bystander =
+            prismattyc_process::spawn(std::process::Command::new("sleep").arg("30"))
+                .expect("start a bystander");
+        let shared = Arc::new(Mutex::new(Shared {
+            pid: Some(bystander.id()),
+            ..Shared::default()
+        }));
+        drop(session(&shared));
+        let survived = bystander.try_wait().unwrap().is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(
+            survived,
+            "the session signalled the pid its program reported"
+        );
+        assert_eq!(shared.lock().unwrap().kills, 1);
+    }
+
+    #[test]
+    fn dropping_a_session_from_parts_kills_the_program_once_unless_abandoned() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        drop(session(&shared));
+        assert_eq!(shared.lock().unwrap().kills, 1);
+
+        let kept = Arc::new(Mutex::new(Shared::default()));
+        assert_eq!(session(&kept).abandon(), Some(4242));
+        assert_eq!(
+            kept.lock().unwrap().kills,
+            0,
+            "a handed-off program keeps running"
+        );
+
+        let released = Arc::new(Mutex::new(Shared::default()));
+        let mut pty = session(&released);
+        assert_eq!(pty.release_program(), Some(4242));
+        drop(pty);
+        assert_eq!(
+            released.lock().unwrap().kills,
+            0,
+            "a released program keeps running"
+        );
     }
 }
 
@@ -2404,7 +3034,7 @@ mod tests {
     static TERMINFO_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// True if `pid` still exists. Linux uses `/proc`; other Unix uses `kill -0`.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     fn test_pid_alive(pid: u32) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -2412,12 +3042,13 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
+            prismattyc_process::status(
+                std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+            )
+            .is_ok_and(|status| status.success())
         }
     }
 
@@ -3237,6 +3868,74 @@ mod tests {
     }
 
     #[test]
+    fn damage_tracks_scroll_clear_wide_chars_and_cursor_moves_without_stale_cells() {
+        let mut emulator = Emulator::new(6, 4, 8);
+        let _ = emulator.take_damage();
+        let _ = emulator.feed("A宽B".as_bytes());
+        let continuation = (0..emulator.screen().columns())
+            .find(|col| emulator.screen().view_cell(0, 0, *col).wide_cont)
+            .expect("wide character occupies a continuation cell");
+        let typed = emulator.take_damage();
+        assert!(typed.is_cell_dirty(0, 0), "A");
+        assert!(
+            typed.is_cell_dirty(0, continuation),
+            "wide continuation must be dirty or the next paint keeps the old cell"
+        );
+        assert!(
+            !typed.is_cell_dirty(0, continuation + 3),
+            "cells past the cursor stay clean"
+        );
+        assert!(!typed.is_cell_dirty(1, 0), "the next row is untouched");
+
+        let before = emulator.screen().cursor();
+        let _ = emulator.feed(b"\x1b[4;1H");
+        let after = emulator.screen().cursor();
+        let moved = emulator.take_damage();
+        assert!(
+            moved.is_cell_dirty(before.row, before.column),
+            "old cursor cell {before:?}"
+        );
+        assert!(
+            moved.is_cell_dirty(after.row, after.column),
+            "new cursor cell {after:?}"
+        );
+        assert!(
+            !moved.is_cell_dirty(1, 5),
+            "a cursor move does not dirty an untouched cell"
+        );
+        assert!(moved.scroll_events().is_empty());
+
+        let _ = emulator.feed(b"\n");
+        let scrolled = emulator.take_damage();
+        assert_eq!(scrolled.scroll_events().len(), 1);
+        assert!(
+            scrolled.is_cell_dirty(3, 0),
+            "the blank row opened by the scroll is dirty"
+        );
+        assert!(
+            !scrolled.is_cell_dirty(0, 1),
+            "a cell that only moved by scrolling is not left dirty in its new row"
+        );
+        let _ = emulator.feed(b"\x1b[2J");
+        let cleared = emulator.take_damage();
+        assert_eq!(cleared.dirty_row_count(), 4);
+        for row in 0..4 {
+            for col in 0..6 {
+                assert!(
+                    cleared.is_cell_dirty(row, col),
+                    "clear must dirty {row},{col}"
+                );
+            }
+        }
+        let _ = emulator.take_damage();
+        assert_eq!(
+            emulator.take_damage().dirty_cell_count(),
+            0,
+            "damage does not stick after it is taken"
+        );
+    }
+
+    #[test]
     fn take_damage_after_key_newline_and_clear() {
         let mut emulator = Emulator::new(4, 3, 10);
         let _ = emulator.take_damage();
@@ -3349,6 +4048,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn pty_size_with_cell_pixels_is_window_not_per_cell() {
         let size = pty_size_with_cell_pixels(80, 24, 10, 23);
@@ -3567,7 +4267,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn real_pty_captures_child_output() {
         let mut session = PtySession::spawn(
@@ -3588,7 +4288,7 @@ mod tests {
     }
 
     /// second take_reader must error (not silent empty EOF cursor).
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn take_reader_is_one_shot() {
         let mut session = PtySession::spawn(
@@ -3616,7 +4316,7 @@ mod tests {
         session.wait().ok();
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn real_pty_resize_updates_child_winsize() {
         // Child prints TIOCGWINSZ rows/cols after a short wait so the host can resize first.
@@ -3666,7 +4366,7 @@ mod tests {
     }
 
     /// Drop/kill_and_reap must terminate an abandoned child (no zombies).
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn pty_session_drop_kills_and_reaps_child() {
         let size = PtySize {
@@ -3689,7 +4389,7 @@ mod tests {
     }
 
     // dual-sign: successful wait then Drop must not call kill again.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn pty_session_wait_then_drop_does_not_re_kill() {
         let size = PtySize {
@@ -3707,6 +4407,7 @@ mod tests {
         drop(session);
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn apply_child_term_env_forces_prism_identity() {
         let _guard = TERMINFO_ENV_LOCK.lock().expect("lock");
@@ -3765,6 +4466,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn apply_child_term_env_strips_inherited_color_suppressors() {
         let mut command = CommandBuilder::new("/bin/sh");
@@ -3814,6 +4516,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "pty")]
     #[test]
     fn prism_color_env_selects_256_and_16() {
         let _guard = TERMINFO_ENV_LOCK.lock().expect("lock");
@@ -4023,7 +4726,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&xdg);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn spawned_child_terminfo_uses_stable_xdg_path() {
         let _guard = TERMINFO_ENV_LOCK.lock().expect("lock");
@@ -4097,7 +4800,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&xdg);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pty"))]
     #[test]
     fn real_pty_child_sees_prism_term_not_outer() {
         // Even if the host process env looks like a richer outer terminal, the
@@ -4218,6 +4921,38 @@ mod tests {
     }
 
     #[test]
+    fn osc7_keeps_the_host_it_names() {
+        assert_eq!(
+            parse_osc7_location(b"file://build-box/srv/app"),
+            Some((Some("build-box".into()), PathBuf::from("/srv/app")))
+        );
+        assert_eq!(
+            parse_osc7_location(b"file:///tmp/x"),
+            Some((None, PathBuf::from("/tmp/x")))
+        );
+        assert_eq!(
+            parse_osc7_location(b"/var/tmp"),
+            Some((None, PathBuf::from("/var/tmp")))
+        );
+        let mut emulator = Emulator::new(20, 4, 10);
+        let _ = emulator.feed(b"\x1b]7;file://build-box/srv/app\x07");
+        assert_eq!(emulator.cwd(), Some(Path::new("/srv/app")));
+        assert_eq!(emulator.cwd_host(), Some("build-box"));
+        let restored = Emulator::import_state(emulator.export_state().unwrap()).unwrap();
+        assert_eq!(
+            restored.cwd_host(),
+            Some("build-box"),
+            "a snapshot keeps the host"
+        );
+        let _ = emulator.feed(b"\x1b]7;file:///home/me\x07");
+        assert_eq!(
+            emulator.cwd_host(),
+            None,
+            "a later local report clears the host"
+        );
+    }
+
+    #[test]
     fn feed_osc_attention_protocols_and_latest_wins() {
         let mut emulator = Emulator::new(40, 10, 100);
         let _ = emulator.feed(b"\x1b]9;permission needed\x07");
@@ -4270,6 +5005,163 @@ mod tests {
         let _ = emulator.feed(b"\x07");
         assert!(emulator.take_pending_attention().is_none());
         assert!(emulator.take_pending_bell());
+    }
+
+    /// Progress reports share OSC 9 with attention messages. None of them,
+    /// well formed or not, becomes attention or reaches the screen.
+    #[test]
+    fn osc9_progress_is_neither_attention_nor_painted() {
+        let bodies: [&[u8]; 14] = [
+            b"4;1;50",
+            b"4;0",
+            b"4;0;0",
+            b"4;2;10",
+            b"4;3",
+            b"4;4;75",
+            b"4",
+            b"4;",
+            b"4;1",
+            b"4;1;99999999999999999999",
+            b"4;-1;-5",
+            b"4;x;y;z",
+            b"4;\xff;\x01",
+            b"4;1;50;extra",
+        ];
+        for body in bodies {
+            for terminator in [&b"\x07"[..], b"\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                let mut bytes = b"a\x1b]9;".to_vec();
+                bytes.extend_from_slice(body);
+                bytes.extend_from_slice(terminator);
+                bytes.push(b'b');
+                emulator.feed(&bytes);
+                let case = String::from_utf8_lossy(&bytes).into_owned();
+                assert_eq!(emulator.take_pending_attention(), None, "{case:?}");
+                assert!(!emulator.take_pending_bell(), "{case:?}");
+                assert_eq!(row_text(&emulator, 0).trim_end(), "ab", "{case:?}");
+            }
+        }
+        let long = format!("\x1b]9;4;1;{}\x07", "9".repeat(MAX_ATTENTION_BYTES * 2));
+        let mut emulator = Emulator::new(20, 2, 10);
+        emulator.feed(long.as_bytes());
+        assert_eq!(emulator.take_pending_attention(), None);
+    }
+
+    /// Only a first field of exactly `4` is progress. A message that starts
+    /// with 4, or any other OSC 9 text, is still attention.
+    #[test]
+    fn osc9_messages_that_start_with_4_are_still_attention() {
+        for (body, message) in [
+            ("4 files changed", "4 files changed"),
+            ("42", "42"),
+            ("4x;1;50", "4x;1;50"),
+            (" 4;1;50", " 4;1;50"),
+            ("needs input", "needs input"),
+        ] {
+            for terminator in ["\x07", "\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(format!("\x1b]9;{body}{terminator}").as_bytes());
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    Some(message),
+                    "{body:?}"
+                );
+            }
+        }
+    }
+
+    /// The same holds when the sequence arrives over several reads.
+    #[test]
+    fn osc9_progress_and_messages_split_across_reads() {
+        let cases: [(&[u8], Option<&str>); 4] = [
+            (b"\x1b]9;4;1;50\x07", None),
+            (b"\x1b]9;4;3\x1b\\", None),
+            (b"\x1b]9;4 files changed\x1b\\", Some("4 files changed")),
+            (b"\x1b]9;needs input\x07", Some("needs input")),
+        ];
+        for (sequence, message) in cases {
+            for split in 1..sequence.len() {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(&sequence[..split]);
+                emulator.feed(&sequence[split..]);
+                emulator.feed(b"z");
+                let case = String::from_utf8_lossy(sequence).into_owned();
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    message,
+                    "{case:?} split at {split}"
+                );
+                assert_eq!(
+                    row_text(&emulator, 0).trim_end(),
+                    "z",
+                    "{case:?} split at {split}"
+                );
+            }
+            // One byte at a time.
+            let mut emulator = Emulator::new(20, 2, 10);
+            for byte in sequence {
+                emulator.feed(std::slice::from_ref(byte));
+            }
+            assert_eq!(emulator.take_pending_attention().as_deref(), message);
+        }
+    }
+
+    #[test]
+    fn osc7577_reports_are_kept_whole_and_never_painted() {
+        let mut emulator = Emulator::new(40, 2, 10);
+        emulator.feed(b"a\x1b]7577;pid=7:time=9:clear=1:mac=00\x07b");
+        emulator.feed(b"\x1b]7577;pid=8:argv=bnZpbQ==:mac=11\x1b\\c");
+        assert_eq!(
+            emulator.take_resume_reports(),
+            [
+                b"pid=7:time=9:clear=1:mac=00".to_vec(),
+                b"pid=8:argv=bnZpbQ==:mac=11".to_vec()
+            ]
+        );
+        assert!(emulator.take_resume_reports().is_empty());
+        let row: String = (0..3)
+            .map(|col| emulator.screen().view_cell(0, 0, col).character)
+            .collect();
+        assert_eq!(row, "abc");
+    }
+
+    #[test]
+    fn osc7577_keeps_a_body_with_semicolons_as_sent() {
+        let mut emulator = Emulator::new(40, 2, 10);
+        emulator.feed(b"\x1b]7577;pid=7;x:mac=00\x07");
+        assert_eq!(emulator.take_resume_reports(), [b"pid=7;x:mac=00".to_vec()]);
+    }
+
+    #[test]
+    fn osc7577_takes_a_report_at_the_size_limit_and_ignores_a_longer_one() {
+        let report = |body_len: usize, terminator: &[u8]| {
+            let mut bytes = b"\x1b]7577;".to_vec();
+            bytes.extend(std::iter::repeat_n(b'a', body_len));
+            bytes.extend_from_slice(terminator);
+            bytes
+        };
+        let mut emulator = Emulator::new(40, 2, 10);
+        // The protocol's limit: 2 + 4 + 1 + body + terminator = 2048.
+        emulator.feed(&report(2040, b"\x07"));
+        emulator.feed(&report(2039, b"\x1b\\"));
+        let taken = emulator.take_resume_reports();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0].len(), 2040);
+        emulator.feed(&report(2041, b"\x07"));
+        emulator.feed(&report(2040, b"\x1b\\"));
+        assert!(emulator.take_resume_reports().is_empty());
+    }
+
+    #[test]
+    fn osc7577_keeps_only_the_newest_reports_between_takes() {
+        let mut emulator = Emulator::new(40, 2, 10);
+        for index in 0..12 {
+            emulator.feed(format!("\x1b]7577;n={index}\x07").as_bytes());
+        }
+        let taken = emulator.take_resume_reports();
+        assert_eq!(taken.len(), 8);
+        assert_eq!(taken[0], b"n=4");
+        assert_eq!(taken[7], b"n=11");
     }
 
     #[test]
@@ -4491,7 +5383,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "pty"))]
 mod child_fd_tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -4789,5 +5681,267 @@ mod child_fd_tests {
             );
             s.kill_and_reap();
         }
+
+        fn read_until_contains(session: &mut PtySession, acc: &mut String, needle: &str) {
+            let mut buf = [0u8; 256];
+            while !acc.contains(needle) {
+                let n = session.read_output(&mut buf).expect("read PTY output");
+                assert!(
+                    n > 0,
+                    "unexpected EOF before observing {needle:?} in {acc:?}"
+                );
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        }
+
+        fn drain_to_eof(session: &mut PtySession, acc: &mut String) {
+            let mut buf = [0u8; 256];
+            loop {
+                match session.read_output(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => acc.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
+                    Err(err) => panic!("drain PTY output: {err}"),
+                }
+            }
+        }
+
+        fn advance_gate(gate_write: &OwnedFd) {
+            use std::os::fd::AsRawFd;
+            let go = b"1\n";
+            // SAFETY: `gate_write` is an open pipe write end; writing 2 bytes is valid.
+            assert_eq!(
+                unsafe { libc::write(gate_write.as_raw_fd(), go.as_ptr().cast(), go.len()) },
+                2
+            );
+        }
+
+        #[test]
+        fn unread_input_bytes_reports_queued_canonical_input_until_child_reads() {
+            let (gate_read, gate_write) = cloexec_pipe();
+            let env = BTreeMap::new();
+            let mut session = PtySession::spawn_config_with_fds(
+                "/bin/sh",
+                &[
+                    "-c".to_string(),
+                    "printf 'READY\\n'; read _ <&3; IFS= read -r line; printf 'GOT:%s\\n' \"$line\"; read _ <&3 || true"
+                        .to_string(),
+                ],
+                None,
+                &env,
+                portable_pty::PtySize::default(),
+                vec![(gate_read, 3)],
+            )
+            .expect("spawn gated shell");
+
+            let mut output = String::new();
+            read_until_contains(&mut session, &mut output, "READY");
+            assert_eq!(session.unread_input_bytes(), Some(0));
+
+            let mut writer = session.take_input_writer().expect("take writer");
+            writer.write_all(b"hello-pty\n").expect("write input");
+            writer.flush().expect("flush input");
+
+            // Waiting for the PTY echo ensures the line discipline has queued
+            // the input bytes for the slave on both macOS and Linux.
+            read_until_contains(&mut session, &mut output, "hello-pty");
+            assert_eq!(session.unread_input_bytes(), Some(10));
+
+            // Advance the child past the first gate while keeping it alive on
+            // the second gate so we assert `Some(0)` while the slave is open.
+            advance_gate(&gate_write);
+            read_until_contains(&mut session, &mut output, "GOT:hello-pty");
+            assert_eq!(session.unread_input_bytes(), Some(0));
+
+            drop(gate_write);
+            drain_to_eof(&mut session, &mut output);
+            drop(writer);
+            let status = session.wait().expect("wait child");
+            assert!(status.success(), "child failed: {status:?}");
+            assert_eq!(session.unread_input_bytes(), None);
+        }
+
+        #[test]
+        fn unread_input_bytes_reports_partial_noncanonical_input() {
+            let (gate_read, gate_write) = cloexec_pipe();
+            let env = BTreeMap::new();
+            let mut session = PtySession::spawn_config_with_fds(
+                "/bin/sh",
+                &[
+                    "-c".to_string(),
+                    "stty -icanon min 1; printf 'RAWREADY\\n'; read _ <&3; dd bs=3 count=1 2>/dev/null | { IFS= read -r part; printf 'PART:%s\\n' \"$part\"; }; read _ <&3 || true"
+                        .to_string(),
+                ],
+                None,
+                &env,
+                portable_pty::PtySize::default(),
+                vec![(gate_read, 3)],
+            )
+            .expect("spawn raw-mode shell");
+
+            let mut output = String::new();
+            read_until_contains(&mut session, &mut output, "RAWREADY");
+
+            let mut writer = session.take_input_writer().expect("take writer");
+            writer.write_all(b"abc").expect("write partial input");
+            writer.flush().expect("flush partial input");
+
+            read_until_contains(&mut session, &mut output, "abc");
+            assert_eq!(session.unread_input_bytes(), Some(3));
+
+            advance_gate(&gate_write);
+            read_until_contains(&mut session, &mut output, "PART:abc");
+            assert_eq!(session.unread_input_bytes(), Some(0));
+
+            drop(gate_write);
+            drain_to_eof(&mut session, &mut output);
+            drop(writer);
+            let status = session.wait().expect("wait child");
+            assert!(status.success(), "child failed: {status:?}");
+        }
+
+        #[test]
+        fn unread_input_bytes_returns_none_for_missing_or_non_tty_paths() {
+            assert_eq!(
+                unread_input_bytes_on_tty(Path::new("/nonexistent/prismattyc-pt212-tty")),
+                None
+            );
+            assert_eq!(unread_input_bytes_on_tty(Path::new("/dev/null")), None);
+        }
+    }
+}
+
+#[cfg(all(test, unix, feature = "pty"))]
+mod handoff_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn size() -> PtySize {
+        PtySize {
+            rows: 8,
+            cols: 40,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
+    }
+
+    fn alive(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks that the pid exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    /// Read from `session` until `needle` shows up, or panic after a few seconds.
+    fn read_until(session: &mut PtySession, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        let mut buffer = [0u8; 256];
+        while Instant::now() < deadline {
+            match session.read_output(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => seen.extend_from_slice(&buffer[..count]),
+                Err(error) => panic!("read failed: {error}"),
+            }
+            if String::from_utf8_lossy(&seen).contains(needle) {
+                return String::from_utf8_lossy(&seen).into_owned();
+            }
+        }
+        panic!(
+            "{needle:?} never arrived: {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+    }
+
+    /// A released session leaves its program running, and the adopting session
+    /// can write to it, read from it and reap it.
+    #[test]
+    fn a_released_program_keeps_running_and_the_adopter_drives_and_reaps_it() {
+        let mut first = PtySession::spawn("cat", [] as [&str; 0], size()).expect("spawn cat");
+        let pid = first.process_id().expect("pid");
+        let mut writer = first.take_input_writer().expect("writer");
+        writer.write_all(b"before\n").expect("write");
+        read_until(&mut first, "before\r\nbefore");
+        release_writer(writer);
+        let (master, released_pid) = first.release().expect("release");
+        assert_eq!(released_pid, Some(pid));
+        // Dropping the first session neither signalled cat nor sent it EOF.
+        // cat also still echoes below.
+        assert!(alive(pid), "cat ended when its session was released");
+
+        let mut second = PtySession::adopt(master, pid, false).expect("adopt");
+        assert_eq!(second.process_id(), Some(pid));
+        assert!(second.try_wait().expect("try_wait").is_none());
+        let mut writer = second.take_input_writer().expect("writer");
+        writer.write_all(b"after\n").expect("write");
+        read_until(&mut second, "after\r\nafter");
+
+        drop(writer);
+        second.kill_and_reap();
+        assert!(!alive(pid), "the adopter did not end and reap cat");
+    }
+
+    /// The adopter reads the real exit status of a program that ends on its own.
+    #[test]
+    fn an_adopted_program_reports_its_exit_code() {
+        let mut first = PtySession::spawn("sh", ["-c", "read x; exit 7"], size()).expect("spawn");
+        let pid = first.process_id().expect("pid");
+        let writer = first.take_input_writer().expect("writer");
+        release_writer(writer);
+        let (master, _) = first.release().expect("release");
+        let mut second = PtySession::adopt(master, pid, false).expect("adopt");
+        // Keep reading output: a program cannot finish exiting while its echo
+        // waits in the PTY (macOS drains the tty on exit).
+        let mut reader = second.take_reader().expect("reader");
+        let drain = std::thread::spawn(move || {
+            let mut buffer = [0u8; 256];
+            while matches!(reader.read(&mut buffer), Ok(count) if count > 0) {}
+        });
+        let mut writer = second.take_input_writer().expect("writer");
+        writer.write_all(b"go\n").expect("write");
+        let status = second.wait().expect("wait");
+        drop(second);
+        drain.join().expect("drain");
+        assert_eq!(status.exit_code(), 7);
+        release_writer(writer);
+    }
+
+    /// An already reaped program's pid may name another process now, so the
+    /// adopter never signals it.
+    #[test]
+    fn an_adopted_exited_pane_never_signals_its_old_pid() {
+        let mut stand_in = PtySession::spawn("sleep", ["30"], size()).expect("spawn sleep");
+        let other = stand_in.process_id().expect("pid");
+        let first = PtySession::spawn("true", [] as [&str; 0], size()).expect("spawn true");
+        let (master, _) = first.release().expect("release");
+        // Pretend `true` was reaped and its pid reused by `sleep`.
+        let mut adopted = PtySession::adopt(master, other, true).expect("adopt");
+        assert!(adopted.try_wait().expect("try_wait").is_none());
+        adopted.kill_and_reap();
+        drop(adopted);
+        assert!(
+            alive(other),
+            "the adopter signalled a pid it had been told was reaped"
+        );
+        stand_in.kill_and_reap();
+    }
+
+    #[test]
+    fn the_reader_fd_is_close_on_exec_and_reads_output() {
+        let mut session =
+            PtySession::spawn("sh", ["-c", "printf ready; sleep 5"], size()).expect("spawn");
+        let fd = session.take_reader_fd().expect("reader fd");
+        use std::os::fd::AsRawFd;
+        // SAFETY: F_GETFD only reads the descriptor's flags.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        let mut file = std::fs::File::from(fd);
+        let mut seen = Vec::new();
+        let mut buffer = [0u8; 64];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(&seen).contains("ready") && Instant::now() < deadline {
+            let count = file.read(&mut buffer).expect("read");
+            seen.extend_from_slice(&buffer[..count]);
+        }
+        assert!(String::from_utf8_lossy(&seen).contains("ready"));
+        assert!(session.take_reader_fd().is_err(), "a second take must fail");
     }
 }

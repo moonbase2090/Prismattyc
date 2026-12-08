@@ -1,0 +1,12 @@
+[package]
+name = "prismattyc-keys"
+description = "Shared key bindings: actions, chords, contexts and validation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+schemars = { version = "1", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }

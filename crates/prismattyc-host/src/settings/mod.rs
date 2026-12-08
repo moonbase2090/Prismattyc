@@ -11,8 +11,10 @@ use std::sync::mpsc::{self, Receiver};
 use anyhow::{Context, Result};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
+use crate::config;
 use crate::config_document::{Change, Destination, Edit};
-use crate::{config, palette::PaletteRow};
+use crate::palette::{PaletteDetail, PalettePreview, PaletteRow, RowControl, StatusTone};
+use crate::server_state::{CardAction, ServerState};
 use controls::{Control, Kind, Section};
 
 #[derive(Clone, Debug)]
@@ -53,6 +55,8 @@ enum EditorFocus {
     },
     Capture {
         row: usize,
+        /// Why the last key was not bound, shown in place of the prompt.
+        refused: Option<String>,
     },
 }
 
@@ -84,7 +88,15 @@ struct EditorRow {
 pub(super) enum InputResult {
     Consumed,
     Close,
+    OpenConfig,
     Paste,
+}
+
+const OPEN_CONFIG_LABEL: &str = "Open config.toml in editor";
+
+enum StopConfirmation {
+    Counting(Receiver<Option<usize>>),
+    Ready(usize),
 }
 
 pub(super) struct Panel {
@@ -96,6 +108,8 @@ pub(super) struct Panel {
     config: config::ConfigFile,
     controls: Vec<Control>,
     section: usize,
+    query: String,
+    search_row: usize,
     remembered: Vec<usize>,
     focus: Focus,
     pending: Option<Receiver<std::result::Result<crate::config_document::Receipt, String>>>,
@@ -105,6 +119,15 @@ pub(super) struct Panel {
     font_choices: Vec<fonts::Choice>,
     notice: String,
     effective_font: String,
+    server: ServerState,
+    server_busy: bool,
+    server_socket: Option<PathBuf>,
+    server_request: Option<CardAction>,
+    open_config_requested: bool,
+    stop_confirmation: Option<StopConfirmation>,
+    /// Live (sessions, Spaces) from the host's snapshot cache while the
+    /// server runs. `None` hides the counts.
+    live: Option<(usize, usize)>,
     pub scroll: usize,
 }
 
@@ -124,6 +147,8 @@ impl Panel {
             config: config::parse(&raw, path)?,
             controls: controls::catalog(),
             section: 0,
+            query: String::new(),
+            search_row: 0,
             remembered: vec![0; Section::ALL.len()],
             focus: Focus::Sections,
             pending: None,
@@ -133,8 +158,126 @@ impl Panel {
             font_choices: fonts::bundled(),
             notice: String::new(),
             effective_font: String::new(),
+            server: ServerState::Running,
+            server_busy: false,
+            server_socket: None,
+            server_request: None,
+            open_config_requested: false,
+            stop_confirmation: None,
+            live: None,
             scroll: 0,
         })
+    }
+
+    /// The longest built-in setting or section label. The label column is sized to it
+    /// for every section, so switching sections never moves the column or the panel;
+    /// a longer label, such as a plug-in name, ends in an ellipsis.
+    pub fn widest_label() -> &'static str {
+        static WIDEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        WIDEST.get_or_init(|| {
+            controls::catalog()
+                .into_iter()
+                .map(|control| control.label)
+                .chain(
+                    Section::ALL
+                        .iter()
+                        .map(|section| section.label().to_owned()),
+                )
+                .chain(std::iter::once(OPEN_CONFIG_LABEL.to_owned()))
+                .max_by_key(|label| crate::raster::text_cells(label))
+                .unwrap_or_default()
+        })
+    }
+
+    /// How the host lays the panel out: fixed height, a window-wide panel, and a label
+    /// column sized to [`Self::widest_label`] in every section.
+    pub fn layout_mode() -> crate::raster::PaletteLayoutMode {
+        crate::raster::PaletteLayoutMode::FixedPanel {
+            widest_label: Self::widest_label(),
+        }
+    }
+
+    /// Live search query for the top query bar (hidden while a sub-editor is open).
+    pub fn query(&self) -> Option<&str> {
+        (!matches!(self.focus, Focus::Editing(_))).then_some(self.query.as_str())
+    }
+
+    /// Whether the top search query bar is active.
+    pub fn query_focused(&self) -> bool {
+        !matches!(self.focus, Focus::Editing(_))
+    }
+
+    /// Persistent section tabs for the top chip bar (hidden while a sub-editor is open).
+    pub fn section_chips(&self) -> Option<(&'static [&'static str], usize)> {
+        (!matches!(self.focus, Focus::Editing(_))).then_some((Section::chip_labels(), self.section))
+    }
+
+    /// Jump directly to a section tab in one step.
+    pub fn select_section(&mut self, section: usize) {
+        self.section = section.min(Section::ALL.len().saturating_sub(1));
+        self.query.clear();
+        self.scroll = 0;
+        self.stop_confirmation = None;
+        self.focus = Focus::Sections;
+        if Section::ALL[self.section] == Section::Plugins {
+            self.plugins.enter();
+        }
+    }
+
+    fn is_searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    fn restore_row_focus(&self) -> Focus {
+        if self.is_searching() {
+            let count = self.row_count();
+            if count == 0 {
+                Focus::Sections
+            } else {
+                Focus::Rows(self.search_row.min(count.saturating_sub(1)))
+            }
+        } else {
+            Focus::Rows(self.remembered[self.section])
+        }
+    }
+
+    fn search_indices(&self) -> Vec<usize> {
+        let terms: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        self.controls
+            .iter()
+            .enumerate()
+            .filter(|(_, control)| {
+                let label = control.label.to_ascii_lowercase();
+                let key = control.key().to_ascii_lowercase();
+                let section = control.section.label().to_ascii_lowercase();
+                let help = control.help.to_ascii_lowercase();
+                let binding = match &control.kind {
+                    Kind::Binding(action) => Some((
+                        action.name().to_ascii_lowercase(),
+                        action.title().to_ascii_lowercase(),
+                        action.describe().to_ascii_lowercase(),
+                    )),
+                    _ => None,
+                };
+                terms.iter().all(|term| {
+                    label.contains(term)
+                        || key.contains(term)
+                        || section.contains(term)
+                        || help.contains(term)
+                        || binding.as_ref().is_some_and(|(name, title, desc)| {
+                            name.contains(term) || title.contains(term) || desc.contains(term)
+                        })
+                })
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     fn indices(&self) -> Vec<usize> {
@@ -146,11 +289,165 @@ impl Panel {
             .collect()
     }
 
+    fn server_action(&self) -> Option<CardAction> {
+        if self.server_busy {
+            return None;
+        }
+        match self.server {
+            ServerState::Running => Some(CardAction::Stop),
+            ServerState::Stopped { .. } | ServerState::Failed(_) => Some(CardAction::Start),
+            // Stop saves every session first, with requests of this app's
+            // generation, which a server of another generation refuses.
+            ServerState::Starting | ServerState::Incompatible { .. } => None,
+        }
+    }
+
+    fn mux_action(&self) -> Option<CardAction> {
+        (Section::ALL[self.section] == Section::Mux)
+            .then(|| self.server_action())
+            .flatten()
+    }
+
+    fn control_offset(&self) -> usize {
+        usize::from(self.mux_action().is_some())
+    }
+
+    fn control_at(&self, row: usize) -> Option<usize> {
+        if self.is_searching() {
+            return self.search_indices().get(row).copied();
+        }
+        self.indices()
+            .get(row.checked_sub(self.control_offset())?)
+            .copied()
+    }
+
+    fn open_config_row(&self) -> Option<usize> {
+        (Section::ALL[self.section] != Section::Plugins)
+            .then(|| self.indices().len() + self.control_offset())
+    }
+
     fn row_count(&self) -> usize {
-        if Section::ALL[self.section] == Section::Plugins {
-            self.plugins.rows().len()
+        if self.is_searching() {
+            self.search_indices().len()
+        } else if Section::ALL[self.section] == Section::Plugins {
+            self.plugins.action_count()
         } else {
-            self.indices().len()
+            self.indices().len() + self.control_offset() + 1
+        }
+    }
+
+    pub fn take_open_config_request(&mut self) -> bool {
+        std::mem::take(&mut self.open_config_requested)
+    }
+
+    fn server_rows(&self, rows: &mut Vec<PaletteRow>) {
+        let (badge, tone) = match self.server {
+            ServerState::Running => ("Running", StatusTone::Good),
+            ServerState::Starting => ("Starting", StatusTone::Notice),
+            ServerState::Stopped { .. } => ("Stopped", StatusTone::Notice),
+            ServerState::Failed(_) => ("Failed", StatusTone::Failed),
+            ServerState::Incompatible { .. } => ("Needs update", StatusTone::Failed),
+        };
+        let status = match (&self.server, self.live) {
+            _ if self.server_busy => "Update or restart in progress".to_owned(),
+            (ServerState::Failed(message), _) => message.lines().next().unwrap_or("").to_owned(),
+            (
+                ServerState::Incompatible {
+                    server_generation, ..
+                },
+                _,
+            ) => prismattyc_mux::compat::mismatch_message(*server_generation).0,
+            (ServerState::Running, Some((sessions, spaces))) => {
+                format!("pmux server · {}", counts_label(sessions, spaces))
+            }
+            _ => "pmux server".to_owned(),
+        };
+        rows.push(PaletteRow::status(tone, badge.into(), status));
+        let (label, detail) = match self.mux_action() {
+            Some(CardAction::Start) => (
+                "Start the pmux server",
+                "Start the server and restore saved sessions".to_owned(),
+            ),
+            Some(CardAction::Stop) => (
+                "Stop the pmux server…",
+                match self.stop_confirmation {
+                    Some(StopConfirmation::Counting(_)) => "Counting running sessions…".into(),
+                    Some(StopConfirmation::Ready(count)) => {
+                        let sessions = if count == 1 { "session" } else { "sessions" };
+                        format!("Enter or click again to save {count} {sessions} and stop · Esc cancels")
+                    }
+                    None => "Save every session, then stop the server".into(),
+                },
+            ),
+            _ => return,
+        };
+        rows.push(PaletteRow::plain(label.into(), detail, "Enter".into()));
+    }
+
+    /// Show `live` counts beside the Running badge. Returns whether the
+    /// Multiplexer page needs a repaint.
+    fn on_mux(&self) -> bool {
+        Section::ALL[self.section] == Section::Mux
+    }
+
+    fn update_live(&mut self, live: Option<(usize, usize)>) -> bool {
+        let live = live.filter(|_| self.server == ServerState::Running);
+        if self.live == live {
+            return false;
+        }
+        self.live = live;
+        Section::ALL[self.section] == Section::Mux
+    }
+
+    fn update_server(&mut self, server: &ServerState, busy: bool) -> bool {
+        if self.server == *server && self.server_busy == busy {
+            return false;
+        }
+        let before = usize::from(self.server_action().is_some());
+        self.server = server.clone();
+        self.server_busy = busy;
+        let after = usize::from(self.server_action().is_some());
+        self.stop_confirmation = None;
+        if before != after {
+            let mux = Section::ALL
+                .iter()
+                .position(|section| *section == Section::Mux)
+                .unwrap();
+            let remap = |row: usize| row.saturating_sub(before) + after;
+            self.remembered[mux] = remap(self.remembered[mux]);
+            if self.section == mux {
+                if let Focus::Rows(row) = &mut self.focus {
+                    *row = remap(*row);
+                }
+                self.scroll = 0;
+            }
+        }
+        Section::ALL[self.section] == Section::Mux
+    }
+
+    fn activate_server(&mut self, action: CardAction) {
+        match (action, &self.stop_confirmation) {
+            (CardAction::Start, _) | (CardAction::Stop, Some(StopConfirmation::Ready(_))) => {
+                self.stop_confirmation = None;
+                self.server_request = Some(action);
+            }
+            (CardAction::Stop, None) => {
+                let Some(socket) = self.server_socket.clone() else {
+                    self.notice = "Could not find the pmux server socket".into();
+                    return;
+                };
+                self.notice.clear();
+                let (tx, rx) = mpsc::channel();
+                let wake = self.wake.clone();
+                self.stop_confirmation = Some(StopConfirmation::Counting(rx));
+                std::thread::spawn(move || {
+                    let count = crate::attach_log::live_snapshot_at(&socket)
+                        .map(|snapshot| snapshot.sessions.len());
+                    let _ = tx.send(count);
+                    wake();
+                });
+            }
+            _ => {}
         }
     }
 
@@ -158,24 +455,411 @@ impl Panel {
         crate::config_document::value_at(&self.values, &control.paths[0]).cloned()
     }
 
-    fn shown(&self, control: &Control) -> String {
-        let Some(value) = self.configured(control) else {
-            return "Default / inherit".into();
+    fn effective_display(
+        &self,
+        control: &Control,
+        theme: &crate::theme::Theme,
+        keymap: &crate::keybind::KeyMap,
+        default_keymap: &crate::keybind::KeyMap,
+    ) -> (String, [Option<[u8; 3]>; 2]) {
+        let key = control.key();
+        match &control.kind {
+            Kind::Binding(action) => {
+                if let Some(value) = self.configured(control) {
+                    let empty = matches!(&value, toml::Value::Array(items) if items.is_empty());
+                    if empty {
+                        return ("disabled".into(), [None, None]);
+                    }
+                    let label = keymap.label(*action);
+                    if !label.is_empty() {
+                        return (label, [None, None]);
+                    }
+                    return (format_toml_value(&value), [None, None]);
+                }
+                let label = default_keymap.label(*action);
+                if label.is_empty() {
+                    ("unbound (default)".into(), [None, None])
+                } else {
+                    (format!("{label} (default)"), [None, None])
+                }
+            }
+            Kind::Color => {
+                if let Some(toml::Value::String(hex)) = self.configured(control) {
+                    let swatch = parse_hex_rgb(&hex);
+                    return (hex, [swatch, None]);
+                }
+                if let Some(rgb) = theme_color_for_key(theme, &key) {
+                    return (format!("{} (default)", format_rgb(rgb)), [Some(rgb), None]);
+                }
+                ("default".into(), [None, None])
+            }
+            Kind::Pair => {
+                let fg_cfg = crate::config_document::value_at(&self.values, &control.paths[0])
+                    .and_then(toml::Value::as_str);
+                let bg_cfg = control
+                    .paths
+                    .get(1)
+                    .and_then(|path| crate::config_document::value_at(&self.values, path))
+                    .and_then(toml::Value::as_str);
+                if fg_cfg.is_some() || bg_cfg.is_some() {
+                    let fg_text = fg_cfg.unwrap_or("default");
+                    let bg_text = bg_cfg.unwrap_or("default");
+                    return (
+                        format!("{fg_text} / {bg_text}"),
+                        [
+                            fg_cfg.and_then(parse_hex_rgb),
+                            bg_cfg.and_then(parse_hex_rgb),
+                        ],
+                    );
+                }
+                let (fg, bg) = if key.contains("cursor") {
+                    (theme.cursor_fg, theme.cursor_bg)
+                } else {
+                    (theme.selection_fg, theme.selection_bg)
+                };
+                match (fg, bg) {
+                    (Some(fg), Some(bg)) => (
+                        format!("{} / {} (default)", format_rgb(fg), format_rgb(bg)),
+                        [Some(fg), Some(bg)],
+                    ),
+                    _ => ("auto (default)".into(), [None, None]),
+                }
+            }
+            Kind::Ansi => {
+                if self.configured(control).is_some() {
+                    ("16 custom colors".into(), [None, None])
+                } else {
+                    ("16 theme colors (default)".into(), [None, None])
+                }
+            }
+            Kind::BorderColor => {
+                if let Some(value) = self.configured(control) {
+                    let text = format_toml_value(&value);
+                    let rgb = crate::raster::parse_focus_border(&text)
+                        .map(crate::raster::focus_border_rgb)
+                        .or_else(|| parse_hex_rgb(&text));
+                    return (text, [rgb, None]);
+                }
+                let idx = crate::raster::DEFAULT_FOCUS_BORDER_INDEX;
+                let name = crate::raster::focus_border_name(idx);
+                let rgb = crate::raster::focus_border_rgb(idx);
+                (format!("{name} (default)"), [Some(rgb), None])
+            }
+            Kind::Font => {
+                if let Some(value) = self.configured(control) {
+                    return (format_toml_value(&value), [None, None]);
+                }
+                if !self.effective_font.is_empty() {
+                    (format!("{} (default)", self.effective_font), [None, None])
+                } else {
+                    ("bundled JetBrains Mono NF (default)".into(), [None, None])
+                }
+            }
+            Kind::Theme => {
+                if let Some(value) = self.configured(control) {
+                    return (format_toml_value(&value), [None, None]);
+                }
+                (
+                    format!("{} (default)", crate::theme::shipped_default().id),
+                    [None, None],
+                )
+            }
+            Kind::ChipWidth => {
+                if let Some(value) = self.configured(control) {
+                    return (format_toml_value(&value), [None, None]);
+                }
+                ("auto (default)".into(), [None, None])
+            }
+            Kind::Strings => {
+                if let Some(toml::Value::Array(items)) = self.configured(control) {
+                    if items.is_empty() {
+                        return ("none".into(), [None, None]);
+                    }
+                    if items.len() <= 2 {
+                        let joined = items
+                            .iter()
+                            .map(format_toml_value)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return (joined, [None, None]);
+                    }
+                    return (format!("{} entries", items.len()), [None, None]);
+                }
+                if key == "mux.resume_trusted" {
+                    return ("editors & Git UIs (default)".into(), [None, None]);
+                }
+                if let Some(toml::Value::Array(items)) = &control.default {
+                    if !items.is_empty() {
+                        let joined = items
+                            .iter()
+                            .map(format_toml_value)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return (format!("{joined} (default)"), [None, None]);
+                    }
+                }
+                ("none (default)".into(), [None, None])
+            }
+            Kind::Remote => {
+                let count = self.config.remote.as_ref().map_or(0, Vec::len);
+                if count == 0 {
+                    ("none (default)".into(), [None, None])
+                } else if count == 1 {
+                    ("1 destination".into(), [None, None])
+                } else {
+                    (format!("{count} destinations"), [None, None])
+                }
+            }
+            _ => {
+                if let Some(value) = self.configured(control) {
+                    return (format_toml_value(&value), [None, None]);
+                }
+                if let Some(default) = &control.default {
+                    return (
+                        format!("{} (default)", format_toml_value(default)),
+                        [None, None],
+                    );
+                }
+                let fallback = match key.as_str() {
+                    "chrome_style" => "graphite (default)",
+                    "bar_color" => "theme (default)",
+                    "layout" => "bars (default)",
+                    "space_autosave" => "follows Spaces autosave (default)",
+                    "background_image" => "none (default)",
+                    "mux.socket" => "auto (default)",
+                    "mux.shell" => "login shell (default)",
+                    "mux.activity_webhook_url" | "mux.activity_webhook_secret_file" => {
+                        "off (default)"
+                    }
+                    _ => "default",
+                };
+                (fallback.into(), [None, None])
+            }
+        }
+    }
+
+    fn control_detail(&self, control: &Control) -> PaletteDetail {
+        let mut text = if control.help.is_empty() {
+            control.label.clone()
+        } else {
+            control.help.clone()
         };
-        match value {
-            toml::Value::String(text) => text,
-            toml::Value::Array(items) => format!("{} entries", items.len()),
-            other => other.to_string(),
+        if control.key() == "font" && !self.effective_font.is_empty() {
+            text.push_str(&format!(" Active font: {}.", self.effective_font));
+        }
+        if control.key() == "font" && std::env::var_os("PRISMATTYC_HOST_FONT").is_some() {
+            text.push_str(" Environment font takes precedence when loadable.");
+        }
+        if control.key() == "focus_border"
+            && (std::env::var_os("PRISMATTYC_FOCUS_BORDER").is_some()
+                || std::env::var_os("PRISMATTYC_FOCUS_COLOR").is_some())
+        {
+            text.push_str(" Environment/CLI override may take precedence.");
+        }
+        let interaction = if control.kind.cycles_on_enter() {
+            "Enter cycles · Shift+Enter opens editor"
+        } else if matches!(control.kind, Kind::Integer { .. } | Kind::Float { .. }) {
+            "←/→ steps · Enter opens editor"
+        } else {
+            "Enter opens editor"
+        };
+        let key = control.key();
+        let meta = if self.is_searching() {
+            format!(
+                "{} · {} · {} · key: {}",
+                control.section.label(),
+                control.timing,
+                interaction,
+                key
+            )
+        } else {
+            format!("{} · {} · key: {}", control.timing, interaction, key)
+        };
+        let preview = self.control_preview(control);
+        PaletteDetail {
+            name: control.label.clone(),
+            text,
+            chords: String::new(),
+            config_key: key,
+            meta_line: Some(meta),
+            preview,
+        }
+    }
+
+    fn control_preview(&self, control: &Control) -> Option<PalettePreview> {
+        match control.section {
+            Section::Fonts => {
+                let font_name = self
+                    .config
+                    .font
+                    .as_deref()
+                    .and_then(|path| path.file_name().or(Some(path.as_os_str())))
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        (!self.effective_font.is_empty()).then(|| self.effective_font.clone())
+                    })
+                    .unwrap_or_else(|| "JetBrains Mono NF".into());
+                let px = self
+                    .config
+                    .font_px
+                    .unwrap_or(crate::config_template::DEFAULT_FONT_PX);
+                let ligatures = if self.config.font_ligatures.unwrap_or(false) {
+                    "ligatures on"
+                } else {
+                    "ligatures off"
+                };
+                Some(PalettePreview::FontSpecimen {
+                    label: format!("Live font preview · {font_name} · {px:.1}px · {ligatures}"),
+                    specimen: "0O 1Il {} [] != -> === <= >=  The quick brown fox 0123456789".into(),
+                })
+            }
+            Section::Colors => {
+                let theme = self.config.loaded_theme();
+                if matches!(control.kind, Kind::Ansi) {
+                    let swatches = theme
+                        .ansi
+                        .iter()
+                        .enumerate()
+                        .map(|(i, rgb)| (*rgb, format!("{i}")))
+                        .collect();
+                    Some(PalettePreview::ColorSwatches {
+                        label: format!("Live ANSI 16 preview · {}", theme.id),
+                        swatches,
+                    })
+                } else {
+                    let mut swatches = vec![
+                        (theme.default_fg, "fg".into()),
+                        (theme.default_bg, "bg".into()),
+                        (theme.chrome_fg, "chrome".into()),
+                        (theme.chrome_bg, "bar".into()),
+                        (theme.tab_active_bg, "tab".into()),
+                        (theme.overlay_bg, "overlay".into()),
+                    ];
+                    if let Some(rgb) = theme.cursor_bg.or(theme.cursor_fg) {
+                        swatches.push((rgb, "cursor".into()));
+                    }
+                    if let Some(rgb) = theme.selection_bg {
+                        swatches.push((rgb, "select".into()));
+                    }
+                    swatches.push((theme.active_badge, "active".into()));
+                    swatches.push((theme.attention_badge, "alert".into()));
+                    Some(PalettePreview::ColorSwatches {
+                        label: format!("Live theme swatches · {}", theme.id),
+                        swatches,
+                    })
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Detail card for the currently selected Full Settings row, shared with
+    /// the Command Palette detail box painter.
+    pub fn detail(&self) -> Option<PaletteDetail> {
+        match &self.focus {
+            Focus::Editing(editor) => Some(self.control_detail(&self.controls[editor.control])),
+            Focus::Sections => {
+                let section = Section::ALL[self.section];
+                let text = if !self.notice.is_empty() {
+                    self.notice.clone()
+                } else {
+                    "Use ←/→ to switch sections, ↓ to browse settings, or Esc to close.".into()
+                };
+                let count = self.row_count();
+                let items = if count == 1 { "item" } else { "items" };
+                Some(PaletteDetail {
+                    name: section.label().into(),
+                    text,
+                    chords: String::new(),
+                    config_key: String::new(),
+                    meta_line: Some(format!(
+                        "Section {} of {} · {count} {items}",
+                        self.section + 1,
+                        Section::ALL.len(),
+                    )),
+                    preview: None,
+                })
+            }
+            Focus::Rows(row) => {
+                if self.is_searching() {
+                    return self
+                        .control_at(*row)
+                        .map(|index| self.control_detail(&self.controls[index]));
+                }
+                if Section::ALL[self.section] == Section::Plugins {
+                    let rows = self.plugins.rows();
+                    let selected = rows.get(*row)?;
+                    return Some(PaletteDetail {
+                        name: selected.name.clone(),
+                        text: selected.describe.clone(),
+                        chords: String::new(),
+                        config_key: String::new(),
+                        meta_line: Some(self.plugins.notice().into()),
+                        preview: None,
+                    });
+                }
+                if let Some(index) = self.control_at(*row) {
+                    return Some(self.control_detail(&self.controls[index]));
+                }
+                if self.open_config_row() == Some(*row) {
+                    return Some(PaletteDetail {
+                        name: OPEN_CONFIG_LABEL.into(),
+                        text: "Open config.toml in $VISUAL or $EDITOR for raw TOML edits.".into(),
+                        chords: String::new(),
+                        config_key: "open_config".into(),
+                        meta_line: Some("Enter opens editor · Esc back · key: open_config".into()),
+                        preview: None,
+                    });
+                }
+                if *row == 0 {
+                    if let Some(action) = self.mux_action() {
+                        let (name, text) = match action {
+                            CardAction::Start => (
+                                "Start the pmux server",
+                                "Start the local multiplexer server and restore saved sessions.",
+                            ),
+                            CardAction::Stop => (
+                                "Stop the pmux server",
+                                "Save every running session cleanly, then stop the local multiplexer server.",
+                            ),
+                            _ => return None,
+                        };
+                        return Some(PaletteDetail {
+                            name: name.into(),
+                            text: text.into(),
+                            chords: String::new(),
+                            config_key: String::new(),
+                            meta_line: Some("Enter activates · Esc cancels".into()),
+                            preview: None,
+                        });
+                    }
+                }
+                None
+            }
         }
     }
 
     fn root_rows(&self) -> Vec<PaletteRow> {
+        if self.is_searching() {
+            let matches = self.search_indices();
+            if matches.is_empty() {
+                return vec![PaletteRow::status(
+                    StatusTone::Notice,
+                    "No matches".into(),
+                    format!("No settings match \"{}\"", self.query.trim()),
+                )];
+            }
+            return self.control_rows(matches).collect();
+        }
         if Section::ALL[self.section] == Section::Plugins {
-            let mut rows = vec![PaletteRow::plain(
-                "Plug-ins".into(),
-                self.plugins.notice().into(),
-                String::new(),
-            )];
+            let notice = self.plugins.notice();
+            let detail = if notice.is_empty() {
+                "←/→ sections · ↓ plug-ins · Escape close".into()
+            } else {
+                format!("←/→ sections · {notice}")
+            };
+            let mut rows = vec![PaletteRow::plain("Plug-ins".into(), detail, String::new())];
             rows.extend(self.plugins.rows());
             return rows;
         }
@@ -188,93 +872,224 @@ impl Panel {
             },
             String::new(),
         )];
-        rows.extend(self.indices().into_iter().map(|index| {
+        if Section::ALL[self.section] == Section::Mux {
+            self.server_rows(&mut rows);
+        }
+        rows.extend(self.control_rows(self.indices()));
+        rows.push(PaletteRow::plain(
+            OPEN_CONFIG_LABEL.into(),
+            "Edit config.toml directly in your editor".into(),
+            "Open".into(),
+        ));
+        rows
+    }
+
+    fn control_rows(&self, indices: Vec<usize>) -> impl Iterator<Item = PaletteRow> + '_ {
+        let theme = self.config.loaded_theme();
+        let default_keymap = crate::keybind::KeyMap::default();
+        let keymap = crate::keybind::KeyMap::from_config(self.config.keys.as_ref())
+            .unwrap_or_else(|_| default_keymap.clone());
+        indices.into_iter().map(move |index| {
             let control = &self.controls[index];
-            let mut detail = format!("{} · {}", self.shown(control), control.timing);
-            if control.key() == "font" && !self.effective_font.is_empty() {
-                detail.push_str(&format!(" · Using {}", self.effective_font));
+            let (value, swatches) =
+                self.effective_display(control, &theme, &keymap, &default_keymap);
+            let (chord_label, affordance) = self.row_control(control);
+            PaletteRow::plain(control.label.clone(), value, chord_label)
+                .with_swatches(swatches)
+                .with_control(affordance)
+        })
+    }
+
+    fn row_control(&self, control: &Control) -> (String, Option<RowControl>) {
+        match &control.kind {
+            Kind::Bool => {
+                let on = self
+                    .configured(control)
+                    .as_ref()
+                    .or(control.default.as_ref())
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    if on { "ON" } else { "OFF" }.into(),
+                    Some(RowControl::Toggle { on }),
+                )
             }
-            if control.key() == "font" && std::env::var_os("PRISMATTYC_HOST_FONT").is_some() {
-                detail.push_str(" · Environment font takes precedence when loadable");
+            Kind::Choice(choices) => {
+                let active_str = if control.key() == "space_rail" {
+                    Some(self.config.space_rail().as_str().to_owned())
+                } else if let Some(val) =
+                    self.configured(control).or_else(|| control.default.clone())
+                {
+                    val.as_str().map(str::to_owned)
+                } else {
+                    match control.key().as_str() {
+                        "chrome_style" => Some("graphite".into()),
+                        "layout" => Some("bars".into()),
+                        _ => None,
+                    }
+                };
+                let active = active_str
+                    .as_deref()
+                    .and_then(|value| choices.iter().position(|choice| choice == value));
+                let chord = choices.join(" | ");
+                (
+                    chord,
+                    Some(RowControl::Segmented {
+                        options: choices.clone(),
+                        active,
+                    }),
+                )
             }
-            if control.key() == "focus_border"
-                && (std::env::var_os("PRISMATTYC_FOCUS_BORDER").is_some()
-                    || std::env::var_os("PRISMATTYC_FOCUS_COLOR").is_some())
-            {
-                detail.push_str(" · Environment/CLI override may take precedence");
+            Kind::Integer { .. } | Kind::Float { .. } => {
+                let value = self
+                    .configured(control)
+                    .or_else(|| control.default.clone())
+                    .map(|v| format_toml_value(&v))
+                    .unwrap_or_else(|| "0".into());
+                let chord = format!("− {value} +");
+                (chord, Some(RowControl::Stepper { value }))
             }
-            if control.kind.cycles_on_enter() {
-                detail.push_str(" · Enter cycles; Shift+Enter opens editor");
+            Kind::ChipWidth => {
+                let value = self
+                    .configured(control)
+                    .map(|v| format_toml_value(&v))
+                    .unwrap_or_else(|| "auto".into());
+                let chord = format!("− {value} +");
+                (chord, Some(RowControl::Stepper { value }))
             }
-            if !control.help.is_empty() {
-                detail.push_str(&format!(" · {}", control.help));
-            }
-            PaletteRow::plain(
-                control.label.clone(),
-                detail,
+            _ => (
                 if control.kind.cycles_on_enter() {
                     "Cycle".into()
                 } else {
                     "Enter".into()
                 },
-            )
-        }));
-        rows
+                None,
+            ),
+        }
     }
 
     pub fn rows(&self) -> (String, Vec<PaletteRow>) {
         if let Focus::Editing(editor) = &self.focus {
             let rows = self.editor_rows(editor).into_iter().enumerate().map(|(index,row)| {
-                let active = matches!(&editor.cursor,EditorFocus::Text{row,..}|EditorFocus::Capture{row} if *row==index);
-                let label = match &editor.cursor {
+                let active = matches!(&editor.cursor,EditorFocus::Text{row,..}|EditorFocus::Capture{row,..} if *row==index);
+                let (label, detail) = match &editor.cursor {
                     EditorFocus::Text{row:active_row,text,caret,..} if *active_row==index => {
                         let mut text:Vec<_>=text.chars().collect(); text.insert((*caret).min(text.len()), '│');
-                        format!("{}: {}",row_label(&row.command,&row.label),text.into_iter().collect::<String>())
+                        (format!("{}: {}",row_label(&row.command,&row.label),text.into_iter().collect::<String>()), row.detail)
                     }
-                    EditorFocus::Capture{row:active_row} if *active_row==index=>"Press the chord to bind (including Enter or Escape)".into(),
-                    _=>row.label,
+                    // The label column is narrow; the instruction and any
+                    // refusal go in the wider detail column.
+                    EditorFocus::Capture{row:active_row,refused} if *active_row==index=>(
+                        format!("{}: press a chord", row_label(&row.command,&row.label)),
+                        match refused {
+                            Some(reason)=>format!("{reason}. Esc cancels."),
+                            None=>CAPTURE_HINT.into(),
+                        },
+                    ),
+                    _=>(row.label,row.detail),
                 };
-                PaletteRow::plain(label,row.detail,if active {"Editing"}else{"Enter"}.into())
+                PaletteRow::plain(label,detail,if active {"Editing"}else{"Enter"}.into())
             }).collect();
-            let notice = if self.notice.is_empty() {
-                "↑/↓ rows · ←/→ value · Enter edit · Escape cancel"
+            let header = if self.notice.is_empty() {
+                self.controls[editor.control].label.clone()
             } else {
-                &self.notice
+                format!("{} — {}", self.controls[editor.control].label, self.notice)
             };
+            (header, rows)
+        } else if self.is_searching() {
+            let matches = self.search_indices().len();
+            let noun = if matches == 1 { "match" } else { "matches" };
             (
-                format!("{} — {}", self.controls[editor.control].label, notice),
-                rows,
+                format!(
+                    "SETTINGS SEARCH — {matches} {noun} across {} sections",
+                    Section::ALL.len()
+                ),
+                self.root_rows(),
             )
         } else {
             (
-                format!("SETTINGS — {}", Section::ALL[self.section].label()),
+                format!(
+                    "SETTINGS — {} ({} / {})",
+                    Section::ALL[self.section].label(),
+                    self.section + 1,
+                    Section::ALL.len()
+                ),
                 self.root_rows(),
             )
+        }
+    }
+
+    /// Context-aware footer hint for the active settings view and input mode.
+    #[must_use]
+    pub fn footer(&self) -> &'static str {
+        if self.is_searching() && !matches!(self.focus, Focus::Editing(_)) {
+            return "Type to filter · ↑/↓ rows · ←/→ value · Enter edit/cycle · Esc clear search";
+        }
+        match &self.focus {
+            Focus::Sections => "Type to search · ←/→ sections · ↓/Enter settings · Escape close",
+            Focus::Rows(_) if Section::ALL[self.section] == Section::Plugins => {
+                "↑/↓ rows · Enter select · Escape back"
+            }
+            Focus::Rows(row) => match self.control_at(*row) {
+                Some(index)
+                    if matches!(
+                        self.controls[index].kind,
+                        Kind::Bool
+                            | Kind::Integer { .. }
+                            | Kind::Float { .. }
+                            | Kind::ChipWidth
+                            | Kind::Choice(_)
+                            | Kind::BorderColor
+                    ) =>
+                {
+                    "↑/↓ rows · ←/→ value · Enter edit/cycle · Escape back"
+                }
+                Some(_) => "↑/↓ rows · Enter edit · Escape back",
+                None => "↑/↓ rows · Enter select · Escape back",
+            },
+            Focus::Editing(editor) => match &editor.cursor {
+                EditorFocus::Row(_) => "↑/↓ rows · ←/→ value · Enter select · Escape back",
+                EditorFocus::Text { .. } => "Type value · ←/→ caret · Enter apply · Escape cancel",
+                EditorFocus::Capture { .. } => "Press a key chord · Escape cancel",
+            },
         }
     }
 
     pub fn selected(&self) -> usize {
         match &self.focus {
             Focus::Sections => 0,
+            Focus::Rows(row) if self.is_searching() => *row,
             Focus::Rows(row) => row + 1,
             Focus::Editing(editor) => match &editor.cursor {
                 EditorFocus::Row(row)
                 | EditorFocus::Text { row, .. }
-                | EditorFocus::Capture { row } => *row,
+                | EditorFocus::Capture { row, .. } => *row,
             },
         }
     }
 
     /// Mouse selection uses the exact same row addresses as keyboard input.
     pub fn select(&mut self, index: usize) {
+        if index != self.selected() {
+            self.stop_confirmation = None;
+        }
         let editor_len = if let Focus::Editing(editor) = &self.focus {
             self.editor_rows(editor).len()
         } else {
             0
         };
+        let searching = self.is_searching();
         match &mut self.focus {
             Focus::Editing(editor) => {
                 editor.cursor = EditorFocus::Row(index.min(editor_len.saturating_sub(1)))
+            }
+            _ if searching => {
+                let count = self.row_count();
+                if count > 0 {
+                    let clamped = index.min(count.saturating_sub(1));
+                    self.search_row = clamped;
+                    self.focus = Focus::Rows(clamped);
+                }
             }
             _ => {
                 let row = (index.saturating_sub(1)).min(self.row_count().saturating_sub(1));
@@ -298,7 +1113,12 @@ impl Panel {
         ) {
             return;
         }
-        let len = self.rows().1.len();
+        let len = self
+            .rows()
+            .1
+            .iter()
+            .filter(|row| row.kind.focusable())
+            .count();
         let selected = self
             .selected()
             .saturating_add_signed(rows as isize)
@@ -342,11 +1162,31 @@ impl Panel {
             other => other,
         };
         self.select(index);
-        let _ = self.key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+        let _ = self.key_resolved(
+            &Key::Dead(None),
+            ModifiersState::empty(),
+            false,
+            (Some("activate"), None),
+        );
     }
 
-    /// Return true only when the modal closes. Every event is otherwise consumed.
+    /// Handle a key under the default keymap (tests).
+    #[cfg(test)]
     pub fn input_key(&mut self, key: &Key, mods: ModifiersState, repeat: bool) -> InputResult {
+        let actions = default_actions(key, mods, repeat);
+        self.input_key_resolved(key, mods, repeat, actions)
+    }
+
+    /// Return true only when the modal closes. Every event is otherwise
+    /// consumed. `actions` are the settings and text-field contexts'
+    /// actions for the key.
+    pub fn input_key_resolved(
+        &mut self,
+        key: &Key,
+        mods: ModifiersState,
+        repeat: bool,
+        actions: (Option<&str>, Option<&str>),
+    ) -> InputResult {
         let text_focus = matches!(
             self.focus,
             Focus::Editing(Editor {
@@ -354,35 +1194,137 @@ impl Panel {
                 ..
             })
         );
-        if text_focus
-            && (mods.control_key() || mods.super_key())
-            && matches!(key,Key::Character(text)if text.eq_ignore_ascii_case("v"))
-        {
+        if text_focus && actions.1 == Some("paste") {
             InputResult::Paste
-        } else if self.key(key, mods, repeat) {
-            InputResult::Close
+        } else if self.key_resolved(key, mods, repeat, actions) {
+            if std::mem::take(&mut self.open_config_requested) {
+                InputResult::OpenConfig
+            } else {
+                InputResult::Close
+            }
         } else {
             InputResult::Consumed
         }
     }
 
+    /// Handle a key under the default keymap (tests).
+    #[cfg(test)]
     pub fn key(&mut self, key: &Key, mods: ModifiersState, repeat: bool) -> bool {
-        if repeat && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
-            return false;
-        }
+        let actions = default_actions(key, mods, repeat);
+        self.key_resolved(key, mods, repeat, actions)
+    }
+
+    /// Handle a key. `action` is the settings context's action for it and
+    /// `text` the text-field context's; held Enter and Escape resolve to
+    /// neither. Key capture reads the raw key.
+    pub fn key_resolved(
+        &mut self,
+        key: &Key,
+        mods: ModifiersState,
+        repeat: bool,
+        (action, text): (Option<&str>, Option<&str>),
+    ) -> bool {
         let focus = std::mem::replace(&mut self.focus, Focus::Sections);
+        if !matches!(focus, Focus::Editing(_)) {
+            if action == Some("cancel") && !self.query.is_empty() {
+                self.query.clear();
+                self.scroll = 0;
+                self.search_row = 0;
+                self.focus = Focus::Sections;
+                return false;
+            }
+            if text == Some("delete_back") && !self.query.is_empty() {
+                self.query.pop();
+                self.scroll = 0;
+                self.search_row = 0;
+                self.focus = if self.is_searching() {
+                    Focus::Rows(0)
+                } else {
+                    Focus::Sections
+                };
+                return false;
+            }
+            if action.is_none() && !mods.control_key() && !mods.super_key() && !mods.alt_key() {
+                let typed: Option<String> = match key {
+                    Key::Character(value) => {
+                        let filtered: String =
+                            value.chars().filter(|ch| !ch.is_control()).collect();
+                        (!filtered.is_empty()).then_some(filtered)
+                    }
+                    Key::Named(NamedKey::Space) => Some(" ".into()),
+                    _ => None,
+                };
+                if let Some(typed) = typed {
+                    if self.query.len() + typed.len() <= 256 {
+                        self.query.push_str(&typed);
+                    }
+                    self.scroll = 0;
+                    self.search_row = 0;
+                    self.focus = if self.is_searching() {
+                        Focus::Rows(0)
+                    } else {
+                        Focus::Sections
+                    };
+                    return false;
+                }
+            }
+            if self.is_searching() {
+                let row = match focus {
+                    Focus::Rows(row) => row,
+                    _ => 0,
+                };
+                let row_count = self.row_count();
+                let clamped = row.min(row_count.saturating_sub(1));
+                self.search_row = clamped;
+                self.focus = Focus::Rows(clamped);
+                match action {
+                    Some("cancel") => {
+                        self.query.clear();
+                        self.scroll = 0;
+                        self.search_row = 0;
+                        self.focus = Focus::Sections;
+                    }
+                    Some("up") => {
+                        let next = clamped.saturating_sub(1);
+                        self.search_row = next;
+                        self.focus = Focus::Rows(next);
+                    }
+                    Some("down") => {
+                        let next = (clamped + 1).min(row_count.saturating_sub(1));
+                        self.search_row = next;
+                        self.focus = Focus::Rows(next);
+                    }
+                    Some(step @ ("left" | "right")) if self.pending.is_none() => {
+                        if let Some(index) = self.control_at(clamped) {
+                            self.step(index, step == "right");
+                        }
+                    }
+                    Some(how @ ("activate" | "edit")) if self.pending.is_none() => {
+                        if let Some(index) = self.control_at(clamped) {
+                            if how == "edit" || !self.controls[index].kind.cycles_on_enter() {
+                                self.edit(index);
+                            } else {
+                                self.cycle(index);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+        }
         match focus {
-            Focus::Sections => match key {
-                Key::Named(NamedKey::Escape) => return true,
-                Key::Named(NamedKey::ArrowLeft) => {
+            Focus::Sections => match action {
+                Some("cancel") => return true,
+                Some("left") => {
                     self.section = (self.section + Section::ALL.len() - 1) % Section::ALL.len();
                     self.scroll = 0;
                 }
-                Key::Named(NamedKey::ArrowRight) => {
+                Some("right") => {
                     self.section = (self.section + 1) % Section::ALL.len();
                     self.scroll = 0;
                 }
-                Key::Named(NamedKey::ArrowDown | NamedKey::Enter) => {
+                Some("down" | "activate" | "edit") => {
                     self.focus = Focus::Rows(
                         self.remembered[self.section].min(self.row_count().saturating_sub(1)),
                     )
@@ -392,19 +1334,19 @@ impl Panel {
             Focus::Rows(mut row) if Section::ALL[self.section] == Section::Plugins => {
                 row = row.min(self.row_count().saturating_sub(1));
                 self.focus = Focus::Rows(row);
-                match key {
-                    Key::Named(NamedKey::Escape) => self.focus = Focus::Sections,
-                    Key::Named(NamedKey::ArrowUp) => {
+                match action {
+                    Some("cancel") => self.focus = Focus::Sections,
+                    Some("up") => {
                         self.focus = if row == 0 {
                             Focus::Sections
                         } else {
                             Focus::Rows(row - 1)
                         }
                     }
-                    Key::Named(NamedKey::ArrowDown) => {
+                    Some("down") => {
                         self.focus = Focus::Rows((row + 1).min(self.row_count().saturating_sub(1)))
                     }
-                    Key::Named(NamedKey::Enter) if self.plugins.activate(row) => {
+                    Some("activate" | "edit") if self.plugins.activate(row) => {
                         self.focus = Focus::Rows(0);
                         self.scroll = 0;
                     }
@@ -415,31 +1357,35 @@ impl Panel {
                 }
             }
             Focus::Rows(mut row) => {
-                let indices = self.indices();
-                row = row.min(indices.len().saturating_sub(1));
+                let row_count = self.row_count();
+                row = row.min(row_count.saturating_sub(1));
                 self.focus = Focus::Rows(row);
-                match key {
-                    Key::Named(NamedKey::Escape) => self.focus = Focus::Sections,
-                    Key::Named(NamedKey::ArrowUp) => {
+                match action {
+                    Some("cancel") if self.stop_confirmation.take().is_some() => {}
+                    Some("cancel") => self.focus = Focus::Sections,
+                    Some("up") => {
                         self.focus = if row == 0 {
                             Focus::Sections
                         } else {
                             Focus::Rows(row - 1)
                         }
                     }
-                    Key::Named(NamedKey::ArrowDown) => {
-                        self.focus = Focus::Rows((row + 1).min(indices.len().saturating_sub(1)))
+                    Some("down") => {
+                        self.focus = Focus::Rows((row + 1).min(row_count.saturating_sub(1)))
                     }
-                    Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
-                        if self.pending.is_none() =>
-                    {
-                        if let Some(&index) = indices.get(row) {
-                            self.step(index, matches!(key, Key::Named(NamedKey::ArrowRight)));
+                    Some(step @ ("left" | "right")) if self.pending.is_none() => {
+                        if let Some(index) = self.control_at(row) {
+                            self.step(index, step == "right");
                         }
                     }
-                    Key::Named(NamedKey::Enter) if self.pending.is_none() => {
-                        if let Some(&index) = indices.get(row) {
-                            if mods.shift_key() || !self.controls[index].kind.cycles_on_enter() {
+                    Some(how @ ("activate" | "edit")) if self.pending.is_none() => {
+                        if self.open_config_row() == Some(row) {
+                            self.open_config_requested = true;
+                            return true;
+                        } else if let Some(action) = self.mux_action().filter(|_| row == 0) {
+                            self.activate_server(action);
+                        } else if let Some(index) = self.control_at(row) {
+                            if how == "edit" || !self.controls[index].kind.cycles_on_enter() {
                                 self.edit(index)
                             } else {
                                 self.cycle(index);
@@ -451,9 +1397,12 @@ impl Panel {
                 if let Focus::Rows(row) = self.focus {
                     self.remembered[self.section] = row;
                 }
+                if !matches!(self.focus, Focus::Rows(0)) {
+                    self.stop_confirmation = None;
+                }
             }
             Focus::Editing(mut editor) => {
-                self.editor_key(&mut editor, key, mods);
+                self.editor_key(&mut editor, key, mods, repeat, (action, text));
                 if !matches!(self.focus, Focus::Rows(_)) {
                     self.focus = Focus::Editing(editor);
                 }
@@ -673,6 +1622,20 @@ impl Panel {
     /// The watcher may legitimately coalesce several saves into a later snapshot.
     pub fn poll(&mut self) -> (bool, bool) {
         let mut changed = self.plugins.poll();
+        if let Some(StopConfirmation::Counting(receiver)) = &self.stop_confirmation {
+            match receiver.try_recv() {
+                Ok(Some(count)) => {
+                    self.stop_confirmation = Some(StopConfirmation::Ready(count));
+                    changed = true;
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.stop_confirmation = None;
+                    self.notice = "Could not count running sessions. Try again.".into();
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let editing_text = matches!(
             self.focus,
             Focus::Editing(Editor {
@@ -728,14 +1691,14 @@ impl Panel {
                         .durability_warning
                         .map(|warning| format!("Saved; durability warning: {warning}"))
                         .unwrap_or_else(|| "Saved. Live options reload automatically.".into());
-                    self.focus = Focus::Rows(self.remembered[self.section]);
+                    self.focus = self.restore_row_focus();
                     if self.refresh_pending {
                         self.refresh_pending = false;
                         self.refresh();
                         self.notice
                             .push_str(" Current file refreshed after a newer reload.");
                     }
-                    return (true, !self.config.settings_panel.unwrap_or(false));
+                    return (true, !self.config.settings_panel.unwrap_or(true));
                 }
                 Err(error) => {
                     self.notice = format!("Could not save: {error}");
@@ -793,6 +1756,9 @@ fn cycle_choice(choices: &[String], current: Option<&toml::Value>, right: bool) 
     };
     choices[next].clone().into()
 }
+/// The detail shown while a binding waits for a chord.
+const CAPTURE_HINT: &str = "Esc cancels. Enter and Escape bind with Ctrl, Alt or Super.";
+
 fn row_label<'a>(_command: &Command, label: &'a str) -> &'a str {
     label.split(':').next().unwrap_or(label)
 }
@@ -1001,27 +1967,66 @@ impl Panel {
         rows
     }
 
-    fn editor_key(&mut self, editor: &mut Editor, key: &Key, mods: ModifiersState) {
+    fn editor_key(
+        &mut self,
+        editor: &mut Editor,
+        key: &Key,
+        mods: ModifiersState,
+        repeat: bool,
+        (action, text_action): (Option<&str>, Option<&str>),
+    ) {
         let cursor = std::mem::replace(&mut editor.cursor, EditorFocus::Row(0));
         match cursor {
-            EditorFocus::Capture { row } => {
-                editor.cursor = EditorFocus::Capture { row };
+            EditorFocus::Capture { row, refused } => {
+                // Capture records the raw key. A held Enter or Escape is
+                // not a new press.
+                if repeat && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
+                    editor.cursor = EditorFocus::Capture { row, refused };
+                    return;
+                }
+                // Escape on its own cancels and leaves the binding as it was.
+                // With Ctrl, Alt or Super it is a chord like any other.
+                if matches!(key, Key::Named(NamedKey::Escape))
+                    && !(mods.control_key() || mods.alt_key() || mods.super_key())
+                {
+                    editor.cursor = EditorFocus::Row(row);
+                    return;
+                }
+                editor.cursor = EditorFocus::Capture { row, refused };
                 let spec = match key {
                     Key::Character(text) if text.chars().count() == 1 => {
                         Some(crate::keybind::KeySpec::Char(text.chars().next().unwrap()))
                     }
-                    Key::Named(named) => Some(crate::keybind::KeySpec::Named(*named)),
+                    Key::Named(named) => match crate::keybind::key_name(*named) {
+                        Some(name) => Some(crate::keybind::KeySpec::Named(name)),
+                        None if !crate::keys::is_modifier_only(*named) => {
+                            // A key with no chord name is refused rather than
+                            // bound as some other key.
+                            editor.cursor = EditorFocus::Capture {
+                                row,
+                                refused: Some(crate::keybind::UNNAMED_KEY.to_string()),
+                            };
+                            return;
+                        }
+                        None => None,
+                    },
                     _ => None,
                 };
                 if let Some(spec) = spec {
-                    let chord = crate::keybind::Chord {
-                        ctrl: mods.control_key(),
-                        shift: mods.shift_key(),
-                        alt: mods.alt_key(),
-                        super_key: mods.super_key(),
-                        key: spec,
-                    };
-                    if let Ok(chord) = crate::keybind::Chord::parse(&chord.to_string()) {
+                    let parsed = crate::keybind::capture_chord(
+                        spec,
+                        mods.control_key(),
+                        mods.shift_key(),
+                        mods.alt_key(),
+                        mods.super_key(),
+                    );
+                    if let Err(reason) = &parsed {
+                        editor.cursor = EditorFocus::Capture {
+                            row,
+                            refused: Some(reason.clone()),
+                        };
+                    }
+                    if let Ok(chord) = parsed {
                         if let Some(Command::Field(index)) = self
                             .editor_rows(editor)
                             .get(row)
@@ -1044,26 +2049,24 @@ impl Panel {
                 let mut chars: Vec<char> = text.chars().collect();
                 let mut finish = false;
                 let mut cancel = false;
-                match key {
-                    Key::Named(NamedKey::Escape) => cancel = true,
-                    Key::Named(NamedKey::Enter) => finish = true,
-                    Key::Named(NamedKey::ArrowLeft) => {
+                match (text_action, action) {
+                    (Some("caret_left"), _) => {
                         caret = caret.saturating_sub(1);
                         select_all = false;
                     }
-                    Key::Named(NamedKey::ArrowRight) => {
+                    (Some("caret_right"), _) => {
                         caret = (caret + 1).min(chars.len());
                         select_all = false;
                     }
-                    Key::Named(NamedKey::Home) => {
+                    (Some("line_start"), _) => {
                         caret = 0;
                         select_all = false;
                     }
-                    Key::Named(NamedKey::End) => {
+                    (Some("line_end"), _) => {
                         caret = chars.len();
                         select_all = false;
                     }
-                    Key::Named(NamedKey::Backspace) => {
+                    (Some("delete_back"), _) => {
                         if select_all {
                             chars.clear();
                             caret = 0;
@@ -1073,7 +2076,7 @@ impl Panel {
                             chars.remove(caret);
                         }
                     }
-                    Key::Named(NamedKey::Delete) => {
+                    (Some("delete_forward"), _) => {
                         if select_all {
                             chars.clear();
                             caret = 0;
@@ -1082,29 +2085,28 @@ impl Panel {
                             chars.remove(caret);
                         }
                     }
-                    Key::Character(value)
-                        if (mods.control_key() || mods.super_key())
-                            && value.eq_ignore_ascii_case("a") =>
-                    {
-                        select_all = true
-                    }
-                    Key::Character(value)
-                        if !mods.control_key() && !mods.super_key() && !mods.alt_key() =>
-                    {
-                        if select_all {
-                            chars.clear();
-                            caret = 0;
-                            select_all = false;
-                        }
-                        for ch in value.chars().filter(|ch| !ch.is_control()) {
-                            if chars.len() >= 4096 {
-                                break;
+                    (Some("select_all"), _) => select_all = true,
+                    (_, Some("cancel")) => cancel = true,
+                    (_, Some("activate" | "edit")) => finish = true,
+                    // Everything else types. Ctrl, Alt and Super never do.
+                    _ => {
+                        if let Key::Character(value) = key {
+                            if !mods.control_key() && !mods.super_key() && !mods.alt_key() {
+                                if select_all {
+                                    chars.clear();
+                                    caret = 0;
+                                    select_all = false;
+                                }
+                                for ch in value.chars().filter(|ch| !ch.is_control()) {
+                                    if chars.len() >= 4096 {
+                                        break;
+                                    }
+                                    chars.insert(caret, ch);
+                                    caret += 1;
+                                }
                             }
-                            chars.insert(caret, ch);
-                            caret += 1;
                         }
                     }
-                    _ => {}
                 }
                 text = chars.into_iter().collect();
                 if finish {
@@ -1135,30 +2137,24 @@ impl Panel {
                 let rows = self.editor_rows(editor);
                 row = row.min(rows.len().saturating_sub(1));
                 editor.cursor = EditorFocus::Row(row);
-                match key {
-                    Key::Named(NamedKey::Escape) => {
-                        self.focus = Focus::Rows(self.remembered[self.section]);
+                match action {
+                    Some("cancel") => {
+                        self.focus = self.restore_row_focus();
                         self.notice.clear();
                     }
-                    Key::Named(NamedKey::ArrowUp) => {
-                        editor.cursor = EditorFocus::Row(row.saturating_sub(1))
-                    }
-                    Key::Named(NamedKey::ArrowDown) => {
+                    Some("up") => editor.cursor = EditorFocus::Row(row.saturating_sub(1)),
+                    Some("down") => {
                         editor.cursor =
                             EditorFocus::Row((row + 1).min(rows.len().saturating_sub(1)))
                     }
-                    Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                    Some(step @ ("left" | "right")) => {
                         if let Some(Command::Field(index)) =
                             rows.get(row).map(|row| row.command.clone())
                         {
-                            self.step_draft(
-                                editor,
-                                index,
-                                matches!(key, Key::Named(NamedKey::ArrowRight)),
-                            );
+                            self.step_draft(editor, index, step == "right");
                         }
                     }
-                    Key::Named(NamedKey::Enter) if self.pending.is_none() => {
+                    Some("activate" | "edit") if self.pending.is_none() => {
                         if let Some(action) = rows.get(row).map(|row| row.command.clone()) {
                             self.editor_action(editor, row, action)
                         }
@@ -1202,7 +2198,7 @@ impl Panel {
         match action {
             Command::Field(_) | Command::RemoteField(_, _) | Command::Custom => {
                 if matches!(editor.draft, Draft::Binding(_)) {
-                    editor.cursor = EditorFocus::Capture { row };
+                    editor.cursor = EditorFocus::Capture { row, refused: None };
                 } else {
                     let text = self.editor_text(editor, &action);
                     editor.cursor = EditorFocus::Text {
@@ -1310,7 +2306,7 @@ impl Panel {
                 self.notice = "Reloaded; draft discarded".into();
             }
             Command::Cancel => {
-                self.focus = Focus::Rows(self.remembered[self.section]);
+                self.focus = self.restore_row_focus();
                 self.notice.clear();
             }
         }
@@ -1466,6 +2462,36 @@ fn prepare_entry(
     true
 }
 
+/// Live sessions, and the Spaces that own at least one of them.
+fn live_counts(snapshot: &prismattyc_mux::Snapshot) -> (usize, usize) {
+    let spaces = snapshot
+        .sessions
+        .iter()
+        .filter_map(|session| session.space_id.as_deref())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    (snapshot.sessions.len(), spaces)
+}
+
+fn counts_label(sessions: usize, spaces: usize) -> String {
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    format!(
+        "{} · {}",
+        plural(sessions, "session", "sessions"),
+        plural(spaces, "Space", "Spaces")
+    )
+}
+
+/// Counts from the host's background snapshot cache. It never connects on
+/// this thread; with the cache off, the counts stay hidden.
+fn host_live_counts(host: &crate::HostState) -> Option<(usize, usize)> {
+    (host.server == ServerState::Running)
+        .then(|| host.snapshot_client.as_deref()?.fresh())
+        .flatten()
+        .map(|snapshot| live_counts(&snapshot))
+}
+
 pub(super) fn open(host: &mut crate::HostState) {
     if !prepare_entry(
         host.session_prompt.is_some(),
@@ -1483,9 +2509,12 @@ pub(super) fn open(host: &mut crate::HostState) {
         }
     };
     panel.wake = host.ui_wake.clone();
+    panel.server_socket = crate::host_mux_socket();
+    panel.update_server(&host.server, host.server_busy);
+    panel.update_live(host_live_counts(host));
     panel
         .plugins
-        .bind(crate::host_mux_socket(), host.ui_wake.clone());
+        .bind(panel.server_socket.clone(), host.ui_wake.clone());
     panel.effective_font = host.font.primary_name().to_string();
     host.palette = None;
     host.theme_picker = None;
@@ -1509,6 +2538,16 @@ pub(super) fn open(host: &mut crate::HostState) {
     host.window.request_redraw();
 }
 
+pub(super) use plugins::Command as PluginsCommand;
+
+/// A palette command for the Plugins page: open it and run the command.
+pub(super) fn plugins_command(host: &mut crate::HostState, command: PluginsCommand) {
+    open_plugins(host);
+    if let Some(panel) = host.settings.as_mut() {
+        panel.plugins.command(command);
+    }
+}
+
 pub(super) fn open_plugins(host: &mut crate::HostState) {
     open(host);
     if let Some(panel) = host.settings.as_mut() {
@@ -1524,45 +2563,148 @@ pub(super) fn open_plugins(host: &mut crate::HostState) {
     }
 }
 
-pub(super) fn handle_key(host: &mut crate::HostState, event: &winit::event::KeyEvent) -> bool {
+pub(super) fn open_spaces(host: &mut crate::HostState) {
+    open(host);
+    if let Some(panel) = host.settings.as_mut() {
+        panel.section = Section::ALL
+            .iter()
+            .position(|section| *section == Section::Spaces)
+            .expect("spaces section");
+        panel.focus = Focus::Sections;
+        if let Some(menu) = host.context_menu.as_mut() {
+            menu.selected = panel.selected();
+        }
+    }
+}
+
+pub(super) fn select_section(host: &mut crate::HostState, section: usize) {
     let Some(panel) = host.settings.as_mut() else {
-        return false;
+        return;
     };
+    panel.select_section(section);
+    if let Some(menu) = host.context_menu.as_mut() {
+        menu.selected = panel.selected();
+    }
+    host.dirty = true;
+    host.window.request_redraw();
+}
+
+pub(super) fn activate(host: &mut crate::HostState, index: usize) -> Option<crate::Dispatch> {
+    let panel = host.settings.as_mut()?;
+    panel.activate(index);
+    let open_config = panel.take_open_config_request();
+    if open_config {
+        crate::close_context_menu(host);
+    } else if let Some(menu) = host.context_menu.as_mut() {
+        menu.selected = panel.selected();
+    }
+    follow_up(host);
+    host.dirty = true;
+    host.window.request_redraw();
+    Some(if open_config {
+        crate::Dispatch::OpenConfig
+    } else {
+        crate::Dispatch::Handled
+    })
+}
+
+pub(super) fn follow_up(host: &mut crate::HostState) {
+    let Some(panel) = host.settings.as_mut() else {
+        return;
+    };
+    if let Some(action) = panel.server_request.take() {
+        host.server_card_request = Some(action);
+    }
+    if panel.plugins.take_restart_request() {
+        crate::close_context_menu(host);
+        host.toast_update_action = Some(crate::update_flow::Action::StartOneConfirm);
+    }
+}
+
+/// Choose Restart now on the open Plug-ins page (the Linux window tests use this).
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn choose_plugin_restart(host: &mut crate::HostState) {
+    if let Some(panel) = host.settings.as_mut() {
+        panel.plugins.request_restart();
+    }
+}
+
+/// The settings and text-field actions for a key under the default keymap
+/// (tests).
+#[cfg(test)]
+fn default_actions(
+    key: &Key,
+    mods: ModifiersState,
+    repeat: bool,
+) -> (Option<&'static str>, Option<&'static str>) {
+    use crate::keybind::{default_overlay_action_with, Context, Fact, Facts};
+    let facts = Facts::default().with(Fact::Repeat, repeat);
+    (
+        default_overlay_action_with(Context::Settings, key, mods, facts),
+        default_overlay_action_with(Context::Text, key, mods, facts),
+    )
+}
+
+pub(super) fn handle_key(
+    host: &mut crate::HostState,
+    event: &winit::event::KeyEvent,
+) -> Option<crate::Dispatch> {
+    host.settings.as_ref()?;
     let logical = crate::palette::typed_character_key(
         &crate::overlay_key(event),
         &event.logical_key,
         event.text.as_deref(),
         host.modifiers,
     );
-    let close = match panel.input_key(&logical, host.modifiers, event.repeat) {
-        InputResult::Paste => {
-            if let Ok(text) =
-                arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text())
-            {
-                panel.paste(&text);
+    let actions = (
+        crate::overlay_action(host, crate::keybind::Context::Settings, event),
+        crate::text_action(host, event),
+    );
+    let panel = host.settings.as_mut()?;
+    let (close, dispatch) =
+        match panel.input_key_resolved(&logical, host.modifiers, event.repeat, actions) {
+            InputResult::Paste => {
+                if let Ok(text) =
+                    crate::clipboard_open::open().and_then(|mut clipboard| clipboard.get_text())
+                {
+                    panel.paste(&text);
+                }
+                (false, crate::Dispatch::Handled)
             }
-            false
-        }
-        InputResult::Close => true,
-        InputResult::Consumed => false,
-    };
+            InputResult::Close => (true, crate::Dispatch::Handled),
+            InputResult::OpenConfig => (true, crate::Dispatch::OpenConfig),
+            InputResult::Consumed => (false, crate::Dispatch::Handled),
+        };
     if close {
         crate::close_context_menu(host);
     } else if let Some(menu) = host.context_menu.as_mut() {
         menu.selected = panel.selected();
     }
+    follow_up(host);
     host.dirty = true;
     host.window.request_redraw();
-    true
+    Some(dispatch)
 }
 
 pub(super) fn poll(host: &mut crate::HostState) {
+    // Clone the cached snapshot only while the Multiplexer page is showing.
+    let live = host
+        .settings
+        .as_ref()
+        .is_some_and(Panel::on_mux)
+        .then(|| host_live_counts(host))
+        .flatten();
     let Some(panel) = host.settings.as_mut() else {
         return;
     };
     let font_changed = panel.effective_font != host.font.primary_name();
     if font_changed {
         panel.effective_font = host.font.primary_name().to_string();
+    }
+    let mut server_changed = panel.update_server(&host.server, host.server_busy);
+    server_changed |= panel.update_live(live);
+    if server_changed {
+        host.palette_layout = None;
     }
     let (changed, disabled) = panel.poll();
     if disabled {
@@ -1573,7 +2715,7 @@ pub(super) fn poll(host: &mut crate::HostState) {
     if let Some(menu) = host.context_menu.as_mut() {
         menu.selected = panel.selected();
     }
-    if changed || font_changed {
+    if changed || font_changed || server_changed {
         host.dirty = true;
         host.window.request_redraw();
     }
@@ -1581,3 +2723,52 @@ pub(super) fn poll(host: &mut crate::HostState) {
 
 #[cfg(test)]
 mod tests;
+
+fn format_toml_value(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(text) => text.clone(),
+        toml::Value::Float(num) => {
+            let rounded = (*num * 10_000.0).round() / 10_000.0;
+            if rounded.fract() == 0.0 {
+                format!("{rounded:.1}")
+            } else {
+                format!("{rounded}")
+            }
+        }
+        toml::Value::Array(items) => format!("{} entries", items.len()),
+        other => other.to_string(),
+    }
+}
+
+fn format_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+fn theme_color_for_key(theme: &crate::theme::Theme, key: &str) -> Option<[u8; 3]> {
+    match key.strip_prefix("theme_overrides.")? {
+        "default_fg" => Some(theme.default_fg),
+        "default_bg" => Some(theme.default_bg),
+        "chrome_fg" => Some(theme.chrome_fg),
+        "chrome_bg" => Some(theme.chrome_bg),
+        "tab_active_bg" => Some(theme.tab_active_bg),
+        "pane_backdrop" => Some(theme.pane_backdrop),
+        "pane_border" => Some(theme.pane_border),
+        "overlay_bg" => Some(theme.overlay_bg),
+        "unseen_badge" => Some(theme.unseen_badge),
+        "mail_letter" => Some(theme.mail_letter),
+        "active_badge" => Some(theme.active_badge),
+        "attention_badge" => Some(theme.attention_badge),
+        _ => None,
+    }
+}

@@ -28,6 +28,10 @@ pub(crate) struct SavedPane {
     pub spawn: SpawnSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
+    /// What the pane's program reported it should be resumed as (OSC 7577).
+    /// Preferred over `resume_command` when it may be resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_record: Option<crate::program_resume::ResumeRecord>,
     #[serde(skip)]
     observed_pid: Option<u32>,
 }
@@ -57,6 +61,11 @@ pub struct Workspace {
     pub(crate) next_ids: NextIds,
     pub(crate) sessions: Vec<SavedSession>,
     pub view: Option<AttachTabsFile>,
+    /// Set only by [`Workspace::for_update`]: the user agreed to relaunch the
+    /// saved commands, so the next restore runs them whatever
+    /// `space_open_runs_commands` says. Cleared by [`Workspace::checkpoint`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resume_commands: bool,
 }
 
 pub fn path(socket: &Path) -> PathBuf {
@@ -93,16 +102,29 @@ pub(crate) fn socket_key(socket: &Path) -> String {
     )
 }
 
+/// The saved-workspace version this build writes.
+pub const WORKSPACE_VERSION: u32 = 1;
+
+/// The versions this build restores. A server of the previous protocol
+/// generation saves the workspace a live update falls back to, so a change
+/// to the file keeps the previous version here, with its reader, until that
+/// generation is left behind.
+pub const READABLE_WORKSPACE_VERSIONS: &[u32] = &[WORKSPACE_VERSION];
+
 pub fn load(socket: &Path) -> Result<Option<Workspace>> {
-    let path = path(socket);
-    let bytes = match std::fs::read(&path) {
+    load_from(&path(socket))
+}
+
+/// [`load`] for a saved workspace file named directly.
+pub fn load_from(path: &Path) -> Result<Option<Workspace>> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("read saved workspace"),
     };
     let saved: Workspace = serde_json::from_slice(&bytes).context("parse saved workspace")?;
     ensure!(
-        saved.version == 1,
+        READABLE_WORKSPACE_VERSIONS.contains(&saved.version),
         "unsupported workspace version {}",
         saved.version
     );
@@ -151,7 +173,7 @@ impl Workspace {
             .space_open_runs_commands
             .unwrap_or_default();
         let mut saved = Self {
-            version: 1,
+            version: WORKSPACE_VERSION,
             next_ids: NextIds {
                 session: 1,
                 window: 1,
@@ -159,6 +181,7 @@ impl Workspace {
             },
             sessions: Vec::new(),
             view: None,
+            resume_commands: false,
         };
         let mut names = HashMap::new();
         let mut latest = None;
@@ -193,6 +216,7 @@ impl Workspace {
                             .as_ref()
                             .filter(|c| run && !c.trim().is_empty())
                             .cloned(),
+                        resume_record: None,
                         observed_pid: None,
                     });
                     LayoutSnapshot::Leaf { pane_id: id }
@@ -309,7 +333,70 @@ impl Workspace {
     }
 
     pub(crate) fn capture(plane: &ControlPlane, next_ids: NextIds) -> Result<Self> {
-        let snapshot = plane.snapshot()?;
+        Self::from_snapshot(plane.snapshot()?, next_ids)
+    }
+
+    /// The workspace a consented update restores: the running daemon's
+    /// sessions, windows, splits, pane IDs, Space ownership and environment,
+    /// read from its snapshot before it stops. Each pane restarts in the
+    /// default shell in its current directory and then runs what it was
+    /// running: an interactive shell's foreground command, or the pane's own
+    /// launch command (agents resume without their startup prompt).
+    pub fn for_update(snapshot: crate::Snapshot, view: Option<AttachTabsFile>) -> Result<Self> {
+        let next_ids = NextIds {
+            session: snapshot.sessions.iter().map(|s| s.id).max().unwrap_or(0) + 1,
+            window: snapshot
+                .sessions
+                .iter()
+                .flat_map(|s| &s.windows)
+                .map(|w| w.id)
+                .max()
+                .unwrap_or(0)
+                + 1,
+            pane: snapshot
+                .sessions
+                .iter()
+                .flat_map(|s| &s.windows)
+                .flat_map(|w| &w.panes)
+                .map(|p| p.id)
+                .max()
+                .unwrap_or(0)
+                + 1,
+        };
+        let mut saved = Self::from_snapshot(snapshot, next_ids)?;
+        for pane in saved
+            .sessions
+            .iter_mut()
+            .flat_map(|s| &mut s.windows)
+            .flat_map(|w| &mut w.panes)
+        {
+            let pid = pane.observed_pid;
+            if let Some(cwd) = pid
+                .and_then(crate::procinfo::cwd_of)
+                .filter(|p| p.is_absolute())
+            {
+                pane.spawn.cwd = Some(cwd);
+            }
+            pane.resume_command = if crate::procinfo::interactive_shell(&pane.spawn) {
+                pid.and_then(crate::procinfo::live_foreground_command)
+            } else {
+                let command = crate::procinfo::replay_spawn_command(&pane.spawn, pid);
+                let mut shell = crate::platform::default_shell_command();
+                pane.spawn.program = shell.remove(0);
+                pane.spawn.argv = shell;
+                command
+            }
+            .filter(|command| !command.trim().is_empty());
+            if let Ok(path) = std::env::var("PATH") {
+                pane.spawn.env.entry("PATH".into()).or_insert(path);
+            }
+        }
+        saved.view = view;
+        saved.resume_commands = true;
+        Ok(saved)
+    }
+
+    fn from_snapshot(snapshot: crate::Snapshot, next_ids: NextIds) -> Result<Self> {
         let mut sessions = Vec::new();
         for session in snapshot.sessions {
             let mut windows = Vec::new();
@@ -326,6 +413,7 @@ impl Workspace {
                                 .spawn
                                 .context("workspace pane has no spawn specification")?,
                             resume_command: None,
+                            resume_record: pane.resume,
                             observed_pid: pane.child_pid,
                         })
                     })
@@ -348,14 +436,28 @@ impl Workspace {
             });
         }
         Ok(Self {
-            version: 1,
+            version: WORKSPACE_VERSION,
             next_ids,
             sessions,
             view: None,
+            resume_commands: false,
         })
     }
 
     pub fn restore(&self, socket: &Path) -> Result<ControlPlane> {
+        let (mut plane, commands) = self.restore_plane(socket)?;
+        for (pane_id, command) in commands {
+            plane.resume_workspace_command(pane_id, &command)?;
+        }
+        Ok(plane)
+    }
+
+    /// Sessions this workspace restores.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn restore_plane(&self, socket: &Path) -> Result<(ControlPlane, Vec<(u64, String)>)> {
         let domain = Domain::from_workspace(self)?;
         let bounds = self
             .sessions
@@ -384,14 +486,81 @@ impl Workspace {
         // Replay into the original interactive shell. Its launch spec stays
         // unchanged across checkpoints, and the shell remains after the job
         // exits. Replacing argv with -c would permanently bake in old jobs.
-        for (session, pane) in panes {
-            let resume = policy == crate::SpaceOpenRunsCommands::All
+        let commands = self.resume_commands(&mut plane, policy, |_| true);
+        Ok((plane, commands))
+    }
+
+    /// The resume command for each pane `wanted` picks, by the pane's OSC 7577
+    /// record or its saved command, as the restore policy allows.
+    pub(crate) fn resume_commands(
+        &self,
+        plane: &mut ControlPlane,
+        policy: crate::SpaceOpenRunsCommands,
+        wanted: impl Fn(u64) -> bool,
+    ) -> Vec<(u64, String)> {
+        let panes = self.sessions.iter().flat_map(|s| {
+            s.windows
+                .iter()
+                .flat_map(move |w| w.panes.iter().map(move |p| (s, p)))
+        });
+        let mut commands = Vec::new();
+        let resume_policy = crate::program_resume::policy();
+        for (session, pane) in panes.filter(|(_, pane)| wanted(pane.id)) {
+            let resume = self.resume_commands
+                || policy == crate::SpaceOpenRunsCommands::All
                 || (policy == crate::SpaceOpenRunsCommands::Agents && session.agent_id.is_some());
+            if let Some(record) = pane.resume_record.clone() {
+                // The pane's shell resumes with the PATH it is given here.
+                let path = pane
+                    .spawn
+                    .env
+                    .get("PATH")
+                    .map(std::ffi::OsString::from)
+                    .or_else(|| std::env::var_os("PATH"));
+                let decision = crate::program_resume::restore_decision(
+                    &record,
+                    resume_policy,
+                    resume_policy.enabled(),
+                    crate::program_resume::server_uid(),
+                    |program| program.canonicalize().ok(),
+                    |name| crate::program_resume::resolve_on_path(name, path.as_deref()),
+                    Path::is_dir,
+                );
+                if let (true, Err(reason)) = (resume, &decision) {
+                    eprintln!(
+                        "pmuxd: pane {}: not resuming {}: {reason}",
+                        pane.id,
+                        record.display()
+                    );
+                }
+                let verified = decision.as_ref().ok().filter(|_| resume).cloned();
+                let reason = decision.err().filter(|_| resume);
+                if let Some(command) = plane.restore_resume(pane.id, record, verified, reason) {
+                    commands.push((pane.id, command));
+                    continue;
+                }
+            }
             if let Some(command) = pane.resume_command.as_ref().filter(|_| resume) {
-                plane.resume_workspace_command(pane.id, command)?;
+                commands.push((pane.id, command.clone()));
             }
         }
-        Ok(plane)
+        commands
+    }
+
+    pub fn resume_panes(
+        plane: &std::sync::Arc<std::sync::Mutex<ControlPlane>>,
+        commands: &[(u64, String)],
+    ) -> Result<()> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let mut guard = plane
+            .lock()
+            .map_err(|_| anyhow::anyhow!("control plane mutex poisoned"))?;
+        for (pane_id, command) in commands {
+            guard.resume_workspace_command(*pane_id, command)?;
+        }
+        Ok(())
     }
 
     fn refresh_process_metadata(&mut self) -> Result<()> {
@@ -400,7 +569,8 @@ impl Workspace {
             .space_open_runs_commands
             .unwrap_or_default();
         for session in &mut self.sessions {
-            let resume = policy == SpaceOpenRunsCommands::All
+            let resume = self.resume_commands
+                || policy == SpaceOpenRunsCommands::All
                 || (policy == SpaceOpenRunsCommands::Agents && session.agent_id.is_some());
             for pane in session.windows.iter_mut().flat_map(|w| &mut w.panes) {
                 let Some(pid) = pane.observed_pid else {
@@ -409,10 +579,18 @@ impl Workspace {
                 if let Some(cwd) = crate::procinfo::cwd_of(pid).filter(|p| p.is_absolute()) {
                     pane.spawn.cwd = Some(cwd);
                 }
-                // Explicit launch commands already have a complete argv.
-                // Only an interactive shell needs its foreground job resumed.
-                if resume && crate::procinfo::interactive_shell(&pane.spawn) {
-                    pane.resume_command = crate::procinfo::live_foreground_command(pid);
+                if resume {
+                    if crate::procinfo::interactive_shell(&pane.spawn) {
+                        pane.resume_command = crate::procinfo::live_foreground_command(pid);
+                    } else if crate::procinfo::spawn_needs_resume_rewrite(&pane.spawn, pid) {
+                        pane.resume_command =
+                            crate::procinfo::replay_spawn_command(&pane.spawn, Some(pid));
+                        let mut shell = crate::platform::default_shell_command();
+                        if !shell.is_empty() {
+                            pane.spawn.program = shell.remove(0);
+                            pane.spawn.argv = shell;
+                        }
+                    }
                 }
                 if let Ok(path) = std::env::var("PATH") {
                     pane.spawn.env.entry("PATH".into()).or_insert(path);
@@ -422,8 +600,38 @@ impl Workspace {
         Ok(())
     }
 
+    /// Write the restored workspace back. A consent to relaunch commands
+    /// applies to one restore only, so the written copy drops it.
     pub fn checkpoint(&self, socket: &Path) -> Result<()> {
+        if self.resume_commands {
+            let mut once = self.clone();
+            once.resume_commands = false;
+            return once.save(socket);
+        }
         self.save(socket)
+    }
+
+    /// Replace the saved workspace with this one, for the next daemon start.
+    pub fn write(&self, socket: &Path) -> Result<()> {
+        self.save(socket)
+    }
+
+    /// Session names, in order.
+    pub fn session_names(&self) -> Vec<String> {
+        self.sessions.iter().map(|s| s.name.clone()).collect()
+    }
+
+    /// The saved sessions' ids and their panes' ids, as the server knew them.
+    pub fn session_and_pane_ids(&self) -> (Vec<u64>, Vec<u64>) {
+        let sessions = self.sessions.iter().map(|s| s.id).collect();
+        let panes = self
+            .sessions
+            .iter()
+            .flat_map(|s| &s.windows)
+            .flat_map(|w| &w.panes)
+            .map(|p| p.id)
+            .collect();
+        (sessions, panes)
     }
 
     fn save(&self, socket: &Path) -> Result<()> {
@@ -441,7 +649,11 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     crate::platform::set_mode(parent, 0o700)?;
     #[cfg(windows)]
     crate::platform::require_private_directory(parent)?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    // Writers in one process (the checkpointer and a save on demand) each
+    // get their own temporary file, so one rename never takes the other's.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_extension(format!("tmp-{}-{write}", std::process::id()));
     let result = (|| -> Result<()> {
         let mut file = crate::platform::private_options()
             .write(true)
@@ -461,6 +673,56 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+/// Write the running plane's workspace now, as a checkpoint would, whatever
+/// the checkpoint setting. Used when the system ends the daemon, and when a
+/// live update commits. Returns the number of sessions saved.
+pub fn save_now(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
+    let (mut saved, generation) = snapshot(plane)?;
+    saved.refresh_process_metadata()?;
+    saved.view = crate::attach_tabs::load(&crate::attach_tabs::layout_path_from_socket(socket));
+    // A newer snapshot already written holds at least this state.
+    write_if_newest(
+        &path(socket),
+        generation,
+        serde_json::to_string_pretty(&saved)?.as_bytes(),
+    )?;
+    Ok(saved.sessions.len())
+}
+
+/// Snapshots of running planes, counted in the order they were taken.
+static SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The newest snapshot written to each workspace file by this process.
+static WRITTEN: Mutex<std::collections::BTreeMap<PathBuf, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The plane's workspace and its generation. The generation is taken under
+/// the plane lock, so a later generation never holds an older state.
+fn snapshot(plane: &Arc<Mutex<ControlPlane>>) -> Result<(Workspace, u64)> {
+    let plane = plane
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let saved = plane.saved_workspace()?;
+    let generation = SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    Ok((saved, generation))
+}
+
+/// Write `bytes`, the snapshot of `generation`, to `path` unless a newer
+/// snapshot was written there first. Saves serialize and write outside the
+/// plane lock, so the checkpointer and a save on demand can finish in either
+/// order; this keeps the newest state. Returns whether it wrote. Writes to
+/// the file are serialized here, never under the plane lock.
+fn write_if_newest(path: &Path, generation: u64, bytes: &[u8]) -> Result<bool> {
+    let mut written = WRITTEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if written.get(path).is_some_and(|&newest| newest > generation) {
+        return Ok(false);
+    }
+    write_private(path, bytes)?;
+    written.insert(path.to_owned(), generation);
+    Ok(true)
+}
+
 /// The worker copies metadata under the plane lock, then serializes and writes
 /// outside it. No filesystem work is added to the render or PTY drain paths.
 pub struct Checkpointer {
@@ -468,34 +730,143 @@ pub struct Checkpointer {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Whether the saved workspace was written at or after `since`.
+pub fn written_since(socket: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::metadata(path(socket))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| modified >= since)
+}
+
+/// Move the saved workspace out of the way so the next start does not
+/// restore it, and keep it beside the checkpoint for the user. Returns where
+/// it went, or `None` when there was none.
+pub fn set_aside(socket: &Path) -> Result<Option<PathBuf>> {
+    let current = path(socket);
+    if !current.is_file() {
+        return Ok(None);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let kept = current.with_file_name(format!("workspace-set-aside-{stamp}.json"));
+    std::fs::rename(&current, &kept)?;
+    Ok(Some(kept))
+}
+
+/// Set by the supervisor on the daemon it starts. The daemon takes it out of
+/// its own environment at once, so pane programs and servers started from a
+/// pane never inherit it, and puts it back only for a live update's successor.
+pub const SUPERVISED_ENV: &str = "PRISMATTYC_SUPERVISED";
+/// [`SUPERVISED_ENV`] for a daemon that keeps and restores its workspace.
+pub const SUPERVISED: &str = "1";
+/// [`SUPERVISED_ENV`] for a daemon that must start without the saved
+/// workspace: the one before it never kept that workspace current.
+pub const SUPERVISED_FRESH: &str = "fresh";
+
+/// How the supervisor started this daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supervised {
+    /// Not by a supervisor.
+    No,
+    /// Checkpoints whatever start at login says and restores at start.
+    Yes,
+    /// Checkpoints, but starts fresh: the saved workspace is out of date.
+    Fresh,
+}
+
+impl Supervised {
+    pub fn checkpoints(self) -> bool {
+        self != Self::No
+    }
+
+    /// Whether this daemon restores the saved workspace at start, given what
+    /// it was asked for. A fresh start never restores, whatever else says so.
+    pub fn restores(self, asked: bool, login_enabled: bool) -> bool {
+        match self {
+            Self::Fresh => false,
+            Self::Yes => true,
+            Self::No => asked || login_enabled,
+        }
+    }
+
+    fn parse(value: Option<&std::ffi::OsStr>) -> Self {
+        match value.and_then(std::ffi::OsStr::to_str) {
+            Some(SUPERVISED) => Self::Yes,
+            Some(SUPERVISED_FRESH) => Self::Fresh,
+            _ => Self::No,
+        }
+    }
+}
+
+/// How the supervisor started this daemon. Clears the mark from the
+/// environment; call once, before anything is spawned.
+pub fn take_supervised_mark() -> Supervised {
+    let mark = Supervised::parse(std::env::var_os(SUPERVISED_ENV).as_deref());
+    std::env::remove_var(SUPERVISED_ENV);
+    mark
+}
+
+/// Hand the mark to a live update's successor, which inherits this
+/// process's environment. The successor takes over running panes and does not
+/// restore, so it only needs to keep checkpointing.
+pub fn restore_supervised_mark(mark: Supervised) {
+    if mark.checkpoints() {
+        std::env::set_var(SUPERVISED_ENV, SUPERVISED);
+    }
+}
+
 impl Checkpointer {
-    pub fn start(plane: Arc<Mutex<ControlPlane>>, socket: PathBuf) -> Result<Self> {
+    /// Checkpoint once a second, and once right away. A daemon its supervisor
+    /// started always checkpoints, so a crash restart can bring its sessions
+    /// back; otherwise only while start at login and restore workspace is on.
+    pub fn start(
+        plane: Arc<Mutex<ControlPlane>>,
+        socket: PathBuf,
+        supervised: Supervised,
+    ) -> Result<Self> {
         let (stop, receiver) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("pmux-workspace".into())
             .spawn(move || {
                 let mut previous = String::new();
+                // The first pass runs at once: a crash in the first second
+                // must not leave an older saved workspace to be restored.
+                let mut first = true;
                 loop {
-                    let done = !matches!(
-                        receiver.recv_timeout(Duration::from_secs(1)),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                    );
+                    let done = if std::mem::take(&mut first) {
+                        false
+                    } else {
+                        !matches!(
+                            receiver.recv_timeout(Duration::from_secs(1)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        )
+                    };
                     let result = (|| -> Result<()> {
-                        if !crate::login::enabled(&socket)? {
+                        if !supervised.checkpoints() && !crate::login::enabled(&socket)? {
                             return Ok(());
                         }
-                        let mut saved = plane
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .saved_workspace()?;
+                        let (mut saved, generation) = snapshot(&plane)?;
                         saved.refresh_process_metadata()?;
                         saved.view = crate::attach_tabs::load(
                             &crate::attach_tabs::layout_path_from_socket(&socket),
                         );
                         let bytes = serde_json::to_string(&saved)?;
                         if previous != bytes {
-                            saved.save(&socket)?;
+                            let pretty = serde_json::to_string_pretty(&saved)?;
+                            if !write_if_newest(&path(&socket), generation, pretty.as_bytes())? {
+                                // A save on demand wrote a newer state.
+                                return Ok(());
+                            }
                             previous = bytes;
+                            // A rolling copy at most every 15 minutes, on
+                            // this thread, so layouts from earlier stay.
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |since| since.as_secs());
+                            if let Err(error) = crate::workspace_snapshots::maybe_take(&socket, now)
+                            {
+                                eprintln!("pmuxd: workspace snapshot failed: {error:#}");
+                            }
                         }
                         Ok(())
                     })();
@@ -526,6 +897,150 @@ impl Drop for Checkpointer {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn private_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pmux-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn an_older_snapshot_that_finishes_last_never_replaces_a_newer_one() {
+        // The checkpointer took its snapshot (generation 1), then a live
+        // update's commit took and wrote a newer one (generation 2) before
+        // the checkpointer's write came.
+        let dir = private_dir("save-order");
+        let path = dir.join("workspace.json");
+        assert!(write_if_newest(&path, 2, b"newer").unwrap());
+        assert!(!write_if_newest(&path, 1, b"older").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        // A snapshot taken after that is written.
+        assert!(write_if_newest(&path, 3, b"newest").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"newest");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_writers_in_one_process_both_write_the_workspace() {
+        // The checkpointer and a save on demand (an update's commit) can
+        // write the same file at once from two threads.
+        let dir = std::env::temp_dir().join(format!(
+            "pmux-write-private-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("workspace.json");
+        let writers: Vec<_> = (0..2u8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        write_private(&path, &[b'0' + writer; 4096])?;
+                    }
+                    anyhow::Ok(())
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        let written = std::fs::read(&path).unwrap();
+        assert!(written == [b'0'; 4096] || written == [b'1'; 4096]);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["workspace.json"], "temporary files were left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_start_never_restores_and_still_checkpoints() {
+        use std::ffi::OsStr;
+        assert_eq!(Supervised::parse(Some(OsStr::new("1"))), Supervised::Yes);
+        assert_eq!(
+            Supervised::parse(Some(OsStr::new("fresh"))),
+            Supervised::Fresh
+        );
+        assert_eq!(Supervised::parse(Some(OsStr::new("yes"))), Supervised::No);
+        assert_eq!(Supervised::parse(None), Supervised::No);
+        for (asked, login) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(!Supervised::Fresh.restores(asked, login), "{asked} {login}");
+            assert!(Supervised::Yes.restores(asked, login));
+            assert_eq!(Supervised::No.restores(asked, login), asked || login);
+        }
+        assert!(Supervised::Fresh.checkpoints() && Supervised::Yes.checkpoints());
+        assert!(!Supervised::No.checkpoints());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_unbound_record_falls_back_to_the_inspected_command_and_says_why() {
+        let uid = crate::program_resume::server_uid().unwrap();
+        let saved: Workspace = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "next_ids": {"session": 2, "window": 2, "pane": 2},
+            "sessions": [{
+                "id": 1, "name": "resume", "agent_id": null, "space_id": null,
+                "windows": [{
+                    "id": 1, "title": "w",
+                    "bounds": {"window_id": 1, "cols": 80, "rows": 24},
+                    "layout": {"kind": "leaf", "pane_id": 1},
+                    "sync_input": false,
+                    "panes": [{
+                        "id": 1, "title": "", "title_pinned": false,
+                        "spawn": {"program": "/bin/sh", "argv": ["-c", "exec sleep 30"], "cwd": null, "env": {}},
+                        "resume_command": "echo fallback",
+                        "resume_record": {
+                            "argv": ["nvim", "-c", "!touch /tmp/owned"],
+                            "reported_at": 1,
+                            "uid": uid,
+                            "owner_exe": "/bin/sh"
+                        }
+                    }]
+                }]
+            }],
+            "view": null,
+            "resume_commands": true
+        }))
+        .unwrap();
+        crate::program_resume::TEST_PMUX
+            .with(|path| *path.borrow_mut() = Some(PathBuf::from("/opt/pmux")));
+        // A real `nvim` on the resume PATH, so only the binding can refuse it.
+        let bin = std::env::temp_dir().join(format!("resume-ws-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("nvim"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            bin.join("nvim"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let mut saved = saved;
+        saved.sessions[0].windows[0].panes[0]
+            .spawn
+            .env
+            .insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+        let socket = std::env::temp_dir().join(format!("rs-{}.sock", std::process::id()));
+        let (plane, commands) = saved.restore_plane(&socket).unwrap();
+        assert_eq!(commands, [(1, "echo fallback".to_string())]);
+        let snapshot = plane.snapshot().unwrap();
+        let record = snapshot.sessions[0].windows[0].panes[0]
+            .resume
+            .clone()
+            .expect("the record stays visible");
+        assert_eq!(
+            record.not_resumed.as_deref(),
+            Some(crate::program_resume::UNBOUND)
+        );
+    }
 
     #[test]
     fn socket_key_survives_runtime_directory_loss_and_symlink_aliases() {

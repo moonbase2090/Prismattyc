@@ -187,7 +187,7 @@ pub fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-/// How the host applies this file (PT-213). Missing / `add` keeps today's
+/// How the host applies this file. Missing / `add` keeps today's
 /// merge: attached sessions absent from the file stay. `switch` detaches
 /// those host panes; the mux sessions stay alive in pmuxd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -219,7 +219,7 @@ pub struct AttachTabsFile {
     /// session of `active_tab`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_session: Option<String>,
-    /// Saved space this arrangement came from (PT-91). `pmux space open`
+    /// Saved space this arrangement came from. `pmux space open`
     /// writes it; the host keeps it across its own rewrites so the spaces
     /// rail knows which chip is current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -405,7 +405,7 @@ pub fn regroup_diff(live: &[(String, Vec<String>)], file: &AttachTabsFile) -> Re
     diff
 }
 
-/// One-line stdout after `pmux space open` writes the cache (PT-213).
+/// One-line stdout after `pmux space open` writes the cache.
 #[must_use]
 pub fn space_open_report(
     mode: AttachTabsMode,
@@ -437,7 +437,7 @@ pub fn space_open_report(
     }
 }
 
-/// Warn when a no-list `space save` would fold more than one space (PT-213).
+/// Warn when a no-list `space save` would fold more than one space.
 ///
 /// The live window is the source of truth. Two space files that share the
 /// same seats do not warn. Warn when a live attached session is not a
@@ -563,7 +563,7 @@ pub fn cache_sessions_in_tab_order(
     out
 }
 
-/// Place a host seat in the attach-tabs cache (PT-306).
+/// Place a host seat in the attach-tabs cache.
 ///
 /// A missing or empty cache becomes one tab named `title`. An existing
 /// session is focused. A new session joins the active tab so a bare host

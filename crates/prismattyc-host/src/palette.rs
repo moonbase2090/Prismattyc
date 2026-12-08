@@ -1,4 +1,4 @@
-//! Pure command-palette state and keyboard behavior (PT-92, direction C):
+//! Pure command-palette state and keyboard behavior (design direction C):
 //! a query row, filter chips, a RECENT section, a MATCHES section, and a
 //! detail box for the selected row. No pixels here; `raster.rs` paints the
 //! [`PaletteView`] this module builds.
@@ -59,12 +59,21 @@ impl PaletteEntry {
         }
     }
 
-    /// Name column text.
+    /// Raw `snake_case` action identifier or collapsed family pattern.
     pub fn name(self) -> String {
         match self {
             PaletteEntry::Action(action) => action.name(),
             PaletteEntry::SelectTabFamily => "select_tab_1…9".into(),
             PaletteEntry::LayoutFamily => "layout_2…9".into(),
+        }
+    }
+
+    /// Human-readable display title for the name column and detail box.
+    pub fn title(self) -> String {
+        match self {
+            PaletteEntry::Action(action) => action.title(),
+            PaletteEntry::SelectTabFamily => "Select tab 1…9".into(),
+            PaletteEntry::LayoutFamily => "Layout 2…9".into(),
         }
     }
 
@@ -111,10 +120,11 @@ impl PaletteEntry {
     }
 
     /// Chord column: aliases joined by ` · `; families show the digit range.
+    /// Empty when unbound so the shortcut column stays blank.
     pub fn chord_label(self, keymap: &KeyMap) -> String {
         let label = keymap.palette_label(self.representative());
         if label.is_empty() {
-            return "unbound".into();
+            return String::new();
         }
         match self {
             PaletteEntry::Action(_) => label,
@@ -154,6 +164,21 @@ fn digit_range(label: &str, first: char) -> String {
     out
 }
 
+/// Visual affordance painted on the right side of a settings row in place of
+/// a bare verb label (`Cycle` / `Enter`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowControl {
+    /// Compact ON / OFF toggle pill for boolean settings.
+    Toggle { on: bool },
+    /// Segmented choice pill (e.g. `bars | sidebar`) with the active option highlighted.
+    Segmented {
+        options: Vec<String>,
+        active: Option<usize>,
+    },
+    /// Compact numeric stepper (`− value +`) for integer, float, and chip-width settings.
+    Stepper { value: String },
+}
+
 /// One row displayed by the command palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteRow {
@@ -162,16 +187,57 @@ pub struct PaletteRow {
     pub describe: String,
     pub chord_label: String,
     pub full_width: bool,
+    /// Actions are focusable. Detail and status lines are information only:
+    /// they are painted but never selected, hovered or chosen.
+    pub kind: RowKind,
+    /// Optional color swatches (1 for a single color, 2 for a fg/bg pair)
+    /// painted at the start of the middle value column.
+    pub swatches: [Option<[u8; 3]>; 2],
+    /// Optional visual control affordance painted on the right side of the row.
+    pub control: Option<RowControl>,
+}
+
+/// What a palette row is. Only [`RowKind::Action`] takes focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowKind {
+    #[default]
+    Action,
+    /// A label and value, or a line of explanation, in the details block.
+    Detail,
+    /// A status badge with its tone. The row name is the badge text and the
+    /// description is the muted line beside it.
+    Status(StatusTone),
+}
+
+impl RowKind {
+    #[must_use]
+    pub fn focusable(self) -> bool {
+        matches!(self, RowKind::Action)
+    }
+}
+
+/// Tone of a status badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    /// Up to date, restarted.
+    Good,
+    /// Update available, restart postponed.
+    Notice,
+    /// The operation failed.
+    Failed,
 }
 
 impl PaletteRow {
     fn new(entry: PaletteEntry, keymap: &KeyMap) -> Self {
         PaletteRow {
             entry,
-            name: entry.name(),
+            name: entry.title(),
             describe: entry.describe(),
             chord_label: entry.chord_label(keymap),
             full_width: false,
+            kind: RowKind::Action,
+            swatches: [None, None],
+            control: None,
         }
     }
 
@@ -184,8 +250,56 @@ impl PaletteRow {
             describe,
             chord_label,
             full_width: false,
+            kind: RowKind::Action,
+            swatches: [None, None],
+            control: None,
         }
     }
+
+    /// Attach one or two RGB swatches painted ahead of the value column.
+    #[must_use]
+    pub fn with_swatches(mut self, swatches: [Option<[u8; 3]>; 2]) -> Self {
+        self.swatches = swatches;
+        self
+    }
+
+    /// Attach a visual control affordance painted on the right side of the row.
+    #[must_use]
+    pub fn with_control(mut self, control: Option<RowControl>) -> Self {
+        self.control = control;
+        self
+    }
+
+    /// A non-focusable detail line: `label` muted, `value` beside it.
+    #[must_use]
+    pub fn detail(label: String, value: String) -> Self {
+        PaletteRow {
+            full_width: value.is_empty(),
+            kind: RowKind::Detail,
+            ..Self::plain(label, value, String::new())
+        }
+    }
+
+    /// A non-focusable status badge with an optional muted line beside it.
+    #[must_use]
+    pub fn status(tone: StatusTone, badge: String, line: String) -> Self {
+        PaletteRow {
+            kind: RowKind::Status(tone),
+            ..Self::plain(badge, line, String::new())
+        }
+    }
+}
+
+/// Contextual live preview shown above the detail card in short Full Settings sections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PalettePreview {
+    /// Monospace font specimen (for example `0O 1Il {} [] != ->`).
+    FontSpecimen { label: String, specimen: String },
+    /// Live color swatch strip (for example theme colors or 16 ANSI palette colors).
+    ColorSwatches {
+        label: String,
+        swatches: Vec<([u8; 3], String)>,
+    },
 }
 
 /// Detail box for the selected row.
@@ -195,6 +309,11 @@ pub struct PaletteDetail {
     pub text: String,
     pub chords: String,
     pub config_key: String,
+    /// When set, painted directly as the metadata line in the detail card
+    /// instead of formatting `chords` and `config_key` as a keybinding line.
+    pub meta_line: Option<String>,
+    /// Optional contextual live preview rendered in the open area above the detail card.
+    pub preview: Option<PalettePreview>,
 }
 
 /// What the palette shows for the current query, chip, and recents.
@@ -231,11 +350,18 @@ impl PaletteView {
     #[must_use]
     pub fn detail(&self, index: usize) -> Option<PaletteDetail> {
         let row = self.row(index)?;
+        let chords = if row.chord_label.is_empty() {
+            "unbound".into()
+        } else {
+            row.chord_label.clone()
+        };
         Some(PaletteDetail {
             name: row.name.clone(),
             text: row.entry.detail_text(),
-            chords: row.chord_label.clone(),
+            chords,
             config_key: row.entry.config_key(),
+            meta_line: None,
+            preview: None,
         })
     }
 }
@@ -276,6 +402,16 @@ impl Palette {
         let mut labels = vec!["All"];
         labels.extend(ActionGroup::ALL.iter().map(|group| group.label()));
         labels
+    }
+
+    /// Context-aware footer hint. Filter keys are shown once on the chip bar.
+    #[must_use]
+    pub fn footer(&self) -> &'static str {
+        match self.awaiting_digit {
+            Some(PaletteEntry::SelectTabFamily) => "press the tab digit 1–9 · Esc back",
+            Some(PaletteEntry::LayoutFamily) => "press the column count 2–9 · Esc back",
+            _ => "Enter run · Esc close · ↑↓/wheel move",
+        }
     }
 
     /// Index of the selected chip (0 = All).
@@ -326,10 +462,10 @@ impl Palette {
     }
 
     /// Every selectable entry in documentation order, families collapsed.
-    fn entries(rich: bool, graphite: bool) -> Vec<PaletteEntry> {
+    fn entries(graphite: bool) -> Vec<PaletteEntry> {
         let mut entries = Vec::new();
         for action in Action::all() {
-            if excluded(action, rich, graphite) {
+            if excluded(action, graphite) {
                 continue;
             }
             match action {
@@ -347,18 +483,26 @@ impl Palette {
         if self.filter.is_some_and(|group| entry.group() != group) {
             return None;
         }
-        match_score(query, &folded(&entry.name()), &folded(&entry.describe()))
+        let title = folded(&entry.title());
+        let key = folded(&entry.name());
+        let config_key = folded(&entry.config_key());
+        let describe = folded(&entry.describe());
+        match_score(query, &title, &describe)
+            .into_iter()
+            .chain(match_score(query, &key, &[]))
+            .chain(match_score(query, &config_key, &[]))
+            .max()
     }
 
     /// Return the sections for the current query, chip, and recents.
     #[must_use]
-    pub fn view(&self, keymap: &KeyMap, rich: bool) -> PaletteView {
+    pub fn view(&self, keymap: &KeyMap) -> PaletteView {
         let query = folded(&self.query);
         let recent = self
             .recent
             .iter()
             .copied()
-            .filter(|action| !excluded(*action, rich, self.show_graphite))
+            .filter(|action| !excluded(*action, self.show_graphite))
             .map(PaletteEntry::Action)
             .filter(|entry| self.passes(*entry, &query).is_some())
             .take(RECENT_CAP)
@@ -366,10 +510,7 @@ impl Palette {
             .collect();
 
         let mut ranked = Vec::new();
-        for (order, entry) in Self::entries(rich, self.show_graphite)
-            .into_iter()
-            .enumerate()
-        {
+        for (order, entry) in Self::entries(self.show_graphite).into_iter().enumerate() {
             if let Some(score) = self.passes(entry, &query) {
                 ranked.push((score, order, entry));
             }
@@ -388,8 +529,8 @@ impl Palette {
         PaletteView { recent, matches }
     }
 
-    /// Handle one logical key event. `action` is the key table's verdict
-    /// for the event, so a user-bound `palette_filter_next` works too.
+    /// Handle one key event under the default keymap (tests).
+    #[cfg(test)]
     #[must_use]
     pub fn key(
         &mut self,
@@ -397,7 +538,26 @@ impl Palette {
         mods: ModifiersState,
         action: Option<Action>,
         keymap: &KeyMap,
-        rich: bool,
+    ) -> PaletteVerdict {
+        use crate::keybind::{default_overlay_action, default_overlay_action_with, Context, Fact};
+        let facts = crate::keybind::Facts::default()
+            .with(Fact::FamilyCollapsed, self.awaiting_digit.is_some());
+        let overlay = default_overlay_action_with(Context::Palette, key, mods, facts);
+        let text = default_overlay_action(Context::Text, key, mods);
+        self.key_resolved(key, mods, action, (overlay, text), keymap)
+    }
+
+    /// Handle one key event. `action` is the global key table's verdict, so
+    /// a user-bound `palette_filter_next` works too; `overlay` and `text`
+    /// are the palette and text-field contexts' actions for the event.
+    #[must_use]
+    pub fn key_resolved(
+        &mut self,
+        key: &Key,
+        mods: ModifiersState,
+        action: Option<Action>,
+        (overlay, text): (Option<&str>, Option<&str>),
+        keymap: &KeyMap,
     ) -> PaletteVerdict {
         match action {
             Some(Action::PaletteFilterNext) => {
@@ -410,106 +570,83 @@ impl Palette {
             }
             _ => {}
         }
-        // Escape is exempt from the modifier gates: a held or stuck modifier
-        // must not make the palette impossible to dismiss.
-        let escape = is_escape(key);
-        let key = &if escape {
-            Key::Named(NamedKey::Escape)
-        } else {
-            key.clone()
-        };
-        if !escape && mods.control_key() && !mods.alt_key() && !mods.super_key() {
-            match key {
-                Key::Named(NamedKey::ArrowRight) => self.cycle_filter(1),
-                Key::Named(NamedKey::ArrowLeft) => self.cycle_filter(-1),
+        // The filter chips move even while a family waits for its digit.
+        match overlay {
+            Some("filter_next") => {
+                self.cycle_filter(1);
+                return PaletteVerdict::Consumed;
+            }
+            Some("filter_prev") => {
+                self.cycle_filter(-1);
+                return PaletteVerdict::Consumed;
+            }
+            _ => {}
+        }
+        if self.awaiting_digit.is_some() && overlay == Some("cancel") {
+            self.awaiting_digit = None;
+            return PaletteVerdict::Consumed;
+        }
+        if self.awaiting_digit.is_none() {
+            match overlay {
+                Some("cancel") => return PaletteVerdict::Close,
+                Some("run") => return self.activate_selected(keymap),
+                Some("up") => return self.move_selection(-1, keymap),
+                Some("down") => return self.move_selection(1, keymap),
+                Some("page_up") => return self.page_selection(-1, keymap),
+                Some("page_down") => return self.page_selection(1, keymap),
+                Some("first") => {
+                    self.selected = 0;
+                    return PaletteVerdict::Consumed;
+                }
+                Some("last") => {
+                    let count = self.view(keymap).len();
+                    self.selected = count.saturating_sub(1);
+                    return PaletteVerdict::Consumed;
+                }
                 _ => {}
             }
+        } else if overlay.is_some() {
             return PaletteVerdict::Consumed;
         }
-        if !escape && (mods.alt_key() || mods.super_key()) {
+        // Everything else edits the query. Ctrl, Alt and Super never do.
+        if mods.control_key() || mods.alt_key() || mods.super_key() {
             return PaletteVerdict::Consumed;
         }
-
+        if self.awaiting_digit.is_none() && text == Some("delete_back") {
+            self.query.pop();
+            self.clamp(keymap);
+            return PaletteVerdict::Consumed;
+        }
         if let Some(family) = self.awaiting_digit {
-            return match key {
-                Key::Named(NamedKey::Escape) => {
+            if let Key::Character(text) = key {
+                if let Some(action) = text.chars().find_map(|c| family.digit_action(c)) {
                     self.awaiting_digit = None;
-                    PaletteVerdict::Consumed
+                    return PaletteVerdict::Run(action);
                 }
-                Key::Character(text) => match text.chars().find_map(|c| family.digit_action(c)) {
-                    Some(action) => {
-                        self.awaiting_digit = None;
-                        PaletteVerdict::Run(action)
-                    }
-                    None => PaletteVerdict::Consumed,
-                },
-                _ => PaletteVerdict::Consumed,
-            };
-        }
-
-        match key {
-            Key::Character(text) => {
-                let mut appended = false;
-                for character in text.chars().filter(|character| !character.is_control()) {
-                    self.query.push(character);
-                    appended = true;
-                }
-                if appended {
-                    self.selected = 0;
-                    self.scroll = 0;
-                    self.wheel_remainder_milli_px = 0;
-                }
-                PaletteVerdict::Consumed
             }
-            Key::Named(named) => match named {
-                NamedKey::Backspace => {
-                    self.query.pop();
-                    self.clamp(keymap, rich);
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::Space => {
-                    self.query.push(' ');
-                    self.selected = 0;
-                    self.scroll = 0;
-                    self.wheel_remainder_milli_px = 0;
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::Escape => PaletteVerdict::Close,
-                NamedKey::Enter => self.activate_selected(keymap, rich),
-                NamedKey::ArrowLeft => {
-                    self.cycle_filter(-1);
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::ArrowRight => {
-                    self.cycle_filter(1);
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::ArrowUp => self.move_selection(-1, keymap, rich),
-                NamedKey::ArrowDown => self.move_selection(1, keymap, rich),
-                NamedKey::PageUp => self.page_selection(-1, keymap, rich),
-                NamedKey::PageDown => self.page_selection(1, keymap, rich),
-                NamedKey::Home => {
-                    self.selected = 0;
-                    PaletteVerdict::Consumed
-                }
-                NamedKey::End => {
-                    let count = self.view(keymap, rich).len();
-                    self.selected = count.saturating_sub(1);
-                    PaletteVerdict::Consumed
-                }
-                _ => PaletteVerdict::Consumed,
-            },
-            _ => PaletteVerdict::Consumed,
+            return PaletteVerdict::Consumed;
         }
+        let typed: Option<String> = match key {
+            Key::Character(text) => Some(text.chars().filter(|c| !c.is_control()).collect()),
+            Key::Named(NamedKey::Space) => Some(" ".into()),
+            _ => None,
+        };
+        if let Some(typed) = typed.filter(|typed| !typed.is_empty()) {
+            self.query.push_str(&typed);
+            self.selected = 0;
+            self.scroll = 0;
+            self.wheel_remainder_milli_px = 0;
+        }
+        PaletteVerdict::Consumed
     }
 
     /// Handle the selected row as Enter does, including collapsed action families.
     #[must_use]
-    pub fn activate_selected(&mut self, keymap: &KeyMap, rich: bool) -> PaletteVerdict {
+    pub fn activate_selected(&mut self, keymap: &KeyMap) -> PaletteVerdict {
         if self.awaiting_digit.is_some() {
             return PaletteVerdict::Consumed;
         }
-        let view = self.view(keymap, rich);
+        let view = self.view(keymap);
         match view.row(self.selected).map(|row| row.entry) {
             Some(PaletteEntry::Action(action)) => PaletteVerdict::Run(action),
             Some(family) => {
@@ -527,7 +664,6 @@ impl Palette {
         delta_milli_px: i64,
         row_pitch_px: usize,
         keymap: &KeyMap,
-        rich: bool,
     ) -> bool {
         if row_pitch_px == 0 || delta_milli_px == 0 {
             return false;
@@ -541,7 +677,7 @@ impl Palette {
         }
         self.wheel_remainder_milli_px %= row_distance;
 
-        let count = self.view(keymap, rich).len();
+        let count = self.view(keymap).len();
         if count == 0 {
             return false;
         }
@@ -555,13 +691,13 @@ impl Palette {
         true
     }
 
-    fn clamp(&mut self, keymap: &KeyMap, rich: bool) {
-        let count = self.view(keymap, rich).len();
+    fn clamp(&mut self, keymap: &KeyMap) {
+        let count = self.view(keymap).len();
         self.selected = self.selected.min(count.saturating_sub(1));
     }
 
-    fn move_selection(&mut self, direction: isize, keymap: &KeyMap, rich: bool) -> PaletteVerdict {
-        let count = self.view(keymap, rich).len();
+    fn move_selection(&mut self, direction: isize, keymap: &KeyMap) -> PaletteVerdict {
+        let count = self.view(keymap).len();
         if count == 0 {
             return PaletteVerdict::Consumed;
         }
@@ -574,8 +710,8 @@ impl Palette {
         PaletteVerdict::Consumed
     }
 
-    fn page_selection(&mut self, direction: isize, keymap: &KeyMap, rich: bool) -> PaletteVerdict {
-        let count = self.view(keymap, rich).len();
+    fn page_selection(&mut self, direction: isize, keymap: &KeyMap) -> PaletteVerdict {
+        let count = self.view(keymap).len();
         if count == 0 {
             return PaletteVerdict::Consumed;
         }
@@ -669,7 +805,7 @@ pub fn save_recent(path: &Path, recent: &[Action]) -> std::io::Result<()> {
     std::fs::write(path, json)
 }
 
-/// Palette overlay over saved spaces (PT-89).
+/// Palette overlay over saved spaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpacePickerKind {
     Open,
@@ -678,6 +814,8 @@ pub enum SpacePickerKind {
     MoveSession,
     /// Running Spaces on an SSH destination (issue #24).
     Remote,
+    /// Live pmux sessions to bring into a Space as a tab.
+    Attach,
 }
 
 /// One saved space shown in the picker.
@@ -727,9 +865,13 @@ pub enum SpacePickerVerdict {
     Open(String),
     Deleted(String),
     Move(String),
+    /// Shift+Enter on an attach row: open it in a new Space.
+    OpenNewSpace(String),
+    /// Enter again on a row that asked for confirmation (not Delete).
+    Confirmed(String),
 }
 
-/// Shared keyboard state for the chip and pane context menus (PT-214/PT-215).
+/// Shared keyboard state for the chip and pane context menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuKind {
     SpaceChip,
@@ -744,6 +886,8 @@ pub enum ContextMenuKind {
     RailPane,
     /// Named host tab row in the sidebar.
     RailTab,
+    /// Right-click on the sidebar's + New tab button.
+    NewTab,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,6 +896,9 @@ pub struct ContextMenu {
     pub selected: usize,
     /// A destructive item that needs a second Enter.
     pub confirm: Option<usize>,
+    /// Which opening this is: every menu made gets its own number, so a
+    /// menu replacing another of the same kind is still a new dialog.
+    pub opening: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -765,45 +912,57 @@ pub enum ContextMenuVerdict {
 impl ContextMenu {
     #[must_use]
     pub fn new(kind: ContextMenuKind) -> Self {
+        static OPENINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             kind,
             selected: 0,
             confirm: None,
+            opening: OPENINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
+    /// Handle one key under the default keymap (tests).
+    #[cfg(test)]
     #[must_use]
     pub fn key(&mut self, key: &Key, mods: ModifiersState, row_count: usize) -> ContextMenuVerdict {
-        // Escape always dismisses: a held modifier or an empty menu must not
-        // trap the user in an overlay.
-        if is_escape(key) {
+        let overlay =
+            crate::keybind::default_overlay_action(crate::keybind::Context::Menu, key, mods);
+        self.key_resolved(overlay, row_count)
+    }
+
+    /// Handle one key. `overlay` is the menu context's action for it; any
+    /// other key is swallowed while the menu is open.
+    #[must_use]
+    pub fn key_resolved(&mut self, overlay: Option<&str>, row_count: usize) -> ContextMenuVerdict {
+        // Cancel always dismisses: an empty menu must not trap the user.
+        if overlay == Some("cancel") {
             return ContextMenuVerdict::Close;
         }
-        if mods.control_key() || mods.alt_key() || mods.super_key() || row_count == 0 {
+        if row_count == 0 {
             return ContextMenuVerdict::Consumed;
         }
-        match key {
-            Key::Named(NamedKey::Home) => {
+        match overlay {
+            Some("first") => {
                 self.confirm = None;
                 self.selected = 0;
                 ContextMenuVerdict::Consumed
             }
-            Key::Named(NamedKey::End) => {
+            Some("last") => {
                 self.confirm = None;
                 self.selected = row_count - 1;
                 ContextMenuVerdict::Consumed
             }
-            Key::Named(NamedKey::ArrowUp) => {
+            Some("up") => {
                 self.confirm = None;
                 self.selected = (self.selected + row_count - 1) % row_count;
                 ContextMenuVerdict::Consumed
             }
-            Key::Named(NamedKey::ArrowDown) => {
+            Some("down") => {
                 self.confirm = None;
                 self.selected = (self.selected + 1) % row_count;
                 ContextMenuVerdict::Consumed
             }
-            Key::Named(NamedKey::Enter) => {
+            Some("activate") => {
                 if self.confirm == Some(self.selected) {
                     // Activation reads this flag before it closes the menu.
                     ContextMenuVerdict::Confirm(self.selected)
@@ -865,20 +1024,12 @@ impl SpacePicker {
                 // A second click on the armed delete row confirms it. A click
                 // on a different row arms that row instead.
                 if self.confirm.is_some() && self.selected == index {
-                    return self.key(
-                        &Key::Named(NamedKey::Enter),
-                        ModifiersState::empty(),
-                        spaces,
-                    );
+                    return self.activate_selected(spaces);
                 }
                 self.confirm = None;
                 self.selected = index;
                 self.query_focused = true;
-                self.key(
-                    &Key::Named(NamedKey::Enter),
-                    ModifiersState::empty(),
-                    spaces,
-                )
+                self.activate_selected(spaces)
             }
         }
     }
@@ -945,6 +1096,8 @@ impl SpacePicker {
         ranked.into_iter().map(|(_, _, space)| space).collect()
     }
 
+    /// Handle one key under the default keymap (tests).
+    #[cfg(test)]
     #[must_use]
     pub fn key(
         &mut self,
@@ -952,80 +1105,105 @@ impl SpacePicker {
         mods: ModifiersState,
         spaces: &[SpacePickerRow],
     ) -> SpacePickerVerdict {
-        let escape = is_escape(key);
-        let key = &if escape {
-            Key::Named(NamedKey::Escape)
-        } else {
-            key.clone()
-        };
-        if !escape && (mods.control_key() || mods.alt_key() || mods.super_key()) {
-            return SpacePickerVerdict::Consumed;
-        }
+        use crate::keybind::{default_overlay_action, Context};
+        let overlay = default_overlay_action(Context::Picker, key, mods);
+        let text = default_overlay_action(Context::Text, key, mods);
+        self.key_resolved(key, mods, (overlay, text), spaces)
+    }
+
+    /// Act on the selected row as its activate key does (a click).
+    #[must_use]
+    pub fn activate_selected(&mut self, spaces: &[SpacePickerRow]) -> SpacePickerVerdict {
+        self.key_resolved(
+            &Key::Dead(None),
+            ModifiersState::empty(),
+            (Some("activate"), None),
+            spaces,
+        )
+    }
+
+    /// Handle one key. `overlay` and `text` are the picker and text-field
+    /// contexts' actions for it; other keys type into the query.
+    #[must_use]
+    pub fn key_resolved(
+        &mut self,
+        key: &Key,
+        mods: ModifiersState,
+        (overlay, text): (Option<&str>, Option<&str>),
+        spaces: &[SpacePickerRow],
+    ) -> SpacePickerVerdict {
         if let Some(name) = self.confirm.clone() {
-            return match key {
-                Key::Named(NamedKey::Escape) => {
+            return match overlay {
+                Some("cancel") => {
                     self.confirm = None;
                     SpacePickerVerdict::Consumed
                 }
-                Key::Named(NamedKey::Enter) => {
+                Some("activate" | "open_new_space") if self.kind == SpacePickerKind::Delete => {
                     self.confirm = None;
                     self.status = Some(format!("deleted {name}"));
                     SpacePickerVerdict::Deleted(name)
                 }
+                Some("activate" | "open_new_space") => {
+                    self.confirm = None;
+                    SpacePickerVerdict::Confirmed(name)
+                }
                 _ => SpacePickerVerdict::Consumed,
             };
         }
-        match key {
-            Key::Character(text) => {
-                for character in text.chars().filter(|character| !character.is_control()) {
-                    self.query.push(character);
-                }
-                self.selected = 0;
-                self.scroll = 0;
-                SpacePickerVerdict::Consumed
+        match overlay {
+            Some("cancel") => return SpacePickerVerdict::Close,
+            Some(action @ ("activate" | "open_new_space")) => {
+                let Some(row) = self.ranked(spaces).get(self.selected).copied() else {
+                    return SpacePickerVerdict::Consumed;
+                };
+                return match self.kind {
+                    SpacePickerKind::Attach if action == "open_new_space" => {
+                        SpacePickerVerdict::OpenNewSpace(row.name.clone())
+                    }
+                    SpacePickerKind::Open | SpacePickerKind::Remote | SpacePickerKind::Attach => {
+                        SpacePickerVerdict::Open(row.name.clone())
+                    }
+                    SpacePickerKind::MovePane | SpacePickerKind::MoveSession => {
+                        SpacePickerVerdict::Move(row.name.clone())
+                    }
+                    SpacePickerKind::Delete => {
+                        self.confirm = Some(row.name.clone());
+                        SpacePickerVerdict::Consumed
+                    }
+                };
             }
-            Key::Named(named) => match named {
-                NamedKey::Backspace => {
-                    self.query.pop();
-                    self.selected = self
-                        .selected
-                        .min(self.ranked(spaces).len().saturating_sub(1));
-                    SpacePickerVerdict::Consumed
-                }
-                NamedKey::Escape => SpacePickerVerdict::Close,
-                NamedKey::Enter => {
-                    let Some(row) = self.ranked(spaces).get(self.selected).copied() else {
-                        return SpacePickerVerdict::Consumed;
-                    };
-                    match self.kind {
-                        SpacePickerKind::Open | SpacePickerKind::Remote => {
-                            SpacePickerVerdict::Open(row.name.clone())
-                        }
-                        SpacePickerKind::MovePane | SpacePickerKind::MoveSession => {
-                            SpacePickerVerdict::Move(row.name.clone())
-                        }
-                        SpacePickerKind::Delete => {
-                            self.confirm = Some(row.name.clone());
-                            SpacePickerVerdict::Consumed
-                        }
-                    }
-                }
-                NamedKey::ArrowUp | NamedKey::ArrowDown => {
-                    let count = self.ranked(spaces).len();
-                    if count == 0 {
-                        return SpacePickerVerdict::Consumed;
-                    }
-                    if matches!(named, NamedKey::ArrowUp) {
-                        self.selected = (self.selected + count - 1) % count;
+            Some(step @ ("up" | "down")) => {
+                let count = self.ranked(spaces).len();
+                if count > 0 {
+                    self.selected = if step == "up" {
+                        (self.selected + count - 1) % count
                     } else {
-                        self.selected = (self.selected + 1) % count;
-                    }
-                    SpacePickerVerdict::Consumed
+                        (self.selected + 1) % count
+                    };
                 }
-                _ => SpacePickerVerdict::Consumed,
-            },
-            _ => SpacePickerVerdict::Consumed,
+                return SpacePickerVerdict::Consumed;
+            }
+            _ => {}
         }
+        // Everything else edits the query. Ctrl, Alt and Super never do.
+        if mods.control_key() || mods.alt_key() || mods.super_key() {
+            return SpacePickerVerdict::Consumed;
+        }
+        if text == Some("delete_back") {
+            self.query.pop();
+            self.selected = self
+                .selected
+                .min(self.ranked(spaces).len().saturating_sub(1));
+            return SpacePickerVerdict::Consumed;
+        }
+        if let Key::Character(text) = key {
+            for character in text.chars().filter(|character| !character.is_control()) {
+                self.query.push(character);
+            }
+            self.selected = 0;
+            self.scroll = 0;
+        }
+        SpacePickerVerdict::Consumed
     }
 }
 
@@ -1046,12 +1224,11 @@ fn selected_inside_window(
     selected.clamp(first_row, last_row.max(first_row))
 }
 
-fn excluded(action: Action, rich: bool, graphite: bool) -> bool {
+fn excluded(action: Action, graphite: bool) -> bool {
     matches!(
         action,
         Action::CommandPalette | Action::PaletteFilterNext | Action::PaletteFilterPrev
-    ) || (!rich && action == Action::RichFocus)
-        || (!graphite && matches!(action, Action::Transparency | Action::ChromeLayout))
+    ) || (!graphite && matches!(action, Action::Transparency | Action::ChromeLayout))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1132,6 +1309,66 @@ fn folded(text: &str) -> Vec<char> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn remapped_palette_menu_and_picker_keys_act_and_the_old_keys_do_not() {
+        use crate::keybind::{action_in, keymap_from_contexts, Context};
+        let keymap = keymap_from_contexts(
+            "[key_contexts.palette]\ndown = \"ctrl+j\"\ncancel = \"ctrl+alt+q\"\n\
+             [key_contexts.menu]\ndown = \"j\"\n\
+             [key_contexts.picker]\ncancel = \"ctrl+alt+q\"\n",
+        );
+        let none = ModifiersState::empty();
+        let ctrl = ModifiersState::CONTROL;
+        let ctrl_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+        let j = Key::Character("j".into());
+        let q = Key::Character("q".into());
+        let down = Key::Named(NamedKey::ArrowDown);
+        let escape = Key::Named(NamedKey::Escape);
+
+        let mut palette = Palette::default();
+        let press = |palette: &mut Palette, key: &Key, mods| {
+            let overlay = action_in(&keymap, Context::Palette, key, mods);
+            let text = action_in(&keymap, Context::Text, key, mods);
+            palette.key_resolved(key, mods, None, (overlay, text), &keymap)
+        };
+        assert_eq!(press(&mut palette, &j, ctrl), PaletteVerdict::Consumed);
+        assert_eq!(palette.selected, 1, "Ctrl+J moves down");
+        assert_eq!(press(&mut palette, &down, none), PaletteVerdict::Consumed);
+        assert_eq!(palette.selected, 1, "Down no longer moves");
+        assert_eq!(press(&mut palette, &escape, none), PaletteVerdict::Consumed);
+        assert_eq!(press(&mut palette, &q, ctrl_alt), PaletteVerdict::Close);
+        assert_eq!(press(&mut palette, &j, none), PaletteVerdict::Consumed);
+        assert_eq!(palette.query, "j", "an unbound letter still types");
+
+        let mut menu = ContextMenu::new(ContextMenuKind::Pane);
+        let overlay = action_in(&keymap, Context::Menu, &j, none);
+        assert_eq!(menu.key_resolved(overlay, 3), ContextMenuVerdict::Consumed);
+        assert_eq!(menu.selected, 1, "J moves down the menu");
+        let overlay = action_in(&keymap, Context::Menu, &down, none);
+        assert_eq!(menu.key_resolved(overlay, 3), ContextMenuVerdict::Consumed);
+        assert_eq!(menu.selected, 1, "Down no longer moves");
+
+        let mut picker = SpacePicker::new(SpacePickerKind::Open);
+        let overlay = action_in(&keymap, Context::Picker, &escape, none);
+        assert_eq!(
+            picker.key_resolved(&escape, none, (overlay, None), &[]),
+            SpacePickerVerdict::Consumed
+        );
+        let overlay = action_in(&keymap, Context::Picker, &q, ctrl_alt);
+        assert_eq!(
+            picker.key_resolved(&q, ctrl_alt, (overlay, None), &[]),
+            SpacePickerVerdict::Close
+        );
+    }
+
+    #[test]
+    fn every_context_menu_made_is_a_new_opening() {
+        let first = ContextMenu::new(ContextMenuKind::Pane);
+        let second = ContextMenu::new(ContextMenuKind::Pane);
+        assert_ne!(first.opening, second.opening);
+        assert_ne!(first.opening, 0, "0 is for dialogs that are not menus");
+    }
+
     fn empty_mods() -> ModifiersState {
         ModifiersState::empty()
     }
@@ -1145,7 +1382,7 @@ mod tests {
     }
 
     fn press(palette: &mut Palette, key: Key) -> PaletteVerdict {
-        palette.key(&key, empty_mods(), None, &keymap(), false)
+        palette.key(&key, empty_mods(), None, &keymap())
     }
 
     fn names(rows: &[PaletteRow]) -> Vec<&str> {
@@ -1154,55 +1391,65 @@ mod tests {
 
     #[test]
     fn preset_actions_appear_and_filter() {
-        let view = Palette::default().view(&keymap(), false);
+        let view = Palette::default().view(&keymap());
         let names = names(&view.matches);
         for name in [
-            "preset_single",
-            "preset_split_h",
-            "preset_split_v",
-            "preset_grid",
+            "Preset single",
+            "Preset split horizontal",
+            "Preset split vertical",
+            "Preset grid",
         ] {
             assert!(names.contains(&name), "missing {name} in {names:?}");
         }
-        let grid = view
+        let grid_index = view
             .matches
             .iter()
-            .find(|row| row.entry == PaletteEntry::Action(Action::PresetGrid))
+            .position(|row| row.entry == PaletteEntry::Action(Action::PresetGrid))
             .expect("preset_grid row");
-        assert_eq!(grid.chord_label, "unbound");
+        assert_eq!(view.matches[grid_index].chord_label, "");
+        let detail = view.detail(grid_index).expect("preset_grid detail");
+        assert_eq!(detail.chords, "unbound");
+        assert_eq!(detail.config_key, "preset_grid");
 
         let filtered = Palette {
             query: "preset_grid".into(),
             ..Palette::default()
         };
-        let view = filtered.view(&keymap(), false);
+        let view = filtered.view(&keymap());
         assert_eq!(
             view.matches.first().map(|row| row.entry),
             Some(PaletteEntry::Action(Action::PresetGrid))
         );
-        assert!(view.matches.iter().all(|row| row.name.contains("preset")));
+        assert!(view
+            .matches
+            .iter()
+            .all(|row| row.name.to_ascii_lowercase().contains("preset")));
     }
 
     #[test]
-    fn open_config_is_a_palette_only_view_edit_action() {
+    fn open_config_is_a_palette_only_settings_action() {
         let palette = Palette {
             query: "open_config".into(),
             ..Palette::default()
         };
-        let view = palette.view(&keymap(), false);
-        let row = view
+        let view = palette.view(&keymap());
+        let index = view
             .matches
             .iter()
-            .find(|row| row.entry == PaletteEntry::Action(Action::OpenConfig))
+            .position(|row| row.entry == PaletteEntry::Action(Action::OpenConfig))
             .expect("open_config row");
-        assert_eq!(row.entry.group(), ActionGroup::ViewEdit);
-        assert_eq!(row.name, "open_config");
+        let row = &view.matches[index];
+        assert_eq!(row.entry.group(), ActionGroup::Settings);
+        assert_eq!(row.name, "Open config");
         assert!(row.describe.starts_with("edit the config file — "));
         assert!(row
             .describe
             .contains(&config::config_path().display().to_string()));
         assert!(row.entry.detail_text().contains("edit the config file — "));
-        assert_eq!(row.chord_label, "unbound");
+        assert_eq!(row.chord_label, "");
+        let detail = view.detail(index).expect("open_config detail");
+        assert_eq!(detail.chords, "unbound");
+        assert_eq!(detail.config_key, "open_config");
     }
 
     fn shift() -> ModifiersState {
@@ -1257,12 +1504,12 @@ mod tests {
             );
         }
         assert_eq!(palette.query, "rename_pane");
-        let view = palette.view(&keymap(), false);
+        let view = palette.view(&keymap());
         assert_eq!(
             view.matches.first().map(|row| row.entry),
             Some(PaletteEntry::Action(Action::RenamePane))
         );
-        assert!(names(&view.matches).contains(&"rename_pane"));
+        assert!(names(&view.matches).contains(&"Rename pane"));
 
         let mut symbols = Palette::default();
         assert_eq!(
@@ -1279,11 +1526,7 @@ mod tests {
             ..Palette::default()
         };
         assert_eq!(
-            renamed
-                .view(&keymap(), false)
-                .matches
-                .first()
-                .map(|row| row.entry),
+            renamed.view(&keymap()).matches.first().map(|row| row.entry),
             Some(PaletteEntry::Action(Action::RenamePane))
         );
     }
@@ -1294,7 +1537,7 @@ mod tests {
             query: "zzzz".into(),
             ..Palette::default()
         };
-        assert!(palette.view(&keymap(), false).is_empty());
+        assert!(palette.view(&keymap()).is_empty());
     }
 
     #[test]
@@ -1303,27 +1546,26 @@ mod tests {
             show_graphite: true,
             ..Palette::default()
         };
-        let graphite_view = graphite.view(&keymap(), false);
+        let graphite_view = graphite.view(&keymap());
         let graphite_names = names(&graphite_view.matches);
-        assert!(graphite_names.contains(&"transparency"));
-        let view = Palette::default().view(&keymap(), false);
+        assert!(graphite_names.contains(&"Transparency"));
+        let view = Palette::default().view(&keymap());
         let names = names(&view.matches);
-        assert_eq!(names.first(), Some(&"split_right"));
-        assert!(!names.contains(&"rich_focus"));
-        assert!(!names.contains(&"command_palette"));
-        assert!(!names.contains(&"palette_filter_next"));
+        assert_eq!(names.first(), Some(&"Split right"));
+        assert!(!names.contains(&"Command palette"));
+        assert!(!names.contains(&"Palette filter next"));
         assert!(
-            !names.contains(&"transparency"),
+            !names.contains(&"Transparency"),
             "classic palettes hide the graphite dialog"
         );
         assert_eq!(
-            names.iter().filter(|n| n.starts_with("select_tab")).count(),
+            names.iter().filter(|n| n.starts_with("Select tab")).count(),
             1
         );
-        assert_eq!(names.iter().filter(|n| n.starts_with("layout_")).count(), 1);
-        assert!(names.contains(&"select_tab_1…9"));
-        assert!(names.contains(&"layout_2…9"));
-        assert!(names.contains(&"preset_grid"));
+        assert_eq!(names.iter().filter(|n| n.starts_with("Layout ")).count(), 1);
+        assert!(names.contains(&"Select tab 1…9"));
+        assert!(names.contains(&"Layout 2…9"));
+        assert!(names.contains(&"Preset grid"));
         let family = view
             .matches
             .iter()
@@ -1340,7 +1582,7 @@ mod tests {
 
     #[test]
     fn chord_column_joins_same_modifier_aliases_only() {
-        let view = Palette::default().view(&keymap(), false);
+        let view = Palette::default().view(&keymap());
         let split = view
             .matches
             .iter()
@@ -1355,7 +1597,7 @@ mod tests {
             query: "select_tab".into(),
             ..Palette::default()
         };
-        let view = palette.view(&keymap(), false);
+        let view = palette.view(&keymap());
         assert_eq!(
             view.matches.first().map(|row| row.entry),
             Some(PaletteEntry::SelectTabFamily)
@@ -1403,40 +1645,22 @@ mod tests {
         let mut palette = Palette::default();
         assert_eq!(palette.chip_index(), 0);
         assert_eq!(
-            palette.key(
-                &Key::Named(NamedKey::ArrowRight),
-                ctrl(),
-                None,
-                &keymap(),
-                false
-            ),
+            palette.key(&Key::Named(NamedKey::ArrowRight), ctrl(), None, &keymap(),),
             PaletteVerdict::Consumed
         );
         assert_eq!(palette.filter, Some(ActionGroup::Panes));
-        let view = palette.view(&keymap(), false);
+        let view = palette.view(&keymap());
         assert!(view
             .matches
             .iter()
             .all(|row| row.entry.group() == ActionGroup::Panes));
-        assert!(names(&view.matches).contains(&"split_right"));
-        assert!(!names(&view.matches).contains(&"new_tab"));
+        assert!(names(&view.matches).contains(&"Split right"));
+        assert!(!names(&view.matches).contains(&"New tab"));
 
-        let _ = palette.key(
-            &Key::Named(NamedKey::ArrowLeft),
-            ctrl(),
-            None,
-            &keymap(),
-            false,
-        );
+        let _ = palette.key(&Key::Named(NamedKey::ArrowLeft), ctrl(), None, &keymap());
         assert_eq!(palette.filter, None);
-        let _ = palette.key(
-            &Key::Named(NamedKey::ArrowLeft),
-            ctrl(),
-            None,
-            &keymap(),
-            false,
-        );
-        assert_eq!(palette.filter, Some(ActionGroup::ViewEdit));
+        let _ = palette.key(&Key::Named(NamedKey::ArrowLeft), ctrl(), None, &keymap());
+        assert_eq!(palette.filter, Some(ActionGroup::Settings));
         assert_eq!(palette.chip_index(), Palette::chip_labels().len() - 1);
 
         // The bindable actions cycle too, whatever key carried them.
@@ -1445,10 +1669,48 @@ mod tests {
             empty_mods(),
             Some(Action::PaletteFilterNext),
             &keymap(),
-            false,
         );
         assert_eq!(palette.filter, None);
         assert_eq!(palette.query, "", "a bound chip key does not type");
+    }
+
+    #[test]
+    fn layout_tab_features_chrome_layout_at_top_and_settings_tab_features_full_settings() {
+        assert!(Palette::chip_labels().contains(&"Settings"));
+        let layout_palette = Palette {
+            filter: Some(ActionGroup::Layout),
+            show_graphite: true,
+            ..Palette::default()
+        };
+        let layout_view = layout_palette.view(&keymap());
+        assert_eq!(
+            layout_view.matches.first().map(|row| row.entry),
+            Some(PaletteEntry::Action(Action::ChromeLayout)),
+            "chrome_layout must be the top featured row in Layout"
+        );
+        assert!(
+            layout_view.matches[0]
+                .describe
+                .contains("layout: bars | sidebar"),
+            "{}",
+            layout_view.matches[0].describe
+        );
+
+        let settings_palette = Palette {
+            filter: Some(ActionGroup::Settings),
+            show_graphite: true,
+            ..Palette::default()
+        };
+        let settings_view = settings_palette.view(&keymap());
+        assert_eq!(
+            settings_view.matches.first().map(|row| row.entry),
+            Some(PaletteEntry::Action(Action::FullSettings)),
+            "full_settings must be the top row in the Settings tab"
+        );
+        assert!(settings_view
+            .matches
+            .iter()
+            .all(|row| row.entry.group() == ActionGroup::Settings));
     }
 
     #[test]
@@ -1458,23 +1720,26 @@ mod tests {
             filter: Some(ActionGroup::Spaces),
             ..Palette::default()
         };
-        let view = palette.view(&keymap(), false);
+        let view = palette.view(&keymap());
         assert_eq!(
             names(&view.matches),
             vec![
-                "space_rail_focus",
-                "space_rail_context_menu",
-                "space_settings",
-                "space_rail_next",
-                "space_rail_prev",
-                "open_space",
-                "delete_space",
-                "move_pane_to_space",
-                "undo_space_change",
-                "save_space",
-                "activity_monitor",
-                "jump_needs_you",
-                "terminal_switcher"
+                "Space rail focus",
+                "Space rail context menu",
+                "Space settings",
+                "Space rail next",
+                "Space rail previous",
+                "Open space",
+                "Delete space",
+                "Move pane to space",
+                "Undo space change",
+                "Save space",
+                "Stop server",
+                "Start server",
+                "Attach session",
+                "Activity Monitor",
+                "Jump to needs you",
+                "Terminal switcher"
             ]
         );
         let panes = Palette {
@@ -1482,14 +1747,14 @@ mod tests {
             filter: Some(ActionGroup::Panes),
             ..Palette::default()
         };
-        let view = panes.view(&keymap(), false);
+        let view = panes.view(&keymap());
         assert_eq!(
             names(&view.matches).first(),
-            Some(&"split_right"),
+            Some(&"Split right"),
             "{:?}",
             names(&view.matches)
         );
-        assert!(!names(&view.matches).contains(&"open_space"));
+        assert!(!names(&view.matches).contains(&"Open space"));
     }
 
     #[test]
@@ -1519,9 +1784,9 @@ mod tests {
         assert!(!recent.contains(&Action::Find), "oldest falls off");
 
         let mut palette = Palette::with_recent(recent.clone());
-        let view = palette.view(&keymap(), false);
+        let view = palette.view(&keymap());
         assert_eq!(view.recent.len(), RECENT_CAP);
-        assert_eq!(view.recent[0].name, "select_tab_4");
+        assert_eq!(view.recent[0].name, "Select tab 4");
         assert_eq!(
             view.row(0).map(|row| row.entry),
             Some(PaletteEntry::Action(Action::SelectTab(4)))
@@ -1532,20 +1797,20 @@ mod tests {
         );
 
         palette.query = "split".into();
-        let view = palette.view(&keymap(), false);
-        assert_eq!(names(&view.recent), vec!["split_right"]);
-        assert_eq!(names(&view.matches).first(), Some(&"split_right"));
+        let view = palette.view(&keymap());
+        assert_eq!(names(&view.recent), vec!["Split right"]);
+        assert_eq!(names(&view.matches).first(), Some(&"Split right"));
 
         palette.query.clear();
         palette.filter = Some(ActionGroup::Tabs);
-        let view = palette.view(&keymap(), false);
+        let view = palette.view(&keymap());
         assert_eq!(
             names(&view.recent),
             vec![
-                "select_tab_4",
-                "select_tab_3",
-                "select_tab_2",
-                "select_tab_1"
+                "Select tab 4",
+                "Select tab 3",
+                "Select tab 2",
+                "Select tab 1"
             ],
             "split_right is Panes; rename_tab fell off the cap"
         );
@@ -1577,9 +1842,9 @@ mod tests {
             query: "split_right".into(),
             ..Palette::default()
         };
-        let view = palette.view(&keymap(), false);
+        let view = palette.view(&keymap());
         let detail = view.detail(0).unwrap();
-        assert_eq!(detail.name, "split_right");
+        assert_eq!(detail.name, "Split right");
         assert_eq!(
             detail.text,
             "split the focused pane to the right. New pane inherits the cwd."
@@ -1590,10 +1855,64 @@ mod tests {
             query: "layout".into(),
             ..Palette::default()
         };
-        let view = family.view(&keymap(), false);
+        let view = family.view(&keymap());
         let detail = view.detail(0).unwrap();
         assert_eq!(detail.config_key, "layout_N");
         assert!(detail.text.contains("Spawns panes up to N"));
+    }
+
+    #[test]
+    fn human_titles_keep_snake_case_search_and_omit_unbound_row_noise() {
+        let palette = Palette {
+            show_graphite: true,
+            ..Palette::default()
+        };
+        let view = palette.view(&keymap());
+        assert!(!view.matches.is_empty());
+        for (index, row) in view.matches.iter().enumerate() {
+            assert!(
+                !row.name.contains('_'),
+                "palette row {:?} must use a human-readable label",
+                row.name
+            );
+            assert!(
+                row.name.chars().next().is_some_and(char::is_uppercase),
+                "palette row {:?} must be Sentence-case",
+                row.name
+            );
+            assert_ne!(
+                row.chord_label, "unbound",
+                "unbound rows must leave the right shortcut column blank"
+            );
+            let detail = view.detail(index).expect("detail box for row");
+            assert_eq!(detail.config_key, row.entry.config_key());
+            if row.chord_label.is_empty() {
+                assert_eq!(detail.chords, "unbound");
+            } else {
+                assert_eq!(detail.chords, row.chord_label);
+            }
+        }
+
+        // Searching by raw snake_case key or human title both find the command.
+        for query in [
+            "chrome_layout",
+            "Chrome layout",
+            "plugins_check",
+            "Check plug-ins",
+            "select_tab_N",
+            "layout_N",
+        ] {
+            let searched = Palette {
+                query: query.into(),
+                show_graphite: true,
+                ..Palette::default()
+            };
+            let matches = searched.view(&keymap()).matches;
+            assert!(
+                !matches.is_empty(),
+                "expected query {query:?} to match a command"
+            );
+        }
     }
 
     #[test]
@@ -1602,8 +1921,8 @@ mod tests {
             query: "split".into(),
             ..Palette::default()
         };
-        let view = palette.view(&keymap(), false);
-        assert_eq!(names(&view.matches)[..2], ["split_right", "split_down"]);
+        let view = palette.view(&keymap());
+        assert_eq!(names(&view.matches)[..2], ["Split right", "Split down"]);
     }
 
     #[test]
@@ -1612,8 +1931,8 @@ mod tests {
             query: "spr".into(),
             ..Palette::default()
         };
-        let view = palette.view(&keymap(), false);
-        assert_eq!(names(&view.matches).first(), Some(&"split_right"));
+        let view = palette.view(&keymap());
+        assert_eq!(names(&view.matches).first(), Some(&"Split right"));
     }
 
     #[test]
@@ -1622,14 +1941,15 @@ mod tests {
             query: "tab".into(),
             ..Palette::default()
         };
-        let view = palette.view(&keymap(), false);
+        let view = palette.view(&keymap());
         let top: Vec<&str> = names(&view.matches).into_iter().take(5).collect();
         assert!(
-            top.iter().all(|name| name.contains("tab")),
+            top.iter()
+                .all(|name| name.to_ascii_lowercase().contains("tab")),
             "name matches lead: {top:?}"
         );
         assert!(
-            names(&view.matches).contains(&"focus_down"),
+            names(&view.matches).contains(&"Focus down"),
             "description hits still list"
         );
     }
@@ -1640,7 +1960,7 @@ mod tests {
             query: "focus".into(),
             ..Palette::with_recent(vec![Action::FocusLeft])
         };
-        let count = palette.view(&keymap(), false).len();
+        let count = palette.view(&keymap()).len();
         assert!(count > 2);
         let _ = press(&mut palette, Key::Named(NamedKey::ArrowUp));
         assert_eq!(palette.selected, count - 1);
@@ -1787,7 +2107,7 @@ mod tests {
             for key in escape_spellings() {
                 let mut palette = Palette::default();
                 assert_eq!(
-                    palette.key(&key, mods, None, &keymap, false),
+                    palette.key(&key, mods, None, &keymap),
                     PaletteVerdict::Close,
                     "{key:?} with {mods:?}"
                 );
@@ -1805,13 +2125,13 @@ mod tests {
             };
             let escape = Key::Named(NamedKey::Escape);
             assert_eq!(
-                palette.key(&escape, mods, None, &keymap, false),
+                palette.key(&escape, mods, None, &keymap),
                 PaletteVerdict::Consumed,
                 "{mods:?}"
             );
             assert!(palette.awaiting_digit.is_none(), "{mods:?}");
             assert_eq!(
-                palette.key(&escape, mods, None, &keymap, false),
+                palette.key(&escape, mods, None, &keymap),
                 PaletteVerdict::Close,
                 "{mods:?}"
             );
@@ -1824,7 +2144,7 @@ mod tests {
         let mut palette = Palette::default();
         for key in [Key::Named(NamedKey::Enter), Key::Character("q".into())] {
             assert_eq!(
-                palette.key(&key, ModifiersState::ALT, None, &keymap, false),
+                palette.key(&key, ModifiersState::ALT, None, &keymap),
                 PaletteVerdict::Consumed
             );
         }
@@ -1881,6 +2201,41 @@ mod tests {
         assert_eq!(
             picker.key(&Key::Named(NamedKey::Escape), empty_mods(), &spaces),
             SpacePickerVerdict::Close
+        );
+    }
+
+    #[test]
+    fn attach_picker_shift_enter_asks_for_a_new_space_and_confirm_returns_confirmed() {
+        let spaces = sample_spaces();
+        let mut picker = SpacePicker::new(SpacePickerKind::Attach);
+        assert_eq!(
+            picker.key(&Key::Named(NamedKey::Enter), empty_mods(), &spaces),
+            SpacePickerVerdict::Open("alpha".into())
+        );
+        assert_eq!(
+            picker.key(&Key::Named(NamedKey::Enter), ModifiersState::SHIFT, &spaces),
+            SpacePickerVerdict::OpenNewSpace("alpha".into())
+        );
+        // The host sets `confirm` before a move. Enter then confirms it and
+        // never deletes; Escape drops the question and keeps the picker.
+        picker.confirm = Some("alpha".into());
+        assert_eq!(
+            picker.key(&Key::Named(NamedKey::Escape), empty_mods(), &spaces),
+            SpacePickerVerdict::Consumed
+        );
+        assert_eq!(picker.confirm, None);
+        picker.confirm = Some("alpha".into());
+        assert_eq!(
+            picker.key(&Key::Named(NamedKey::Enter), empty_mods(), &spaces),
+            SpacePickerVerdict::Confirmed("alpha".into())
+        );
+        assert_eq!(picker.confirm, None);
+        assert_eq!(picker.status, None);
+        // Shift+Enter means nothing new to other pickers.
+        let mut open = SpacePicker::new(SpacePickerKind::Open);
+        assert_eq!(
+            open.key(&Key::Named(NamedKey::Enter), ModifiersState::SHIFT, &spaces),
+            SpacePickerVerdict::Open("alpha".into())
         );
     }
 
@@ -2090,5 +2445,17 @@ mod tests {
         ] {
             assert!(!is_escape(&other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn palette_footer_omits_conflicting_filter_hint() {
+        let palette = Palette::default();
+        assert!(!palette.footer().contains("filter"));
+        assert!(!palette.footer().contains("C-←/→"));
+        let waiting = Palette {
+            awaiting_digit: Some(PaletteEntry::SelectTabFamily),
+            ..Palette::default()
+        };
+        assert!(waiting.footer().contains("1–9"));
     }
 }

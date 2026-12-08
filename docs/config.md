@@ -33,6 +33,8 @@ install; `PRISMATTYC_NO_AGENT_SKILLS=1` also opts out and wins over the config
 value. Automatic signed-release checks run on app launch and daily by default.
 Set the top-level `automatic_update_checks = false` or turn them off in the app
 menu to opt out. The app menu's manual check works regardless of this setting.
+On Linux and Windows the same setting controls a notice-only check: it never
+installs or stops sessions.
 `async_file_writes` writes render status and attach-cache files on the host's
 file-writer thread. It defaults to `true` and takes effect at startup, so
 restart the host after changing it.
@@ -76,25 +78,27 @@ event-loop turn.
 # Edit in place. CLI flags and PRISMATTYC_* env vars still win.
 
 # -- appearance / theme --
-# Enable the complete settings panel; opt in from Space settings. true|false.
-settings_panel = false
+# Open Full Settings from Spaces settings; set false for the compact menu. true|false.
+settings_panel = true
 # Named theme: built-in slug, display name, sibling themes/ file, or absolute TOML path. Omit this key to follow the app default (prismattyc-dark). prismattyc follows the OS appearance. theme slug or absolute path.
 # theme = "prismattyc-dark"
 # Render timings and counters. off|osd|log|both.
 render_timer = "off"
+# Terminal pane renderer. cpu uses the platform presenter (default). gpu draws opaque windows with a glyph atlas. Startup only. gpu|cpu.
+renderer = "cpu"
 # macOS present backend; startup only, ignored on other platforms, unknown values warn and use tiles. tiles|iosurface.
 macos_present = "tiles"
 # Log every render frame when render_timer includes log; use for benches only. true|false.
 render_timer_log_every_frame = false
 # Maximum PTY parsing time per event-loop pump; hot-reloaded. 1-1000 ms.
 pty_drain_budget_ms = 8
-# Show the launch splash on bare launches. true|false.
+# Show the launch splash on the first window. true|false.
 splash = true
 # Start at login and restore workspace; existing saved workspaces default on, new installs off. true|false.
 # start_at_login = false
 # Animate the launch splash word art. true|false.
 splash_animation = true
-# Skip focus-change animation; the focus ring appears instantly. true|false.
+# Skip motion; the focus ring and dialog backdrops appear instantly. true|false.
 reduced_motion = false
 # Tab strip visibility: auto and always show one tab; multi needs two tabs. auto|always|multi.
 tab_strip = "auto"
@@ -310,6 +314,14 @@ allow_mixed_case_session_names = true
 experimental_activity = true
 # Activity monitor cell graph style. Kitty pixels remain independent. braille|block|ascii; default braille.
 activity_graph_style = "braille"
+# Commands a program may ask the pmux server to resume after a restart (OSC 7577), by file name; "*" trusts all. list of names; default common editors and Git interfaces.
+# resume_trusted = ["nvim", "lazygit"]
+# Take program resume reports and resume programs while the pmux server runs as root. true|false; default false.
+resume_allow_elevated = false
+# Keep sessions running through a pmux server update (macOS and Linux); false restarts them. true|false; default true.
+live_update = true
+# Windows: run each pane's console in its own pane holder process, so a pmux server update can keep it; false keeps panes in the server. true|false; default true.
+pty_holder = true
 
 [keys]
 # Host actions. An entry replaces that action's default chords.
@@ -353,6 +365,8 @@ bar_color_next = "ctrl+shift+b"
 # focus_last_pane = []
 # new tab.
 new_tab = "ctrl+shift+t"
+# go to directory: open a terminal in a folder you pick.
+go_to_directory = ["ctrl+shift+h", "super+shift+g"]
 # new blank terminal tab.
 new_blank_tab = "ctrl+alt+shift+t"
 # new automatically named session tab.
@@ -367,14 +381,18 @@ session_split_right = "ctrl+alt+shift+r"
 session_split_down = "ctrl+alt+shift+b"
 # find a terminal across Spaces.
 terminal_switcher = "ctrl+shift+o"
+# start the pmux server and restore saved sessions.
+# start_server = []
+# save every session, then stop the pmux server.
+# stop_server = []
+# Attach running session: bring a live session into this Space.
+# attach_session = []
 # view pending mail and pane input queue receipts.
 # agent_messages = []
 # open the Activity Monitor Space.
 # activity_monitor = []
 # focus the next pane that needs your attention.
 jump_needs_you = "ctrl+shift+u"
-# update, restart components, and inspect versions.
-# update_restart = []
 # show recent status messages, including hidden toasts.
 # recent_messages = []
 # close the active tab.
@@ -389,6 +407,8 @@ prev_tab = "ctrl+shift+pageup"
 next_tab = "ctrl+shift+pagedown"
 # select the previously active tab.
 # last_tab = []
+# show every tab with a live preview.
+tab_overview = "ctrl+shift+g"
 # select tab 1.
 select_tab_1 = "ctrl+shift+1"
 # select tab 2.
@@ -419,6 +439,8 @@ move_pane_next_tab = "ctrl+shift+alt+pagedown"
 # move_tab_left = []
 # move the active tab one slot right.
 # move_tab_right = []
+# layout: bars | sidebar — switch between Bars and Sidebar (graphite chrome).
+# chrome_layout = []
 # even 2-column layout.
 layout_2 = ["ctrl+shift+f2", "ctrl+shift+alt+f2", "super+shift+f2", "ctrl+alt+2"]
 # even 3-column layout.
@@ -455,20 +477,40 @@ layout_9 = ["ctrl+shift+f9", "ctrl+shift+alt+f9", "super+shift+f9", "ctrl+alt+9"
 # arrange_grid = []
 # zoom the focused pane to the whole tab; again restores the split.
 zoom_pane = "ctrl+shift+z"
+# float the focused pane over its tile; again docks it back.
+float_pane = "ctrl+alt+shift+f"
+# widen the focused floating pane by one cell.
+resize_float_wider = "ctrl+alt+shift+right"
+# narrow the focused floating pane by one cell.
+resize_float_narrower = "ctrl+alt+shift+left"
+# make the focused floating pane one cell taller.
+resize_float_taller = "ctrl+alt+shift+down"
+# make the focused floating pane one cell shorter.
+resize_float_shorter = "ctrl+alt+shift+up"
 # open a new OS window.
 new_window = "super+n"
 # quit Prismattyc.
 quit = "super+q"
+# open Full Settings.
+# full_settings = []
+# open theme settings.
+theme_picker = "ctrl+shift+,"
+# open transparency settings (graphite chrome only).
+# transparency = []
 # edit the config file.
 # open_config = []
+# check for plug-in updates.
+# plugins_check = []
+# update plug-ins; ones you turned off stay off.
+# plugins_update = []
+# update, restart components, and inspect versions.
+# update_restart = []
 # open the command palette.
 command_palette = "ctrl+shift+p"
 # next command-palette filter chip.
 # palette_filter_next = []
 # previous command-palette filter chip.
 # palette_filter_prev = []
-# open theme settings.
-theme_picker = "ctrl+shift+,"
 # open a saved space.
 # open_space = []
 # delete a saved space.
@@ -513,20 +555,705 @@ select_all = "ctrl+shift+a"
 scroll_line_up = "ctrl+shift+up"
 # scroll history down one line.
 scroll_line_down = "ctrl+shift+down"
-# open transparency settings (graphite chrome only).
-# transparency = []
-# choose the Bars or Sidebar layout (graphite chrome only).
-# chrome_layout = []
 # collapse or expand the spaces sidebar.
 sidebar_collapse = "ctrl+alt+shift+s"
-# toggle rich focus (--experimental-rich).
-rich_focus = "ctrl+shift+g"
+
+# -- key contexts --
+# [key_contexts] and [[key_sends]]: keys that act in one part of the app, and
+# chords that send bytes to the program. An action takes a chord, an array,
+# or a table { chord = "...", match = "character" | "position" | "either",
+# when = "fact && !fact", extra_modifiers = true, confirm_reserved = true }.
+# An entry replaces that action's defaults; [] unbinds it.
+# [key_contexts.terminal] keys the terminal handles before the program sees them
+# interrupt; copies a selection when smart_ctrl_c is on.
+# copy_selection = [
+#   { chord = "ctrl+c", match = "character", when = "selection && smart_ctrl_c && !guest_alt_screen" },
+# ]
+# clear the selection and leave keyboard select mode.
+# clear_selection = [
+#   { chord = "escape", when = "select_mode && !guest_alt_screen", extra_modifiers = true },
+# ]
+# start a keyboard selection at the cursor.
+# mark = [
+#   { chord = "ctrl+space", match = "character", when = "!guest_alt_screen" },
+#   { chord = "ctrl+2", match = "character", when = "!guest_alt_screen" },
+#   { chord = "ctrl+space", match = "character", when = "guest_alt_screen && super_held" },
+#   { chord = "ctrl+2", match = "character", when = "guest_alt_screen && super_held" },
+# ]
+# extend the selection left.
+# extend_left = [
+#   { chord = "shift+left", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "left", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+left", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection right.
+# extend_right = [
+#   { chord = "shift+right", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "right", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+right", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection up.
+# extend_up = [
+#   { chord = "shift+up", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "up", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+up", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection down.
+# extend_down = [
+#   { chord = "shift+down", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "down", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+down", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection to the line start.
+# extend_line_start = [
+#   { chord = "shift+home", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "home", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+home", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection to the line end.
+# extend_line_end = [
+#   { chord = "shift+end", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "end", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+end", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection a page up.
+# extend_page_up = [
+#   { chord = "shift+pageup", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "pageup", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+pageup", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# extend the selection a page down.
+# extend_page_down = [
+#   { chord = "shift+pagedown", when = "!guest_alt_screen", extra_modifiers = true },
+#   { chord = "pagedown", when = "keyboard_select && !guest_alt_screen", extra_modifiers = true },
+#   { chord = "shift+pagedown", when = "guest_alt_screen && super_held", extra_modifiers = true },
+# ]
+# paste with Shift+Insert or the Paste key.
+# paste_fallback = [
+#   { chord = "shift+insert" },
+#   { chord = "shift+paste" },
+#   { chord = "ctrl+shift+paste" },
+# ]
+# open find from nested terminals that take Ctrl+Shift+F.
+# find_fallback = [
+#   { chord = "ctrl+shift+/", match = "character" },
+#   { chord = "ctrl+shift+;", match = "character" },
+#   { chord = "ctrl+shift+'", match = "character" },
+#   { chord = "ctrl+shift+.", match = "character" },
+# ]
+# open find with / while scrolled back.
+# find_slash = [
+#   { chord = "/", match = "character", when = "scrolled_back" },
+# ]
+# send Ctrl+A, the shell's start of line (macOS, with macos_shortcuts).
+# line_start = [
+#   { chord = "super+left", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS, with macos_shortcuts
+# ]
+# send Ctrl+E, the shell's end of line (macOS, with macos_shortcuts).
+# line_end = [
+#   { chord = "super+right", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS, with macos_shortcuts
+# ]
+# send Ctrl+U, the shell's delete to start of line (macOS, with macos_shortcuts).
+# kill_line = [
+#   { chord = "super+backspace", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS, with macos_shortcuts
+# ]
+# send Esc b, the shell's word back (macOS).
+# word_left = [
+#   { chord = "alt+left", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS
+# ]
+# send Esc f, the shell's word forward (macOS).
+# word_right = [
+#   { chord = "alt+right", match = "character", when = "!keyboard_select || guest_alt_screen", extra_modifiers = false }, # macOS
+# ]
+# [key_contexts.macos_menu] macOS application menu items
+# Edit > Undo.
+# undo = [
+#   { chord = "super+z" }, # macOS
+# ]
+# Edit > Redo.
+# redo = [
+#   { chord = "super+shift+z" }, # macOS
+# ]
+# Edit > Cut.
+# cut = [
+#   { chord = "super+x" }, # macOS
+# ]
+# Hide Prismattyc.
+# hide = [
+#   { chord = "super+h" }, # macOS
+# ]
+# Hide Others.
+# hide_others = [
+#   { chord = "super+alt+h" }, # macOS
+# ]
+# Window > Minimize.
+# minimize = [
+#   { chord = "super+m" }, # macOS
+# ]
+# [key_contexts.palette] the command palette
+# select the row above.
+# up = [
+#   { chord = "up", extra_modifiers = ["shift"] },
+# ]
+# select the row below.
+# down = [
+#   { chord = "down", extra_modifiers = ["shift"] },
+# ]
+# move up a page.
+# page_up = [
+#   { chord = "pageup", extra_modifiers = ["shift"] },
+# ]
+# move down a page.
+# page_down = [
+#   { chord = "pagedown", extra_modifiers = ["shift"] },
+# ]
+# select the first row.
+# first = [
+#   { chord = "home", extra_modifiers = ["shift"] },
+# ]
+# select the last row.
+# last = [
+#   { chord = "end", extra_modifiers = ["shift"] },
+# ]
+# run the selected row.
+# run = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# next filter chip.
+# filter_next = [
+#   { chord = "right", when = "!family_collapsed", extra_modifiers = ["shift"] },
+#   { chord = "ctrl+right", extra_modifiers = ["shift"] },
+# ]
+# previous filter chip.
+# filter_prev = [
+#   { chord = "left", when = "!family_collapsed", extra_modifiers = ["shift"] },
+#   { chord = "ctrl+left", extra_modifiers = ["shift"] },
+# ]
+# close the palette.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.menu] context menus and the Space panel
+# select the item above.
+# up = [
+#   { chord = "up", extra_modifiers = ["shift"] },
+# ]
+# select the item below.
+# down = [
+#   { chord = "down", extra_modifiers = ["shift"] },
+# ]
+# select the first item.
+# first = [
+#   { chord = "home", extra_modifiers = ["shift"] },
+# ]
+# select the last item.
+# last = [
+#   { chord = "end", extra_modifiers = ["shift"] },
+# ]
+# choose the selected item.
+# activate = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# close the menu.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.picker] the Space, terminal, attach and remote pickers
+# select the row above.
+# up = [
+#   { chord = "up", extra_modifiers = ["shift"] },
+# ]
+# select the row below.
+# down = [
+#   { chord = "down", extra_modifiers = ["shift"] },
+# ]
+# open the selected row.
+# activate = [
+#   { chord = "enter", extra_modifiers = false },
+# ]
+# attach picker: open the session in a new Space.
+# open_new_space = [
+#   { chord = "shift+enter", extra_modifiers = false },
+# ]
+# close the picker, or step back from a confirm.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.theme_picker] the theme picker
+# previous theme.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# next theme.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# move up a page.
+# page_up = [
+#   { chord = "pageup", extra_modifiers = true },
+# ]
+# move down a page.
+# page_down = [
+#   { chord = "pagedown", extra_modifiers = true },
+# ]
+# first theme.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# last theme.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# open the selected theme family.
+# open_family = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# back to the theme families.
+# back = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# keep the selected theme.
+# activate = [
+#   { chord = "enter", when = "!repeat", extra_modifiers = true },
+# ]
+# close and restore the previous theme.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.dir_picker] the go-to-directory picker
+# select the row above.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# select the row below.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# move up a page.
+# page_up = [
+#   { chord = "pageup", extra_modifiers = true },
+# ]
+# move down a page.
+# page_down = [
+#   { chord = "pagedown", extra_modifiers = true },
+# ]
+# select the first row.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# select the last row.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# open the directory in a new tab.
+# open = [
+#   { chord = "enter", extra_modifiers = ["ctrl", "shift", "super"] },
+# ]
+# open the directory in a split.
+# open_split = [
+#   { chord = "alt+enter", extra_modifiers = true },
+# ]
+# list the selected directory.
+# into = [
+#   { chord = "tab", extra_modifiers = true },
+#   { chord = "right", extra_modifiers = true },
+# ]
+# list the parent directory when the query is empty.
+# parent = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# show or hide hidden directories.
+# toggle_hidden = [
+#   { chord = "ctrl+.", match = "character", extra_modifiers = true },
+#   { chord = "super+.", match = "character", extra_modifiers = true },
+# ]
+# close the picker.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.overview] the tab overview
+# select the card to the left.
+# left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# select the card to the right.
+# right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# select the card above.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# select the card below.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# select the first card.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# select the last card.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# select the next card.
+# next = [
+#   { chord = "tab", extra_modifiers = true },
+# ]
+# go to the selected tab.
+# open = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# close the overview.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.find] find in the terminal
+# next match.
+# next = [
+#   { chord = "enter" },
+#   { chord = "f3" },
+# ]
+# previous match.
+# prev = [
+#   { chord = "shift+enter" },
+#   { chord = "shift+f3" },
+# ]
+# copy the selected match (smart_ctrl_c).
+# copy = [
+#   { chord = "ctrl+shift+c", match = "character", when = "smart_ctrl_c" },
+#   { chord = "ctrl+c", match = "character", when = "smart_ctrl_c && selection" },
+# ]
+# close find.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.dialog] the restart dialog
+# the choice above.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# the choice below.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+#   { chord = "tab", extra_modifiers = true },
+# ]
+# the first choice.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# the last choice.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# choose.
+# activate = [
+#   { chord = "enter", when = "!repeat", extra_modifiers = true },
+#   { chord = "space", extra_modifiers = true },
+# ]
+# close the dialog.
+# cancel = [
+#   { chord = "escape", when = "!repeat", extra_modifiers = true },
+# ]
+# [key_contexts.prompt] the session name prompt
+# press the selected button.
+# submit = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# the next button.
+# next_button = [
+#   { chord = "tab", extra_modifiers = ["ctrl", "alt", "super"] },
+#   { chord = "down", extra_modifiers = true },
+# ]
+# the previous button.
+# prev_button = [
+#   { chord = "shift+tab", extra_modifiers = true },
+#   { chord = "up", extra_modifiers = true },
+# ]
+# close the prompt.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.restore] the restore-previous-session prompt
+# answer with the selected button.
+# choose = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# switch the selected button.
+# toggle = [
+#   { chord = "up", extra_modifiers = true },
+#   { chord = "down", extra_modifiers = true },
+#   { chord = "left", extra_modifiers = true },
+#   { chord = "right", extra_modifiers = true },
+#   { chord = "tab", extra_modifiers = true },
+# ]
+# restore.
+# accept = [
+#   { chord = "r", match = "character", extra_modifiers = true },
+#   { chord = "y", match = "character", extra_modifiers = true },
+# ]
+# start fresh.
+# decline = [
+#   { chord = "n", match = "character", extra_modifiers = true },
+# ]
+# start fresh and close the prompt.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.splash] the splash screen
+# close the splash.
+# dismiss = [
+#   { chord = "enter", extra_modifiers = true },
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# quit.
+# quit = [
+#   { chord = "q", match = "character", extra_modifiers = true },
+#   { chord = "ctrl+c", match = "character", extra_modifiers = true },
+#   { chord = "ctrl+d", match = "character", extra_modifiers = true },
+# ]
+# show what's new.
+# topic_1 = [
+#   { chord = "1", match = "character", extra_modifiers = true },
+# ]
+# show the docs.
+# topic_2 = [
+#   { chord = "2", match = "character", extra_modifiers = true },
+# ]
+# show the changelog.
+# topic_3 = [
+#   { chord = "3", match = "character", extra_modifiers = true },
+# ]
+# start the walkthrough.
+# topic_4 = [
+#   { chord = "4", match = "character", extra_modifiers = true },
+# ]
+# [key_contexts.card] the server card on a stopped pane
+# start the server.
+# activate = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# [key_contexts.placeholder] a pane whose session has ended
+# reopen the session.
+# reopen = [
+#   { chord = "enter" },
+# ]
+# [key_contexts.text] text fields in overlays: queries, names and values
+# delete the character before the cursor.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = true },
+# ]
+# paste into the field.
+# paste = [
+#   { chord = "ctrl+v", match = "character", extra_modifiers = true },
+#   { chord = "super+v", match = "character", extra_modifiers = true },
+# ]
+# select the whole field.
+# select_all = [
+#   { chord = "ctrl+a", match = "character", extra_modifiers = true },
+#   { chord = "super+a", match = "character", extra_modifiers = true },
+# ]
+# move the caret left.
+# caret_left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# move the caret right.
+# caret_right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# move the caret to the start.
+# line_start = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# move the caret to the end.
+# line_end = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# delete the character after the caret.
+# delete_forward = [
+#   { chord = "delete", extra_modifiers = true },
+# ]
+# [key_contexts.transparency] the Transparency dialog
+# the control above.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# the control below.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# decrease the value.
+# left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# increase the value.
+# right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# a larger step up.
+# page_up = [
+#   { chord = "pageup", extra_modifiers = true },
+# ]
+# a larger step down.
+# page_down = [
+#   { chord = "pagedown", extra_modifiers = true },
+# ]
+# the first control.
+# first = [
+#   { chord = "home", extra_modifiers = true },
+# ]
+# the last control.
+# last = [
+#   { chord = "end", extra_modifiers = true },
+# ]
+# apply.
+# activate = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# close the dialog.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.caption] the walkthrough caption
+# hide the caption.
+# dismiss = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.rail] the Space rail and sidebar with keyboard focus
+# the previous Space.
+# prev = [
+#   { chord = "left", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "up", when = "rail_vertical", extra_modifiers = false },
+#   { chord = "shift+tab", extra_modifiers = false },
+# ]
+# the next Space.
+# next = [
+#   { chord = "right", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "down", when = "rail_vertical", extra_modifiers = false },
+#   { chord = "tab", extra_modifiers = false },
+# ]
+# move the Space earlier (space_reorder).
+# move_prev = [
+#   { chord = "shift+left", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "shift+up", when = "rail_vertical", extra_modifiers = false },
+# ]
+# move the Space later (space_reorder).
+# move_next = [
+#   { chord = "shift+right", when = "!rail_vertical", extra_modifiers = false },
+#   { chord = "shift+down", when = "rail_vertical", extra_modifiers = false },
+# ]
+# the first Space.
+# first = [
+#   { chord = "home", extra_modifiers = ["shift"] },
+# ]
+# the last Space.
+# last = [
+#   { chord = "end", extra_modifiers = ["shift"] },
+# ]
+# open the Space, or commit a rename.
+# open = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# rename the Space.
+# rename = [
+#   { chord = "f2", extra_modifiers = ["shift"] },
+# ]
+# ask to delete the Space.
+# delete = [
+#   { chord = "delete", extra_modifiers = ["shift"] },
+# ]
+# open the Space's menu.
+# menu = [
+#   { chord = "shift+f10", extra_modifiers = false },
+#   { chord = "contextmenu", extra_modifiers = ["shift"] },
+# ]
+# cancel a rename, or return to the pane.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.rename] renaming a tab in place
+# keep the new name.
+# commit = [
+#   { chord = "enter", extra_modifiers = ["shift"] },
+# ]
+# keep the old name.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# [key_contexts.settings] the Settings panel
+# the row above, or back to the sections.
+# up = [
+#   { chord = "up", extra_modifiers = true },
+# ]
+# the row below, or into the rows.
+# down = [
+#   { chord = "down", extra_modifiers = true },
+# ]
+# the previous section, or step the value down.
+# left = [
+#   { chord = "left", extra_modifiers = true },
+# ]
+# the next section, or step the value up.
+# right = [
+#   { chord = "right", extra_modifiers = true },
+# ]
+# change or open the row.
+# activate = [
+#   { chord = "enter", when = "!repeat", extra_modifiers = ["ctrl", "alt", "super"] },
+# ]
+# edit the row's value.
+# edit = [
+#   { chord = "shift+enter", when = "!repeat", extra_modifiers = true },
+# ]
+# back out one level, or close Settings.
+# cancel = [
+#   { chord = "escape", when = "!repeat", extra_modifiers = true },
+# ]
+# [key_contexts.space_field] a text field in the Space panel
+# save the field.
+# submit = [
+#   { chord = "enter", extra_modifiers = true },
+# ]
+# close the field.
+# cancel = [
+#   { chord = "escape", extra_modifiers = true },
+# ]
+# delete the last character.
+# delete_back = [
+#   { chord = "backspace", extra_modifiers = true },
+# ]
+# select the whole field.
+# select_all = [
+#   { chord = "ctrl+a", match = "character", extra_modifiers = true },
+# ]
+# paste into the field.
+# paste = [
+#   { chord = "ctrl+v", match = "character", extra_modifiers = true },
+# ]
+# [key_contexts.pointer] mouse gestures
+# the terminal takes the mouse (select, scroll) even when the program reads it; only the modifiers count.
+# take_mouse = [
+#   { chord = "shift+click", extra_modifiers = true },
+# ]
+# open the link under the pointer.
+# open_link = [
+#   { chord = "super+click", extra_modifiers = ["alt"] }, # macOS
+#   { chord = "ctrl+click", extra_modifiers = ["alt"] }, # not macOS
+# ]
+# open the pane's menu.
+# pane_menu = [
+#   { chord = "right_click", extra_modifiers = ["ctrl", "alt", "super"] },
+# ]
+# [[key_sends]] sends up to 16 bytes to the program; only a person edits these.
+# chord = "ctrl+alt+c"
+# bytes = "\u0003"
+# note = "Ctrl+C for the program"
 
 # -- accessibility --
 [a11y]
 # Expose host chrome through AccessKit (VoiceOver / Orca). true|false.
 os_tree = true
-# Speak mail, attention, pane-title notices, and cursor-line changes (PT-175). true|false.
+# Speak mail, attention, pane-title notices, and cursor-line changes. true|false.
 announce = true
 
 # -- spaces --
@@ -608,7 +1335,7 @@ context menus, space picker, save-space prompt, and theme picker. It accepts
 in-frame blur still follows `background_blur_px` and `window_blur`. The key
 hot-reloads with the rest of the config.
 
-`tab_active_bg` is a theme key (PT-95). The active tab chip fills with it.
+`tab_active_bg` is a theme key. The active tab chip fills with it.
 Inactive chips keep `chrome_bg`. The default is `chrome_bg` blended toward
 `chrome_fg` (8% on dark themes, 6% on light). A theme file may set
 `tab_active_bg = "#RRGGBB"` to override it. It hot-reloads with the theme.
@@ -637,7 +1364,7 @@ opens a fixed 760×460 dialog that writes these keys. The list scrolls inside
 the dialog. The right side is a live preview of the ground, the bars, and the
 panes. Classic chrome does not list or open that dialog. Text, the cursor,
 status dots, badges, the active tab chip, the command field, and the focus
-ring stay opaque. X11 without a compositor and `--gpu` stay opaque. Lowering
+ring stay opaque. X11 without a compositor stays opaque. Lowering
 `window_opacity` from `1.0` on X11 or Wayland needs a restart.
 
 When several windows attach to the same session, a pane is sized to the
@@ -651,12 +1378,12 @@ size if the look bothers you.
 
 | Session | Present path | `window_opacity` | `window_blur` |
 | --- | --- | --- | --- |
-| Native Wayland (KWin, Hyprland, wlroots) | own `wl_shm` `ARGB8888` present (PT-118) | works | KWin 6.7+: works via `ext-background-effect-v1`. Hyprland: use a `windowrulev2 = blur` instead; see [docs/hyprland.md](hyprland.md) |
+| Native Wayland (KWin, Hyprland, wlroots) | own `wl_shm` `ARGB8888` present | works | KWin 6.7+: works via `ext-background-effect-v1`. Hyprland: use a `windowrulev2 = blur` instead; see [docs/hyprland.md](hyprland.md) |
 | X11 with a compositor | softbuffer, depth-32 ARGB visual | works | ignored, with a startup notice |
 | XWayland (`unset WAYLAND_DISPLAY`) | softbuffer, depth-32 ARGB visual | works | ignored, with a startup notice |
 | macOS | alpha-capable Core Animation present | works for the window ground; text and explicit backgrounds stay opaque | works through an AppKit backdrop; hot-reloads without recreating the window |
 | Windows | softbuffer | untested, treated as unsupported | ignored, with a startup notice |
-| `--gpu` (`--features gpu`) | wgpu | ignored; the composite-alpha mode is not wired yet | ignored, with a startup notice |
+| `--gpu` | wgpu for opaque windows | transparency selects the platform CPU presenter | blur selects the platform CPU presenter |
 
 On native Wayland the host bypasses softbuffer and presents its own
 `wl_shm` `ARGB8888` buffers on the winit surface. ARGB8888 is one of the two
@@ -796,19 +1523,24 @@ config choices, but the picker lists the curated built-ins.
 
 ### Complete settings editor
 
-Open `space_settings` from the command palette or choose **Spaces settings…**
-from a Space chip menu. Enable **Enable full settings (preview)** to opt into the
-complete editor. The `settings_panel` setting defaults to `false`. Disable
-or reset it in the complete editor to return to the existing settings menu.
+Open the **Settings** tab in the command palette and choose `full_settings`,
+press `Cmd+,` or choose **Prismattyc → Settings…** on macOS, or run
+`space_settings` / choose **Spaces settings…** from a Space chip menu.
+Full Settings is on by default (`settings_panel = true`). Set
+`settings_panel = false` to return to the compact Space settings menu; the
+command palette's `full_settings` action always opens Full Settings directly.
 
-The top row selects a section with plain Left and Right arrows. Down enters
-that section's settings. Up and Down select rows; Up from the first setting
-returns to the section row. Left and Right adjust booleans, numbers, and
-choices. Enter opens an editor with Save, Reset / inherit, Reload from disk,
-and Cancel actions. In a text field, arrows move the caret and Escape cancels
-the text edit. Escape from the editor discards the draft. No Control modifier
-is needed for these navigation actions. In the command palette, plain Left
-and Right select filter chips.
+The top search bar filters setting labels, TOML keys, and keybinding actions
+across all 14 sections as you type; Escape clears the search before closing
+Full Settings. Persistent section tabs show all 14 sections and your current
+`N / 14` position so you can click any section directly, or use plain Left and
+Right arrows on the section row. Down enters that section's settings. Up and
+Down select rows; Up from the first setting returns to the section row. Left
+and Right adjust booleans, numbers, and choices. Enter opens an editor with
+Save, Reset / inherit, Reload from disk, and Cancel actions. In a text field,
+arrows move the caret and Escape cancels the text edit. Escape from the editor
+discards the draft. No Control modifier is needed for these navigation actions.
+In the command palette, plain Left and Right select filter chips.
 
 All accepted settings and keybinding actions have controls, including nested
 accessibility, mux, and theme settings. Lists support adding, editing,
@@ -835,7 +1567,8 @@ default font remains unchanged. Environment font overrides retain precedence,
 and the picker shows the primary face the host actually loaded. Selecting
 an unreadable path retains the normal fallback chain.
 
-Use the `open_config` palette action to open `config.toml` in `$VISUAL`, then
+Use **Open config.toml in editor** inside Full Settings or the `open_config`
+palette action in the **Settings** tab to open `config.toml` in `$VISUAL`, then
 `$EDITOR`, in a new terminal window. When neither is set, macOS and Linux use
 `nano` in that window, and Windows opens Notepad (`notepad.exe`) in its own
 window with no terminal window. The action creates the default template only when the
@@ -889,6 +1622,10 @@ instance = "default"                 # $XDG_RUNTIME_DIR/prismattyc/pmux.sock
 # allow_mixed_case_session_names = false  # default true; false limits labels to mailbox-address format
 # experimental_activity = false          # default true; false turns the activity feed off live, no restart
 # shell = "pwsh.exe"                    # unset: COMSPEC or cmd.exe on Windows
+# resume_trusted = ["nvim", "lazygit"]  # commands a program may ask to resume; "*" trusts all (program-resume.md)
+# resume_allow_elevated = false         # default false: a root pmux server takes no resume reports
+# live_update = true                    # default true: Save and restart hands running sessions to the new pmux server
+# pty_holder = true                     # Windows, default true: each pane's console runs in a pane holder process
 ```
 
 Cmd+Q (quit) and Cmd+N (new window) are available by default.
@@ -930,6 +1667,136 @@ Any action can be rebound by its name in `[keys]`; a string binds one chord,
 an array binds aliases, and `[]` disables it. The list command shows actions
 with no active chord as `(unbound)`.
 
+### Keys that act in one part of the app
+
+Some keys only act in one part of the app, such as the terminal's selection
+keys, the macOS menu, or the keys of an open overlay. They are bound under
+`[key_contexts.<context>]`, so their names never clash with `[keys]`. The
+contexts are `terminal`, `macos_menu`, and one per overlay: `palette`,
+`menu` (context menus and the Space panel), `picker` (the Space, terminal,
+attach and remote pickers), `theme_picker`, `dir_picker`, `overview`,
+`find`, `dialog` (the restart dialog), `transparency`, `prompt` (the session
+name prompt), `restore`, `splash`, `card` (the server card), `placeholder`
+(a pane whose session ended), `caption` (the walkthrough caption), `rail`
+(the Space rail or sidebar with keyboard focus), `rename` (renaming a tab),
+`settings` and `space_field` (a text field in the Space panel). `text`
+holds the keys text fields share: delete back and forward, paste, select
+all, and caret moves. It serves the search fields of the palette, pickers,
+directory picker, tab overview and find, the Transparency value, Settings'
+text fields, and tab, Space and session names; the Space panel's field has
+its own `space_field` keys. An overlay's own keys come first. The generated
+template lists every action with its defaults.
+
+`pointer` holds mouse gestures. Its chords name a mouse button (`click`,
+`right_click`, `middle_click`) with modifiers, and mouse buttons work only
+there:
+
+```toml
+[key_contexts.pointer]
+# Open links with Alt+click instead of Ctrl+click (Cmd+click on macOS).
+open_link = "alt+click"
+```
+
+`take_mouse` (Shift by default) lets the terminal select and scroll even
+while the program reads the mouse; only its modifiers count. `pane_menu`
+(right-click without Shift) opens a pane's menu.
+
+A plug-in's views have their own contexts, named
+`plugin.<plug-in id>.<view>`. Their actions and default keys come from the
+plug-in's manifest, and you rebind them the same way:
+
+```toml
+[key_contexts."plugin.org.moonbase.example.main"]
+refresh = "ctrl+r"
+```
+
+The activity monitor's views are `main`, `block` and `ascii`, and
+[its keys](activity-monitor-ui.md#keys) list their actions. For example, to
+move between seats with Ctrl+N and Ctrl+P instead of `j` and `k` in the main
+view:
+
+```toml
+[key_contexts."plugin.org.moonbase.activity-monitor.main"]
+down = ["down", "ctrl+n"]
+up = ["up", "ctrl+p"]
+```
+
+`pmux render-status --json` lists the contexts open now under
+`keys.contexts`, top first: the first one in the list gets a key before the
+others.
+
+On macOS, `terminal` also has `line_start`, `line_end` and `kill_line`
+(Cmd+Left, Cmd+Right and Cmd+Backspace when `macos_shortcuts` is on) and
+`word_left` and `word_right` (Option+Left and Option+Right). They send the
+shell's own keys: Ctrl+A, Ctrl+E, Ctrl+U, Esc b and Esc f. Bind them on any
+platform to send those bytes.
+
+While an overlay is open it owns the keyboard: its bindings act, and any
+other key types into its search field or does nothing. An overlay's `cancel`
+must keep a key that works on every press: one with no `when`, or whose
+`when` is `"!repeat"` or has a `"!repeat"` alternative. `cancel = []`, or a
+cancel whose keys all need some other condition, is refused.
+
+```toml
+[key_contexts.terminal]
+# / while scrolled back opens find; also use ? for it.
+find_slash = [{ chord = "/", match = "character", when = "scrolled_back" },
+              { chord = "?", match = "character", when = "scrolled_back" }]
+# Turn the Shift+Insert paste fallback off.
+paste_fallback = []
+
+[key_contexts.macos_menu]
+minimize = "super+alt+m"
+
+[key_contexts.palette]
+# Ctrl+J and Ctrl+K move through the palette, as well as the arrows.
+down = ["down", "ctrl+j"]
+up = ["up", "ctrl+k"]
+```
+
+A context binding may be a plain or Shift-only key. Written as a table, it
+can also say:
+
+- `match`: `"character"` matches the character the layout types,
+  `"position"` matches the physical key, and `"either"` (the default) tries
+  the position first, then the character. The same table form works in
+  `[keys]`.
+- `when`: a condition built from `guest_alt_screen`, `selection`,
+  `select_mode`, `keyboard_select`, `scrolled_back`, `smart_ctrl_c`,
+  `query_empty`, `super_held`, `family_collapsed`, `repeat` (the key is
+  held down) and `rail_vertical` (the Space rail runs top to bottom),
+  joined with `&&`, each optionally negated with `!`. Up to four
+  such alternatives may be joined with `||`. `when` works in `[keys]` too:
+  `copy`, `select_all`, `scroll_line_up` and `scroll_line_down` default to
+  `"!guest_alt_screen || super_held"`, so they give way to a full-screen
+  program unless Super is held, and an entry without its own `when` keeps
+  that condition.
+- `extra_modifiers`: modifiers the chord does not name that may also be
+  held. `true` allows any, `false` none, and a list such as `["shift"]`
+  allows exactly those. Without it, Super may be held too, as for every
+  chord.
+
+Two actions in one context cannot share a key that one key press could match
+both ways. The config is refused unless their conditions exclude each other,
+meaning one needs a fact the other negates.
+
+Programs in the terminal rely on some keys: Ctrl+C, Ctrl+Space, Ctrl+2,
+Shift+Insert and the find fallbacks. Binding one of them to an action in
+`[keys]` is refused unless the entry says so on purpose, as in
+`zoom_pane = { chord = "ctrl+c", confirm_reserved = true }`. The program in
+the terminal then no longer receives that key, and the app prints a warning
+when it loads the config.
+
+`[[key_sends]]` binds a chord that sends fixed bytes to the program, at most
+16 bytes. Use it to give a program back a key you bound to an action:
+
+```toml
+[[key_sends]]
+chord = "ctrl+alt+c"
+bytes = "\u0003"
+note = "Ctrl+C for the program"
+```
+
 Layout presets (`preset_single`, `preset_split_h`, `preset_split_v`,
 `preset_grid`, `preset_main_vertical`, `preset_main_horizontal`) retile
 the current tab's existing panes. They do not spawn or close a pane.
@@ -957,11 +1824,11 @@ shrinking never closes panes, it zooms the focused pane and shows a
 the spaces bar. `sidebar` replaces both with one tree of Spaces and their
 tabs. Graphite and classic both honor `sidebar`.
 
-Open the command palette and run `chrome_layout`, or open
-**Spaces settings…**. Both show **Layout: Bars** and **Layout: Sidebar**, only
-with Graphite chrome. Classic sets `layout` in this file. A choice applies to
-the window at once, with no restart. It is saved to `layout`, so other open
-windows follow it.
+Open the command palette's **Layout** tab and choose `chrome_layout` (the top
+option), or open **Settings → Layout**. With Graphite chrome, `chrome_layout`
+shows **Layout: Bars** and **Layout: Sidebar**; classic sets `layout` in
+Full Settings or this file. A choice applies to the window at once, with no
+restart. It is saved to `layout`, so other open windows follow it.
 
 With `layout = "sidebar"`, drag the inner edge to resize the tree. The pointer
 uses the column-resize cursor in Graphite and the left-right resize cursor in
@@ -1136,10 +2003,17 @@ the file applies changes on the next poll tick:
 - `focus_border_animation_ms` / `focus_border_animation_head` — apply from
   the next sweep; deleting a key restores its default (280ms / head on).
 - `reduced_motion` — applies immediately; `true` settles any in-progress
-  sweep into the ring, deleting the key restores the sweep.
+  sweep into the ring and shows the backdrop behind a dialog without its
+  fade-in; deleting the key restores both. The system's own settings apply
+  without this key: Reduce motion (macOS), Animation effects off (Windows) or
+  GNOME animations off also show the backdrop at once, and Reduce
+  transparency (macOS), Transparency effects off (Windows) or GNOME's
+  high-contrast theme make it dim without blurring. They are read each time a
+  dialog opens.
 - `splash` — startup only; a reload does not show or hide an already-open
-  splash. Default true. `--no-splash` and `PRISMATTYC_NO_SPLASH` still hide
-  it when this key is true.
+  splash. Default true. The first window shows it even when sessions are
+  already running. `--no-splash` and `PRISMATTYC_NO_SPLASH` still hide
+  it when this key is true. Later windows skip it.
 - `splash_animation` — applies immediately while the splash is showing;
   `false` freezes the art static, deleting the key restores the animation.
 - `hover_blend` — applies immediately to strip, rail, and scrollbar hover;
@@ -1179,7 +2053,7 @@ the file applies changes on the next poll tick:
   `bottom` / 0 (28-cell cap).
 - `pane_titles` — hot-reloaded. `focused` (default) shows the focused pane
   OSC title in the title row of a selected multi-pane tab. `hover` keeps
-  the PT-148 handle-hover preview only. An unfocused pane whose title
+  the preview shown while hovering a pane handle only. An unfocused pane whose title
   changes still lingers in the title row for `bell_toaster_ms` and tints
   its handle. Deleting the key restores `focused`.
 - `link_click` — hot-reloaded, default `plain`. This applies to OSC 8 links
@@ -1251,7 +2125,7 @@ custom theme, save `config.toml` again to load the new palette.
 ### Theme overrides
 
 `[theme_overrides]` recolours keys of the named theme without copying a
-theme file (PT-207). The template lists every key commented at the
+theme file. The template lists every key commented at the
 prismattyc-default value; uncomment one to change it. Values are `#RRGGBB`.
 `ansi` must list 16 colours. `cursor_fg`/`cursor_bg` and
 `selection_fg`/`selection_bg` come in pairs. Overrides apply on top of any
@@ -1306,6 +2180,19 @@ To move a blank terminal, right-click its pane and select **Move pane to space**
 Select the destination Space. The terminal leaves the current view and
 appears in the destination. Its process, directory, and scrollback stay intact.
 
+### Command lookup in login-shell panes
+
+On Unix, a login shell starts with the pane's environment and then reads its
+startup files. On stock macOS, zsh's system login profile can move system
+directories ahead of a directory you prepended to `PATH`. To give your
+directory priority, prepend it in `~/.zprofile`.
+
+In the MoonbaseOS sandbox, the system profile adds `~/.local/bin` and
+`~/bin` to `PATH` when those directories exist and are missing. Your own
+login profile takes effect afterward. If it replaces `PATH`, that value
+wins, even if it drops those directories. Run `command -v <command>` in
+the pane to see which executable the shell will use.
+
 ### Alternate-screen scrollback
 
 Full-screen TUIs keep the classic live-only view by default. Set
@@ -1339,6 +2226,33 @@ no longer exists, the shell starts in your home directory. Managed sessions
 keep their existing processes. Closing the window ends its local shells.
 Turning the setting off removes this window's saved blank terminal layout.
 
+### Go to a directory
+
+`go_to_directory` (**Ctrl+Shift+H**, or **Cmd+Shift+G** on macOS, and in the
+palette) opens a list of folders, starting in the focused pane's folder. For
+a pane run by the pmux server, the server reports that folder. For a blank
+terminal it is the folder the shell last reported (OSC 7), else the
+program's own folder.
+
+- Type to filter the folders by name. A path that starts with `/` or `~`
+  (or a drive letter on Windows) goes to that folder.
+- **Enter** opens a new tab in the highlighted folder; the first row, `.`, is
+  the folder being listed. **Alt+Enter** splits the focused pane there
+  instead. Clicking a row opens it like Enter.
+- **Tab** or **Right** opens a folder in the list. **Backspace** on an empty
+  query or **Left** goes up a level.
+- **Cmd+Shift+.** (Ctrl+Shift+. elsewhere) shows or hides hidden folders.
+- **Cmd+V** or **Ctrl+V** (and Ctrl+Shift+V) pastes the clipboard's first line
+  into the query, so a pasted path goes to that folder.
+- **Esc** closes the list.
+
+The new terminal is opened the way a new tab or split is: a managed session
+with a suggested name, or a blank terminal with `session_naming = "blank"`
+or when the pmux server is not running. A program already running in the
+focused pane is never typed into. If the pane's shell reports a folder on
+another machine, as in a shell reached with `ssh`, the list says so instead
+of showing this machine's folders.
+
 ### Find an existing terminal
 
 Press **Ctrl+Shift+O**, or run `terminal_switcher` from the palette.
@@ -1346,6 +2260,25 @@ Search by Space, session name, terminal title, or directory. Press Enter to
 switch to the existing terminal. Blank terminals in this window and live
 managed sessions appear together. A closed or moved target shows a message
 instead of creating a replacement session.
+
+### See every tab at once
+
+Press **Ctrl+Shift+G**, or run `tab_overview` from the palette. Every tab
+in this window's Space views appears as a card with a live preview, so you
+can find a tab by its layout before you switch to it. The selected card is a
+scaled-down picture of the tab; the others show each cell as a block of its
+colors. Other Spaces appear as cards with their names and open the Space.
+
+Use the arrow keys to move, type to filter by tab or Space name, and press
+Enter to open the selected card. Escape or Ctrl+Shift+G closes the overview
+and leaves the tab in front unchanged. You can also click a card. Opening the
+overview does not resize any pane, so programs in your tabs do not redraw.
+
+Cards stay live while the overview is open: when a program writes to a tab,
+its card follows, at most ten times a second, and cards for tabs that did not
+change are not drawn again. With `reduced_motion = true`, or the system's
+reduce motion setting, cards are a snapshot taken when the overview opens and
+again each time the selection moves.
 
 ### Space order and Git tab labels
 

@@ -119,7 +119,9 @@ pub fn registration_path(socket: &Path) -> Result<PathBuf> {
 }
 
 fn checked(command: &mut Command) -> Result<()> {
-    let output = command.output().context("run login service command")?;
+    let output = prismattyc_process::spawn(command)
+        .and_then(std::process::Child::wait_with_output)
+        .context("run login service command")?;
     ensure!(
         output.status.success(),
         "login service command failed: {}",
@@ -166,7 +168,9 @@ pub fn render_launch_agent(socket: &Path, executable: &Path) -> Result<String> {
         .map(|(key, value)| format!("<key>{}</key><string>{}</string>", xml(&key), xml(&value)))
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>EnvironmentVariables</key><dict>{environment}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>10</integer>\n<key>AbandonProcessGroup</key><true/>\n<key>AssociatedBundleIdentifiers</key><string>dev.prismattyc.host</string>\n</dict></plist>\n", xml(&label(socket))))
+    let nofile = crate::fd_budget::service_nofile_limit();
+    let limits = format!("<key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>{nofile}</integer></dict><key>HardResourceLimits</key><dict><key>NumberOfFiles</key><integer>{nofile}</integer></dict>");
+    Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>EnvironmentVariables</key><dict>{environment}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>10</integer>\n<key>AbandonProcessGroup</key><true/>\n<key>AssociatedBundleIdentifiers</key><string>dev.prismattyc.host</string>\n{limits}</dict></plist>\n", xml(&label(socket))))
 }
 
 pub fn render_systemd_unit(socket: &Path, executable: &Path) -> Result<String> {
@@ -179,7 +183,8 @@ pub fn render_systemd_unit(socket: &Path, executable: &Path) -> Result<String> {
         .into_iter()
         .map(|(key, value)| format!("Environment={}\n", unit_quote(&format!("{key}={value}"))))
         .collect::<String>();
-    Ok(format!("[Unit]\nDescription=Prismattyc workspace restore\nStartLimitIntervalSec=0\n\n[Service]\nType=simple\nExecStart={} --socket {} login run\nRestart=on-failure\nRestartSec=10\nKillMode=process\nUMask=0077\n{environment}\n[Install]\nWantedBy=default.target\n", unit_quote(&executable.to_string_lossy().replace('$', "$$")), unit_quote(&socket.to_string_lossy().replace('$', "$$"))))
+    let nofile = crate::fd_budget::service_nofile_limit();
+    Ok(format!("[Unit]\nDescription=Prismattyc workspace restore\nStartLimitIntervalSec=0\n\n[Service]\nType=simple\nExecStart={} --socket {} login run\nRestart=on-failure\nRestartSec=10\nKillMode=process\nUMask=0077\nLimitNOFILE={nofile}\n{environment}\n[Install]\nWantedBy=default.target\n", unit_quote(&executable.to_string_lossy().replace('$', "$$")), unit_quote(&socket.to_string_lossy().replace('$', "$$"))))
 }
 
 fn service_environment() -> Result<Vec<(String, String)>> {
@@ -228,18 +233,20 @@ pub fn sync(socket: &Path, executable: &Path) -> Result<()> {
             crate::write_file_atomic(&path, &body)?;
         }
         let domain = format!("gui/{}", unsafe { libc::getuid() });
-        let loaded = Command::new("/bin/launchctl")
-            .args(["print", &format!("{domain}/{}", label(socket))])
-            .output()?;
+        let loaded = prismattyc_process::spawn(
+            prismattyc_process::capture_command("/bin/launchctl")
+                .args(["print", &format!("{domain}/{}", label(socket))]),
+        )
+        .and_then(std::process::Child::wait_with_output)?;
         if loaded.status.success() && changed {
             checked(
-                Command::new("/bin/launchctl")
+                prismattyc_process::capture_command("/bin/launchctl")
                     .args(["bootout", &format!("{domain}/{}", label(socket))]),
             )?;
         }
         if !loaded.status.success() || changed {
             checked(
-                Command::new("/bin/launchctl")
+                prismattyc_process::capture_command("/bin/launchctl")
                     .arg("bootstrap")
                     .arg(domain)
                     .arg(path),
@@ -251,10 +258,12 @@ pub fn sync(socket: &Path, executable: &Path) -> Result<()> {
         let body = render_systemd_unit(socket, executable)?;
         if std::fs::read_to_string(&path).ok().as_deref() != Some(&body) {
             crate::write_file_atomic(&path, &body)?;
-            checked(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
+            checked(
+                prismattyc_process::capture_command("systemctl").args(["--user", "daemon-reload"]),
+            )?;
         }
         checked(
-            Command::new("systemctl")
+            prismattyc_process::capture_command("systemctl")
                 .args(["--user", "enable", "--now"])
                 .arg(path.file_name().context("unit filename")?),
         )?;
@@ -274,11 +283,54 @@ pub fn sync(socket: &Path, executable: &Path) -> Result<()> {
             quote(&launch.target.to_string_lossy()),
             quote(&launch.arguments),
         );
-        let mut command = crate::platform::hidden_command("powershell.exe");
+        let mut command = crate::platform::hidden_capture_command("powershell.exe");
         command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         checked(&mut command)?;
     }
     Ok(())
+}
+
+/// Start the registered login job so its supervisor brings the daemon up and
+/// keeps it up. Returns false when no job can be started here: login is off,
+/// the job is not registered, `PRISMATTYC_NO_LOGIN_SERVICE` is set, the
+/// service manager refused, or the platform has no manager to ask (Windows,
+/// whose Startup shortcut only runs at logon). The caller then runs the same
+/// supervisor itself.
+pub fn start_job(socket: &Path) -> bool {
+    if std::env::var_os("PRISMATTYC_NO_LOGIN_SERVICE").is_some() {
+        return false;
+    }
+    if !enabled(socket).unwrap_or(false) {
+        return false;
+    }
+    let Ok(path) = registration_path(socket) else {
+        return false;
+    };
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = format!("gui/{}/{}", unsafe { libc::getuid() }, label(socket));
+        checked(prismattyc_process::capture_command("/bin/launchctl").args(["kickstart", &target]))
+            .is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(unit) = path.file_name() else {
+            return false;
+        };
+        checked(
+            prismattyc_process::capture_command("systemctl")
+                .args(["--user", "start"])
+                .arg(unit),
+        )
+        .is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
 }
 
 /// VBScript beside the Startup shortcut. `wscript //B` runs it with no window,
@@ -348,14 +400,15 @@ pub fn remove_registration(path: &Path) -> Result<()> {
     {
         // The supervisor's daemon has its own process group and is retained.
         let target = format!("gui/{}/{}", unsafe { libc::getuid() }, label);
-        let _ = Command::new("/bin/launchctl")
-            .args(["bootout", &target])
-            .output()?;
+        let _ = prismattyc_process::spawn(
+            prismattyc_process::capture_command("/bin/launchctl").args(["bootout", &target]),
+        )
+        .and_then(std::process::Child::wait_with_output)?;
     }
     #[cfg(target_os = "linux")]
     {
         checked(
-            Command::new("systemctl")
+            prismattyc_process::capture_command("systemctl")
                 .args(["--user", "disable", "--now"])
                 .arg(path.file_name().context("unit filename")?),
         )?;
@@ -393,9 +446,10 @@ pub fn report(socket: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let target = format!("gui/{}/{}", unsafe { libc::getuid() }, label(socket));
-        let loaded = Command::new("/bin/launchctl")
-            .args(["print", &target])
-            .output()?;
+        let loaded = prismattyc_process::spawn(
+            prismattyc_process::capture_command("/bin/launchctl").args(["print", &target]),
+        )
+        .and_then(std::process::Child::wait_with_output)?;
         println!(
             "login job: {}",
             if loaded.status.success() {
@@ -407,10 +461,12 @@ pub fn report(socket: &Path) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let state = Command::new("systemctl")
-            .args(["--user", "is-active"])
-            .arg(path.file_name().context("unit filename")?)
-            .output();
+        let state = prismattyc_process::spawn(
+            prismattyc_process::capture_command("systemctl")
+                .args(["--user", "is-active"])
+                .arg(path.file_name().context("unit filename")?),
+        )
+        .and_then(std::process::Child::wait_with_output);
         let state = state
             .ok()
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
@@ -448,6 +504,67 @@ mod tests {
         );
         assert!(unit.contains("Restart=on-failure\nRestartSec=10\nKillMode=process\n"));
         assert!(render_systemd_unit(Path::new("/run/a\nb.sock"), Path::new("/bin/pmux")).is_err());
+    }
+
+    /// 8192, or the process hard limit when that is lower. Computed here so a
+    /// wrong renderer constant fails this test.
+    fn expected_service_nofile() -> u64 {
+        const WANTED: u64 = 8192;
+        #[cfg(unix)]
+        {
+            let mut limits = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) };
+            assert_eq!(rc, 0);
+            if limits.rlim_max != libc::RLIM_INFINITY {
+                let hard = limits.rlim_max;
+                if hard < WANTED {
+                    return hard;
+                }
+            }
+        }
+        WANTED
+    }
+
+    /// When the job's process ends or is restarted, launchd must leave the
+    /// job's other processes running: the server, and during a live
+    /// update's trial the standby holding the panes. The systemd unit's
+    /// `KillMode=process` is the same requirement.
+    #[test]
+    fn launch_agent_leaves_the_jobs_other_processes_running() {
+        let plist =
+            render_launch_agent(Path::new("/tmp/pmux.sock"), Path::new("/usr/bin/pmux")).unwrap();
+        assert!(
+            plist.contains("<key>AbandonProcessGroup</key><true/>"),
+            "{plist}"
+        );
+        // The job starts again only after a failure, as the unit's
+        // Restart=on-failure does.
+        assert!(
+            plist.contains("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"),
+            "{plist}"
+        );
+    }
+
+    #[test]
+    fn launch_agent_sets_the_open_file_limit() {
+        let plist =
+            render_launch_agent(Path::new("/tmp/pmux.sock"), Path::new("/usr/bin/pmux")).unwrap();
+        let limit = expected_service_nofile();
+        let needle = format!("<key>NumberOfFiles</key><integer>{limit}</integer>");
+        assert_eq!(plist.matches(&needle).count(), 2, "{plist}");
+        assert!(plist.contains("<key>SoftResourceLimits</key><dict><key>NumberOfFiles</key>"));
+        assert!(plist.contains("<key>HardResourceLimits</key><dict><key>NumberOfFiles</key>"));
+    }
+
+    #[test]
+    fn systemd_unit_sets_the_open_file_limit() {
+        let unit =
+            render_systemd_unit(Path::new("/run/pmux.sock"), Path::new("/usr/bin/pmux")).unwrap();
+        let limit = expected_service_nofile();
+        assert!(unit.contains(&format!("LimitNOFILE={limit}\n")), "{unit}");
     }
 
     #[test]

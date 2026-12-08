@@ -2,12 +2,11 @@
 
 **Status:** Published supported classic claim — exact-head gated.
 **Release id:** `prismattyc-classic/0.1.1` (classic claim). Workspace package
-version is **`0.3.67`** and can move without widening this claim.
+version is **`0.3.93`** and can move without widening this claim.
 **Kind:** Supported classic product subset — not universal xterm parity,
 not a modern-terminal marketing claim outside the rows below.
 
-See [terminal input](input.md) and [hybrid rendering](hybrid-rendering.md)
-for input ownership and composition rules.
+See [terminal input](input.md) for input ownership rules.
 
 ## Reference behavior
 
@@ -17,7 +16,7 @@ for input ownership and composition rules.
 | Reference posture | Match **enumerated** row behaviors against those references; not a full binary differential harness vs a distro xterm package |
 | Secondary notes | VTE-derived parse boundaries via the `vte` 0.15 crate; Prismattyc owns grid/PTY semantics |
 | Host OS primary | Linux |
-| Prismattyc experimental rich (`--experimental-rich`) | **Out of product claim** (experimental only) |
+| Prismattyc experimental native sessions (`--experimental-native`) | **Out of product claim** (experimental only) |
 
 ## Workloads in scope
 
@@ -75,9 +74,9 @@ Distinct xterm private modes (ctlseqs):
 
 | | |
 |--|--|
-| **Inputs** | `CSI ? 47/1047/1049 h` / `l` around printed primary text; optional primary cell-rect attach |
-| **Expected** | Mode semantics per table; primary preserved; on **alt**, host does **not** paint primary rich attachments or selection (suspend); CSI never leaks as grid text |
-| **Evidence** | `alternate_screen_switches_buffers`, `alt_screen_preserves_primary`, `mode47_*`, `mode1049_*`; `paint_policy_skips_primary_overlays_on_alt`, `paint_policy_primary_overlay_absent_on_alt_then_resumes`; live `real_binary_alt_screen_child_output_appears` |
+| **Inputs** | `CSI ? 47/1047/1049 h` / `l` around printed primary text |
+| **Expected** | Mode semantics per table; primary preserved; on **alt**, host does **not** paint the primary selection; CSI never leaks as grid text |
+| **Evidence** | `alternate_screen_switches_buffers`, `alt_screen_preserves_primary`, `mode47_*`, `mode1049_*`; live `real_binary_alt_screen_child_output_appears` |
 
 ### F5 — Scroll region (DECSTBM)
 
@@ -208,10 +207,11 @@ git diff --check origin/main...HEAD
 | | |
 |--|--|
 | **Inputs** | Legacy modified keys; Super; Shift+Tab; Kitty progressive enhancement (`CSI = flags ; mode u`, push/pop/query) |
-| **Expected** | (1) Legacy: Alt+char ESC prefix; modified cursor/Page/Home/End/F-keys as xterm CSI with mod; Super in mod param; Shift+Tab `CSI Z`; Ctrl+letter CSI `27` form when needed; (2) Kitty: set/push/pop/query flags; main and alt independent stacks (cap 16); RIS clears stacks; when flags non-zero encode per keyboard encoding slice (disambiguate, event types, report-all, report-text); (3) host chords (selection/find) still intercept before encode |
+| **Expected** | (1) Legacy: Alt+char ESC prefix; modified cursor/Page/Home/End/F-keys as xterm CSI with mod; Super in mod param; Shift+Tab `CSI Z`; Ctrl+letter CSI `27` form when needed; (2) Kitty: set/push/pop/query flags; main and alt independent stacks (cap 16); RIS clears stacks; when flags non-zero encode per keyboard encoding slice (disambiguate, event types, alternate keys, report-all, report-text); (3) host chords (selection/find) still intercept before encode |
 | **Evidence** | `encode_key_alt_b_is_esc_b`, `encode_key_f1_is_xterm_ss3`, `encode_key_ctrl_left_right_are_modified_csi`, `encode_key_ctrl_up_down_and_alt_arrows`, `encode_key_ctrl_shift_letter_is_csi27`, `encode_key_backtab_is_csi_z`, `encode_key_super_mod_in_arrow`, `encode_key_modified_page_home_and_fkeys`, `kitty_keyboard_push_pop_set_and_query`, `kitty_keyboard_alt_screen_has_independent_stack`, `ris_clears_kitty_keyboard_flags`, `kitty_disambiguate_encodes_esc_and_ctrl_as_csi_u`, `kitty_report_all_encodes_plain_keys_as_csi_u`, `kitty_event_types_encode_repeat_and_release` |
+| **Desktop app** | **Partial.** The evidence above is from the terminal (`prismattyc`). The desktop app (`prismattyc-host`) keeps the same flag stacks but encodes per flags only for Enter (report all keys sends `CSI 13 u`) and unmodified Home/End/arrows (disambiguate keeps the CSI form). Other keys use legacy encoding. A held key repeats as ordinary presses; Kitty repeat and release event types are not reported. Evidence: `kitty_enter_modes_follow_protocol_exceptions_and_report_all`, `decckm_home_end_and_arrows_use_ss3_until_a_modifier_or_kitty`. |
 
-### H1 — Windowed-host styled underlines (PT-45)
+### H1 — Windowed-host styled underlines
 
 This optional row applies only to the windowed `prismattyc-host` raster path.
 It does not widen the supported classic claim. Classic renderer re-emission and
@@ -219,9 +219,9 @@ mux/protocol styled-underline passthrough remain deferred.
 
 | | |
 |--|--|
-| **Inputs** | Windowed host output using SGR `4`, `4:0..5`, `24`, and optional SGR `58` underline colors; the PT-45 acceptance command `printf '\\e[4:3mcurly\\e[0m \\e[58:2:255:0:0m\\e[4:3mred\\e[0m\\n'` |
+| **Inputs** | Windowed host output using SGR `4`, `4:0..5`, `24`, and optional SGR `58` underline colors; the acceptance command `printf '\\e[4:3mcurly\\e[0m \\e[58:2:255:0:0m\\e[4:3mred\\e[0m\\n'` |
 | **Expected** | Render single, double, curly, dotted, and dashed underlines. Clear the underline with `4:0` or `24`. Use the effective foreground when no explicit underline color is set. Use explicit SGR `58` colors for normal text. Preserve Kitty placeholder placement semantics. |
-| **Evidence** | Core style tests, emulator SGR tests, host raster pattern/color tests, `cargo test --workspace --locked`, and live PT-45 dogfood |
+| **Evidence** | Core style tests, emulator SGR tests, host raster pattern/color tests, `cargo test --workspace --locked`, and live dogfood |
 
 ## Compatibility limits
 
@@ -230,14 +230,14 @@ mux/protocol styled-underline passthrough remain deferred.
 - Kitty CSI-u **alternate-key base-layout** depth and **lock modifiers** (Caps/Num) beyond keyboard encoding first slice
 - Reflow of alternate-screen application grids (intentionally retained as grids)
 - Nested tmux / SSH transport fidelity claims
-- Production rich/APC product claim (Phase 0B remains experimental)
+- Production APC capability claim (native sessions remain experimental)
 - Full xterm private-mode table on DECSTR/RIS (partial: claimed modes only — residual)
 
 ## Non-claims
 
 - Not “modern-terminal compatible” as a blanket phrase.
 - Not charter-complete VT fidelity.
-- Not a rich-protocol product release.
+- Not a capability-protocol product release.
 - Not validated app-author adoption (discovery gates remain separate).
 
 Primary resize reflow also covers authored spaces, wide-wrap padding, combining

@@ -8,15 +8,18 @@ mod client;
 mod endpoint;
 mod endpoint_import;
 mod input;
+mod keys;
 mod manager;
 mod manifest;
 mod package;
 mod paint;
 mod presenter;
 mod protocol;
+mod update;
 
 pub use pmux_plugin_api::monitor::GraphStyle;
 mod remote;
+mod restart;
 mod schema;
 mod wire;
 mod worker;
@@ -31,10 +34,16 @@ pub use client::{decode_frame, Client, ConnectionCloser};
 pub use endpoint::{Endpoint, EndpointDefinition, EndpointSource};
 pub use manager::inspect_offline;
 pub(crate) use manager::Service;
-pub use manifest::{Contribution, Manifest};
+pub use manifest::{Contribution, KeyContribution, Manifest, KEYS_CAPABILITY, MANIFEST_VERSION};
 pub use package::{pack, Installed};
 pub use protocol::{
     AdminAction, Observed, Reply, Request, RetryReason, Status, ToolExport, ViewEndpoint,
+};
+pub use restart::{
+    bundled as bundled_defaults, bundled_newer_than, Bundled, BundledPlugin, PendingPlugin,
+};
+pub use update::{
+    available as updates_available, update as update_plugins, Outcome, Result_ as UpdateResult,
 };
 pub(crate) use wire::error_message;
 

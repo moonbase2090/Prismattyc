@@ -19,12 +19,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 from native_control import control_socket
 
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN = "org.moonbase.runtime-fixture"
+REPOSITORY = "moonbase2090/Prismattyc"
 
 
 def private_windows_directory(path):
@@ -144,8 +146,25 @@ def build(args, scratch):
         connector = REPO / "crates/pmux-activity-connector-plugin/package"
         connector_module = target / "wasm32-unknown-unknown/release/pmux_activity_connector_plugin.wasm"
         run("run", "-p", "prismattyc-mux", "--example", "package_plugin", "--locked", "--", str(bundle), str(good), str(module), str(bad), str(module), str(monitor), str(monitor_module), str(connector), str(connector_module))
+    if args.feature == "restart-migration":
+        run("build", "-p", "prismattyc-mux", "--bin", "pmux", "--bin", "pmuxd", "--locked",
+            PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
+        return target / ("release" if args.release else "debug")
+    if args.feature == "production":
+        manifest = tomllib.loads((REPO / "crates/pmux-activity-monitor-plugin/package/plugin.toml").read_text())
+        entries = json.loads((bundle / "pmux-plugins.json").read_bytes())["packages"]
+        if any(entry["id"] == manifest["id"] and entry["version"] == manifest["version"] for entry in entries):
+            run("test", "-p", "prismattyc-mux", "--lib", "--locked", "packaged_monitor_draws",
+                "--", "--ignored", "--nocapture", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
+        else:
+            print(f"Monitor {manifest['version']} is pending publication. Run its fuel test with the candidate bundle.", flush=True)
     run("build", "-p", "prismattyc-mux", "--example", "plugin_frame_probe", "--locked")
     run("build", "-p", "prismattyc-mux", "--bin", "pmux", "--bin", "pmuxd", "--bin", "pmux-attach", "--locked", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
+    if args.feature == "production" and os.name != "nt":
+        run("test", "-p", "prismattyc-mux", "--lib", "--locked", "a_guest_epoch_timeout",
+            "--", "--ignored", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle),
+            XDG_DATA_HOME=str(scratch / "epoch-test-data"),
+            PRISMATTYC_CONFIG=str(scratch / "epoch-test.toml"))
     run("build", "-p", "pmux-mcp", "--locked", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
     run("build", "--manifest-path", "tools/activity-monitor/Cargo.toml", "--locked", PRISMATTYC_PLUGIN_BUNDLE_DIR=str(bundle))
     return target / ("release" if args.release else "debug")
@@ -175,6 +194,41 @@ class Connection:
         return self.request("plugin", plugin_api="2.0.0", operation={"operation": operation, **fields})
 
 
+def offline_catalog(runtime, env):
+    """Serve catalog refresh from an empty published catalog, offline.
+
+    A source build bundles packages whose versions may also be published with
+    other bytes, and the live listing changes with every release, so the update
+    proof must not read the real catalog. The daemon finds this curl first on
+    its PATH; every URL it was asked for is logged, and any other URL fails."""
+    directory = runtime / "offline-bin"
+    directory.mkdir()
+    requests = runtime / "catalog-requests.log"
+    tag = "pmux-plugins-v1.0.0"
+    catalog = b'{"version":1,"packages":[]}'
+    asset = f"https://github.com/{REPOSITORY}/releases/download/{tag}/pmux-plugins.json"
+    release = [{"tag_name": tag, "draft": False, "prerelease": True, "immutable": True, "assets": [
+        {"name": "pmux-plugins.json", "size": len(catalog), "digest": "sha256:" + hashlib.sha256(catalog).hexdigest(), "browser_download_url": asset}]}]
+    curl = directory / "curl"
+    curl.write_text(f"""#!{sys.executable}
+import sys
+url = sys.argv[-1]
+with open({str(requests)!r}, "a") as log:
+    log.write(url + "\\n")
+if url.startswith({f"https://api.github.com/repos/{REPOSITORY}/releases?"!r}):
+    sys.stdout.write({json.dumps(release)!r})
+elif url == {asset!r}:
+    sys.stdout.write({catalog.decode()!r})
+else:
+    sys.stderr.write("curl: the offline catalog has no " + url + "\\n")
+    sys.exit(22)
+""")
+    curl.chmod(0o755)
+    env.pop("GITHUB_TOKEN", None)
+    env["PATH"] = os.pathsep.join([str(directory), env.get("PATH", "")])
+    return requests
+
+
 def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=None):
     # Short socket paths also work with macOS's sockaddr_un limit.
     runtime = Path(tempfile.mkdtemp(prefix="pmux-plug-")).resolve()
@@ -198,16 +252,22 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
     if feature != "production":
         # These proofs drive explicit install and enable from an empty store.
         env["PRISMATTYC_DEFAULT_PLUGINS"] = "0"
+    catalog_requests = None
+    if feature == "all" and os.name != "nt":
+        catalog_requests = offline_catalog(runtime, env)
     suffix = ".exe" if os.name == "nt" else ""
     pmux = bins / f"pmux{suffix}"
     pmuxd = bins / f"pmuxd{suffix}"
+    if feature == "restart-migration":
+        env["PMUX_SERVER"] = str(pmuxd)
+        env["XDG_STATE_HOME"] = str(runtime / "state")
     daemon = None
     connections = []
     log = (scratch / "daemon.log").open("wb")
 
-    def setting(on):
+    def setting(on, extra=""):
         temporary = config.with_suffix(".new")
-        temporary.write_text(f"start_at_login = false\n[mux]\nexperimental_activity = {'true' if on else 'false'}\n")
+        temporary.write_text(f"start_at_login = false\n[mux]\nexperimental_activity = {'true' if on else 'false'}\n{extra}")
         os.replace(temporary, config)
 
     def start(restore_workspace=False):
@@ -263,6 +323,69 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
         assert result.returncode == 0, result.stderr
         return result.stdout
 
+    def restart_migration():
+        monitor = "org.moonbase.activity-monitor"
+        connector = "org.moonbase.activity-connector"
+        older = "1.3.4"
+        newest = max(
+            (entry for entry in expected_catalog if entry["id"] == monitor),
+            key=lambda entry: tuple(map(int, entry["version"].split("."))),
+        )
+        assert newest["version"] != older, newest
+        catalog = cli("discover")["packages"]
+        assert sorted(entry["sha256"] for entry in catalog) == sorted(
+            entry["sha256"] for entry in expected_catalog
+        ), catalog
+        grants = ["activity.read:local"]
+        cli("install", monitor, "--version", older)
+        cli("enable", monitor, "--version", older, "--allow", grants[0])
+        cli("install", connector, "--version", "1.0.1")
+        cli("enable", connector, "--version", "1.0.1", "--allow", grants[0])
+        disabled = cli("disable", connector)["state"]
+
+        def selections():
+            return {state["id"]: state for state in cli("list")["states"]}
+
+        def record(name, data):
+            (scratch / f"restart-migration-{name}.json").write_text(json.dumps(data, indent=2) + "\n")
+
+        before = selections()
+        assert before[monitor]["enabled"] and before[monitor]["selected"]["version"] == older
+        assert before[monitor]["grants"] == grants
+        assert before[connector] == disabled and disabled["enabled"] is False
+        record("before", before)
+
+        session = "default"
+        assert [item["name"] for item in baseline] == [session], baseline
+        old_pid = json.loads(core("versions"))["daemon"]["pid"]
+        env.pop("PRISMATTYC_DEFAULT_PLUGINS")
+        try:
+            deferred = json.loads(core("restart", "--daemon", "--json"))
+            record("deferred", deferred)
+            assert [item["status"] for item in deferred["components"]] == ["deferred", "pending"], deferred
+            assert json.loads(core("versions"))["daemon"]["pid"] == old_pid
+            assert session in core("ls") and selections() == before
+            core("stop", session)
+
+            restarted = json.loads(core("restart", "--daemon", "--json"))
+            record("restart", restarted)
+            assert restarted["components"] == [
+                {"component": "daemon", "status": "restarted"},
+                {"component": "plugins", "status": "reconciled", "changed": [monitor], "failures": []},
+            ], restarted
+            after = selections()
+            record("after", after)
+            assert json.loads(core("versions"))["daemon"]["pid"] != old_pid
+            assert after[monitor]["selected"]["version"] == newest["version"], after
+            assert after[monitor]["selected"]["digest"] == newest["sha256"], after
+            assert after[monitor]["enabled"] and after[monitor]["grants"] == grants, after
+            assert after[connector] == disabled, after
+            print(f"PASS CLI restart: monitor {older} -> {newest['version']} with the same grant, "
+                  "connector 1.0.1 stays disabled, live session defers migration", flush=True)
+        finally:
+            core("stop")
+            assert json.loads(core("versions"))["daemon"]["status"] == "not_running"
+
     def cpu_seconds(pid):
         if os.name == "nt":
             output = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
@@ -279,6 +402,22 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
         for part in clock.split(":"):
             seconds = seconds * 60 + float(part)
         return seconds + int(days or 0) * 86400
+
+    def workers():
+        # pmuxd's plug-in workers are copies of pmuxd; panes are other programs.
+        if os.name == "nt":
+            output = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                f"Get-CimInstance Win32_Process -Filter 'ParentProcessId={daemon.pid}' | "
+                "Where-Object { $_.Name -like 'pmuxd*' } | ForEach-Object { $_.ProcessId }"],
+                capture_output=True, text=True, timeout=30, check=True).stdout
+            return [int(line) for line in output.split()]
+        output = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=10, check=True).stdout
+        found = []
+        for line in output.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) == 3 and fields[1] == str(daemon.pid) and Path(fields[2]).name.startswith("pmuxd"):
+                found.append(int(fields[0]))
+        return found
 
     def activity_bench():
         # Repeatable cost of seat metadata: N live seats, then the reads a
@@ -360,22 +499,6 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
                 return round(int(line.split()[1]) / 1024, 1)
             output = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=10, check=True).stdout
             return round(int(output.strip()) / 1024, 1)
-
-        def workers():
-            # pmuxd's plug-in workers are copies of pmuxd; panes are other programs.
-            if os.name == "nt":
-                output = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                    f"Get-CimInstance Win32_Process -Filter 'ParentProcessId={daemon.pid}' | "
-                    "Where-Object { $_.Name -like 'pmuxd*' } | ForEach-Object { $_.ProcessId }"],
-                    capture_output=True, text=True, timeout=30, check=True).stdout
-                return [int(line) for line in output.split()]
-            output = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=10, check=True).stdout
-            found = []
-            for line in output.splitlines():
-                fields = line.split(None, 2)
-                if len(fields) == 3 and fields[1] == str(daemon.pid) and Path(fields[2]).name.startswith("pmuxd"):
-                    found.append(int(fields[0]))
-            return found
 
         def worker_cpu():
             return sum(cpu_seconds(pid) for pid in workers())
@@ -576,6 +699,84 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
         (scratch / "discovery-result.json").write_text(json.dumps({"status":"PASS", "checks":["runtime seed events only", "pmuxd workspace restore", "named idle seats after restart", "520-event retention gap", "fresh monitor", "live discovery", "stopped seat remains visible"]}, indent=2) + "\n")
         print("PASS named shell-idle seat discovery after daemon restore; unchanged cursor; 520-event retention gap; fresh monitor views retain quiet seats; live periodic discovery and stopped-seat display; existing activity-only grants", flush=True)
 
+    def seat_states_proof():
+        """Scripted seats on a real pmuxd: hooks and pane output decide working,
+        stuck, idle and pane-only states the same way, whatever pmuxd's own
+        output-only verdict says. Takes about six minutes of real time."""
+        assert os.name != "nt", "seat-states uses Unix process names"
+        connector = "org.moonbase.activity-connector"
+        monitor = "org.moonbase.activity-monitor"
+        cli("install", connector)
+        cli("enable", connector, "--allow", "activity.read:local")
+        # sleep under a name like an agent CLI: pmuxd sees an agent in front.
+        # A link keeps that name in argv; a copied system binary may not run.
+        agent_bin = scratch / "agent-bin"
+        agent_bin.mkdir()
+        agent = agent_bin / "codex"
+        agent.symlink_to(shutil.which("sleep"))
+        sessions = {}
+
+        def create(name, script):
+            reply = connection.request("create_session", name=name,
+                spawn={"program": "/bin/sh", "argv": ["-c", script], "cwd": None, "env": {}},
+                agent_id=name, headless=False)
+            assert reply["status"] == "ok", reply
+            sessions[name] = reply["response"]["session_id"]
+
+        counter = [0]
+
+        def publish(seat, kind):
+            counter[0] += 1
+            event = {"schema_version": 1, "seat": seat, "run_id": f"{seat}-run",
+                     "event_id": f"{seat}-{counter[0]}", "source": "hooks", "kind": kind}
+            assert connection.request("publish_activity", event=event)["status"] == "ok"
+
+        def daemon_states():
+            page = connection.request("read_activity", cursor=None, limit=1)["response"]["page"]
+            return {seat["seat"]: seat["state"] for seat in page["sessions"]["seats"]}
+
+        try:
+            for name in ("hooked-quiet", "open-turn", "finished-turn"):
+                create(name, f"echo started; exec {agent} 900")
+            create("pane-only", "while :; do echo tick; sleep 15; done")
+            for name in ("hooked-quiet", "open-turn", "finished-turn"):
+                publish(name, "turn_started")
+            publish("open-turn", "tool_started")
+            publish("finished-turn", "turn_finished")
+            quiet_since = time.monotonic()
+            deadline = quiet_since + 9 * 60
+            beat = 0.0
+            while True:
+                states = daemon_states()
+                if time.monotonic() - beat >= 30:
+                    # The hooks keep reporting while the pane prints nothing.
+                    publish("hooked-quiet", "tool_started" if counter[0] % 2 else "tool_finished")
+                    beat = time.monotonic()
+                if states.get("hooked-quiet") == "stuck" and time.monotonic() - quiet_since >= 5 * 60 + 10:
+                    break
+                assert time.monotonic() < deadline, f"pmuxd never called the quiet agent pane stuck: {states}"
+                time.sleep(2)
+            publish("hooked-quiet", "tool_started")
+            frame = cli("run", monitor, "--snapshot", "--cols", "100", "--rows", "16", text=True)
+            states = daemon_states()
+            (scratch / "seat-states-frame.txt").write_text(frame)
+            (scratch / "seat-states-daemon.json").write_text(json.dumps(states, indent=2, sort_keys=True) + "\n")
+            rows = {name: next((line for line in frame.splitlines() if f" {name} " in line), "") for name in sessions}
+            for name, row in rows.items():
+                assert " local " in row, (name, frame)
+            # pmuxd's verdict (an agent with five quiet minutes of output) says stuck;
+            # its hooks say working, and the monitor agrees with the hooks.
+            assert states["hooked-quiet"] == "stuck", states
+            assert "●" in rows["hooked-quiet"] and "stuck" not in rows["hooked-quiet"], frame
+            assert "!" in rows["open-turn"] and "stuck" in rows["open-turn"], frame
+            assert "○" in rows["finished-turn"] and "idle" in rows["finished-turn"], frame
+            assert "●" in rows["pane-only"] and "no events" in rows["pane-only"], frame
+        finally:
+            for session_id in sessions.values():
+                connection.request("destroy_session", session_id=session_id)
+        (scratch / "seat-states-result.json").write_text(json.dumps({"status": "PASS", "daemon": states, "rows": rows}, indent=2) + "\n")
+        print("PASS seat states on a real pmuxd: hooked agent with a quiet pane stays working while pmuxd calls it stuck; open turn stuck after five quiet minutes; finished turn settles to idle; pane-only seat works by output; every row names its source", flush=True)
+
     def mcp_proof(arguments, activity_only, expected_seats=()):
         import queue
         import threading
@@ -612,7 +813,7 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
             tools = request(2,"tools/list",{})["tools"]
             names = sorted(tool["name"] for tool in tools)
             if activity_only:
-                assert names == ["pmux_activity_hosts","pmux_activity_poll","pmux_activity_recent","pmux_activity_seats"], names
+                assert names == ["pmux_activity_hosts","pmux_activity_poll","pmux_activity_recent","pmux_activity_seats","pmux_activity_wait"], names
                 assert all("outputSchema" in tool for tool in tools)
                 result = request(3,"tools/call",{"name":"pmux_activity_hosts","arguments":{}})
                 assert not result.get("isError", False), result
@@ -664,7 +865,7 @@ def exercise(bins, scratch, feature="all", expected_catalog=None, frame_probe=No
             assert call(1, "initialize", initialize, bearer)[0] == 200
             status, reply = call(2, "tools/list", {}, bearer)
             names = sorted(tool["name"] for tool in reply["result"]["tools"])
-            assert status == 200 and names == ["pmux_activity_hosts","pmux_activity_poll","pmux_activity_recent","pmux_activity_seats"], (status, names)
+            assert status == 200 and names == ["pmux_activity_hosts","pmux_activity_poll","pmux_activity_recent","pmux_activity_seats","pmux_activity_wait"], (status, names)
             status, reply = call(3, "tools/call", {"name":"pmux_activity_hosts","arguments":{}}, bearer)
             assert status == 200 and not reply["result"].get("isError", False), reply
             assert json.loads(reply["result"]["content"][0]["text"])["hosts"] == [{"label":"local","endpoint":"local"}]
@@ -755,7 +956,27 @@ sys.stdin.readline()
         core("send", str(pane), "x", "--literal", "--force")
         assert connection.request("resize", window_id=window["id"], cols=42, rows=12)["status"] == "ok"
         screen("fixture-seat")
-        core("send", str(pane), "q", "--literal", "--force")
+        # Monitor 1.5.0 takes its keys from the keymap: move quit from q to z.
+        # A pinned bundle may still carry an earlier monitor that reads raw keys.
+        selected = cli("inspect", "org.moonbase.activity-monitor")["state"]["selected"]["version"]
+        quit_key = "q"
+        if tuple(map(int, selected.split("."))) >= (1, 5, 0):
+            setting(True, '[key_contexts."plugin.org.moonbase.activity-monitor.main"]\nquit = ["z"]\n')
+            core("send", str(pane), "q", "--literal", "--force")
+            core("send", str(pane), "?", "--literal", "--force")
+            screen("Keys")
+            core("send", str(pane), "x", "--literal", "--force")
+            quit_key = "z"
+            print(f"PASS monitor {selected} keys follow the config: q unbound, z quits", flush=True)
+            # Monitor 1.6.0 also shows the bound keys in its hints.
+            if tuple(map(int, selected.split("."))) >= (1, 6, 0):
+                assert connection.request("resize", window_id=window["id"], cols=120, rows=30)["status"] == "ok"
+                footer = screen("z  quit")
+                assert "q  quit" not in footer, footer
+                print(f"PASS monitor {selected} hints follow the config: the footer reads z quit", flush=True)
+        else:
+            print(f"SKIP live key rebinding: monitor {selected} predates key actions", flush=True)
+        core("send", str(pane), quit_key, "--literal", "--force")
         try:
             restored = screen("view-restored")
         except AssertionError:
@@ -774,7 +995,7 @@ sys.stdin.readline()
             time.sleep(0.05)
         raise AssertionError("feed setting did not apply live")
 
-    def remote_proof(query_only=False):
+    def remote_proof(query_only=False, expected_seats=()):
         fixture = runtime / "endpoint-fixture.py"
         fixture.write_text('''import json, os, sys, time
 from pathlib import Path
@@ -831,7 +1052,7 @@ else:
         assert result.returncode == 0, result.stderr
         local_seats = json.loads(result.stdout)
         assert local_seats["retained_history_only"] is False, local_seats
-        assert [seat["seat"] for seat in local_seats["seats"]] == ["fixture-seat"], local_seats
+        assert [seat["seat"] for seat in local_seats["seats"]] == list(expected_seats), local_seats
         arguments = [json.loads(line) for line in query_log.read_text().splitlines()]
         assert arguments and all(args == ["activity","poll","--limit","256","--host-label","remote-query"] or args == ["activity","poll","--limit","256","--host-label","remote-query","--cursor","abc1:256"] or args == ["activity","poll","--limit","256","--host-label","remote-query","--cursor","abc1:300"] for args in arguments), arguments
         cli("endpoint","remove","remote-tail")
@@ -915,6 +1136,33 @@ else:
         for item in imported:
             cli("endpoint","remove",item["label"])
 
+    def view_worker_recovery():
+        # Only the newly opened view worker belongs to this drive.
+        assert connection.plugin("startup_reconciliation")["status"] == "ok"
+        before = set(workers())
+        opened = connection.plugin("open_view", id=monitor, contribution="main",
+                                   viewport={"columns": 100, "rows": 24, "pixels": None})
+        handle = opened["response"]["reply"]["handle"]
+
+        def tick():
+            return connection.plugin("view_event", handle=handle,
+                                     event={"Tick": {"wall_ms": 1000, "monotonic_ms": 0}})
+
+        def stop_this_worker():
+            (pid,) = set(workers()) - before
+            os.kill(pid, signal.SIGTERM)
+            return pid
+
+        first = stop_this_worker()
+        assert tick()["response"]["reply"]["result"] == "idle"
+        redrawn = tick()["response"]["reply"]
+        assert redrawn["result"] == "frame" and redrawn["handle"] == handle
+        second = stop_this_worker()
+        assert first != second
+        stopped = tick()
+        assert stopped["status"] == "error" and "worker stopped" in stopped["error"]["message"], stopped
+        assert not (set(workers()) - before)
+
     def monitor_frame_proof(style=None):
         text = cli("run", monitor, "main", "--snapshot", "--cols", "100", "--rows", "24", text=True)
         assert "fixture-seat" in text and "test_failed" in text
@@ -927,7 +1175,11 @@ else:
         frame = json.loads(probe.stdout)
         assert frame["cells"] == 2400 and "fixture-seat" in frame["text"]
         # The 12-column seat name leaves a 53-cell lane at 8 pixels per cell.
-        assert frame["rasters"] == [{"width":424,"height":16,"bytes":27136}] * 2, frame["rasters"]
+        # Monitor 1.3.4 adds a source column ("local" and a gap), leaving 46
+        # cells. The official pin still carries 1.3.3, so both are accepted
+        # until the pin moves; then only the 46-cell lane remains.
+        lanes = [[{"width":cells * 8,"height":16,"bytes":cells * 8 * 16 * 4}] * 2 for cells in (53, 46)]
+        assert frame["rasters"] in lanes, frame["rasters"]
         assert frame["failure_pixels"] > 0
         return frame
 
@@ -1006,6 +1258,9 @@ else:
         if feature == "graph-styles":
             graph_style_proof()
             return
+        if feature == "restart-migration":
+            restart_migration()
+            return
         if feature == "production":
             assert expected_catalog is not None
             assert {entry["id"] for entry in expected_catalog} == {monitor, "org.moonbase.activity-connector"}
@@ -1038,6 +1293,16 @@ else:
                 )
                 assert state["grants"] == expected_grants, state
                 assert state["selected"]["version"] == entry["version"] and state["selected"]["digest"] == entry["sha256"], state
+            # A shortened private archive is restored before the next catalog read.
+            selected = seeded[monitor]["selected"]
+            archive = runtime / "data/prismattyc/plugins/objects" / selected["digest"] / "package.pmux-plugin"
+            with archive.open("r+b") as damaged:
+                damaged.truncate(8)
+            cli("list")
+            assert hashlib.sha256(archive.read_bytes()).hexdigest() == selected["digest"]
+            assert "plug-in package is damaged, reinstalling from the bundled copy" in (scratch / "daemon.log").read_text(errors="replace")
+            if os.name != "nt":
+                view_worker_recovery()
             feed(True)
             for arguments in (["--snapshot"], ["--seats"]):
                 result = subprocess.run([str(launcher), "--socket", str(endpoint), *arguments], env=env, capture_output=True, text=True, encoding="utf-8", timeout=45)
@@ -1102,7 +1367,7 @@ else:
             mcp_proof(["--activity-only","--supervise"],True,["fixture-seat"])
             mcp_http_proof(["fixture-seat"])
             exports = connection.plugin("exports",allowlist=[connector])["response"]["reply"]["tools"]
-            assert len(exports) == 4
+            assert len(exports) == 5
             cli("disable",connector)
             assert connection.plugin("exports",allowlist=[connector])["response"]["reply"]["tools"] == []
             assert connection.plugin("call_export",handle=exports[0]["handle"],arguments="{}")["status"] == "error"
@@ -1138,6 +1403,8 @@ else:
             cli("enable",monitor,"--allow","activity.read:local")
             if feature == "discovery":
                 discovery_proof()
+            elif feature == "seat-states":
+                seat_states_proof()
             elif feature == "remote-query":
                 connector = "org.moonbase.activity-connector"
                 cli("install", connector)
@@ -1182,7 +1449,8 @@ else:
         cli("install", connector)
         cli("enable", connector, "--allow", "activity.read:local")
         connector_exports = connection.plugin("exports", allowlist=[connector])["response"]["reply"]["tools"]
-        assert sorted(export["name"] for export in connector_exports) == ["pmux_activity_hosts", "pmux_activity_poll", "pmux_activity_recent", "pmux_activity_seats"]
+        connector_names = sorted(export["name"] for export in connector_exports)
+        assert connector_names == ["pmux_activity_hosts", "pmux_activity_poll", "pmux_activity_recent", "pmux_activity_seats", "pmux_activity_wait"], connector_names
 
         def query(name, arguments=None):
             handle = next(export["handle"] for export in connector_exports if export["name"] == f"pmux_activity_{name}")
@@ -1232,6 +1500,18 @@ else:
         cli("enable", PLUGIN, "--allow", "activity.read:local")
         assert cli("inspect", PLUGIN)["state"]["selected"]["version"] == "1.0.0"
         assert tool("counter") == {"counter": 5}
+        # One-step update: 1.0.1 installs but refuses readiness, so the update
+        # reports the failure and leaves the running version alone.
+        if catalog_requests is None:
+            print("SKIP one-step update: Windows has no offline catalog stand-in", flush=True)
+        else:
+            outcome = next(item for item in cli("update", PLUGIN) if item["id"] == PLUGIN)
+            assert outcome["from"] == "1.0.0" and outcome["to"] == "1.0.1", outcome
+            assert outcome["result"] == {"status": "failed", "detail": "plug-in worker failed: component did not confirm its negotiated API"}, outcome
+            assert cli("inspect", PLUGIN)["state"]["selected"]["version"] == "1.0.0"
+            requested = catalog_requests.read_text().splitlines()
+            assert len(requested) == 2 and requested[0].startswith("https://api.github.com/") and requested[1].endswith("/pmux-plugins.json"), requested
+        assert "valid scopes: activity.read:local, activity.manage:local" in cli("enable", PLUGIN, "--allow", "activity.read:nowhere", succeeds=False)
         assert daemon.poll() is None and daemon.pid == pid
         assert connection.request("snapshot")["response"]["snapshot"]["sessions"] == baseline
         tail_argv, tail_pid = remote_proof()
@@ -1292,7 +1572,7 @@ def main():
     parser.add_argument("--toolchain", default="1.90.0")
     parser.add_argument("--release", action="store_true", dest="release", default=True, help="exercise optimized native binaries as shipped (default)")
     parser.add_argument("--debug", action="store_false", dest="release", help="use slower debug native binaries for local diagnostics")
-    parser.add_argument("--feature", choices=["all","activity-bench","endpoint-pressure","legacy-import","production","discovery","remote-query","graph-styles"], default="all")
+    parser.add_argument("--feature", choices=["all","activity-bench","endpoint-pressure","legacy-import","production","discovery","seat-states","remote-query","graph-styles","restart-migration"], default="all")
     args = parser.parse_args()
     # A killed run (timeout, cancel, closed terminal) still runs the finally
     # blocks that stop each isolated daemon.
@@ -1301,8 +1581,8 @@ def main():
     for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), interrupted)
-    if bool(args.bundle) != (args.feature in ("production", "remote-query")):
-        parser.error("--bundle is required with --feature production or remote-query")
+    if bool(args.bundle) != (args.feature in ("production", "remote-query", "restart-migration")):
+        parser.error("--bundle is required with --feature production, remote-query, or restart-migration")
     if args.fixture_bundle and args.feature != "graph-styles":
         parser.error("--fixture-bundle applies only to --feature graph-styles")
     if args.bins and (args.feature != "production" or not args.frame_probe):

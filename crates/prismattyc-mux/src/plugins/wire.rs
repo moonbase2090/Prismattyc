@@ -76,6 +76,9 @@ pub(super) enum Request {
     Page(Result<ActivityPage, read::Error>),
     RemoveStopped { endpoint: u64, session_id: u64 },
     RemovedStopped(Result<pmux_plugin_api::host::pmux::activity::manage::Removal, String>),
+    Theme(Option<pmux_plugin_api::host::pmux::theme::colors::Theme>),
+    KeyAction(Option<String>),
+    KeyBindings(Option<Vec<pmux_plugin_api::host::pmux::keys::bindings::Binding>>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,8 +98,18 @@ pub(super) enum Response {
         endpoint: u64,
         session_id: u64,
     },
+    Theme,
     Failed(String),
     Rejected,
+    KeyAction {
+        view: u64,
+        key: pmux_plugin_api::host::pmux::view::frame::Key,
+    },
+    KeyBindings {
+        view: u64,
+    },
+    OutOfFuel,
+    DeadlineExceeded,
 }
 
 pub(super) fn write<T: Serialize>(output: &mut impl Write, value: &T) -> Result<()> {
@@ -129,6 +142,60 @@ pub(super) fn read<T: DeserializeOwned>(input: &mut impl Read) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_views_key_and_its_action_cross_the_worker_wire() {
+        use pmux_plugin_api::host::pmux::view::frame;
+        let key = frame::Key {
+            code: frame::KeyCode::Character('p'),
+            modifiers: pmux_plugin_api::modifiers::CONTROL,
+        };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &Response::KeyAction { view: 7, key }).unwrap();
+        let Response::KeyAction {
+            view,
+            key: read_key,
+        } = read(&mut bytes.as_slice()).unwrap()
+        else {
+            panic!("expected a key action question");
+        };
+        assert_eq!((view, read_key), (7, key));
+        let mut answer = Vec::new();
+        write(&mut answer, &Request::KeyAction(Some("ping".into()))).unwrap();
+        assert!(matches!(
+            read(&mut answer.as_slice()).unwrap(),
+            Request::KeyAction(Some(action)) if action == "ping"
+        ));
+    }
+
+    #[test]
+    fn a_views_bindings_question_and_answer_cross_the_worker_wire() {
+        use pmux_plugin_api::host::pmux::keys::bindings::Binding;
+        let mut bytes = Vec::new();
+        write(&mut bytes, &Response::KeyBindings { view: 7 }).unwrap();
+        assert!(matches!(
+            read(&mut bytes.as_slice()).unwrap(),
+            Response::KeyBindings { view: 7 }
+        ));
+        let bindings = vec![
+            Binding {
+                action: "quit".into(),
+                chords: vec!["z".into(), "shift+q".into()],
+                rebound: true,
+            },
+            Binding {
+                action: "help".into(),
+                chords: vec![],
+                rebound: false,
+            },
+        ];
+        let mut answer = Vec::new();
+        write(&mut answer, &Request::KeyBindings(Some(bindings.clone()))).unwrap();
+        let Request::KeyBindings(Some(read_back)) = read(&mut answer.as_slice()).unwrap() else {
+            panic!("expected bindings");
+        };
+        assert_eq!(read_back, bindings);
+    }
 
     #[test]
     fn legacy_activity_page_crosses_worker_wire_without_session_metadata() {

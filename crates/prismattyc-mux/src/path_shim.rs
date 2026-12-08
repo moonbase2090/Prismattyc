@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 const PMUX: &str = "pmux";
-/// The activity monitor ships beside `pmux` in the bundle (PT-99).
+/// The activity monitor ships beside `pmux` in the bundle.
 pub(crate) const ACTIVITY_MONITOR: &str = "pmux-activity-monitor";
 /// Executables the app links onto PATH. `pmux` is required; the rest are best effort.
 pub(crate) const LINKED: [&str; 2] = [PMUX, ACTIVITY_MONITOR];

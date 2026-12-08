@@ -1,4 +1,4 @@
-//! Full commented `config.toml` template (PT-84).
+//! Full commented `config.toml` template.
 //!
 //! [`CONFIG_KEYS`] is the source of truth for names, docs, ranges, and
 //! defaults. The generator, `--help`, and the field-coverage test read it.
@@ -71,9 +71,9 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey {
         name: "settings_panel",
         group: ConfigGroup::Appearance,
-        doc: "Enable the complete settings panel; opt in from Space settings",
+        doc: "Open Full Settings from Spaces settings; set false for the compact menu",
         range: "true|false",
-        value: ConfigValue::Bool(false),
+        value: ConfigValue::Bool(true),
     },
     ConfigKey {
         name: "theme",
@@ -89,6 +89,13 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "Render timings and counters",
         range: "off|osd|log|both",
         value: ConfigValue::String("off"),
+    },
+    ConfigKey {
+        name: "renderer",
+        group: ConfigGroup::Appearance,
+        doc: "Terminal pane renderer. cpu uses the platform presenter (default). gpu draws opaque windows with a glyph atlas. Startup only",
+        range: "gpu|cpu",
+        value: ConfigValue::String("cpu"),
     },
     ConfigKey {
         name: "macos_present",
@@ -114,7 +121,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey {
         name: "splash",
         group: ConfigGroup::Appearance,
-        doc: "Show the launch splash on bare launches",
+        doc: "Show the launch splash on the first window",
         range: "true|false",
         value: ConfigValue::Bool(true),
     },
@@ -135,7 +142,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey {
         name: "reduced_motion",
         group: ConfigGroup::Appearance,
-        doc: "Skip focus-change animation; the focus ring appears instantly",
+        doc: "Skip motion; the focus ring and dialog backdrops appear instantly",
         range: "true|false",
         value: ConfigValue::Bool(false),
     },
@@ -649,7 +656,7 @@ fn emit_keys_table(out: &mut String) {
         if chords.is_empty() {
             assert!(keymap.spellings(action).is_empty());
             // Unbound by default: shown commented so the name is discoverable
-            // without an explicit `[]` line (PT-207).
+            // without an explicit `[]` line.
             out.push_str(&format!("# {name} = []\n"));
             continue;
         }
@@ -685,7 +692,96 @@ fn emit_keys_table(out: &mut String) {
     }
 }
 
+/// How a default's tolerated modifiers read in config, unless they are the
+/// default (Super only).
+fn extra_modifiers_text(extra: crate::keybind::Mods) -> Option<String> {
+    use crate::keybind::context::extra as tolerated;
+    if extra == tolerated::LEGACY {
+        return None;
+    }
+    if extra == tolerated::ANY {
+        return Some("true".into());
+    }
+    if extra == crate::keybind::Mods::NONE {
+        return Some("false".into());
+    }
+    let names: Vec<&str> = [
+        (extra.ctrl, "\"ctrl\""),
+        (extra.shift, "\"shift\""),
+        (extra.alt, "\"alt\""),
+        (extra.super_key, "\"super\""),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    Some(format!("[{}]", names.join(", ")))
+}
+
 /// Full template: every key at its default, grouped, with comments.
+/// `[key_contexts]` and `[[key_sends]]`, all commented: every context's
+/// actions with their default bindings.
+fn emit_key_contexts_section(out: &mut String) {
+    use keybind::{Context, MatchBy};
+    out.push_str("# -- key contexts --\n");
+    out.push_str("# [key_contexts] and [[key_sends]]: keys that act in one part of the app, and\n");
+    out.push_str("# chords that send bytes to the program. An action takes a chord, an array,\n");
+    out.push_str(
+        "# or a table { chord = \"...\", match = \"character\" | \"position\" | \"either\",\n",
+    );
+    out.push_str(
+        "# when = \"fact && !fact\", extra_modifiers = true, confirm_reserved = true }.\n",
+    );
+    out.push_str("# An entry replaces that action's defaults; [] unbinds it.\n");
+    for context in Context::ALL {
+        out.push_str(&format!(
+            "# [key_contexts.{}] {}\n",
+            context.name(),
+            context.describe()
+        ));
+        for action in context.actions() {
+            out.push_str(&format!("# {}.\n", action.describe));
+            let entries: Vec<(String, &str)> = action
+                .defaults
+                .iter()
+                .map(|default| {
+                    let mut fields = vec![format!("chord = {}", toml_edit::value(default.chord))];
+                    if default.match_by != MatchBy::Either {
+                        fields.push(format!("match = \"{}\"", default.match_by.name()));
+                    }
+                    if !default.when.is_empty() {
+                        fields.push(format!("when = \"{}\"", default.when));
+                    }
+                    if let Some(extra) = extra_modifiers_text(default.extra) {
+                        fields.push(format!("extra_modifiers = {extra}"));
+                    }
+                    let mac = match (default.mac_only, default.shortcuts, default.not_mac) {
+                        (true, true, _) => " # macOS, with macos_shortcuts",
+                        (true, false, _) => " # macOS",
+                        (_, _, true) => " # not macOS",
+                        _ => "",
+                    };
+                    (format!("{{ {} }}", fields.join(", ")), mac)
+                })
+                .collect();
+            if entries.is_empty() {
+                out.push_str(&format!("# {} = []\n", action.name));
+            } else {
+                out.push_str(&format!("# {} = [\n", action.name));
+                for (entry, mac) in entries {
+                    out.push_str(&format!("#   {entry},{mac}\n"));
+                }
+                out.push_str("# ]\n");
+            }
+        }
+    }
+    out.push_str(
+        "# [[key_sends]] sends up to 16 bytes to the program; only a person edits these.\n",
+    );
+    out.push_str("# chord = \"ctrl+alt+c\"\n");
+    out.push_str("# bytes = \"\\u0003\"\n");
+    out.push_str("# note = \"Ctrl+C for the program\"\n");
+}
+
 pub fn render_template() -> String {
     let mut out = String::from("# Prismattyc host config. Every key is at its default.\n");
     out.push_str("# Edit in place. CLI flags and PRISMATTYC_* env vars still win.\n\n");
@@ -706,6 +802,8 @@ pub fn render_template() -> String {
     out.push_str(&render_mux_section());
     out.push('\n');
     emit_keys_table(&mut out);
+    out.push('\n');
+    emit_key_contexts_section(&mut out);
     out.push('\n');
     out.push_str(&render_a11y_section());
     out.push('\n');
@@ -739,13 +837,15 @@ fn render_a11y_section() -> String {
     out.push_str("[a11y]\n");
     out.push_str("# Expose host chrome through AccessKit (VoiceOver / Orca). true|false.\n");
     out.push_str("os_tree = true\n");
-    out.push_str("# Speak mail, attention, pane-title notices, and cursor-line changes (PT-175). true|false.\n");
+    out.push_str(
+        "# Speak mail, attention, pane-title notices, and cursor-line changes. true|false.\n",
+    );
     out.push_str("announce = true\n");
     out
 }
 
 /// One `[theme_overrides]` key: name, doc, and the prismattyc-default value
-/// rendered as a TOML literal (PT-207).
+/// rendered as a TOML literal.
 pub struct ThemeOverrideKey {
     pub name: &'static str,
     pub doc: &'static str,
@@ -1175,7 +1275,14 @@ mod tests {
             assert!(present, "template missing {field}");
             if !matches!(
                 field,
-                "mux" | "keys" | "a11y" | "spaces" | "theme_overrides" | "remote"
+                "mux"
+                    | "keys"
+                    | "key_contexts"
+                    | "key_sends"
+                    | "a11y"
+                    | "spaces"
+                    | "theme_overrides"
+                    | "remote"
             ) {
                 assert!(
                     CONFIG_KEYS.iter().any(|key| key.name == field),
@@ -1341,7 +1448,7 @@ mod tests {
         }
     }
 
-    /// PT-207: uncommenting an override recolours the named theme; the
+    /// Uncommenting an override recolours the named theme; the
     /// example values are exactly the shipped Prismattyc palette.
     #[test]
     fn uncommented_theme_overrides_recolour_the_named_theme() {
@@ -1457,7 +1564,7 @@ mod tests {
     #[test]
     fn ensure_template_writes_missing_file_once() {
         let dir = std::env::temp_dir().join(format!(
-            "pt-179-ensure-template-{}-{}",
+            "ensure-template-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1584,7 +1691,7 @@ mod tests {
 
     fn load_from_str(raw: &str) -> ConfigFile {
         let dir = std::env::temp_dir().join(format!(
-            "pt-84-template-{}-{}",
+            "config-template-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

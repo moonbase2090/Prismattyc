@@ -6,7 +6,6 @@
 
 use super::*;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -49,16 +48,17 @@ fn exercise() {
     let socket = host_mux_socket().expect("private PMUX_SOCKET");
     let log_dir = runtime();
     let _daemon = Daemon(
-        Command::new(&pmuxd)
-            .env("PRISMATTYC_DEFAULT_SPACE", "0")
-            .arg("--socket")
-            .arg(&socket)
-            .args(["--", "/bin/sh"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(log_dir.join("pmuxd.log")).unwrap())
-            .spawn()
-            .unwrap(),
+        prismattyc_process::spawn(
+            Command::new(&pmuxd)
+                .env("PRISMATTYC_DEFAULT_SPACE", "0")
+                .arg("--socket")
+                .arg(&socket)
+                .args(["--", "/bin/sh"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(log_dir.join("pmuxd.log")).unwrap()),
+        )
+        .unwrap(),
     );
     wait_for_daemon();
     run_pmux(&["new", "--no-attach", "loose-seat"]);
@@ -945,13 +945,19 @@ fn verify_escape_dismisses_overlays(host: &mut HostState) {
     ] {
         host.modifiers = mods;
         show(host, "team-a", None, Choice::None);
-        assert!(escape_dismisses_overlay(host, &escape, &escape), "{mods:?}");
+        assert!(
+            escape_dismisses_overlay(host, &escape, &escape, false),
+            "{mods:?}"
+        );
         assert!(host.context_menu.is_none() && host.space_panel.is_none());
 
         let pane = host.mux.focused_id();
         open_context_menu(host, ContextMenuTarget::Pane(pane));
         assert!(host.context_menu.is_some());
-        assert!(escape_dismisses_overlay(host, &escape, &escape), "{mods:?}");
+        assert!(
+            escape_dismisses_overlay(host, &escape, &escape, false),
+            "{mods:?}"
+        );
         assert!(
             host.context_menu.is_none(),
             "the pane menu closed on {mods:?}"
@@ -963,10 +969,46 @@ fn verify_escape_dismisses_overlays(host: &mut HostState) {
     host.modifiers = ModifiersState::empty();
     show(host, "team-a", None, Choice::None);
     let enter = Key::Named(NamedKey::Enter);
-    assert!(!escape_dismisses_overlay(host, &enter, &enter));
+    assert!(!escape_dismisses_overlay(host, &enter, &enter, false));
     assert!(host.context_menu.is_some() && host.space_panel.is_some());
     close_context_menu(host);
-    assert!(!escape_dismisses_overlay(host, &escape, &escape));
+    assert!(!escape_dismisses_overlay(host, &escape, &escape, false));
+
+    // With the menu's cancel moved to Ctrl+Alt+Q, Escape leaves the pane
+    // menu open and the new key closes it.
+    let saved = std::mem::replace(
+        &mut host.keymap,
+        std::sync::Arc::new(keybind::keymap_from_contexts(
+            "[key_contexts.menu]\ncancel = \"ctrl+alt+q\"\n",
+        )),
+    );
+    let pane = host.mux.focused_id();
+    open_context_menu(host, ContextMenuTarget::Pane(pane));
+    assert!(!escape_dismisses_overlay(host, &escape, &escape, false));
+    assert!(
+        host.context_menu.is_some(),
+        "Escape no longer closes the menu"
+    );
+    host.modifiers = ModifiersState::CONTROL | ModifiersState::ALT;
+    let q = Key::Character("q".into());
+    assert!(escape_dismisses_overlay(host, &q, &q, false));
+    assert!(host.context_menu.is_none(), "Ctrl+Alt+Q closes the menu");
+
+    // A cancel that ignores held keys: a repeated Ctrl+Alt+Q leaves the
+    // menu open, a fresh press closes it.
+    host.keymap = std::sync::Arc::new(keybind::keymap_from_contexts(
+        "[key_contexts.menu]\ncancel = { chord = \"ctrl+alt+q\", when = \"!repeat\" }\n",
+    ));
+    open_context_menu(host, ContextMenuTarget::Pane(pane));
+    assert!(!escape_dismisses_overlay(host, &q, &q, true));
+    assert!(
+        host.context_menu.is_some(),
+        "a held key does not close the menu"
+    );
+    assert!(escape_dismisses_overlay(host, &q, &q, false));
+    assert!(host.context_menu.is_none());
+    host.modifiers = ModifiersState::empty();
+    host.keymap = saved;
     let _ = host.emulator.feed(b"\x1b[?1003l\x1b[?1006l");
     host.dirty = false;
 }
@@ -1010,6 +1052,7 @@ fn panel(space: &str, owner: Option<String>, choice: Option<Choice>) -> Panel {
                     label: "row".into(),
                     detail: String::new(),
                     choice,
+                    kind: crate::palette::RowKind::Action,
                 }]
             })
             .unwrap_or_default(),
@@ -1020,6 +1063,8 @@ fn panel(space: &str, owner: Option<String>, choice: Option<Choice>) -> Panel {
         scroll: 0,
         columns: 80,
         chrome_layout: Some(config::LayoutMode::Bars),
+        server_running: true,
+        stop_armed: false,
     }
 }
 
@@ -1033,11 +1078,17 @@ fn labels(host: &HostState) -> Vec<String> {
         .collect()
 }
 
+/// The menu selection for the row named `label`. The menu counts only
+/// focusable rows, so this is not the row's position on update pages.
 fn index_of(host: &HostState, label: &str) -> usize {
-    labels(host)
+    let row = labels(host)
         .iter()
         .position(|row| row == label)
-        .unwrap_or_else(|| panic!("missing row {label}: {:?}", labels(host)))
+        .unwrap_or_else(|| panic!("missing row {label}: {:?}", labels(host)));
+    host.space_panel
+        .as_ref()
+        .and_then(|panel| panel.selection_of(row))
+        .unwrap_or_else(|| panic!("row {label} does not take focus"))
 }
 
 fn text_page(host: &HostState) -> Option<String> {
@@ -1115,10 +1166,11 @@ fn fixture_bin(name: &str) -> PathBuf {
 }
 
 fn run_pmux(args: &[&str]) {
-    let output = Command::new(fixture_bin("pmux"))
-        .args(args)
-        .output()
-        .unwrap();
+    let output = prismattyc_process::spawn(
+        prismattyc_process::capture_command(fixture_bin("pmux")).args(args),
+    )
+    .and_then(std::process::Child::wait_with_output)
+    .unwrap();
     assert!(
         output.status.success(),
         "pmux {args:?}: {}",
@@ -1208,8 +1260,5 @@ fn switch_to_command_logger() {
 }
 
 fn write_exe(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+    crate::test_support::write_script(path, body, "755");
 }

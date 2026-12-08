@@ -66,13 +66,13 @@ fn start_server_shell(socket: &Path, script: &str) -> ServerGuard {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let guard = ServerGuard {
-        child: command.spawn().expect("spawn pmuxd"),
+        child: prismattyc_process::spawn(&mut command).expect("spawn pmuxd"),
         socket: socket.to_path_buf(),
     };
     let start = Instant::now();
     let budget = test_time_budget(Duration::from_secs(2));
     while start.elapsed() < budget {
-        if socket.exists() {
+        if support::accepts_connections(socket) {
             return guard;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -81,12 +81,10 @@ fn start_server_shell(socket: &Path, script: &str) -> ServerGuard {
 }
 
 fn attach_json(socket: &Path) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pmux-attach"));
+    let mut command = prismattyc_process::capture_command(env!("CARGO_BIN_EXE_pmux-attach"));
     clear_command_env(&mut command);
-    let output = command
-        .arg("--socket")
-        .arg(socket)
-        .output()
+    let output = prismattyc_process::spawn(command.arg("--socket").arg(socket))
+        .and_then(std::process::Child::wait_with_output)
         .expect("run pmux-attach");
     assert!(
         output.status.success(),
@@ -473,8 +471,8 @@ fn interactive_full_width_row_keeps_last_column() {
 
 /// The styled-row test runs three server + attach + PTY round trips in a
 /// row; under CI CPU contention (act in Docker) one of them took longer than
-/// the usual 3 s and the assertion fired on a frame that had not arrived yet
-/// (PT-134). The budget only matters on a failing run.
+/// the usual 3 s and the assertion fired on a frame that had not arrived yet.
+/// The budget only matters on a failing run.
 const STYLED_ROW_BUDGET: Duration = Duration::from_secs(10);
 
 #[test]
@@ -528,7 +526,7 @@ fn interactive_full_width_styled_row_keeps_last_column() {
     }
 }
 
-/// PT-140: `pmux send --force` against a REAL interactive attach that holds
+/// `pmux send --force` against a REAL interactive attach that holds
 /// the lease mid-line. The forced bytes land WITHOUT a CR, so the ledger
 /// stays dirty and the attach's next key — still carrying the stale
 /// `controller` flag from before the takeover — must re-acquire instead of
@@ -569,14 +567,16 @@ fn send_force_over_live_attach_keeps_attach_alive_and_reacquires() {
     let _ = writer.flush();
     wait_transcript(&transcript, "PT140_", Duration::from_secs(5));
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pmux"));
+    let mut command = prismattyc_process::capture_command(env!("CARGO_BIN_EXE_pmux"));
     clear_command_env(&mut command);
-    let forced = command
-        .arg("--socket")
-        .arg(&socket)
-        .args(["send", &pane_id.to_string(), "--force", "OK"])
-        .output()
-        .expect("run pmux send");
+    let forced = prismattyc_process::spawn(command.arg("--socket").arg(&socket).args([
+        "send",
+        &pane_id.to_string(),
+        "--force",
+        "OK",
+    ]))
+    .and_then(std::process::Child::wait_with_output)
+    .expect("run pmux send");
     assert!(
         forced.status.success(),
         "send --force over a live attach: {}",
@@ -1234,7 +1234,7 @@ fn attach_ctrl_backslash_n_switches_session_chrome() {
     assert!(status.success(), "attach exit {status:?}");
 }
 
-/// PT-113: TTY attach must not issue a 50 ms ReadPaneStyled cadence while
+/// TTY attach must not issue a 50 ms ReadPaneStyled cadence while
 /// the pane is idle. The count file is written on detach.
 #[test]
 fn interactive_idle_does_not_poll_readpane_styled() {
@@ -1385,6 +1385,52 @@ impl Drop for ResizeFaultProxy {
     }
 }
 
+/// A different daemon at the same socket is not the attach's server, even
+/// when it reuses the pane's numeric id. The old attach must stop with the
+/// replacement diagnostic, and none of its keystrokes may reach the new
+/// daemon.
+#[test]
+fn attach_stops_instead_of_driving_a_replacement_daemon() {
+    let socket = socket_path();
+    let first = start_server_shell(&socket, "printf 'FIRST-READY\\n'; exec /bin/cat");
+    wait_attach_json(&socket, &["FIRST-READY"]);
+    let (pair, mut child, transcript) = spawn_attach_pty(&socket, 24, 80);
+    drop(pair.slave);
+    wait_transcript(&transcript, "FIRST-READY", Duration::from_secs(5));
+
+    // The first daemon goes away and another one binds the same path.
+    drop(first);
+    let _second = start_server_shell(&socket, "printf 'SECOND-READY\\n'; exec /bin/cat");
+    let mut keys = pair.master.take_writer().expect("pty writer");
+    keys.write_all(b"OLD-ATTACH-KEYS\r")
+        .expect("type into the old attach");
+
+    let mut killer = child.clone_killer();
+    let (done, exit) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait());
+    });
+    let status = exit
+        .recv_timeout(test_time_budget(Duration::from_secs(10)))
+        .unwrap_or_else(|err| {
+            let _ = killer.kill();
+            panic!("attach did not stop after its server was replaced: {err}");
+        })
+        .expect("wait for attach");
+    assert!(!status.success(), "a replaced server is an attach failure");
+    wait_transcript(
+        &transcript,
+        "attach server was replaced",
+        Duration::from_secs(5),
+    );
+
+    let pane = wait_attach_json(&socket, &["SECOND-READY"]);
+    assert!(
+        !pane.contains("OLD-ATTACH-KEYS"),
+        "the replacement daemon received input from the old attach: {pane}"
+    );
+}
+
 /// A failed Resize must log Err with pane/session identity, not report success.
 #[test]
 fn resize_transport_failure_logs_request_error() {
@@ -1408,7 +1454,7 @@ fn resize_transport_failure_logs_request_error() {
     wait_transcript(
         &transcript,
         "pmux-attach: Resize failed pane=",
-        test_time_budget(Duration::from_secs(5)),
+        Duration::from_secs(5),
     );
     let hay = String::from_utf8_lossy(&transcript.lock().expect("transcript")).into_owned();
     assert!(
@@ -1416,13 +1462,27 @@ fn resize_transport_failure_logs_request_error() {
         "Resize failure must name the session, got {hay:?}"
     );
 
-    if let Ok(mut writer) = pair.master.take_writer() {
-        let _ = writer.write_all(&[0x1c, b'd']);
-    }
-    let _ = child.wait();
+    // The proxy drops this resize on every connection. A recovered attach
+    // must paint a frame before another disconnect can trigger recovery.
+    let mut killer = child.clone_killer();
+    let (done, exit) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait());
+    });
+    let status = exit
+        .recv_timeout(test_time_budget(Duration::from_secs(5)))
+        .unwrap_or_else(|err| {
+            let _ = killer.kill();
+            panic!("attach did not exit after repeated resize failure: {err}");
+        })
+        .expect("wait for attach");
+    assert!(
+        !status.success(),
+        "attach must report the transport failure"
+    );
 }
 
-/// PT-200: a smaller TTY attach shrinks the pane; detach restores host size.
+/// A smaller TTY attach shrinks the pane; detach restores host size.
 #[test]
 fn attach_then_detach_restores_host_geometry() {
     let socket = socket_path();
@@ -1512,7 +1572,7 @@ fn geometry_changed_after(client: &mut TestClient, after: u64) -> (u64, usize) {
     }
 }
 
-/// PT-200 review: two real TTY attaches — latest wins, keystrokes do not storm.
+/// Two real TTY attaches — latest wins, keystrokes do not storm.
 #[test]
 fn two_tty_latest_wins_without_resize_storm() {
     let socket = socket_path();

@@ -8,10 +8,11 @@ daemon or replacing sessions. See [the feed design](../../../../docs/agent-activ
 
 The monitor UI and connector query logic run as contained plug-ins. The native
 `pmux-activity-monitor` executable presents validated frames and forwards its
-compatibility query modes. First use installs and enables the bundled defaults
+compatibility query modes. Startup reconciliation installs and enables the bundled defaults
 with local activity read for the connector and local read plus stopped-session
 cleanup for the monitor when no saved package selection exists. Saved disables
-are preserved. Explicit package installation leaves the package disabled.
+are preserved. Enabled defaults can advance to a newer compatible bundled
+version with their saved grants. Explicit package installation leaves the package disabled.
 `PRISMATTYC_DEFAULT_PLUGINS=0` skips default provisioning for isolated tests.
 Endpoint registration, package grants, and the MCP operator allowlist are
 separate steps.
@@ -37,6 +38,11 @@ wheel selection and return, and click-to-dismiss help. Plain right-click opens
 the host pane menu; Shift+right-click passes through to return to the monitor's
 list. The terminal-only flow sends SGR mouse reports directly to the pane and
 does not prove host input routing.
+
+When changing Details, use a long event line and verify Enter or Space expands
+and collapses the selected line, `e` expands and collapses all lines, and a
+click toggles the pointed line. Inspect the restored text and duration column.
+The existing mouse flow does not assert these expansion states.
 
 The native drive requires an allocated interactive desktop. macOS needs
 Accessibility permission; Linux needs X11, XTEST, xdotool, and a window manager;
@@ -97,6 +103,25 @@ python3 scripts/test-plugin-runtime.py --bundle "$verify_bundle" \
   --out "$verify_evidence/activity-production" \
   > "$verify_evidence/contained-activity.log" 2>&1
 ```
+
+With a private daemon serving the candidate, publish a sample seat and inspect
+four ticks. This tall viewport covers 8.8 million pixels. The JSON field
+`title_in_pixels` confirms a tile covers the monitor title. Chart tiles can
+also appear in a cell layout.
+
+```sh
+PCOLS=100 PROWS=110 PPW=20 PPH=40 PTICKS=4 \
+  "$verify_bins/examples/plugin_frame_probe" "$private_socket"
+PCOLS=100 PROWS=110 PNOPIXELS=1 PTICKS=4 \
+  "$verify_bins/examples/plugin_frame_probe" "$private_socket"
+```
+
+Check for the sample seat in both frames and zero tiles in the cell frame.
+On Unix the production driver interrupts a worker and checks its replacement.
+It also feeds the worker's typed guest-deadline response into a quit event. The
+same handle must redraw on the next tick and a second timeout must stop the view.
+The driver checks archive repair on every OS and tests startup fuel when the
+monitor's source version is bundled.
 
 Require exit 0 and its final PASS. The driver verifies exact archive digests,
 empty initial store, fresh-daemon default provisioning of the newest bundled
@@ -215,6 +240,33 @@ the artifacts written before failure. A debug worker can spend longer than
 15 seconds compiling its first live view; the fixture allows 45 seconds for
 that view to appear.
 
+## Check seat states against a real pmuxd
+
+For changes to how the monitor derives a seat's state, run the scripted-seat
+fixture in a clean private proof environment (Unix only):
+
+```sh
+python3 scripts/test-plugin-runtime.py --feature seat-states \
+  --target-dir "$verify_target" --out "$verify_evidence/seat-states"
+```
+
+Use the default optimized native binaries. With `--debug`, a small machine can
+exceed the plug-in worker's one-second call limit (`wasm trap: interrupt:
+component call: wall=1000ms`); this happened on a 4-vCPU arm64 Linux VM, so
+that failure says nothing about the monitor.
+
+It builds candidate guests, starts a private `pmuxd`, and creates four seats:
+an agent-named process whose hooks keep reporting while its pane prints nothing,
+an agent with an open turn, one whose turn finished, and a shell loop that only
+prints output. It waits until pmuxd's own snapshot calls the quiet agent pane
+`stuck` (about six minutes of real time), then renders the monitor.
+
+Require exit 0, the seat-states PASS line, and `seat-states-result.json`.
+Inspect `seat-states-frame.txt` beside `seat-states-daemon.json`: the hooked
+seat is working although pmuxd says stuck, the open turn is stuck, the finished
+turn is idle, the output-only seat is working with `no events`, and every row
+names its source. The fixture destroys its sessions before the daemon stops.
+
 ## Verify webhook delivery locally
 
 Run the real-daemon integration fixture against its local receiver:
@@ -246,6 +298,11 @@ its final PASS for socket, command-query and command-tail transports, atomic
 legacy endpoint import, no grant or helper execution during import, bounded
 catch-up, endpoint removal, helper cleanup, failed readiness, and durable disable.
 Do not use fixture guest bytes for production packaging.
+
+On macOS and Linux this run never reads the live plug-in catalog: a stand-in
+`curl` first on the private daemon's PATH serves an empty published catalog to
+the one-step update, which then reports the fixture's readiness failure. On
+Windows it prints `SKIP one-step update` and runs the rest.
 
 To isolate compatibility with a legacy remote page that omits session metadata,
 reuse the verified production bundle:
@@ -337,6 +394,26 @@ A cell-only cast does not prove pixel lanes. Pixel proof needs a supported raw
 upload response and captured host frames from an allocated desktop.
 
 ## Verify bundles and updater migration
+
+Run the CLI restart check in clean macOS and Windows VMs at the PR head.
+Prepare the reviewed bundle with the Launch recipe. Build and run the check
+with the guest's native toolchain.
+
+The restart fixture needs retained monitor 1.3.4 and connector 1.0.1 packages
+in that bundle, plus a newer monitor. Check those catalog entries before
+launching the migration drive.
+
+```sh
+python3 scripts/test-plugin-runtime.py --bundle "$verify_bundle" \
+  --feature restart-migration --out "$verify_evidence/cli-plugin-migration"
+```
+
+On Windows, use `python` and PowerShell paths. Require a live session to
+preserve the old daemon and report plug-in migration as `pending`. After the
+session stops, require `pmux restart --daemon` to report `reconciled`, with the
+enabled monitor on the newer bundled digest and its original grant. The
+explicitly disabled connector must stay disabled. Keep the before, deferred,
+restart, and after JSON files as receipts.
 
 Physical metadata must come from each executable before installed forwarding:
 

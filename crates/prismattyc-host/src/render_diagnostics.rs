@@ -1,6 +1,73 @@
 //! Complete render guard diagnostics. The legacy reason keeps its priority order.
-use super::{App, Duration, Instant, TransientOverlayState};
+use super::{App, Duration, HostState, Instant, TransientOverlayState};
 use std::fmt;
+
+fn settings_details(host: &HostState) -> Option<serde_json::Value> {
+    let panel = host.settings.as_ref()?;
+    let (title, rows) = panel.rows();
+    let status_row = rows
+        .iter()
+        .find(|row| matches!(row.kind, crate::palette::RowKind::Status(_)));
+    let status = status_row.map(|row| &row.name);
+    let status_detail = status_row.map(|row| &row.describe);
+    let actions: Vec<_> = rows
+        .iter()
+        .filter(|row| row.kind.focusable())
+        .enumerate()
+        .map(|(index, row)| {
+            let hit = host.palette_layout.as_ref().and_then(|layout| {
+                let row = layout.rows.iter().find(|row| row.global == index)?;
+                Some([
+                    layout.panel_x + layout.panel_w / 2,
+                    row.y + layout.geom.row_pitch_px / 2,
+                ])
+            });
+            serde_json::json!({"label": row.name, "detail": row.describe, "hit": hit})
+        })
+        .collect();
+    Some(serde_json::json!({
+        "title": title,
+        "selected": panel.selected(),
+        "rows": actions,
+        "status": status,
+        "status_detail": status_detail,
+    }))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn thread_cpu_time() -> Option<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is initialized and exclusively borrowed for this call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+        return None;
+    }
+    Some(Duration::new(
+        u64::try_from(time.tv_sec).ok()?,
+        u32::try_from(time.tv_nsec).ok()?,
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
+}
+
+fn native_transport_status() -> Option<serde_json::Value> {
+    #[cfg(native_transport)]
+    {
+        Some(serde_json::json!({
+            "available": crate::native::transport::AVAILABILITY.available(),
+            "truncations": crate::native::transport::AVAILABILITY.truncations(),
+        }))
+    }
+    #[cfg(not(native_transport))]
+    {
+        None
+    }
+}
 
 /// Distinguish an exec replacement even when the operating system keeps its PID.
 pub(super) fn instance_id() -> &'static str {
@@ -28,14 +95,15 @@ pub(super) enum Guard {
     LayoutTransition,
     ChromeGeometry,
     PreviousOverlay,
-    WorkspaceLayout,
-    ExperimentalRich,
     StoredImages,
     FooterVisible,
     Splash,
     Palette,
     ThemePicker,
     SpacePicker,
+    DirPicker,
+    Modal,
+    HeaderDrag,
     ContextMenu,
     FindActive,
     TabRename,
@@ -65,14 +133,15 @@ const GUARDS: &[(Guard, &str)] = &[
     (Guard::LayoutTransition, "layout-transition"),
     (Guard::ChromeGeometry, "chrome-geometry"),
     (Guard::PreviousOverlay, "previous-overlay"),
-    (Guard::WorkspaceLayout, "workspace-layout"),
-    (Guard::ExperimentalRich, "experimental-rich"),
     (Guard::StoredImages, "stored-images"),
     (Guard::FooterVisible, "footer-visible"),
     (Guard::Splash, "splash"),
     (Guard::Palette, "palette"),
     (Guard::ThemePicker, "theme-picker"),
     (Guard::SpacePicker, "space-picker"),
+    (Guard::DirPicker, "dir-picker"),
+    (Guard::Modal, "modal"),
+    (Guard::HeaderDrag, "header-drag"),
     (Guard::ContextMenu, "context-menu"),
     (Guard::FindActive, "find-active"),
     (Guard::TabRename, "tab-rename"),
@@ -143,6 +212,9 @@ pub(super) fn record_overlay_guards(mask: &mut GuardMask, state: TransientOverla
     mask.set(Guard::Palette, state.palette);
     mask.set(Guard::ThemePicker, state.theme_picker);
     mask.set(Guard::SpacePicker, state.space_picker);
+    mask.set(Guard::DirPicker, state.dir_picker);
+    mask.set(Guard::Modal, state.modal);
+    mask.set(Guard::HeaderDrag, state.header_drag);
     mask.set(Guard::ContextMenu, state.context_menu);
     mask.set(Guard::FindActive, state.find_active);
     mask.set(Guard::TabRename, state.tab_rename);
@@ -205,6 +277,11 @@ impl App {
         if !should_publish_render_status(self.last_render_status, now, toast_guard_stale) {
             return;
         }
+        let timing = self
+            .windows
+            .values()
+            .any(|host| host.render_timer.logs())
+            .then(|| (Instant::now(), thread_cpu_time()));
         self.last_render_status = Some(now);
         self.render_status_seq = self.render_status_seq.saturating_add(1);
         for host in self.windows.values_mut() {
@@ -246,10 +323,10 @@ impl App {
                         "alt_active": pane.emulator.screen().alt_active(),
                         "mouse_tracking": format!("{:?}", pane.emulator.mouse_tracking()),
                         "mouse_sgr": pane.emulator.mouse_sgr(),
-                        "view_scroll": pane.view_scroll,
+                        "view_scroll": pane.content().scroll(),
+                        "display_source": if pane.content().is_native() { "native" } else { "classic" },
+                        "native": pane.native_diagnostics(),
                         "stored_images": pane.emulator.images().len(),
-                        "workspace_layout": pane.workspace_layout().is_some(),
-                        "experimental_rich": pane.experimental_rich(),
                         "attach_policy": {
                             "batches": batches,
                             "frames": frames,
@@ -355,6 +432,7 @@ impl App {
                 "space_rail_position": host.spacing.space_rail.as_str(),
                 "space_undo_available": host.space_polish.undo.is_some(),
                 "space_picker_open": host.space_picker.is_some(),
+                "attach_picker": crate::attach_picker::status(host),
                 "space_open_pending": host.space_opens.busy(),
                 "last_space_open": host.last_space_open,
                 "space_chips": chips,
@@ -362,6 +440,7 @@ impl App {
                 "tab_strip_y": host.mux.geom().tab_strip_y(),
                 "tab_strip_height": host.mux.geom().top_chrome_px,
                 "space_details": crate::space_panel::status(host),
+                "restart_modal": host.restart_modal.as_ref().map(crate::restart_modal::RestartModal::status),
                 "context_menu": host.context_menu.as_ref().map(|menu| serde_json::json!({
                     "selected": menu.selected,
                     "confirmation": menu.confirm,
@@ -373,6 +452,7 @@ impl App {
                         super::ContextMenuTarget::RailSessionSolo(_) => "rail-session-solo",
                         super::ContextMenuTarget::RailPane(_) => "rail-pane",
                         super::ContextMenuTarget::RailTab(_) => "rail-tab",
+                        super::ContextMenuTarget::NewTab => "new-tab",
                     }),
                 })),
                 "space_session_names": host.space_rail.live_pane_names,
@@ -380,8 +460,48 @@ impl App {
                 "selected_tab": host.mux.selected_tab_index(),
                 "focused_session": host.attach_pane_sessions.get(&host.mux.focused_id()),
                 "current_panes": panes,
+                "native_transport": native_transport_status(),
             });
+            // Kept out of the macro above, which is at its recursion limit.
+            status["server"] = match &host.server {
+                crate::server_state::ServerState::Running => "running".into(),
+                crate::server_state::ServerState::Starting => "starting".into(),
+                crate::server_state::ServerState::Stopped { .. } => "stopped".into(),
+                crate::server_state::ServerState::Failed(message) => format!("failed: {message}").into(),
+                crate::server_state::ServerState::Incompatible { server_generation, .. } => {
+                    format!("incompatible: generation {server_generation}").into()
+                }
+            };
+            status["server_card"] = host.server_card_shown.into();
+            status["restore_prompt"] = crate::restore_prompt::status(host);
+            // What the terminal keys see: selection, keyboard select mode,
+            // find, and keymap load warnings.
+            status["keys"] = serde_json::json!({
+                "selection": host.selection.range().is_some(),
+                "keyboard_select": host.keyboard_select_mode,
+                "find_active": host.find.active,
+                "contexts": crate::active_contexts(host)
+                    .into_iter()
+                    .map(|context| context.name())
+                    .collect::<Vec<_>>(),
+                "warnings": host.keymap.warnings(),
+            });
+            status["tab_overview"] = host
+                .tab_overview
+                .as_ref()
+                .map_or(serde_json::Value::Null, |overview| overview.status());
+            status["recent_toasts"] = host
+                .status_history
+                .newest_first()
+                .take(5)
+                .map(|entry| serde_json::json!({"kind": format!("{:?}", entry.kind), "text": entry.text}))
+                .collect::<Vec<_>>()
+                .into();
             if let Some(status) = status.as_object_mut() {
+                status.insert(
+                    "settings_details".into(),
+                    settings_details(host).unwrap_or(serde_json::Value::Null),
+                );
                 status.insert("pump".into(), pump.clone());
                 status.insert("sidebar_rows".into(), serde_json::Value::Array(sidebar_rows));
                 status.insert("last_raster".into(), last_raster);
@@ -431,6 +551,19 @@ impl App {
             .render_status(pid_path.clone(), *pid, status)
         {
             eprintln!("prismattyc-host: could not publish render status: {error}");
+        }
+        if let Some((started, cpu_started)) = timing {
+            let cpu_us = cpu_started
+                .zip(thread_cpu_time())
+                .and_then(|(start, end)| end.checked_sub(start))
+                .map_or_else(
+                    || "unavailable".to_owned(),
+                    |elapsed| elapsed.as_micros().to_string(),
+                );
+            eprintln!(
+                "prismattyc-host: render-status wall_us={} thread_cpu_us={cpu_us}",
+                started.elapsed().as_micros()
+            );
         }
     }
 }
@@ -505,14 +638,15 @@ mod tests {
             Guard::LayoutTransition,
             Guard::ChromeGeometry,
             Guard::PreviousOverlay,
-            Guard::WorkspaceLayout,
-            Guard::ExperimentalRich,
             Guard::StoredImages,
             Guard::FooterVisible,
             Guard::Splash,
             Guard::Palette,
             Guard::ThemePicker,
             Guard::SpacePicker,
+            Guard::DirPicker,
+            Guard::Modal,
+            Guard::HeaderDrag,
             Guard::ContextMenu,
             Guard::FindActive,
             Guard::TabRename,
@@ -677,6 +811,27 @@ mod tests {
                     ..TransientOverlayState::default()
                 },
                 "transparency",
+            ),
+            (
+                TransientOverlayState {
+                    dir_picker: true,
+                    ..TransientOverlayState::default()
+                },
+                "dir-picker",
+            ),
+            (
+                TransientOverlayState {
+                    modal: true,
+                    ..TransientOverlayState::default()
+                },
+                "modal",
+            ),
+            (
+                TransientOverlayState {
+                    header_drag: true,
+                    ..TransientOverlayState::default()
+                },
+                "header-drag",
             ),
         ];
         for (state, name) in cases {

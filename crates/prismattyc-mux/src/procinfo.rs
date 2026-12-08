@@ -4,9 +4,7 @@
 //! only. Inode-level socket ownership stays Linux-only.
 
 use std::collections::{HashSet, VecDeque};
-use std::ffi::OsStr;
-#[cfg(not(windows))]
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Whether `/proc/<pid>` (Linux) or `kill(pid, 0)` says the pid exists.
@@ -95,7 +93,7 @@ fn process_args(pid: u32) -> Option<Vec<String>> {
     }
 }
 
-fn process_parent(pid: u32) -> Option<u32> {
+pub(crate) fn process_parent(pid: u32) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
         let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -117,6 +115,275 @@ fn process_parent(pid: u32) -> Option<u32> {
     }
     #[allow(unreachable_code)]
     None
+}
+
+/// Who runs a process and when it started. Two lookups that return the same
+/// value name the same process; a reused pid has a different start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcessIdentity {
+    pub uid: u32,
+    /// Start time in platform units (clock ticks since boot on Linux,
+    /// microseconds since the epoch on macOS). Only compared for equality.
+    pub start: u64,
+}
+
+/// The owner and start time of a live `pid`, on Linux and macOS.
+pub(crate) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close = raw.rfind(')')?;
+        // Field 22 (starttime); the state field after the comm is field 3.
+        let start = raw
+            .get(close + 1..)?
+            .split_whitespace()
+            .nth(19)?
+            .parse()
+            .ok()?;
+        return Some(ProcessIdentity { uid, start });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos::identity(pid);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The canonical path of the executable `pid` is running, on Linux and macOS.
+pub(crate) fn process_executable(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        return std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|path| path.canonicalize().ok());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos::executable(pid).and_then(|path| path.canonicalize().ok());
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// What decides whether a process may hold a pane's program resume token:
+/// who runs it, whether a sandbox confines it, and (on Linux) its root
+/// directory and user, mount and pid namespaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessFacts {
+    pub uid: u32,
+    pub sandboxed: bool,
+    pub root_dir: Option<PathBuf>,
+    pub namespaces: Vec<PathBuf>,
+}
+
+/// The facts for `pid`: `Ok(None)` when it has exited, `Err` when it is
+/// running but could not be fully checked.
+pub(crate) fn process_facts(pid: u32) -> Result<Option<ProcessFacts>, ()> {
+    #[cfg(target_os = "linux")]
+    {
+        return match linux_process_facts(pid) {
+            Ok(facts) => Ok(Some(facts)),
+            Err(error) if proc_entry_gone(&error) && linux_process_exited(pid) => Ok(None),
+            Err(_) => Err(()),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(info) = macos::running_bsd_info(pid)? else {
+            return Ok(None);
+        };
+        let uid = info.pbi_uid;
+        let sandboxed = match macos::sandboxed(pid) {
+            Some(false) => false,
+            // A process that exited since the first query can look confined.
+            _ if macos::exited_during_sandbox_check(pid)? => return Ok(None),
+            result => result.ok_or(())?,
+        };
+        return Ok(Some(ProcessFacts {
+            uid,
+            sandboxed,
+            root_dir: None,
+            namespaces: Vec::new(),
+        }));
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = pid;
+        Err(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_entry_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_facts(pid: u32) -> std::io::Result<ProcessFacts> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = PathBuf::from(format!("/proc/{pid}"));
+    let uid = std::fs::metadata(&dir)?.uid();
+    let status = std::fs::read_to_string(dir.join("status"))?;
+    let seccomp = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Seccomp:"))
+        .ok_or_else(|| std::io::Error::other("missing Seccomp field"))?;
+    let root_dir = Some(std::fs::read_link(dir.join("root"))?);
+    let namespaces = ["ns/user", "ns/mnt", "ns/pid"]
+        .iter()
+        .map(|name| std::fs::read_link(dir.join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(ProcessFacts {
+        uid,
+        sandboxed: seccomp.trim() != "0",
+        root_dir,
+        namespaces,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_exited(pid: u32) -> bool {
+    let path = format!("/proc/{pid}/stat");
+    linux_last_thread_exited(|| std::fs::read_to_string(&path))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_last_thread_exited(mut read_stat: impl FnMut() -> std::io::Result<String>) -> bool {
+    use std::time::{Duration, Instant};
+
+    const PF_EXITING: u32 = 0x4; // linux/sched.h
+    let mut deadline = None;
+    loop {
+        let stat = match read_stat() {
+            Ok(stat) => stat,
+            Err(error) => return proc_entry_gone(&error),
+        };
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let mut fields = fields.split_whitespace();
+        let state = fields.next(); // field 3
+        let flags = fields.nth(5).and_then(|value| value.parse::<u32>().ok()); // field 9
+        if fields.nth(10) != Some("1") {
+            // field 20: the leader may have live siblings.
+            return false;
+        }
+        if state == Some("Z") {
+            return true;
+        }
+        // The last thread can lose its root link before it becomes a zombie.
+        // Only wait for a thread already exiting; require a zombie or disappearance.
+        if flags.unwrap_or(0) & PF_EXITING == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= *deadline.get_or_insert_with(|| now + Duration::from_millis(10)) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+pub(crate) fn same_controlling_terminal(root: u32, pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    let device = |pid| {
+        let tty = macos::running_bsd_info(pid).ok()??.e_tdev;
+        (tty != u32::MAX).then_some(tty)
+    };
+    #[cfg(target_os = "linux")]
+    let device = |pid| {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = raw.rsplit_once(')')?;
+        let tty = fields.split_whitespace().nth(4)?.parse::<i32>().ok()?;
+        (tty != 0).then_some(tty)
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return device(root).is_some_and(|tty| device(pid) == Some(tty));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (root, pid);
+        false
+    }
+}
+
+/// Descendants and processes sharing the pane root’s controlling terminal.
+pub(crate) fn pane_processes(root: u32) -> Option<Vec<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        // Every process's parent, from a full /proc scan; this does not
+        // depend on the optional per-task children files.
+        let mut parents = Vec::new();
+        for entry in std::fs::read_dir("/proc").ok()? {
+            let entry = entry.ok()?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(raw) => {
+                    let close = raw.rfind(')')?;
+                    let mut stat = raw.get(close + 1..)?.split_whitespace();
+                    let parent = stat.nth(1)?.parse::<u32>().ok()?;
+                    let tty = stat.nth(2)?.parse::<i32>().ok()?;
+                    parents.push((pid, parent, tty));
+                }
+                Err(error) if proc_entry_gone(&error) => {}
+                Err(_) => return None,
+            }
+        }
+        let tty = parents.iter().find(|(pid, _, _)| *pid == root)?.2;
+        let mut tree = vec![root];
+        let mut index = 0;
+        while index < tree.len() {
+            let parent = tree[index];
+            tree.extend(
+                parents
+                    .iter()
+                    .filter(|(_, ppid, _)| *ppid == parent)
+                    .map(|(pid, _, _)| *pid),
+            );
+            index += 1;
+        }
+        if tty != 0 {
+            tree.extend(
+                parents
+                    .into_iter()
+                    .filter(|(_, _, device)| *device == tty)
+                    .map(|(pid, _, _)| pid),
+            );
+            tree.sort_unstable();
+            tree.dedup();
+        }
+        return Some(tree);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut members = macos::descendants_strict(root)?;
+        let tty = macos::running_bsd_info(root).ok()??.e_tdev;
+        if tty != u32::MAX {
+            members.extend(macos::tty_processes(tty)?);
+            members.sort_unstable();
+            members.dedup();
+        }
+        return Some(members);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = root;
+        None
+    }
 }
 
 /// Working directory of `pid`, if the platform exposes it.
@@ -200,17 +467,22 @@ pub fn foreground_command(root: u32) -> Option<String> {
 
 /// Resume known agents without replaying their startup prompt. Preserve
 /// explicit session selection and recognized model, configuration and policy
-/// options. Other agents reopen idle; non-agent commands stay unchanged.
+/// options. Hermes also preserves its profile and provider. Other known
+/// agents reopen idle; non-agent commands stay unchanged.
 #[must_use]
 pub fn resume_args(args: Vec<String>) -> Vec<String> {
     use crate::inject_submit::InjectAgent;
+    if let Some(prefix) = hermes_launch_prefix(&args) {
+        return resume_hermes_args(args, prefix);
+    }
     let Some(program) = args.first() else {
         return args;
     };
     let agent = match crate::inject_submit::classify_agent_argv0(program) {
         Some(InjectAgent::Claude) => InjectAgent::Claude,
         Some(InjectAgent::Codex) => InjectAgent::Codex,
-        Some(InjectAgent::Unknown) | None => return args,
+        Some(InjectAgent::Grok) => InjectAgent::Grok,
+        Some(InjectAgent::Hermes | InjectAgent::Unknown) | None => return args,
         Some(_) => return vec![program.clone()],
     };
     let mut options = Vec::new();
@@ -226,8 +498,9 @@ pub fn resume_args(args: Vec<String>) -> Vec<String> {
             Some((flag, value)) => (flag, Some(value)),
             None => (arg.as_str(), None),
         };
-        let selector =
-            agent == InjectAgent::Claude && matches!(flag, "--resume" | "-r" | "--session-id");
+        let selector = matches!(agent, InjectAgent::Claude | InjectAgent::Grok)
+            && matches!(flag, "--resume" | "-r" | "--session-id")
+            || (agent == InjectAgent::Grok && flag == "-s");
         let resume_subcommand = agent == InjectAgent::Codex && !positional_seen && arg == "resume";
         if selector || resume_subcommand {
             let value = inline.map(str::to_owned).or_else(|| {
@@ -238,17 +511,28 @@ pub fn resume_args(args: Vec<String>) -> Vec<String> {
                         value.clone()
                     })
             });
-            if flag == "--session-id" {
+            if matches!(flag, "--session-id" | "-s") {
                 session_override = value;
             } else if value.is_some() {
                 session = value;
             }
             positional_seen |= resume_subcommand;
-        } else if (agent == InjectAgent::Claude
+        } else if (matches!(agent, InjectAgent::Claude | InjectAgent::Grok)
             && matches!(flag, "--continue" | "-c" | "--fork-session"))
             || (agent == InjectAgent::Codex && matches!(flag, "--last" | "--all"))
         {
             // Selection is rendered once below; a restore never forks.
+        } else if agent == InjectAgent::Grok
+            && matches!(flag, "-p" | "--single" | "--prompt-file" | "--prompt-json")
+        {
+            // Never replay single-turn prompts on restore.
+            if inline.is_none()
+                && args
+                    .get(index + 1)
+                    .is_some_and(|value| !value.starts_with('-'))
+            {
+                index += 1;
+            }
         } else {
             let takes_value = matches!(flag, "--model" | "--effort")
                 || (agent == InjectAgent::Codex
@@ -277,6 +561,33 @@ pub fn resume_args(args: Vec<String>) -> Vec<String> {
                             | "--setting-sources"
                             | "--agent"
                             | "--agents"
+                    ))
+                || (agent == InjectAgent::Grok
+                    && matches!(
+                        flag,
+                        "-m" | "--reasoning-effort"
+                            | "--permission-mode"
+                            | "--agent"
+                            | "--agents"
+                            | "--allow"
+                            | "--allowedTools"
+                            | "--allowed-tools"
+                            | "--deny"
+                            | "--disallowedTools"
+                            | "--disallowed-tools"
+                            | "--add-dir"
+                            | "--cwd"
+                            | "--sandbox"
+                            | "--tools"
+                            | "--leader-socket"
+                            | "--max-turns"
+                            | "--output-format"
+                            | "--json-schema"
+                            | "--rules"
+                            | "--system-prompt"
+                            | "--system-prompt-file"
+                            | "--system-prompt-override"
+                            | "--debug-file"
                     ));
             let toggle = (agent == InjectAgent::Codex
                 && matches!(
@@ -300,6 +611,25 @@ pub fn resume_args(args: Vec<String>) -> Vec<String> {
                             | "--chrome"
                             | "--no-chrome"
                             | "--bare"
+                    ))
+                || (agent == InjectAgent::Grok
+                    && matches!(
+                        flag,
+                        "--always-approve"
+                            | "--dangerously-skip-permissions"
+                            | "--disable-web-search"
+                            | "--fullscreen"
+                            | "--include-partial-messages"
+                            | "--memory-flush"
+                            | "--minimal"
+                            | "--no-alt-screen"
+                            | "--no-memory"
+                            | "--no-plan"
+                            | "--no-subagents"
+                            | "--oauth"
+                            | "--restore-code"
+                            | "--verbatim"
+                            | "--debug"
                     ));
             if takes_value {
                 if inline.is_some() {
@@ -325,7 +655,7 @@ pub fn resume_args(args: Vec<String>) -> Vec<String> {
     }
     let mut restored = vec![program.clone()];
     match agent {
-        InjectAgent::Claude => match session_override.or(session) {
+        InjectAgent::Claude | InjectAgent::Grok => match session_override.or(session) {
             Some(id) => restored.extend(["--resume".into(), id]),
             None => restored.push("--continue".into()),
         },
@@ -334,6 +664,183 @@ pub fn resume_args(args: Vec<String>) -> Vec<String> {
             restored.push(session.unwrap_or_else(|| "--last".into()));
         }
         _ => unreachable!(),
+    }
+    restored.extend(options);
+    restored
+}
+
+fn hermes_launch_prefix(args: &[String]) -> Option<usize> {
+    use crate::inject_submit::{classify_agent_argv0, InjectAgent};
+    let program = args.first()?;
+    if classify_agent_argv0(program) == Some(InjectAgent::Hermes) {
+        return Some(1);
+    }
+    let name = Path::new(program)
+        .file_name()?
+        .to_str()?
+        .to_ascii_lowercase();
+    let version = name
+        .strip_suffix(".exe")
+        .unwrap_or(&name)
+        .strip_prefix("python")?;
+    if !(version.is_empty()
+        || version.as_bytes()[0].is_ascii_digit()
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.'))
+    {
+        return None;
+    }
+    let mut index = 1;
+    while let Some(arg) = args.get(index) {
+        match arg.as_str() {
+            "-I" | "-E" | "-s" | "-S" | "-B" | "-u" | "-P" | "-O" | "-OO" => index += 1,
+            "-W" | "-X" => {
+                args.get(index + 1)?;
+                index += 2;
+            }
+            "-m" => {
+                return (args.get(index + 1)?.as_str() == "hermes_cli.main").then_some(index + 2)
+            }
+            script if !script.starts_with('-') => {
+                return (classify_agent_argv0(script) == Some(InjectAgent::Hermes))
+                    .then_some(index + 1);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn resume_hermes_args(args: Vec<String>, prefix: usize) -> Vec<String> {
+    enum Session {
+        Latest,
+        Named(String),
+        Id(String),
+    }
+    let mut session = None;
+    let mut options = Vec::new();
+    let mut chat = false;
+    let mut index = prefix;
+    while let Some(arg) = args.get(index) {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = if let Some(pair) = arg.split_once('=') {
+            (pair.0, Some(pair.1))
+        } else if matches!(
+            arg.as_bytes(),
+            [b'-', b'q' | b'z' | b'm' | b'r' | b'c' | b's' | b't', _, ..]
+        ) {
+            (&arg[..2], Some(&arg[2..]))
+        } else {
+            (arg.as_str(), None)
+        };
+        if matches!(
+            flag,
+            "-q" | "--query" | "--query-file" | "-z" | "--image" | "--usage-file" | "--format"
+        ) || (flag == "--oneshot" && !chat)
+        {
+            if matches!(flag, "-q" | "--query" | "--query-file" | "-z")
+                || (flag == "--oneshot" && !chat)
+            {
+                session.get_or_insert(Session::Latest);
+            }
+            if inline.is_none() {
+                index += 1;
+            }
+        } else if matches!(flag, "--resume" | "-r" | "--continue" | "-c") {
+            let value = inline.map(str::to_owned).or_else(|| {
+                args.get(index + 1)
+                    .filter(|value| {
+                        !value.starts_with('-')
+                            || value.as_str() == "-"
+                            || value.contains(' ')
+                            || value.parse::<f64>().is_ok()
+                    })
+                    .map(|value| {
+                        index += 1;
+                        value.clone()
+                    })
+            });
+            if matches!(flag, "--resume" | "-r") {
+                let Some(value) = value else { break };
+                session = Some(Session::Id(value));
+            } else if !matches!(session, Some(Session::Id(_))) {
+                session = Some(value.map_or(Session::Latest, Session::Named));
+            }
+        } else if matches!(flag, "--help" | "-h" | "--version" | "-V") {
+            return args;
+        } else if matches!(flag, "--oneshot" | "--quiet" | "-Q") {
+            // A restored session is interactive, with no queued startup turn.
+        } else if matches!(
+            flag,
+            "--profile"
+                | "-p"
+                | "--model"
+                | "-m"
+                | "--provider"
+                | "--reasoning"
+                | "--toolsets"
+                | "-t"
+                | "--skills"
+                | "-s"
+                | "--in"
+                | "--base-url"
+                | "--api-key"
+                | "--max-turns"
+                | "--run-budget"
+                | "--source"
+        ) {
+            if inline.is_some() {
+                options.push(arg.clone());
+            } else if let Some(value) = args.get(index + 1) {
+                options.extend([arg.clone(), value.clone()]);
+                index += 1;
+            } else {
+                break;
+            }
+        } else if matches!(
+            flag,
+            "--no-restore-cwd"
+                | "--worktree"
+                | "-w"
+                | "--accept-hooks"
+                | "--checkpoints"
+                | "--yolo"
+                | "--pass-session-id"
+                | "--ignore-user-config"
+                | "--ignore-rules"
+                | "--safe-mode"
+                | "--tui"
+                | "--native"
+                | "--tui-native"
+                | "--cli"
+                | "--dev"
+                | "--verbose"
+                | "-v"
+                | "--create-if-missing"
+        ) && inline.is_none()
+        {
+            options.push(arg.clone());
+        } else if !arg.starts_with('-') && !chat {
+            if arg != "chat" {
+                return args;
+            }
+            chat = true;
+        } else {
+            // Unknown option arity makes the remaining launch arguments ambiguous.
+            break;
+        }
+        index += 1;
+    }
+    let mut restored = args[..prefix].to_vec();
+    restored.push("chat".into());
+    match session {
+        Some(Session::Latest) => restored.push("--continue".into()),
+        Some(Session::Named(name)) => restored.push(format!("--continue={name}")),
+        Some(Session::Id(id)) => restored.push(format!("--resume={id}")),
+        None => {}
     }
     restored.extend(options);
     restored
@@ -350,11 +857,17 @@ pub(crate) fn interactive_shell(spawn: &crate::SpawnSpec) -> bool {
             .argv
             .iter()
             .all(|arg| matches!(arg.as_str(), "-l" | "--login" | "-i"));
-    let windows = cfg!(windows)
-        && spawn
+    #[cfg(windows)]
+    let windows = spawn.argv.is_empty()
+        && (spawn
             .program
             .eq_ignore_ascii_case(&crate::platform::default_shell())
-        && spawn.argv.is_empty();
+            || matches!(
+                executable_name(&spawn.program).as_str(),
+                "cmd" | "powershell" | "pwsh"
+            ));
+    #[cfg(not(windows))]
+    let windows = false;
     posix || windows
 }
 
@@ -368,16 +881,25 @@ pub(crate) fn replay_spawn_command(spawn: &crate::SpawnSpec, pid: Option<u32>) -
         .chain(spawn.argv.iter().cloned())
         .collect::<Vec<_>>();
     let mut owner = pid;
-    if crate::inject_submit::classify_agent_argv0(&spawn.program).is_none() {
-        if let Some((foreground, live_args)) =
-            pid.and_then(foreground_process_args).filter(|(_, args)| {
-                args.first()
-                    .and_then(|program| crate::inject_submit::classify_agent_argv0(program))
-                    .is_some()
-            })
+    let spawn_is_shell = is_hook_shell_argv(&args);
+    if !is_agent_argv(&args) {
+        if let Some((foreground, live_args)) = pid
+            .and_then(foreground_process_args)
+            .filter(|(_, args)| is_agent_argv(args))
         {
             owner = Some(foreground);
             args = live_args;
+        } else if spawn_is_shell {
+            // If a script launch (e.g. `zsh -l launch.sh`) has already dropped
+            // to an idle interactive shell, do not replay the launch script.
+            #[cfg(not(windows))]
+            if let Some(pid) = pid {
+                if live_foreground_command(pid).is_none()
+                    && cmdline_strings(pid).is_some_and(|live| is_interactive_shell_argv(&live))
+                {
+                    return None;
+                }
+            }
         }
     }
     #[cfg(not(windows))]
@@ -389,9 +911,52 @@ pub(crate) fn replay_spawn_command(spawn: &crate::SpawnSpec, pid: Option<u32>) -
     }
     #[cfg(windows)]
     {
-        let _ = owner;
-        replay_command(&args)
+        windows_replay_command(owner, args)
     }
+}
+
+/// Whether `spawn` launched a non-interactive script/command whose live tree
+/// now runs an agent (or already dropped to an interactive shell), or launched
+/// an agent directly. Used by periodic workspace checkpointing so a plain
+/// restart resumes the live session instead of re-running a startup script.
+pub(crate) fn spawn_needs_resume_rewrite(spawn: &crate::SpawnSpec, pid: u32) -> bool {
+    if spawn.program.is_empty() || interactive_shell(spawn) {
+        return false;
+    }
+    let spawn_args = std::iter::once(spawn.program.clone())
+        .chain(spawn.argv.iter().cloned())
+        .collect::<Vec<_>>();
+    if is_agent_argv(&spawn_args) {
+        return true;
+    }
+    if !is_hook_shell_argv(&spawn_args) {
+        return false;
+    }
+    if foreground_process_args(pid).is_some_and(|(_, args)| is_agent_argv(&args)) {
+        return true;
+    }
+    #[cfg(not(windows))]
+    {
+        live_foreground_command(pid).is_none()
+            && cmdline_strings(pid).is_some_and(|live| is_interactive_shell_argv(&live))
+    }
+    #[cfg(windows)]
+    false
+}
+
+fn is_agent_argv(args: &[String]) -> bool {
+    args.first()
+        .and_then(|program| crate::inject_submit::classify_agent_argv0(program))
+        .is_some()
+        || hermes_launch_prefix(args).is_some()
+}
+
+#[cfg(not(windows))]
+fn is_interactive_shell_argv(args: &[String]) -> bool {
+    is_shell_argv(args)
+        && args[1..]
+            .iter()
+            .all(|arg| matches!(arg.as_str(), "-l" | "--login" | "-i"))
 }
 
 /// Terminal foreground only. Ignores [`TEST_FOREGROUND_COMMAND_ENV`].
@@ -400,7 +965,9 @@ pub fn live_foreground_command(root: u32) -> Option<String> {
     #[cfg(windows)]
     {
         match windows::foreground(root) {
-            windows::Foreground::Running { args, .. } => replay_command(&args),
+            windows::Foreground::Running { pid, args, .. } => {
+                windows_replay_command(Some(pid), args)
+            }
             _ => None,
         }
     }
@@ -776,38 +1343,45 @@ fn foreground_pid_in_pgid(root: u32, tpgid: u32) -> Option<u32> {
         }
     }
     let has_foreground_group_leader = members.contains(&tpgid);
-    let non_shell: Vec<u32> = members
+    let non_shell: Vec<(u32, Vec<String>)> = members
         .into_iter()
-        .filter(|&pid| {
-            cmdline_strings(pid)
-                .map(|args| !is_shell_argv(&args))
-                .unwrap_or(false)
+        .filter_map(|pid| {
+            let args = cmdline_strings(pid)?;
+            (!is_shell_argv(&args)).then_some((pid, args))
         })
         .collect();
     if non_shell.is_empty() {
         return has_foreground_group_leader.then_some(tpgid);
     }
-    let pick = non_shell
-        .iter()
-        .copied()
-        .find(|pid| *pid == tpgid)
-        .unwrap_or(non_shell[0]);
-    Some(pick)
+    // Prefer the foreground group leader when it is itself a non-shell
+    // program; otherwise pick the shallowest known agent (ignoring MCP/helper
+    // children), or the shallowest non-shell process in deterministic BFS order.
+    if let Some((pid, _)) = non_shell.iter().find(|(pid, _)| *pid == tpgid) {
+        return Some(*pid);
+    }
+    if let Some((pid, _)) = non_shell.iter().find(|(_, args)| is_agent_argv(args)) {
+        return Some(*pid);
+    }
+    Some(non_shell[0].0)
 }
 
 #[cfg(not(windows))]
 fn tree_pids(root: u32) -> Vec<u32> {
     let mut seen = HashSet::new();
+    let mut order = Vec::new();
     let mut queue = VecDeque::from([root]);
     seen.insert(root);
     while let Some(pid) = queue.pop_front() {
-        for child in children_of(pid) {
+        order.push(pid);
+        let mut children = children_of(pid);
+        children.sort_unstable();
+        for child in children {
             if seen.insert(child) {
                 queue.push_back(child);
             }
         }
     }
-    seen.into_iter().collect()
+    order
 }
 
 #[cfg(not(windows))]
@@ -826,6 +1400,7 @@ fn cmdline_strings(pid: u32) -> Option<Vec<String>> {
 #[cfg(not(windows))]
 fn unix_replay_command(pid: u32, args: Vec<String>) -> String {
     let mut args = resume_args(args);
+    resolve_live_agent_selector(pid, &mut args);
     if let Some(program) = args
         .first()
         .and_then(|program| stable_program_name(pid, program))
@@ -833,6 +1408,253 @@ fn unix_replay_command(pid: u32, args: Vec<String>) -> String {
         args[0] = program;
     }
     shell_join(&args)
+}
+
+#[cfg(windows)]
+fn windows_replay_command(pid: Option<u32>, args: Vec<String>) -> Option<String> {
+    let mut args = resume_args(args);
+    if let Some(pid) = pid {
+        resolve_live_agent_selector(pid, &mut args);
+    }
+    if uses_ambiguous_latest_selector(&args) {
+        return None;
+    }
+    windows::command(&args)
+}
+
+#[cfg(any(windows, test))]
+fn uses_ambiguous_latest_selector(args: &[String]) -> bool {
+    use crate::inject_submit::InjectAgent;
+
+    let Some(program) = args.first() else {
+        return false;
+    };
+    match crate::inject_submit::classify_agent_argv0(program) {
+        Some(InjectAgent::Codex) => {
+            args.get(1).map(String::as_str) == Some("resume")
+                && args.get(2).map(String::as_str) == Some("--last")
+        }
+        Some(InjectAgent::Claude | InjectAgent::Grok) => {
+            args.get(1).map(String::as_str) == Some("--continue")
+        }
+        _ => false,
+    }
+}
+
+fn resolve_live_agent_selector(pid: u32, args: &mut Vec<String>) {
+    use crate::inject_submit::InjectAgent;
+
+    let Some(program) = args.first() else {
+        return;
+    };
+    match crate::inject_submit::classify_agent_argv0(program) {
+        Some(InjectAgent::Codex) if args.get(1).map(String::as_str) == Some("resume") => {
+            if args.get(2).map(String::as_str) == Some("--last") {
+                if let Some(id) = resolve_codex_rollout_id(pid) {
+                    args[2] = id;
+                }
+            }
+        }
+        Some(InjectAgent::Claude) if args.get(1).map(String::as_str) == Some("--continue") => {
+            if let Some(id) = resolve_claude_session_id(pid) {
+                args[1] = "--resume".into();
+                args.insert(2, id);
+            }
+        }
+        Some(InjectAgent::Grok) if args.get(1).map(String::as_str) == Some("--continue") => {
+            if let Some(id) = resolve_grok_session_id(pid) {
+                args[1] = "--resume".into();
+                args.insert(2, id);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn valid_session_selector(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn resolve_codex_rollout_id(pid: u32) -> Option<String> {
+    let mut candidates = vec![pid];
+    let mut children = children_of(pid);
+    children.sort_unstable();
+    candidates.extend(children);
+    for candidate in candidates {
+        let mut paths = open_fd_paths(candidate);
+        paths.sort();
+        for path in paths {
+            if let Some(id) = codex_rollout_id_from_file(&path) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn codex_rollout_id_from_file(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    if !(name.starts_with("rollout-") && name.ends_with(".jsonl")) {
+        return None;
+    }
+    let first_line = read_first_line_bounded(path, 512 * 1024)?;
+    let parsed: serde_json::Value = serde_json::from_str(&first_line).ok()?;
+    let payload = parsed.get("payload").unwrap_or(&parsed);
+    if payload
+        .get("thread_source")
+        .and_then(serde_json::Value::as_str)
+        == Some("subagent")
+    {
+        return None;
+    }
+    if payload
+        .get("parent_thread_id")
+        .is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    if payload.get("source").is_some_and(|source| {
+        source.as_str() == Some("subagent")
+            || source
+                .as_object()
+                .is_some_and(|map| map.contains_key("subagent"))
+    }) {
+        return None;
+    }
+    let id = payload
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            payload
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| uuid_suffix_from_rollout_name(name))?;
+    valid_session_selector(id).then(|| id.to_owned())
+}
+
+fn uuid_suffix_from_rollout_name(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".jsonl")?;
+    let uuid = stem.len().checked_sub(36).map(|start| &stem[start..])?;
+    let bytes = uuid.as_bytes();
+    let is_uuid = bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+    is_uuid.then_some(uuid)
+}
+
+fn read_first_line_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take((max_bytes as u64).saturating_add(1)));
+    let mut line = String::new();
+    let read = reader.read_line(&mut line).ok()?;
+    if read == 0 || line.len() > max_bytes {
+        return None;
+    }
+    Some(line)
+}
+
+fn resolve_claude_session_id(pid: u32) -> Option<String> {
+    let config_dir = process_env_var(pid, b"CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            process_env_var(pid, b"HOME")
+                .or_else(|| process_env_var(pid, b"USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".claude"))
+        })
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".claude"))
+        })?;
+    resolve_claude_session_id_in_dir(&config_dir, pid)
+}
+
+fn resolve_claude_session_id_in_dir(config_dir: &Path, pid: u32) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut queue = VecDeque::from([pid]);
+    seen.insert(pid);
+    while let Some(current) = queue.pop_front() {
+        candidates.push(current);
+        if candidates.len() >= 64 {
+            break;
+        }
+        let mut children = children_of(current);
+        children.sort_unstable();
+        for child in children {
+            if seen.insert(child) {
+                queue.push_back(child);
+            }
+        }
+    }
+    for candidate in candidates {
+        let session_file = config_dir
+            .join("sessions")
+            .join(format!("{candidate}.json"));
+        let Ok(raw) = std::fs::read(&session_file) else {
+            continue;
+        };
+        if raw.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if parsed.get("pid").and_then(serde_json::Value::as_u64) != Some(u64::from(candidate)) {
+            continue;
+        }
+        if let Some(id) = parsed
+            .get("sessionId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| valid_session_selector(id))
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_grok_session_id(pid: u32) -> Option<String> {
+    let mut candidates = vec![pid];
+    let mut children = children_of(pid);
+    children.sort_unstable();
+    candidates.extend(children);
+    for candidate in candidates {
+        let mut paths = open_fd_paths(candidate);
+        paths.sort();
+        for path in paths {
+            if path.file_name().and_then(OsStr::to_str) != Some("events.jsonl") {
+                continue;
+            }
+            let Some(session_dir) = path.parent() else {
+                continue;
+            };
+            let Some(id) = session_dir.file_name().and_then(OsStr::to_str) else {
+                continue;
+            };
+            let is_grok_session = path
+                .ancestors()
+                .any(|anc| anc.file_name().and_then(OsStr::to_str) == Some(".grok"));
+            if is_grok_session && valid_session_selector(id) {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(not(windows))]
@@ -914,25 +1736,120 @@ fn version_alias_candidates(versioned_name: &str) -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 fn process_path(pid: u32) -> Option<OsString> {
+    process_env_var(pid, b"PATH")
+}
+
+#[cfg(target_os = "linux")]
+fn process_env_var(pid: u32, key: &[u8]) -> Option<OsString> {
     use std::os::unix::ffi::OsStringExt;
 
     let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let path = raw
-        .split(|byte| *byte == 0)
-        .find_map(|entry| entry.strip_prefix(b"PATH="))?;
-    Some(OsString::from_vec(path.to_vec()))
+    let value = raw.split(|byte| *byte == 0).find_map(|entry| {
+        let rest = entry.strip_prefix(key)?;
+        rest.strip_prefix(b"=")
+    })?;
+    Some(OsString::from_vec(value.to_vec()))
 }
 
 #[cfg(target_os = "macos")]
 fn process_path(pid: u32) -> Option<OsString> {
+    process_env_var(pid, b"PATH")
+}
+
+#[cfg(target_os = "macos")]
+fn process_env_var(pid: u32, key: &[u8]) -> Option<OsString> {
     use std::os::unix::ffi::OsStringExt;
 
-    macos::path(pid).map(OsString::from_vec)
+    macos::env_var(pid, key).map(OsString::from_vec)
 }
 
 #[cfg(all(not(windows), not(any(target_os = "linux", target_os = "macos"))))]
 fn process_path(_pid: u32) -> Option<OsString> {
     None
+}
+
+#[cfg(windows)]
+fn process_env_var(pid: u32, key: &[u8]) -> Option<OsString> {
+    windows::env_var(pid, key)
+}
+
+#[cfg(all(not(windows), not(any(target_os = "linux", target_os = "macos"))))]
+fn process_env_var(_pid: u32, _key: &[u8]) -> Option<OsString> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn open_fd_paths(pid: u32) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn open_fd_paths(pid: u32) -> Vec<PathBuf> {
+    macos::open_fd_paths(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn open_fd_paths(_pid: u32) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Recognize the unlinked record while the lock holder is still writing it.
+/// The descriptor is rewound before exec, so an unread record inherited by
+/// an unresponsive replacement is not evidence that the old writer is busy.
+pub(crate) fn has_handoff_file(pid: u32, dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    let name = format!(".pmuxd-handoff-{pid}");
+    let unlinked = format!("{name} (deleted)");
+    let matches_record = |path: &Path| {
+        path.file_name()
+            .is_some_and(|file| file == name.as_str() || file == unlinked.as_str())
+            && path
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .as_ref()
+                == Some(&dir)
+    };
+    handoff_fd_is_writing(pid, matches_record)
+}
+
+#[cfg(target_os = "linux")]
+fn handoff_fd_is_writing(pid: u32, matches_record: impl Fn(&Path) -> bool) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    fds.flatten().any(|fd| {
+        if !std::fs::read_link(fd.path()).is_ok_and(|path| matches_record(&path)) {
+            return false;
+        }
+        let info = PathBuf::from(format!("/proc/{pid}/fdinfo")).join(fd.file_name());
+        std::fs::read_to_string(info).is_ok_and(|info| {
+            info.lines().any(|line| {
+                line.strip_prefix("pos:")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .is_some_and(|offset| offset > 0)
+            })
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn handoff_fd_is_writing(pid: u32, matches_record: impl Fn(&Path) -> bool) -> bool {
+    macos::open_fd_paths_and_offsets(pid)
+        .into_iter()
+        .any(|(path, offset)| offset > 0 && matches_record(&path))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn handoff_fd_is_writing(_pid: u32, _matches_record: impl Fn(&Path) -> bool) -> bool {
+    false
 }
 
 fn is_shell_argv(args: &[String]) -> bool {
@@ -1025,22 +1942,19 @@ fn shell_quote(value: &str) -> String {
 
 #[cfg(not(windows))]
 fn first_non_shell_descendant(root: u32) -> Option<u32> {
-    let mut seen = HashSet::new();
-    let mut queue = VecDeque::from([root]);
-    seen.insert(root);
-    while let Some(pid) = queue.pop_front() {
-        for child in children_of(pid) {
-            if !seen.insert(child) {
+    let mut first_non_shell = None;
+    for pid in tree_pids(root).into_iter().filter(|pid| *pid != root) {
+        if let Some(args) = cmdline_strings(pid) {
+            if is_shell_argv(&args) {
                 continue;
             }
-            match cmdline_strings(child) {
-                Some(args) if is_shell_argv(&args) => queue.push_back(child),
-                Some(_) => return Some(child),
-                None => queue.push_back(child),
+            if is_agent_argv(&args) {
+                return Some(pid);
             }
+            first_non_shell.get_or_insert(pid);
         }
     }
-    None
+    first_non_shell
 }
 
 /// Exact-argv check used by `prismattyc-mux stop` so a recycled pid is never signalled.
@@ -1238,21 +2152,21 @@ fn pid_holds_socket_impl(_pid: u32, _inode: u64) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-mod macos {
+pub(crate) mod macos {
     use super::*;
     use std::ptr;
 
     type ProcArgsAndPath = (Vec<Vec<u8>>, Option<Vec<u8>>);
 
     pub(super) fn procargs(pid: u32) -> Option<Vec<Vec<u8>>> {
-        procargs_and_path(pid).map(|(args, _)| args)
+        procargs_and_env(pid, b"PATH").map(|(args, _)| args)
     }
 
-    pub(super) fn path(pid: u32) -> Option<Vec<u8>> {
-        procargs_and_path(pid).and_then(|(_, path)| path)
+    pub(super) fn env_var(pid: u32, key: &[u8]) -> Option<Vec<u8>> {
+        procargs_and_env(pid, key).and_then(|(_, val)| val)
     }
 
-    fn procargs_and_path(pid: u32) -> Option<ProcArgsAndPath> {
+    fn procargs_and_env(pid: u32, key: &[u8]) -> Option<ProcArgsAndPath> {
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
         let mut size = 0usize;
         unsafe {
@@ -1313,7 +2227,7 @@ mod macos {
         if args.is_empty() {
             return None;
         }
-        let mut path = None;
+        let mut found = None;
         while i < buf.len() {
             while i < buf.len() && buf[i] == 0 {
                 i += 1;
@@ -1322,12 +2236,14 @@ mod macos {
             while i < buf.len() && buf[i] != 0 {
                 i += 1;
             }
-            if let Some(value) = buf[start..i].strip_prefix(b"PATH=") {
-                path = Some(value.to_vec());
-                break;
+            if let Some(rest) = buf[start..i].strip_prefix(key) {
+                if let Some(value) = rest.strip_prefix(b"=") {
+                    found = Some(value.to_vec());
+                    break;
+                }
             }
         }
-        Some((args, path))
+        Some((args, found))
     }
 
     /// `libproc.h` `PROC_ALL_PIDS`. libc 0.2 does not export this selector.
@@ -1355,6 +2271,108 @@ mod macos {
             .take(n)
             .filter_map(|pid| (pid > 0).then_some(pid as u32))
             .collect()
+    }
+
+    /// Children of `pid`, or None when the list could not be read in full.
+    pub(crate) fn descendants_strict(root: u32) -> Option<Vec<u32>> {
+        if !super::pid_alive(root) {
+            return None;
+        }
+        let mut tree = vec![root];
+        let mut index = 0;
+        while index < tree.len() {
+            let children = list_children_strict(tree[index])?;
+            tree.extend(
+                children
+                    .into_iter()
+                    .filter(|child| !tree.contains(child))
+                    .collect::<Vec<_>>(),
+            );
+            index += 1;
+        }
+        Some(tree)
+    }
+
+    fn tty_processes_inner(tty: u32, buffer: &mut [i32]) -> Option<usize> {
+        const PROC_TTY_ONLY: u32 = 3;
+        let bytes = std::mem::size_of_val(buffer);
+        let ptr = if buffer.is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr().cast()
+        };
+        // A null buffer asks for the required byte count.
+        let written =
+            unsafe { libc::proc_listpids(PROC_TTY_ONLY, tty, ptr, bytes.try_into().ok()?) };
+        usize::try_from(written).ok()
+    }
+
+    pub(super) fn tty_processes(tty: u32) -> Option<Vec<u32>> {
+        let bytes = tty_processes_inner(tty, &mut [])?;
+        let mut pids = vec![0; bytes / size_of::<i32>() + 16];
+        let written = tty_processes_inner(tty, &mut pids)?;
+        if written == 0 || written >= std::mem::size_of_val(pids.as_slice()) {
+            return None;
+        }
+        pids.truncate(written / size_of::<i32>());
+        Some(
+            pids.into_iter()
+                .filter_map(|pid| u32::try_from(pid).ok())
+                .collect(),
+        )
+    }
+
+    pub(super) fn list_children_strict(pid: u32) -> Option<Vec<u32>> {
+        // SAFETY: a null buffer asks only for the count.
+        let need = unsafe { libc::proc_listchildpids(pid as libc::pid_t, ptr::null_mut(), 0) };
+        if need < 0 {
+            return None;
+        }
+        if need == 0 {
+            return Some(Vec::new());
+        }
+        let mut buf = vec![0i32; (need as usize) + 16];
+        // SAFETY: `buf` is writable for the byte length passed.
+        let got = unsafe {
+            libc::proc_listchildpids(
+                pid as libc::pid_t,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * std::mem::size_of::<i32>()) as i32,
+            )
+        };
+        // A full buffer may have been cut short.
+        if got < 0 || got as usize >= buf.len() {
+            return None;
+        }
+        Some(
+            buf.into_iter()
+                .take(got as usize)
+                .filter_map(|child| (child > 0).then_some(child as u32))
+                .collect(),
+        )
+    }
+
+    /// Whether a sandbox confines `pid`, or None when it cannot be told.
+    pub(super) fn sandboxed(pid: u32) -> Option<bool> {
+        // libsystem_sandbox, part of libSystem. With no operation and no
+        // filter it reports whether `pid` runs under any sandbox profile.
+        extern "C" {
+            fn sandbox_check(
+                pid: libc::pid_t,
+                operation: *const libc::c_char,
+                filter: libc::c_int,
+                ...
+            ) -> libc::c_int;
+        }
+        const SANDBOX_FILTER_NONE: libc::c_int = 0;
+        // SAFETY: a null operation with SANDBOX_FILTER_NONE takes no more
+        // arguments.
+        let result = unsafe { sandbox_check(pid as libc::pid_t, ptr::null(), SANDBOX_FILTER_NONE) };
+        match result {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
     }
 
     pub(super) fn list_children(pid: u32) -> Vec<u32> {
@@ -1397,19 +2415,88 @@ mod macos {
         Some((info.pbi_pgid, info.e_tpgid))
     }
 
-    pub(super) fn parent_pid(pid: u32) -> Option<u32> {
+    pub(super) fn executable(pid: u32) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: `buf` is writable for its full length, passed as the size.
+        let n = unsafe {
+            libc::proc_pidpath(
+                pid as libc::c_int,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        buf.truncate(n as usize);
+        Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+    }
+
+    fn bsd_info(pid: u32, include_zombies: bool) -> std::io::Result<libc::proc_bsdinfo> {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: the buffer matches the flavor and size. Argument 1
+        // includes zombies, which the default query reports as ESRCH.
         let n = unsafe {
             libc::proc_pidinfo(
                 pid as libc::pid_t,
                 libc::PROC_PIDTBSDINFO,
-                0,
+                u64::from(include_zombies),
                 (&mut info as *mut libc::proc_bsdinfo).cast(),
                 size,
             )
         };
-        (n >= size && info.pbi_ppid > 0).then_some(info.pbi_ppid)
+        if n == size {
+            Ok(info)
+        } else if n <= 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Err(std::io::Error::other("incomplete process information"))
+        }
+    }
+
+    pub(super) fn running_bsd_info(pid: u32) -> Result<Option<libc::proc_bsdinfo>, ()> {
+        match bsd_info(pid, true) {
+            Ok(info) => Ok((info.pbi_status != libc::SZOMB).then_some(info)),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                let pid = rustix::process::Pid::from_raw(pid as i32).ok_or(())?;
+                match rustix::process::test_kill_process(pid) {
+                    Err(rustix::io::Errno::SRCH) => Ok(None),
+                    _ => Err(()),
+                }
+            }
+            Err(_) => Err(()),
+        }
+    }
+
+    pub(super) fn exited_during_sandbox_check(pid: u32) -> Result<bool, ()> {
+        use std::time::{Duration, Instant};
+
+        const PROC_FLAG_INEXIT: u32 = 4; // sys/proc_info.h
+        let deadline = Instant::now() + Duration::from_millis(10);
+        while let Some(info) = running_bsd_info(pid)? {
+            // The exit flag precedes termination. Wait only for a process
+            // already exiting, and keep the sandbox result unless it dies.
+            if info.pbi_flags & PROC_FLAG_INEXIT == 0 || Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn identity(pid: u32) -> Option<super::ProcessIdentity> {
+        let info = bsd_info(pid, false).ok()?;
+        Some(super::ProcessIdentity {
+            uid: info.pbi_uid,
+            start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        })
+    }
+
+    pub(super) fn parent_pid(pid: u32) -> Option<u32> {
+        let parent = bsd_info(pid, false).ok()?.pbi_ppid;
+        (parent > 0).then_some(parent)
     }
 
     pub(super) fn cwd(pid: u32) -> Option<PathBuf> {
@@ -1443,6 +2530,95 @@ mod macos {
         let nul = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
         let path = PathBuf::from(std::str::from_utf8(&bytes[..nul]).ok()?);
         path.is_absolute().then_some(path)
+    }
+
+    pub(super) fn open_fd_paths(pid: u32) -> Vec<PathBuf> {
+        open_fd_paths_and_offsets(pid)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    pub(super) fn open_fd_paths_and_offsets(pid: u32) -> Vec<(PathBuf, libc::off_t)> {
+        const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+
+        #[repr(C)]
+        struct ProcFileInfo {
+            fi_openflags: u32,
+            fi_status: u32,
+            fi_offset: libc::off_t,
+            fi_type: i32,
+            fi_guardflags: u32,
+        }
+
+        #[repr(C)]
+        struct VnodeFdInfoWithPath {
+            pfi: ProcFileInfo,
+            pvip: libc::vnode_info_path,
+        }
+
+        let need = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::pid_t,
+                libc::PROC_PIDLISTFDS,
+                0,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if need <= 0 {
+            return Vec::new();
+        }
+        let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
+        let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity((need as usize) / fd_size + 8);
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::pid_t,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (fds.capacity() * fd_size) as libc::c_int,
+            )
+        };
+        if got <= 0 {
+            return Vec::new();
+        }
+        let count = ((got as usize) / fd_size).min(fds.capacity());
+        unsafe { fds.set_len(count) };
+        let mut out = Vec::new();
+        let info_size = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+        for entry in fds {
+            if entry.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                continue;
+            }
+            let mut info: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+            let n = unsafe {
+                libc::proc_pidfdinfo(
+                    pid as libc::pid_t,
+                    entry.proc_fd,
+                    PROC_PIDFDVNODEPATHINFO,
+                    (&mut info as *mut VnodeFdInfoWithPath).cast(),
+                    info_size,
+                )
+            };
+            if n < info_size {
+                continue;
+            }
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    info.pvip.vip_path.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&info.pvip.vip_path),
+                )
+            };
+            let nul = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+            if let Ok(text) = std::str::from_utf8(&bytes[..nul]) {
+                let path = PathBuf::from(text);
+                if path.is_absolute() {
+                    out.push((path, info.pfi.fi_offset));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1518,15 +2694,16 @@ mod tests {
 
     #[test]
     fn pane_processes_match_the_single_root_reads() {
-        let mut child =
-            std::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" })
-                .args(if cfg!(windows) {
+        let mut child = prismattyc_process::spawn(
+            std::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }).args(
+                if cfg!(windows) {
                     vec!["/d", "/c", "ping -n 30 127.0.0.1 > nul"]
                 } else {
                     vec!["-c", "sleep 30"]
-                })
-                .spawn()
-                .expect("spawn a pane stand-in");
+                },
+            ),
+        )
+        .expect("spawn a pane stand-in");
         let root = child.id();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let processes = PaneProcesses::read(&[root]);
@@ -1560,12 +2737,14 @@ mod tests {
             b"#include <stdlib.h>\n#include <unistd.h>\nint main(int argc, char **argv) { sleep(argc > 1 ? (unsigned int)atoi(argv[1]) : 30); return 0; }\n",
         )
         .expect("write controlled-PATH sleeper source");
-        let output = std::process::Command::new("cc")
-            .arg("-o")
-            .arg(path)
-            .arg(&source)
-            .output()
-            .expect("compile controlled-PATH sleeper");
+        let output = prismattyc_process::spawn(
+            prismattyc_process::capture_command("cc")
+                .arg("-o")
+                .arg(path)
+                .arg(&source),
+        )
+        .and_then(std::process::Child::wait_with_output)
+        .expect("compile controlled-PATH sleeper");
         let _ = std::fs::remove_file(source);
         assert!(
             output.status.success(),
@@ -1591,7 +2770,8 @@ mod tests {
         if let Some(path) = path {
             command.env("PATH", path);
         }
-        let mut child = command.spawn().expect("spawn controlled-PATH process");
+        let mut child =
+            prismattyc_process::spawn(&mut command).expect("spawn controlled-PATH process");
         assert_eq!(child.try_wait().unwrap(), None, "controlled process exited");
         let expected_path = path.map(OsStr::to_os_string);
         let mut observed_path = process_path(child.id());
@@ -1734,6 +2914,10 @@ mod tests {
             resume_args(args(&["cursor-agent", "do the thing"])),
             args(&["cursor-agent"])
         );
+        assert_eq!(
+            resume_args(args(&["hermes", "--profile", "demo", "chat"])),
+            args(&["hermes", "chat", "--profile", "demo"])
+        );
         // Anything else is saved as it ran.
         assert_eq!(resume_args(args(&["sleep", "30"])), args(&["sleep", "30"]));
         assert_eq!(
@@ -1788,6 +2972,295 @@ mod tests {
             assert_eq!(saved, expected);
             assert_eq!(resume_args(saved), expected);
         }
+    }
+
+    #[test]
+    fn hermes_resume_keeps_a_profile_without_history_interactive() {
+        let input = ["hermes", "--profile", "empty"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(resume_args(input), ["hermes", "chat", "--profile", "empty"]);
+    }
+
+    #[test]
+    fn hermes_resume_removes_query_inputs_and_single_query_modes() {
+        let args = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        for input in [
+            vec!["hermes", "chat", "-q", "do the task", "--model", "one"],
+            vec!["hermes", "chat", "--query=do the task", "--model", "one"],
+            vec!["hermes", "chat", "-qdo the task", "--model", "one"],
+            vec![
+                "hermes",
+                "chat",
+                "--query-file",
+                "prompt.txt",
+                "--model",
+                "one",
+            ],
+            vec!["hermes", "--oneshot", "do the task", "--model", "one"],
+            vec!["hermes", "-zdo the task", "--model", "one"],
+            vec![
+                "hermes",
+                "chat",
+                "--query",
+                "--text with dashes",
+                "--oneshot",
+                "-Q",
+                "--format=stream-json",
+                "--image",
+                "image.png",
+                "--usage-file",
+                "usage.json",
+                "--model",
+                "one",
+            ],
+        ] {
+            assert_eq!(
+                resume_args(args(&input)),
+                args(&["hermes", "chat", "--continue", "--model", "one"])
+            );
+        }
+    }
+
+    #[test]
+    fn hermes_resume_preserves_profile_model_and_session_selection() {
+        let args = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        for (input, expected) in [
+            (
+                vec!["hermes", "chat", "--continue=--yolo", "-q", "task"],
+                vec!["hermes", "chat", "--continue=--yolo"],
+            ),
+            (
+                vec!["hermes", "chat", "--resume=--other-session", "-q", "task"],
+                vec!["hermes", "chat", "--resume=--other-session"],
+            ),
+            (
+                vec!["hermes", "chat", "-c", "-1", "-q", "task"],
+                vec!["hermes", "chat", "--continue=-1"],
+            ),
+            (
+                vec![
+                    "hermes",
+                    "chat",
+                    "--run-budget",
+                    "-1",
+                    "--model",
+                    "one",
+                    "-q",
+                    "task",
+                ],
+                vec![
+                    "hermes",
+                    "chat",
+                    "--continue",
+                    "--run-budget",
+                    "-1",
+                    "--model",
+                    "one",
+                ],
+            ),
+            (
+                vec![
+                    "hermes",
+                    "--profile=demo",
+                    "chat",
+                    "-c",
+                    "named session",
+                    "-mone",
+                    "--provider=custom",
+                    "-q",
+                    "task",
+                ],
+                vec![
+                    "hermes",
+                    "chat",
+                    "--continue=named session",
+                    "--profile=demo",
+                    "-mone",
+                    "--provider=custom",
+                ],
+            ),
+            (
+                vec![
+                    "hermes",
+                    "chat",
+                    "--resume=session-1",
+                    "--continue",
+                    "other",
+                    "--in",
+                    "/work",
+                    "--cli",
+                    "--ignore-rules",
+                    "-q",
+                    "task",
+                ],
+                vec![
+                    "hermes",
+                    "chat",
+                    "--resume=session-1",
+                    "--in",
+                    "/work",
+                    "--cli",
+                    "--ignore-rules",
+                ],
+            ),
+            (
+                vec![
+                    "hermes",
+                    "chat",
+                    "--continue",
+                    "other",
+                    "-rsession-2",
+                    "--model",
+                    "two",
+                    "--reasoning",
+                    "high",
+                ],
+                vec![
+                    "hermes",
+                    "chat",
+                    "--resume=session-2",
+                    "--model",
+                    "two",
+                    "--reasoning",
+                    "high",
+                ],
+            ),
+        ] {
+            let saved = resume_args(args(&input));
+            assert_eq!(saved, args(&expected));
+            assert_eq!(resume_args(saved), args(&expected));
+        }
+    }
+
+    #[test]
+    fn hermes_resume_preserves_other_commands_and_stops_at_unknown_arity() {
+        let args = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            resume_args(args(&["hermes", "--profile", "demo", "gateway", "run"])),
+            args(&["hermes", "--profile", "demo", "gateway", "run"])
+        );
+        assert_eq!(
+            resume_args(args(&[
+                "hermes",
+                "chat",
+                "--model",
+                "one",
+                "--future-option",
+                "value",
+                "-q",
+                "task"
+            ])),
+            args(&["hermes", "chat", "--model", "one"])
+        );
+        assert_eq!(
+            resume_args(args(&["hermes", "chat", "--", "-q", "task"])),
+            args(&["hermes", "chat"])
+        );
+    }
+
+    #[test]
+    fn hermes_resume_supports_python_script_and_module_launchers() {
+        let args = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            resume_args(args(&[
+                "/opt/bin/python3.14",
+                "-I",
+                "/opt/Fixture Apps/hermes",
+                "chat",
+                "-q",
+                "task",
+                "--profile",
+                "demo"
+            ])),
+            args(&[
+                "/opt/bin/python3.14",
+                "-I",
+                "/opt/Fixture Apps/hermes",
+                "chat",
+                "--continue",
+                "--profile",
+                "demo"
+            ])
+        );
+        assert_eq!(
+            resume_args(args(&[
+                "python3",
+                "-X",
+                "utf8",
+                "-m",
+                "hermes_cli.main",
+                "chat",
+                "--resume",
+                "session-3",
+                "-q",
+                "task"
+            ])),
+            args(&[
+                "python3",
+                "-X",
+                "utf8",
+                "-m",
+                "hermes_cli.main",
+                "chat",
+                "--resume=session-3"
+            ])
+        );
+        assert_eq!(
+            resume_args(args(&["python3", "-c", "print('hermes')", "-q", "task"])),
+            args(&["python3", "-c", "print('hermes')", "-q", "task"])
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn saved_hermes_command_drops_query_and_keeps_resume_context() {
+        let spawn = crate::SpawnSpec {
+            program: "hermes".into(),
+            argv: [
+                "--profile",
+                "demo",
+                "chat",
+                "--resume",
+                "conversation-123",
+                "--model",
+                "model one",
+                "--provider",
+                "custom",
+                "-q",
+                "run the original task",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            cwd: None,
+            env: Default::default(),
+        };
+        assert_eq!(
+            replay_spawn_command(&spawn, None).as_deref(),
+            Some("hermes chat --resume=conversation-123 --profile demo --model 'model one' --provider custom")
+        );
     }
 
     #[test]
@@ -1880,11 +3353,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn foreground_command_sees_shell_child() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("sleep 30")
-            .spawn()
-            .expect("spawn sh -c sleep");
+        let mut child = prismattyc_process::spawn(
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 30"),
+        )
+        .expect("spawn sh -c sleep");
         let pid = child.id();
         let mut found = None;
         for _ in 0..50 {
@@ -1903,12 +3377,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn foreground_command_absent_for_bare_shell() {
-        let mut bare = std::process::Command::new("/bin/sh")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn bare sh");
+        let mut bare = prismattyc_process::spawn(
+            std::process::Command::new("/bin/sh")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .expect("spawn bare sh");
         std::thread::sleep(std::time::Duration::from_millis(50));
         let cmd = foreground_command_impl(bare.id());
         let health = terminal_foreground(bare.id());
@@ -1923,11 +3398,96 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_stat_sample_alone_confirms_only_a_single_thread_zombie() {
+        let stat = |state, threads| {
+            Ok(format!(
+                "42 (demo) {state} 1 99 99 0 0 0 0 0 0 0 0 0 0 0 20 0 {threads} 0"
+            ))
+        };
+        assert!(linux_last_thread_exited(|| stat("Z", 1)));
+        assert!(!linux_last_thread_exited(|| stat("Z", 2)));
+        assert!(!linux_last_thread_exited(|| stat("S", 1)));
+        assert!(!linux_last_thread_exited(|| Ok("42 (demo) Z".into())));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exiting_stat_sample_requires_confirmation_of_process_exit() {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+
+        // Reproduce the observed ordering: the first sample after the root
+        // link vanished still showed R, PF_EXITING and a single thread.
+        let sample = "42 (pmux) R 1 42 1 0 42 4194316 0 0 0 0 0 0 0 0 20 0 1 0";
+        let confirmed_exit = |pid| {
+            let mut first = Some(sample);
+            linux_last_thread_exited(|| match first.take() {
+                Some(stat) => Ok(stat.to_owned()),
+                None => std::fs::read_to_string(format!("/proc/{pid}/stat")),
+            })
+        };
+        assert!(!confirmed_exit(std::process::id()));
+        assert!(!linux_last_thread_exited(|| Ok(sample.to_owned())));
+
+        let mut child = prismattyc_process::spawn(&mut std::process::Command::new("true")).unwrap();
+        let pid = Pid::from_raw(child.id() as i32).unwrap();
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let confirmed = confirmed_exit(child.id());
+        child.wait().unwrap();
+        assert!(confirmed);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_exited_child_waiting_to_be_reaped_has_no_process_facts() {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+        let mut child = prismattyc_process::spawn(&mut std::process::Command::new("true")).unwrap();
+        let pid = Pid::from_raw(child.id() as i32).unwrap();
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let facts = process_facts(child.id());
+        child.wait().unwrap();
+        assert_eq!(facts, Ok(None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn parse_proc_stat_skips_comm_with_spaces() {
         let raw = "42 (sleep 30) S 1 99 99 34816 99 4194304 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0";
         let (pgrp, tpgid) = parse_proc_stat(raw).expect("parse");
         assert_eq!(pgrp, 99);
         assert_eq!(tpgid, 99);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pane_members_include_a_reparented_process_on_its_terminal() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::{BufRead, BufReader};
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.arg("-c");
+        command.arg(r#"orphan=$(/bin/sleep 10 >/dev/null 2>&1 & echo $!); echo "$orphan"; exec /bin/sleep 10"#);
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        let root = child.process_id().unwrap();
+        let mut line = String::new();
+        BufReader::new(pair.master.try_clone_reader().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let orphan = line.trim().parse::<u32>().unwrap();
+        let descendant = is_process_descendant(root, orphan);
+        let members = pane_processes(root);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!descendant);
+        assert!(members.expect("pane members").contains(&orphan));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1978,6 +3538,733 @@ mod tests {
             found.is_none(),
             "background sleep must not be the PTY foreground: {found:?}"
         );
+    }
+
+    #[test]
+    fn grok_resume_preserves_id_and_flags_without_prompt() {
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            resume_args(args(&[
+                "grok",
+                "--resume",
+                "abc-123",
+                "--model",
+                "model-c",
+                "-p",
+                "solve bug",
+            ])),
+            args(&["grok", "--resume", "abc-123", "--model", "model-c"])
+        );
+        assert_eq!(
+            resume_args(args(&[
+                "/usr/local/bin/grok",
+                "-s=sess-9",
+                "--reasoning-effort=high",
+                "--no-alt-screen",
+                "--fork-session",
+                "Read prompt.txt",
+            ])),
+            args(&[
+                "/usr/local/bin/grok",
+                "--resume",
+                "sess-9",
+                "--reasoning-effort=high",
+                "--no-alt-screen",
+            ])
+        );
+        assert_eq!(
+            resume_args(args(&[
+                "grok",
+                "--prompt-file",
+                "prompt.txt",
+                "--always-approve",
+                "--minimal",
+            ])),
+            args(&["grok", "--continue", "--always-approve", "--minimal"])
+        );
+    }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(kind: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "pmux-procinfo-{kind}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test tempdir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn codex_rollout_id_ignores_subagent_and_selects_main_rollout() {
+        let dir = TestTempDir::new("codex-rollout");
+        let main_id = "22222222-2222-2222-2222-222222222222";
+        let sub_id = "11111111-1111-1111-1111-111111111111";
+        let sub_path = dir
+            .path()
+            .join(format!("rollout-2026-11-21T00-00-00-{sub_id}.jsonl"));
+        std::fs::write(
+            &sub_path,
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{sub_id}","parent_thread_id":"{main_id}","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{main_id}"}}}}}},"thread_source":"subagent"}}}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        assert_eq!(codex_rollout_id_from_file(&sub_path), None);
+
+        let sub_parent_only = dir.path().join("rollout-parent-only.jsonl");
+        std::fs::write(
+            &sub_parent_only,
+            format!(r#"{{"payload":{{"id":"{sub_id}","parent_thread_id":"{main_id}"}}}}"#) + "\n",
+        )
+        .unwrap();
+        assert_eq!(codex_rollout_id_from_file(&sub_parent_only), None);
+
+        let main_path = dir
+            .path()
+            .join(format!("rollout-2026-11-21T00-00-00-{main_id}.jsonl"));
+        let padding = "x".repeat(64 * 1024);
+        std::fs::write(
+            &main_path,
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{main_id}","source":"cli","thread_source":"user","base_instructions":"{padding}"}}}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        assert_eq!(
+            codex_rollout_id_from_file(&main_path).as_deref(),
+            Some(main_id)
+        );
+    }
+
+    #[test]
+    fn claude_session_file_resolver_and_ambiguous_selector_guard() {
+        let dir = TestTempDir::new("claude-session-file");
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let pid = std::process::id();
+
+        std::fs::write(
+            sessions.join(format!("{pid}.json")),
+            format!(r#"{{"pid":{},"sessionId":"wrong-pid-id"}}"#, pid + 1),
+        )
+        .unwrap();
+        assert_eq!(resolve_claude_session_id_in_dir(dir.path(), pid), None);
+
+        std::fs::write(
+            sessions.join(format!("{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"--bad-flag"}}"#),
+        )
+        .unwrap();
+        assert_eq!(resolve_claude_session_id_in_dir(dir.path(), pid), None);
+
+        std::fs::write(
+            sessions.join(format!("{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"claude-exact-42"}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_claude_session_id_in_dir(dir.path(), pid).as_deref(),
+            Some("claude-exact-42")
+        );
+
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(uses_ambiguous_latest_selector(&args(&[
+            "codex", "resume", "--last", "--model", "model-b"
+        ])));
+        assert!(!uses_ambiguous_latest_selector(&args(&[
+            "codex", "resume", "conv-1", "--model", "model-b"
+        ])));
+        assert!(uses_ambiguous_latest_selector(&args(&[
+            "claude",
+            "--continue",
+            "--model",
+            "model-a"
+        ])));
+        assert!(!uses_ambiguous_latest_selector(&args(&[
+            "claude", "--resume", "conv-2", "--model", "model-a"
+        ])));
+        assert!(uses_ambiguous_latest_selector(&args(&[
+            "grok",
+            "--continue",
+            "--model",
+            "model-c"
+        ])));
+        assert!(!uses_ambiguous_latest_selector(&args(&[
+            "grok", "--resume", "conv-3", "--model", "model-c"
+        ])));
+        assert!(!uses_ambiguous_latest_selector(&args(&["cargo", "watch"])));
+
+        // Windows executable paths and extensions must classify identically so
+        // resume rewriting, selector resolution, and fail-safe guards engage.
+        assert_eq!(
+            resume_args(args(&[
+                r"C:\w\agent\claude.exe",
+                "--model",
+                "model-a",
+                "seat1",
+            ])),
+            args(&[r"C:\w\agent\claude.exe", "--continue", "--model", "model-a",])
+        );
+        assert_eq!(
+            resume_args(args(&[
+                r"C:\w\agent\claude.exe",
+                "--resume",
+                "claude-exact-seat1",
+                "--model",
+                "model-a",
+                "seat1",
+            ])),
+            args(&[
+                r"C:\w\agent\claude.exe",
+                "--resume",
+                "claude-exact-seat1",
+                "--model",
+                "model-a",
+            ])
+        );
+        assert_eq!(
+            resume_args(args(&[
+                r"C:\w\agent\codex.exe",
+                "--model",
+                "model-b",
+                "prompt",
+            ])),
+            args(&[
+                r"C:\w\agent\codex.exe",
+                "resume",
+                "--last",
+                "--model",
+                "model-b",
+            ])
+        );
+        assert_eq!(
+            resume_args(args(&[
+                r"C:\w\agent\grok.exe",
+                "--model",
+                "model-c",
+                "-p",
+                "prompt",
+            ])),
+            args(&[r"C:\w\agent\grok.exe", "--continue", "--model", "model-c"])
+        );
+        assert!(uses_ambiguous_latest_selector(&args(&[
+            r"C:\w\agent\claude.exe",
+            "--continue",
+            "--model",
+            "model-a",
+        ])));
+        assert!(uses_ambiguous_latest_selector(&args(&[
+            r"C:\w\agent\codex.exe",
+            "resume",
+            "--last",
+            "--model",
+            "model-b",
+        ])));
+        assert!(uses_ambiguous_latest_selector(&args(&[
+            r"C:\w\agent\grok.exe",
+            "--continue",
+            "--model",
+            "model-c",
+        ])));
+        assert!(is_agent_argv(&args(&[
+            r"C:\w\agent\claude.exe",
+            "--model",
+            "model-a",
+            "seat1",
+        ])));
+        assert!(spawn_needs_resume_rewrite(
+            &crate::SpawnSpec {
+                program: r"C:\w\agent\claude.exe".into(),
+                argv: args(&["--model", "model-a", "seat1"]),
+                cwd: None,
+                env: Default::default(),
+            },
+            pid,
+        ));
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    struct ChildGuard(std::process::Child);
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_replay_command_resolves_claude_and_fails_safe_on_ambiguous_latest() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        const READY_MARKER: &str = "PMUX_WIN_ENV_HELPER_READY";
+        if std::env::var_os("PMUX_WIN_ENV_HELPER").is_some() {
+            let mut out = std::io::stdout();
+            writeln!(out, "\n{READY_MARKER}").unwrap();
+            out.flush().unwrap();
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            return;
+        }
+
+        let _guard = FOREGROUND_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("win-replay-selector");
+        let parent_dir = dir.path().join("parent-claude");
+        let child_dir = dir.path().join("child-claude");
+        std::fs::create_dir_all(parent_dir.join("sessions")).unwrap();
+        std::fs::create_dir_all(child_dir.join("sessions")).unwrap();
+
+        let prev = std::env::var_os("CLAUDE_CONFIG_DIR");
+        struct RestoreEnv(Option<OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+                    None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(prev);
+        // Point the test process at a decoy directory so std::env fallback cannot pass the test.
+        std::env::set_var("CLAUDE_CONFIG_DIR", &parent_dir);
+
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // Unselected launches without a resolvable live selector must fail safe (None)
+        // instead of falling back to --last / --continue.
+        assert_eq!(
+            windows_replay_command(
+                None,
+                args(&["codex.exe", "--model", "model-b", "Read prompt"]),
+            ),
+            None
+        );
+        assert_eq!(
+            windows_replay_command(
+                None,
+                args(&["grok.exe", "--model", "model-c", "-p", "Task"]),
+            ),
+            None
+        );
+        assert_eq!(
+            windows_replay_command(None, args(&["claude.exe", "--model", "model-a", "Task"])),
+            None
+        );
+
+        // Explicit selectors are preserved without startup prompts.
+        let codex_explicit = windows_replay_command(
+            None,
+            args(&[
+                "codex.exe",
+                "resume",
+                "codex-win-1",
+                "--model",
+                "model-b",
+                "Prompt",
+            ]),
+        )
+        .expect("explicit codex resume");
+        assert!(codex_explicit.contains("codex-win-1"), "{codex_explicit}");
+        assert!(!codex_explicit.contains("Prompt"), "{codex_explicit}");
+
+        let grok_explicit = windows_replay_command(
+            None,
+            args(&[
+                "grok.exe",
+                "--resume",
+                "grok-win-2",
+                "--model",
+                "model-c",
+                "-p",
+                "Prompt",
+            ]),
+        )
+        .expect("explicit grok resume");
+        assert!(grok_explicit.contains("grok-win-2"), "{grok_explicit}");
+        assert!(grok_explicit.contains("model-c"), "{grok_explicit}");
+        assert!(!grok_explicit.contains("Prompt"), "{grok_explicit}");
+
+        // Live Claude session file resolves exact --resume <id> from a child process's
+        // distinct CLAUDE_CONFIG_DIR via windows::env_var (not the parent's std::env fallback).
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut child = ChildGuard(
+            prismattyc_process::spawn(
+                std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "procinfo::tests::windows_replay_command_resolves_claude_and_fails_safe_on_ambiguous_latest",
+                        "--nocapture",
+                    ])
+                    .env("PMUX_WIN_ENV_HELPER", "1")
+                    .env("CLAUDE_CONFIG_DIR", &child_dir)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null()),
+            )
+            .expect("spawn windows env helper"),
+        );
+
+        let mut reader = BufReader::new(child.0.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("read helper ready");
+            assert!(n > 0, "helper exited before printing ready");
+            if line.trim() == READY_MARKER {
+                break;
+            }
+        }
+
+        let child_pid = child.0.id();
+        std::fs::write(
+            parent_dir
+                .join("sessions")
+                .join(format!("{child_pid}.json")),
+            format!(r#"{{"pid":{child_pid},"sessionId":"decoy-parent-env"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            child_dir.join("sessions").join(format!("{child_pid}.json")),
+            format!(r#"{{"pid":{child_pid},"sessionId":"claude-win-77"}}"#),
+        )
+        .unwrap();
+
+        assert_eq!(
+            windows::env_var(child_pid, b"CLAUDE_CONFIG_DIR"),
+            Some(child_dir.as_os_str().to_os_string()),
+            "windows::env_var must read the child process's distinct CLAUDE_CONFIG_DIR"
+        );
+        let claude_live = windows_replay_command(
+            Some(child_pid),
+            args(&[
+                r"C:\w\agent\claude.exe",
+                "--model",
+                "model-a",
+                "Initial prompt",
+            ]),
+        )
+        .expect("live claude session");
+        drop(child);
+
+        assert!(claude_live.contains("--resume"), "{claude_live}");
+        assert!(claude_live.contains("claude-win-77"), "{claude_live}");
+        assert!(!claude_live.contains("decoy-parent-env"), "{claude_live}");
+        assert!(claude_live.contains("model-a"), "{claude_live}");
+        assert!(!claude_live.contains("--continue"), "{claude_live}");
+        assert!(!claude_live.contains("Initial prompt"), "{claude_live}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn live_fd_and_session_files_resolve_exact_agent_selectors() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        const READY_MARKER: &str = "PMUX_FD_HOLDER_READY";
+        if let Ok(raw) = std::env::var("PMUX_FD_HOLDER_FILES") {
+            let _held: Vec<_> = raw
+                .split('\n')
+                .filter(|s| !s.is_empty())
+                .map(|p| std::fs::File::open(p).expect("open fixture fd"))
+                .collect();
+            let mut out = std::io::stdout();
+            writeln!(out, "\n{READY_MARKER}").unwrap();
+            out.flush().unwrap();
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            return;
+        }
+        let dir = TestTempDir::new("live-fd-selectors");
+
+        // Codex process holding both subagent and main rollouts open.
+        let main_id = "22222222-2222-2222-2222-222222222222";
+        let sub_id = "11111111-1111-1111-1111-111111111111";
+        let sub_path = dir.path().join(format!("rollout-2026-{sub_id}.jsonl"));
+        let main_path = dir.path().join(format!("rollout-2026-{main_id}.jsonl"));
+        std::fs::write(
+            &sub_path,
+            format!(
+                r#"{{"payload":{{"id":"{sub_id}","parent_thread_id":"{main_id}","thread_source":"subagent","source":{{"subagent":"x"}}}}}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main_path,
+            format!(r#"{{"payload":{{"id":"{main_id}","source":"cli","thread_source":"user"}}}}"#)
+                + "\n",
+        )
+        .unwrap();
+
+        let grok_dir = dir.path().join(".grok/sessions/grok-exact-88");
+        std::fs::create_dir_all(&grok_dir).unwrap();
+        let grok_events = grok_dir.join("events.jsonl");
+        std::fs::write(&grok_events, "{}\n").unwrap();
+
+        let claude_cfg = dir.path().join("claude-cfg");
+        std::fs::create_dir_all(claude_cfg.join("sessions")).unwrap();
+
+        let files = format!(
+            "{}\n{}\n{}",
+            sub_path.display(),
+            main_path.display(),
+            grok_events.display()
+        );
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut codex_child = ChildGuard(
+            prismattyc_process::spawn(
+                std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "procinfo::tests::live_fd_and_session_files_resolve_exact_agent_selectors",
+                        "--nocapture",
+                    ])
+                    .env("PMUX_FD_HOLDER_FILES", files)
+                    .env("CLAUDE_CONFIG_DIR", &claude_cfg)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null()),
+            )
+            .expect("spawn fd holder"),
+        );
+
+        let mut reader = BufReader::new(codex_child.0.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "fixture closed before ready");
+            if line.trim() == READY_MARKER {
+                break;
+            }
+        }
+        let pid = codex_child.0.id();
+
+        std::fs::write(
+            claude_cfg.join(format!("sessions/{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"claude-exact-77"}}"#),
+        )
+        .unwrap();
+
+        assert_eq!(
+            unix_replay_command(
+                pid,
+                vec![
+                    "codex".into(),
+                    "--model".into(),
+                    "model-b".into(),
+                    "Read prompt".into()
+                ]
+            ),
+            format!("codex resume {main_id} --model model-b")
+        );
+        assert_eq!(
+            unix_replay_command(
+                pid,
+                vec!["claude".into(), "--model".into(), "model-a".into()]
+            ),
+            "claude --resume claude-exact-77 --model model-a"
+        );
+        assert_eq!(
+            unix_replay_command(
+                pid,
+                vec![
+                    "grok".into(),
+                    "--model".into(),
+                    "model-c".into(),
+                    "-p".into(),
+                    "Run task".into(),
+                ]
+            ),
+            "grok --resume grok-exact-88 --model model-c"
+        );
+
+        drop(codex_child);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn foreground_pid_prefers_agent_over_transient_mcp_and_caffeinate_children() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::{BufRead, BufReader, Read};
+        let dir = TestTempDir::new("fg-agent-children");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let claude_path = bin.join("claude");
+        let mcp_path = bin.join("sc-mcp");
+        let caff_path = bin.join("caffeinate");
+
+        let pipe_fifo = dir.path().join("ready.fifo");
+        assert!(
+            prismattyc_process::status(std::process::Command::new("mkfifo").arg(&pipe_fifo))
+                .unwrap()
+                .success()
+        );
+
+        // `launch.sh` stays in the PTY foreground group while running `claude`,
+        // which spawns transient children `sc-mcp` and `caffeinate` in the same
+        // process group.
+        let holder_sh = dir.path().join("holder.sh");
+        std::fs::write(&holder_sh, "while read _; do :; done\n").unwrap();
+        let claude_sh = dir.path().join("claude.sh");
+        std::fs::write(
+            &claude_sh,
+            format!(
+                "/bin/bash -c 'exec -a \"$1\" /bin/sh \"$2\" < /dev/null' _ '{}' '{}' &\n\
+                 /bin/bash -c 'exec -a \"$1\" /bin/sh \"$2\" < /dev/null' _ '{}' '{}' &\n\
+                 echo ready > '{}'\n\
+                 while read _; do :; done\n",
+                mcp_path.display(),
+                holder_sh.display(),
+                caff_path.display(),
+                holder_sh.display(),
+                pipe_fifo.display(),
+            ),
+        )
+        .unwrap();
+        let launch_sh = dir.path().join("launch.sh");
+        std::fs::write(
+            &launch_sh,
+            format!(
+                "/bin/bash -c 'exec -a \"$1\" /bin/sh \"$2\" --resume sess-exact-99 --model model-a' _ '{}' '{}'\n",
+                claude_path.display(),
+                claude_sh.display(),
+            ),
+        )
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_reader = pipe_fifo.clone();
+        std::thread::spawn(move || {
+            if let Ok(file) = std::fs::File::open(&fifo_reader) {
+                let mut line = String::new();
+                let _ = BufReader::new(file).read_line(&mut line);
+                let _ = tx.send(line);
+            }
+        });
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg(launch_sh.to_str().unwrap());
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn launch.sh");
+        let root_pid = child.process_id().expect("pty pid");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+        });
+
+        let line = rx
+            .recv_timeout(std::time::Duration::from_secs(8))
+            .expect("claude fixture became ready");
+        assert_eq!(line.trim(), "ready");
+
+        for _ in 0..10 {
+            let cmd = live_foreground_command(root_pid).expect("foreground command");
+            assert!(
+                cmd.contains("claude --resume sess-exact-99 --model model-a"),
+                "must pick claude over transient sc-mcp/caffeinate children: {cmd}"
+            );
+        }
+
+        let spawn = crate::SpawnSpec {
+            program: "/bin/sh".into(),
+            argv: vec![launch_sh.to_string_lossy().into_owned()],
+            cwd: None,
+            env: Default::default(),
+        };
+        assert!(spawn_needs_resume_rewrite(&spawn, root_pid));
+        let replayed = replay_spawn_command(&spawn, Some(root_pid)).expect("replay cmd");
+        assert!(
+            replayed.contains("claude --resume sess-exact-99 --model model-a"),
+            "{replayed}"
+        );
+
+        let _ = child.kill();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn replay_spawn_command_drops_finished_launch_script_sitting_at_interactive_shell() {
+        let dir = TestTempDir::new("replay-finished-launch");
+        let launch_sh = dir.path().join("launch.sh");
+        std::fs::write(&launch_sh, "# one-shot launch\n").unwrap();
+
+        let mut idle_shell = prismattyc_process::spawn(
+            std::process::Command::new("/bin/sh")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null()),
+        )
+        .expect("spawn idle shell");
+        let pid = idle_shell.id();
+
+        // The check below reads the shell's live argv, which is only a shell's
+        // while the shell is running. A line echoed by the shell proves it is
+        // running and reading stdin; stdin stays open so it then sits idle.
+        std::io::Write::write_all(idle_shell.stdin.as_mut().unwrap(), b"echo ready\n")
+            .expect("write to idle shell");
+        let stdout = idle_shell.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut line);
+            let _ = tx.send(line);
+        });
+        let line = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("idle shell answered");
+        assert_eq!(line.trim(), "ready");
+
+        let spawn = crate::SpawnSpec {
+            program: "/bin/sh".into(),
+            argv: vec!["-l".into(), launch_sh.to_string_lossy().into_owned()],
+            cwd: None,
+            env: Default::default(),
+        };
+        assert!(
+            spawn_needs_resume_rewrite(&spawn, pid),
+            "idle shell not seen at its prompt: argv {:?}, foreground {:?}, exit {:?}",
+            cmdline_strings(pid),
+            live_foreground_command(pid),
+            idle_shell.try_wait(),
+        );
+        assert_eq!(replay_spawn_command(&spawn, Some(pid)), None);
+
+        let non_agent = crate::SpawnSpec {
+            program: "/bin/sleep".into(),
+            argv: vec!["99".into()],
+            cwd: None,
+            env: Default::default(),
+        };
+        assert!(!spawn_needs_resume_rewrite(&non_agent, pid));
+
+        let _ = idle_shell.kill();
+        let _ = idle_shell.wait();
     }
 }
 
@@ -2445,6 +4732,30 @@ mod windows {
                 .with_cwd(UpdateKind::Always),
         );
         system.process(pid).map(f)
+    }
+
+    pub(super) fn env_var(pid: u32, key: &[u8]) -> Option<OsString> {
+        let key = std::str::from_utf8(key).ok()?;
+        let mut system = System::new();
+        let pid = Pid::from_u32(pid);
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+        );
+        let process = system.process(pid)?;
+        for entry in process.environ() {
+            let Some(text) = entry.to_str() else {
+                continue;
+            };
+            let Some((name, value)) = text.split_once('=') else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(key) && !value.is_empty() {
+                return Some(OsString::from(value));
+            }
+        }
+        None
     }
     pub(super) fn process_tree() -> Option<Vec<(u32, u32)>> {
         use windows_sys::Win32::{Foundation::*, System::Diagnostics::ToolHelp::*};

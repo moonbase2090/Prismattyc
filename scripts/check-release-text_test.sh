@@ -132,6 +132,100 @@ fi
 unset RELEASE_DENYLIST
 rm -f "$out" "$err"
 
+# A reviewed line passes the denylist by the hash of its exact text.
+sha256_of() {
+  python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$1"
+}
+reviewed_line='marker ZZZTOKEN in the notes'
+export RELEASE_TEXT_REVIEWED="$work/reviewed.txt"
+printf '# reviewed\n%s  CHANGELOG.md\n%s  README.md\n' \
+  "$(sha256_of "$reviewed_line")" "$(sha256_of 'ZZZTOKEN beside /Users/someone')" >"$RELEASE_TEXT_REVIEWED"
+export RELEASE_DENYLIST="ZZZTOKEN"
+
+clean_tree "$work/reviewed"
+printf '%s\n' "$reviewed_line" >>"$work/reviewed/CHANGELOG.md"
+assert_clean "$work/reviewed"
+
+clean_tree "$work/reviewed-edited"
+printf '%s, edited\n' "$reviewed_line" >>"$work/reviewed-edited/CHANGELOG.md"
+assert_hit "$work/reviewed-edited" "ZZZTOKEN"
+
+clean_tree "$work/reviewed-generic"
+printf 'ZZZTOKEN beside /Users/someone\n' >>"$work/reviewed-generic/README.md"
+assert_hit "$work/reviewed-generic" "/Users/someone"
+
+clean_tree "$work/reviewed-artifact"
+printf '%s\n' "$reviewed_line" >"$work/reviewed-artifact.txt"
+code=0
+"${checker[@]}" --root "$work/reviewed-artifact" --artifact "$work/reviewed-artifact.txt" >"$work/reviewed-artifact.out" 2>&1 || code=$?
+if [[ "$code" -eq 0 ]] || ! grep -F -q "reviewed-artifact.txt:" "$work/reviewed-artifact.out"; then
+  echo "a reviewed line must not exempt an artifact" >&2
+  cat "$work/reviewed-artifact.out" >&2
+  exit 1
+fi
+
+clean_tree "$work/review-hashes"
+printf 'another ZZZTOKEN line\n' >>"$work/review-hashes/docs/sample.md"
+code=0
+"${checker[@]}" --root "$work/review-hashes" --review-hashes >"$work/review-hashes.out" 2>&1 || code=$?
+expected="$(sha256_of 'another ZZZTOKEN line')  $work/review-hashes/docs/sample.md:3"
+if [[ "$code" -ne 0 || "$(cat "$work/review-hashes.out")" != "$expected" ]]; then
+  echo "--review-hashes must print the hash and file:line of an unreviewed hit" >&2
+  cat "$work/review-hashes.out" >&2
+  exit 1
+fi
+if grep -F -q "ZZZTOKEN" "$work/review-hashes.out"; then
+  echo "--review-hashes printed the matched text" >&2
+  exit 1
+fi
+
+# The hash is taken without a CRLF line's carriage return.
+clean_tree "$work/reviewed-crlf"
+printf '%s\r\n' "$reviewed_line" >>"$work/reviewed-crlf/CHANGELOG.md"
+assert_clean "$work/reviewed-crlf"
+
+# An entry binds to the line text, not the file it was reviewed in: the release
+# workflow also scans the generated notes, which repeat changelog lines.
+printf '%s\n' "$reviewed_line" >"$work/release-notes.md"
+clean_tree "$work/reviewed-extra"
+code=0
+"${checker[@]}" --root "$work/reviewed-extra" --extra "$work/release-notes.md" >"$work/reviewed-extra.out" 2>&1 || code=$?
+if [[ "$code" -ne 0 || -s "$work/reviewed-extra.out" ]]; then
+  echo "a reviewed changelog line must pass in the generated release notes" >&2
+  cat "$work/reviewed-extra.out" >&2
+  exit 1
+fi
+
+# Only the full digest matches: one differing character does not.
+digest="$(sha256_of "$reviewed_line")"
+last="${digest: -1}"
+if [[ "$last" == 0 ]]; then other=1; else other=0; fi
+printf '%s%s  CHANGELOG.md\n' "${digest%?}" "$other" >"$RELEASE_TEXT_REVIEWED"
+clean_tree "$work/reviewed-near-miss"
+printf '%s\n' "$reviewed_line" >>"$work/reviewed-near-miss/CHANGELOG.md"
+assert_hit "$work/reviewed-near-miss" "ZZZTOKEN"
+
+# A shortened digest is refused rather than matched as a prefix.
+printf '%s  CHANGELOG.md\n' "${digest:0:16}" >"$RELEASE_TEXT_REVIEWED"
+clean_tree "$work/reviewed-short"
+printf '%s\n' "$reviewed_line" >>"$work/reviewed-short/CHANGELOG.md"
+code=0
+"${checker[@]}" --root "$work/reviewed-short" >/dev/null 2>"$work/reviewed-short.err" || code=$?
+if [[ "$code" -ne 2 ]] || ! grep -F -q "invalid reviewed-line entry" "$work/reviewed-short.err"; then
+  echo "a shortened digest must be refused" >&2
+  exit 1
+fi
+
+printf 'not-a-digest  CHANGELOG.md\n' >"$RELEASE_TEXT_REVIEWED"
+clean_tree "$work/bad-reviewed"
+code=0
+"${checker[@]}" --root "$work/bad-reviewed" >/dev/null 2>"$work/bad-reviewed.err" || code=$?
+if [[ "$code" -ne 2 ]] || ! grep -F -q "invalid reviewed-line entry" "$work/bad-reviewed.err"; then
+  echo "an invalid reviewed-line entry must stop the check" >&2
+  exit 1
+fi
+unset RELEASE_DENYLIST RELEASE_TEXT_REVIEWED
+
 artifact="$work/artifact.bin"
 printf 'prefix\0DESKTOP-ZZZZ9999\0suffix\n' >"$artifact"
 clean_tree "$work/bin"
@@ -264,7 +358,7 @@ if [[ "$code" -eq 0 ]]; then
   cat "$out" "$err" >&2
   exit 1
 fi
-if ! grep -F -q "artifact could not be read" "$err"; then
+if ! grep -F -q "artifact could not be read: $work/encrypted.zip: zip member could not be read" "$err"; then
   echo "encrypted zip missing fail-closed notice" >&2
   cat "$err" >&2
   exit 1
@@ -292,12 +386,101 @@ if [[ "$code" -eq 0 ]]; then
   cat "$out" "$err" >&2
   exit 1
 fi
-if ! grep -F -q "artifact could not be read" "$err"; then
+if ! grep -F -q "artifact could not be read: $work/oversize.zip: member larger than the 8388608-byte member limit" "$err"; then
   echo "oversize zip missing fail-closed notice" >&2
   cat "$err" >&2
   exit 1
 fi
 rm -f "$out" "$err"
+
+# An archive whose members add up to more than the old 512 MiB total budget, with each
+# member under the per-member limit, must still scan (the macOS app archive grew past it).
+python3 - "$work/large.zip" <<'PY'
+import pathlib
+import sys
+import zipfile
+
+path = pathlib.Path(sys.argv[1])
+chunk = b"\0" * (1024 * 1024)
+with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    for index in range(3):
+        with archive.open(f"App.app/Contents/MacOS/bin{index}", "w", force_zip64=True) as member:
+            for _ in range(180):
+                member.write(chunk)
+PY
+clean_tree "$work/large"
+out="$(mktemp)"
+err="$(mktemp)"
+code=0
+"${checker[@]}" --root "$work/large" --artifact "$work/large.zip" >"$out" 2>"$err" || code=$?
+if [[ "$code" -ne 0 || -s "$out" || -s "$err" ]]; then
+  echo "a 540 MiB archive of small members must scan clean" >&2
+  cat "$out" "$err" >&2
+  exit 1
+fi
+rm -f "$out" "$err" "$work/large.zip"
+
+# The checker either scans ARTIFACT clean or fails closed naming REASON, with any
+# VAR=VALUE limits set: scan_with LIMITS... -- ARTIFACT [REASON].
+scan_with() {
+  local limits=()
+  while [[ "$1" != "--" ]]; do
+    limits+=("$1")
+    shift
+  done
+  shift
+  local artifact="$1"
+  local reason="${2-}"
+  local out err code=0
+  clean_tree "$work/limits"
+  out="$(mktemp)"
+  err="$(mktemp)"
+  env ${limits[@]+"${limits[@]}"} "${checker[@]}" --root "$work/limits" --artifact "$artifact" >"$out" 2>"$err" || code=$?
+  if [[ -z "$reason" ]]; then
+    if [[ "$code" -ne 0 || -s "$out" || -s "$err" ]]; then
+      echo "${limits[*]}: expected $artifact to scan clean" >&2
+      cat "$out" "$err" >&2
+      exit 1
+    fi
+  elif [[ "$code" -eq 0 ]] || ! grep -F -q "artifact could not be read: $artifact: $reason" "$err"; then
+    echo "${limits[*]}: expected $artifact to fail closed with: $reason" >&2
+    cat "$out" "$err" >&2
+    exit 1
+  fi
+  rm -f "$out" "$err"
+}
+
+# Members of SIZE zero bytes each, stored: zeros_zip PATH SIZE...
+zeros_zip() {
+  python3 - "$@" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_STORED) as archive:
+    for index, size in enumerate(sys.argv[2:]):
+        archive.writestr(f"part{index}.bin", b"\0" * int(size))
+PY
+}
+
+# The total budget counts every member: filling it exactly passes, one byte
+# more fails closed and says it was the total budget, not a broken archive.
+zeros_zip "$work/budget.zip" 4194304 4194304
+scan_with RELEASE_TEXT_MAX_BYTES=8388608 -- "$work/budget.zip"
+scan_with RELEASE_TEXT_MAX_BYTES=8388607 -- "$work/budget.zip" \
+  "total scan budget of 8388607 bytes exhausted (RELEASE_TEXT_MAX_BYTES)"
+
+# The per-member cap holds under the larger total: a member at the cap passes,
+# one byte over fails closed and names the member limit.
+zeros_zip "$work/member-at-cap.zip" 4194304
+zeros_zip "$work/member-over-cap.zip" 4194305
+scan_with RELEASE_TEXT_MAX_MEMBER=4194304 -- "$work/member-at-cap.zip"
+scan_with RELEASE_TEXT_MAX_MEMBER=4194304 -- "$work/member-over-cap.zip" \
+  "member larger than the 4194304-byte member limit (RELEASE_TEXT_MAX_MEMBER)"
+rm -f "$work/budget.zip" "$work/member-at-cap.zip" "$work/member-over-cap.zip"
+
+# A .zip that is not a ZIP fails closed and says so.
+printf 'not a zip archive\n' >"$work/broken.zip"
+scan_with -- "$work/broken.zip" "zip could not be opened"
 
 # Nesting beyond the depth limit must fail closed (no silent skip).
 python3 - "$work/deep.zip" <<'PY'
@@ -329,7 +512,7 @@ if [[ "$code" -eq 0 ]]; then
   cat "$out" "$err" >&2
   exit 1
 fi
-if ! grep -F -q "artifact could not be read" "$err"; then
+if ! grep -F -q "artifact could not be read: $work/deep.zip: archive nesting exceeds depth limit" "$err"; then
   echo "deep zip missing fail-closed notice" >&2
   cat "$out" "$err" >&2
   exit 1

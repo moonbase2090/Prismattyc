@@ -1,0 +1,439 @@
+//! The pending-update record through the real server and CLI: a live
+//! hand-over records its trial and leaves nothing behind, and a server start
+//! acts on a trial that was cut off.
+#![cfg(unix)]
+
+mod support;
+
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+use prismattyc_mux::update_record::{self, Loaded, Phase, Record};
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pmux-record-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["home", "config", "data", "run"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host = root.join("host-stub");
+        std::fs::write(&host, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self(root)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.0.join("run").join("pmux.sock")
+    }
+
+    fn stderr(&self) -> PathBuf {
+        self.0.join("pmuxd.stderr")
+    }
+
+    fn isolate(&self, command: &mut Command) {
+        support::clear_command_env(command);
+        command
+            .env("PRISMATTYC_HOST", self.0.join("host-stub"))
+            .env("HOME", self.0.join("home"))
+            .env("XDG_CONFIG_HOME", self.0.join("config"))
+            .env("XDG_DATA_HOME", self.0.join("data"))
+            .env("PRISMATTYC_CONFIG", self.0.join("config/prismattyc.toml"))
+            .env("PRISMATTYC_NO_LOGIN_SERVICE", "1")
+            .env_remove("PMUX_AGENT")
+            .env_remove("PRISMATTYC_PANE_ID");
+    }
+
+    /// Start pmuxd on the socket and wait until it says it is ready. Its
+    /// stderr is appended to one file across starts.
+    fn start(&self) -> Child {
+        self.start_with(&[])
+    }
+
+    /// [`Root::start`] with extra server arguments.
+    fn start_with(&self, args: &[&str]) -> Child {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pmuxd"));
+        self.isolate(&mut command);
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.stderr())
+            .unwrap();
+        let mut child = prismattyc_process::spawn(
+            command
+                .arg("--socket")
+                .arg(self.socket())
+                .args(args)
+                .args(["--", "/bin/sh", "-c", "exec sleep 999"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(stderr),
+        )
+        .expect("spawn pmuxd");
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(
+            ready.trim_end(),
+            self.socket().display().to_string(),
+            "pmuxd did not start: {}",
+            self.log()
+        );
+        child
+    }
+
+    fn pmux(&self, args: &[&str]) -> Output {
+        let mut command = prismattyc_process::capture_command(env!("CARGO_BIN_EXE_pmux"));
+        self.isolate(&mut command);
+        command
+            .arg("--socket")
+            .arg(self.socket())
+            .args(args)
+            .stdin(Stdio::null());
+        prismattyc_process::spawn(&mut command)
+            .and_then(Child::wait_with_output)
+            .expect("run pmux")
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.pmux(args);
+        assert!(
+            output.status.success(),
+            "pmux {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn stop(&self, mut server: Child) {
+        self.ok(&["stop"]);
+        server.wait().unwrap();
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.stderr()).unwrap_or_default()
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        if self.socket().exists() {
+            let _ = self.pmux(&["stop"]);
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn record(socket: &Path) -> Record {
+    match update_record::load(socket) {
+        Loaded::Record(record) => record,
+        other => panic!("no update record: {other:?}"),
+    }
+}
+
+#[test]
+fn a_live_hand_over_runs_as_a_recorded_trial_and_leaves_no_record() {
+    let root = Root::new("hand-over");
+    let server = root.start();
+    root.ok(&[
+        "new",
+        "--no-attach",
+        "work",
+        "/bin/sh",
+        "-c",
+        "exec sleep 999",
+    ]);
+    let receipt = root.ok(&["restart", "--daemon"]);
+    assert!(receipt.contains("\"updated_live\""), "{receipt}");
+    // The new server found the record in trial when it took the panes over:
+    // it was written before the old server was asked to hand over.
+    let log = root.log();
+    assert!(
+        log.contains("pending update: this server is the new release in trial"),
+        "{log}"
+    );
+    // Committed, reported, and then gone.
+    assert_eq!(update_record::load(&root.socket()), Loaded::Missing);
+    root.stop(server);
+}
+
+#[test]
+fn a_start_retries_a_cut_off_trial_once_then_keeps_it_for_the_rollback() {
+    // The machine stopped during a trial: no server is left, and the record
+    // says the new release (this build) was on trial.
+    let root = Root::new("cut-off");
+    let socket = root.socket();
+    let cut_off = Record {
+        phase: Phase::Trial,
+        trial_deadline_ms: Some(update_record::now_ms()),
+        ..Record::new("0.0.1", env!("CARGO_PKG_VERSION"), None)
+    };
+    update_record::write(&socket, &cut_off).unwrap();
+
+    // The first start is the one retry, counted before it goes on.
+    let server = root.start();
+    assert_eq!(record(&socket).attempts, 1);
+    root.stop(server);
+    assert!(
+        root.log()
+            .contains("pending update: an update's trial was cut off; this start is its one retry"),
+        "{}",
+        root.log()
+    );
+
+    // A second cut-off start does not retry again: the update is to be
+    // rolled back, which a later release does, so the record stays.
+    let server = root.start();
+    root.stop(server);
+    assert!(
+        root.log()
+            .contains("the update is to be rolled back (record kept)"),
+        "{}",
+        root.log()
+    );
+    let kept = record(&socket);
+    assert_eq!((kept.phase, kept.attempts), (Phase::Trial, 1));
+}
+
+#[test]
+fn a_start_drops_the_record_of_an_update_that_never_touched_the_server() {
+    // Installed, then stopped before the hand-over: nothing to undo.
+    let root = Root::new("installed");
+    let socket = root.socket();
+    update_record::write(
+        &socket,
+        &Record::new("0.0.1", env!("CARGO_PKG_VERSION"), None),
+    )
+    .unwrap();
+    let server = root.start();
+    assert_eq!(update_record::load(&socket), Loaded::Missing);
+    root.stop(server);
+    assert!(
+        root.log()
+            .contains("an update stopped before the server was touched; its record was dropped"),
+        "{}",
+        root.log()
+    );
+}
+
+#[test]
+fn a_failed_install_leaves_the_server_running_and_no_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = Root::new("failed-install");
+    let server = root.start();
+    root.ok(&[
+        "new",
+        "--no-attach",
+        "work",
+        "/bin/sh",
+        "-c",
+        "exec sleep 999",
+    ]);
+    // The release cannot be fetched: the update fails before installing.
+    let offline = root.0.join("offline");
+    std::fs::create_dir_all(&offline).unwrap();
+    let curl = offline.join("curl");
+    std::fs::write(&curl, "#!/bin/sh\nexit 7\n").unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        offline.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut command = prismattyc_process::capture_command(env!("CARGO_BIN_EXE_pmux"));
+    root.isolate(&mut command);
+    command
+        .env("PATH", path)
+        .arg("--socket")
+        .arg(root.socket())
+        .arg("update")
+        .stdin(Stdio::null());
+    let update = prismattyc_process::spawn(&mut command)
+        .and_then(Child::wait_with_output)
+        .expect("run pmux update");
+    let said = String::from_utf8_lossy(&update.stderr);
+    assert!(!update.status.success(), "{said}");
+    assert!(said.contains("Nothing was installed"), "{said}");
+    assert_eq!(update_record::load(&root.socket()), Loaded::Missing);
+    // The same server still runs the session.
+    assert!(root.ok(&["ls"]).contains("work"));
+    root.stop(server);
+}
+
+/// The one saved workspace file under the isolated data directory.
+fn saved_workspace(root: &Root) -> PathBuf {
+    fn find(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                find(&path, found);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "workspace.json")
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    find(&root.0.join("data"), &mut found);
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.remove(0)
+}
+
+/// Run a server with one session named `name`, then stop it saving the
+/// workspace.
+fn save_session(root: &Root, name: &str) {
+    let mut server = root.start();
+    root.ok(&[
+        "new",
+        "--no-attach",
+        name,
+        "/bin/sh",
+        "-c",
+        "exec sleep 999",
+    ]);
+    root.ok(&["stop", "--save"]);
+    server.wait().unwrap();
+}
+
+#[test]
+fn a_retried_trial_restores_the_workspace_saved_before_the_hand_over() {
+    let root = Root::new("frozen");
+    let socket = root.socket();
+    // The workspace the updater froze before the hand-over.
+    save_session(&root, "frozen");
+    let frozen = root.0.join("update-workspace.json");
+    std::fs::copy(saved_workspace(&root), &frozen).unwrap();
+    // A later checkpoint with other sessions, which an ordinary restore
+    // would use.
+    save_session(&root, "later");
+    assert!(std::fs::read_to_string(saved_workspace(&root))
+        .unwrap()
+        .contains("\"later\""));
+    // The trial was cut off with no server left.
+    let cut_off = Record {
+        phase: Phase::Trial,
+        trial_deadline_ms: Some(update_record::now_ms()),
+        ..Record::new("0.0.1", env!("CARGO_PKG_VERSION"), Some(frozen))
+    };
+    update_record::write(&socket, &cut_off).unwrap();
+
+    // Started as a restoring server would be: the retry restores the frozen
+    // workspace, not the later checkpoint.
+    let server = root.start_with(&["--restore-workspace"]);
+    let sessions = root.ok(&["ls"]);
+    assert!(sessions.contains("frozen"), "{sessions}\n{}", root.log());
+    assert!(!sessions.contains("later"), "{sessions}");
+    assert_eq!(record(&socket).attempts, 1);
+    root.stop(server);
+    assert!(
+        root.log().contains("sessions saved before the update"),
+        "{}",
+        root.log()
+    );
+}
+
+/// A server that is busy, as one writing a live-update record is: it holds
+/// its lock and its listener queues connections, but nothing answers.
+struct Paused(libc::pid_t);
+
+impl Paused {
+    fn pause(server: &Child) -> Self {
+        let pid = server.id() as libc::pid_t;
+        // SAFETY: stops this test's own child; `Drop` continues it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        Self(pid)
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        // SAFETY: continues this test's own child.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+/// `pmux restart --daemon --plan`, with its stderr read line by line.
+fn planned_restart(root: &Root, env: &[(&str, &str)]) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pmux"));
+    root.isolate(&mut command);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    prismattyc_process::spawn(
+        command
+            .arg("--socket")
+            .arg(root.socket())
+            .args(["restart", "--daemon", "--plan"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .expect("run pmux restart")
+}
+
+#[test]
+fn a_restart_waits_for_a_busy_server_past_one_read_and_then_reads_its_sessions() {
+    let root = Root::new("busy-read");
+    let server = root.start();
+    let paused = Paused::pause(&server);
+    let mut restart = planned_restart(&root, &[]);
+    // The restart says it is waiting once the server has been silent for
+    // 5 s, longer than a read's own timeout and as long as a restart used to
+    // wait in all. Continue the server only then, so the sessions can come
+    // only from a read after that.
+    let mut stderr = std::io::BufReader::new(restart.stderr.take().unwrap());
+    let mut said = String::new();
+    loop {
+        let mut line = String::new();
+        let read = stderr.read_line(&mut line).unwrap();
+        said.push_str(&line);
+        if read == 0 || line.contains("busy; waiting") {
+            break;
+        }
+    }
+    assert!(said.contains("busy; waiting"), "{said}");
+    drop(paused);
+    let output = restart.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said}{stdout}");
+    let plan: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(plan["status"], "planned", "{plan}");
+    assert_eq!(plan["sessions"].as_array().map(Vec::len), Some(1), "{plan}");
+    root.stop(server);
+}
+
+#[test]
+fn a_server_busy_with_a_live_update_is_reported_as_one() {
+    let root = Root::new("busy-update");
+    let server = root.start();
+    let mut trial = Record::new("1.0.0", "1.0.1", None);
+    trial.phase = Phase::Trial;
+    update_record::write(&root.socket(), &trial).unwrap();
+    let paused = Paused::pause(&server);
+    let restart = planned_restart(&root, &[("PMUX_SESSION_READ_WAIT_MS", "1")]);
+    let output = restart.wait_with_output().unwrap();
+    drop(paused);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("A live update of the pmux server from 1.0.0 to 1.0.1 is under way"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("No sessions were stopped"), "{stderr}");
+    update_record::remove(&root.socket()).unwrap();
+    root.stop(server);
+}

@@ -3,20 +3,22 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use lunatui_term::{Event, KeyCode, KeyEvent, Modifiers};
+use lunatui_term::{Event, Modifiers};
 use pmux_plugin_api::guest::pmux::{
     activity::{manage, read},
+    keys::{actions, bindings},
     plugin::{host, lifecycle},
+    theme::colors,
     view::frame,
 };
 use pmux_plugin_api::monitor::GraphStyle;
-use pmux_plugin_api::{activity, modifiers as bits, API_VERSION};
+use pmux_plugin_api::{activity, API_VERSION};
 
 use crate::{
     app::Monitor,
     capture,
     model::{Host, Link},
-    ui::Palette,
+    ui::{Choice, HostTheme, Palette},
 };
 
 const POLL_INTERVAL_MS: u16 = 250;
@@ -28,6 +30,9 @@ struct View {
     last_poll: Option<u64>,
     frame_bytes: u32,
     readable: bool,
+    choice: Choice,
+    /// The host shares its theme, so the palette follows it.
+    themed: bool,
     clock: frame::Clock,
     first_tick: Option<u64>,
     next_host: usize,
@@ -40,14 +45,23 @@ impl View {
             return Err("monitor requires a view".into());
         };
         let preferences = &reference.preferences;
-        let palette = match preferences.palette {
-            frame::Palette::Light => Palette::LIGHT,
-            frame::Palette::Dark => Palette::DARK,
-            frame::Palette::Auto if preferences.dark_background == Some(false) => Palette::LIGHT,
-            frame::Palette::Auto => Palette::DARK,
+        let choice = match preferences.palette {
+            frame::Palette::Light => Choice::Light,
+            frame::Palette::Dark => Choice::Dark,
+            frame::Palette::Auto => Choice::Auto {
+                dark_background: preferences.dark_background,
+            },
         };
+        let themed = context
+            .capabilities
+            .iter()
+            .any(|capability| capability.name == "pmux:theme/colors" && capability.available);
         let clock = host::now();
-        let mut monitor = Monitor::new(vec!["local".into()], palette, clock.wall_ms);
+        let mut monitor = Monitor::new(
+            vec!["local".into()],
+            Palette::choose(choice, None),
+            clock.wall_ms,
+        );
         monitor.ui.graph_style = GraphStyle::from_view(&reference.contribution)?;
         monitor.ui.motion = preferences.motion && !preferences.snapshot;
         let readable = context
@@ -64,6 +78,8 @@ impl View {
             last_poll: None,
             frame_bytes: context.limits.frame_bytes,
             readable,
+            choice,
+            themed,
             clock,
             first_tick: None,
             next_host: 0,
@@ -171,11 +187,51 @@ impl View {
         }
     }
 
+    /// Take the host's current theme, so a theme change shows on the next frame.
+    fn follow_theme(&mut self) {
+        let shared = if self.themed && matches!(self.choice, Choice::Auto { .. }) {
+            colors::current()
+        } else {
+            None
+        };
+        let ansi: Vec<[u8; 3]> = shared
+            .iter()
+            .flat_map(|theme| theme.ansi.iter().map(|color| [color.r, color.g, color.b]))
+            .collect();
+        let theme = shared.as_ref().map(|theme| HostTheme {
+            dark: theme.dark,
+            foreground: [theme.foreground.r, theme.foreground.g, theme.foreground.b],
+            background: [theme.background.r, theme.background.g, theme.background.b],
+            ansi: &ansi,
+        });
+        self.monitor.palette = Palette::choose(self.choice, theme);
+    }
+
+    /// Take the chords the user's keymap binds to each action, so the hints
+    /// follow a rebind on the next frame.
+    fn follow_keys(&mut self) {
+        self.monitor.ui.keys = bindings::chords(self.reference.id)
+            .map(|list| {
+                crate::keys::Bound::new(
+                    list.into_iter()
+                        .map(|binding| (binding.action, binding.chords, binding.rebound)),
+                )
+            })
+            .unwrap_or_default();
+    }
+
     fn event(&mut self, event: frame::Event) -> Result<lifecycle::Reply, String> {
         match event {
             frame::Event::Close => return Ok(lifecycle::Reply::Closed),
             frame::Event::Resize(viewport) => self.reference.viewport = viewport,
             frame::Event::Tick(clock) => {
+                // The current cell frame stays on screen while the guest prepares text.
+                if self
+                    .monitor
+                    .load_fonts(self.reference.viewport.pixels.is_some())
+                {
+                    return Ok(lifecycle::Reply::Idle);
+                }
                 self.first_tick.get_or_insert(clock.monotonic_ms);
                 let polled = self.rescan_pending;
                 self.poll(&clock);
@@ -187,7 +243,11 @@ impl View {
             }
             frame::Event::Key(key) => {
                 self.monitor.now_ms = self.clock.wall_ms;
-                if self.monitor.event(&Event::Key(key_event(key))) {
+                // The host's keymap names the action, so the keys follow the
+                // user's config.
+                let action = actions::action_for(self.reference.id, key)
+                    .and_then(|name| crate::keys::Action::from_name(&name));
+                if self.monitor.key(action) {
                     return Ok(lifecycle::Reply::Closed);
                 }
                 if self.monitor.ui.take_rescan() {
@@ -234,6 +294,8 @@ impl View {
         {
             return Err("activity feed unavailable".into());
         }
+        self.follow_theme();
+        self.follow_keys();
         let content = capture::render(
             &mut self.monitor,
             &self.reference.viewport,
@@ -241,7 +303,13 @@ impl View {
             self.frame_bytes,
         )?;
         Ok(lifecycle::Reply::Frame(lifecycle::ViewFrame {
-            next_tick_ms: if self.monitor.animating(self.clock.monotonic_ms) {
+            // Come back at once when Graphite waits on its fonts: they are
+            // parsed in the next call.
+            next_tick_ms: if self.monitor.animating(self.clock.monotonic_ms)
+                || self
+                    .monitor
+                    .fonts_pending(self.reference.viewport.pixels.is_some())
+            {
                 33
             } else {
                 POLL_INTERVAL_MS
@@ -250,49 +318,6 @@ impl View {
             content,
         }))
     }
-}
-
-fn key_event(key: frame::Key) -> KeyEvent {
-    let mut modifiers = Modifiers::new();
-    for (bit, apply) in [
-        (bits::SHIFT, Modifiers::shift as fn(Modifiers) -> Modifiers),
-        (bits::ALT, Modifiers::alt),
-        (bits::CONTROL, Modifiers::control),
-        (bits::SUPER, Modifiers::super_key),
-        (bits::HYPER, Modifiers::hyper),
-        (bits::META, Modifiers::meta),
-        (bits::CAPS_LOCK, Modifiers::caps_lock),
-        (bits::NUM_LOCK, Modifiers::num_lock),
-    ] {
-        if key.modifiers & bit != 0 {
-            modifiers = apply(modifiers);
-        }
-    }
-    let code = match key.code {
-        frame::KeyCode::Character(character) => KeyCode::Char(character),
-        frame::KeyCode::Function(number) => KeyCode::F(number),
-        frame::KeyCode::Named(named) => match named {
-            frame::NamedKey::Escape => KeyCode::Esc,
-            frame::NamedKey::Enter => KeyCode::Enter,
-            frame::NamedKey::Tab => KeyCode::Tab,
-            frame::NamedKey::BackTab => {
-                modifiers = modifiers.shift();
-                KeyCode::Tab
-            }
-            frame::NamedKey::Backspace => KeyCode::Backspace,
-            frame::NamedKey::Delete => KeyCode::Delete,
-            frame::NamedKey::Insert => KeyCode::Insert,
-            frame::NamedKey::Up => KeyCode::Up,
-            frame::NamedKey::Down => KeyCode::Down,
-            frame::NamedKey::Left => KeyCode::Left,
-            frame::NamedKey::Right => KeyCode::Right,
-            frame::NamedKey::Home => KeyCode::Home,
-            frame::NamedKey::End => KeyCode::End,
-            frame::NamedKey::PageUp => KeyCode::PageUp,
-            frame::NamedKey::PageDown => KeyCode::PageDown,
-        },
-    };
-    KeyEvent::press(code).modifiers(modifiers)
 }
 
 fn mouse_event(mouse: frame::Mouse) -> lunatui_term::MouseEvent {

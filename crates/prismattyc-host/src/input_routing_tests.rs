@@ -57,7 +57,9 @@ fn exercise_in_window(full_settings: bool) {
                 verify_transparency(host);
                 verify_rail(host);
                 verify_dispatch(host);
+                verify_tab_overview(host);
                 verify_space_command_completions(host);
+                verify_server_card_pointer(&mut self.app, event_loop, id);
             }
             self.done = true;
             self.app.windows.clear();
@@ -88,6 +90,56 @@ fn exercise_in_window(full_settings: bool) {
     };
     event_loop.run_app(&mut proof).unwrap();
     assert!(proof.done, "the event loop must run the input assertions");
+}
+
+fn verify_server_card_pointer(app: &mut App, event_loop: &ActiveEventLoop, id: WindowId) {
+    let host = app.windows.get_mut(&id).unwrap();
+    quiet(host);
+    host.server_card_shown = true;
+    host.server_card_buttons = [
+        graphite::Rect::new(10, 10, 20, 20),
+        graphite::Rect::new(40, 10, 20, 20),
+    ];
+
+    for (x, expected) in [
+        (20.0, server_state::CardAction::Start),
+        (50.0, server_state::CardAction::LocalShell),
+    ] {
+        let host = app.windows.get_mut(&id).unwrap();
+        host.pointer_px = Some((x, 20.0));
+        app.window_event(event_loop, id, left_press());
+        assert_eq!(
+            app.windows.get_mut(&id).unwrap().server_card_request.take(),
+            Some(expected)
+        );
+    }
+
+    for (action, overlay) in [
+        (keybind::Action::CommandPalette, "palette"),
+        (keybind::Action::UpdateRestart, "space panel"),
+    ] {
+        let host = app.windows.get_mut(&id).unwrap();
+        quiet(host);
+        assert_eq!(dispatch(host, action), Dispatch::Handled);
+        assert_eq!(open_modal(host), Some(overlay));
+        for x in [20.0, 50.0] {
+            app.windows.get_mut(&id).unwrap().pointer_px = Some((x, 20.0));
+            app.window_event(event_loop, id, left_press());
+            assert_eq!(
+                app.windows.get(&id).unwrap().server_card_request,
+                None,
+                "clicks on the card must yield to the {overlay}"
+            );
+        }
+    }
+}
+
+fn left_press() -> WindowEvent {
+    WindowEvent::MouseInput {
+        device_id: winit::event::DeviceId::dummy(),
+        state: ElementState::Pressed,
+        button: MouseButton::Left,
+    }
 }
 
 fn verify_full_settings_menus(host: &mut HostState) {
@@ -122,7 +174,32 @@ fn verify_full_settings_menus(host: &mut HostState) {
         host.settings.is_some(),
         "Settings must retain its full editor"
     );
+    assert_eq!(
+        host.settings.as_ref().unwrap().rows().0,
+        "SETTINGS — Spaces (4 / 14)",
+        "space_settings must deep-link directly to the Spaces section"
+    );
     assert!(host.space_panel.is_none());
+
+    // Restart now asks for one confirm. It does not open the full review.
+    quiet(host);
+    settings::open_plugins(host);
+    settings::follow_up(host);
+    assert!(host.settings.is_some(), "nothing chosen yet");
+    settings::choose_plugin_restart(host);
+    settings::follow_up(host);
+    assert!(host.settings.is_none());
+    assert!(
+        host.space_panel.is_none(),
+        "Restart now skips the maintenance review"
+    );
+    assert!(
+        matches!(
+            host.toast_update_action,
+            Some(update_flow::Action::StartOneConfirm)
+        ),
+        "Restart now confirms Save and restart with the sessions listed"
+    );
 }
 
 fn verify_space_command_completions(host: &mut HostState) {
@@ -605,8 +682,14 @@ fn verify_rail(host: &mut HostState) {
 
     let empty = empty_point(&layout, n);
     host.space_panel = None;
+    host.settings = None;
     assert!(click(host, empty, MouseButton::Right));
-    assert_eq!(panel_header(host).as_deref(), Some("SPACES SETTINGS"));
+    assert!(
+        host.settings.is_some(),
+        "right-clicking the space rail opens Full Settings by default"
+    );
+    host.settings = None;
+    host.context_menu = None;
 
     host.space_rail.names = vec!["alpha".into(), "beta".into()];
     host.space_rail.set_current(Some("alpha".into()));
@@ -815,6 +898,272 @@ fn quiet(host: &mut HostState) {
     host.terminal_targets = None;
 }
 
+/// The overview opens over the tabs without resizing a pane, lists every tab
+/// and the other Spaces, and Enter brings the chosen tab to the front.
+fn verify_tab_overview(host: &mut HostState) {
+    use keybind::Action as A;
+    quiet(host);
+    host.tab_overview = None;
+    while host.mux.tab_count() < 3 {
+        assert_eq!(dispatch(host, A::NewBlankTab), Dispatch::Handled);
+    }
+    host.space_rail.names = vec!["alpha".into(), "beta".into()];
+    host.space_rail.set_current(Some("alpha".into()));
+    let tabs = host.mux.tab_count();
+    let front = host.mux.selected_tab_index();
+    let rects: Vec<_> = host.mux.rects().collect();
+
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    let status = host
+        .tab_overview
+        .as_ref()
+        .expect("the overview opens")
+        .status();
+    let cards = status["cards"].as_array().unwrap();
+    let kinds: Vec<_> = cards
+        .iter()
+        .map(|card| card["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.iter().filter(|kind| **kind == "tab").count(), tabs);
+    let spaces: Vec<_> = cards
+        .iter()
+        .filter(|card| card["kind"] == "space")
+        .map(|card| card["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        spaces,
+        vec!["beta"],
+        "only Spaces without a live view get name cards"
+    );
+    let selected = status["selected"].as_u64().unwrap() as usize;
+    assert_eq!(selected, front, "the overview opens on the tab in front");
+    assert_eq!(cards[selected]["current"], true);
+    assert_eq!(open_modal(host), Some("tab overview"));
+    assert_eq!(
+        host.mux.rects().collect::<Vec<_>>(),
+        rects,
+        "opening resizes no pane"
+    );
+
+    let size = host.window.inner_size();
+    let (w, h) = (size.width as usize, size.height as usize);
+    let mut frame = vec![0u32; w * h];
+    tab_overview::paint(host, &mut frame, w, h);
+    assert!(frame.iter().any(|px| *px != 0), "the overview paints");
+    assert_eq!(
+        host.mux.rects().collect::<Vec<_>>(),
+        rects,
+        "painting resizes no pane"
+    );
+
+    // A theme change while the overview is open redraws the selected card,
+    // which is a cached true render, in the new theme.
+    let card = host
+        .tab_overview
+        .as_ref()
+        .and_then(|overview| overview.selected_rect())
+        .expect("the selected card was painted");
+    let pixels = |frame: &[u32]| -> Vec<u32> {
+        (card.y..card.y + card.h / 2)
+            .flat_map(|y| frame[y * w + card.x..y * w + card.x + card.w].to_vec())
+            .collect()
+    };
+    let before = pixels(&frame);
+    let prior_theme = host.theme.clone();
+    host.theme = crate::theme::builtins()
+        .iter()
+        .find(|theme| theme.default_bg != prior_theme.default_bg)
+        .expect("a theme with another background")
+        .clone();
+    let mut again = vec![0u32; w * h];
+    tab_overview::paint(host, &mut again, w, h);
+    let after = pixels(&again);
+    let target_bg = raster::pack_argb(raster::OPAQUE_ALPHA, host.theme.default_bg);
+    assert_ne!(before, after, "the selected card follows the theme");
+    assert!(
+        after.contains(&target_bg),
+        "the selected card shows the new theme's background"
+    );
+    host.theme = prior_theme;
+
+    // A config reload that swaps the font file keeps the face name and the
+    // metrics; the selected card is still made again from the new source.
+    let renders = |host: &HostState| {
+        host.tab_overview.as_ref().unwrap().status()["true_renders"]
+            .as_u64()
+            .unwrap()
+    };
+    tab_overview::paint(host, &mut again, w, h);
+    let settled = renders(host);
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        renders(host),
+        settled,
+        "an unchanged repaint reuses the render"
+    );
+    let prior_font = host.font_path.clone();
+    host.font_path = Some(std::path::PathBuf::from(
+        "/nonexistent/same-family-other-file.ttf",
+    ));
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        renders(host),
+        settled + 1,
+        "a new font file renders the card again"
+    );
+    host.font_fallback
+        .push(std::path::PathBuf::from("/nonexistent/fallback.ttf"));
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        renders(host),
+        settled + 2,
+        "new fallback files render the card again"
+    );
+    host.font_fallback.pop();
+    host.font_path = prior_font;
+
+    // Cards are cached: a repaint with nothing new draws no minimap again.
+    let live = |host: &HostState, field: &str| {
+        host.tab_overview.as_ref().unwrap().status()["live"][field]
+            .as_u64()
+            .unwrap()
+    };
+    tab_overview::paint(host, &mut again, w, h);
+    let minimaps = live(host, "minimap_renders");
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        live(host, "minimap_renders"),
+        minimaps,
+        "unchanged cards are reused"
+    );
+
+    // Output under the overview does not repaint the window by itself; with
+    // nothing new to show, the drain's dirty flag is dropped.
+    let later = Instant::now() + tab_overview::LIVE_INTERVAL * 4;
+    // Settle: a first drain brings the card text up to date.
+    host.dirty = true;
+    tab_overview::poll(host, later, false);
+    host.dirty = true;
+    tab_overview::poll(host, later + tab_overview::LIVE_INTERVAL * 4, false);
+    assert!(
+        !host.dirty,
+        "no repaint without new content under the overview"
+    );
+    host.dirty = true;
+    tab_overview::poll(host, later + tab_overview::LIVE_INTERVAL * 8, true);
+    assert!(host.dirty, "a repaint asked for before the drain stays");
+
+    // Live: moving the selection draws at most the card that lost it as a
+    // minimap. Reduced motion: every minimap is a snapshot, taken again.
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
+    tab_overview::paint(host, &mut again, w, h);
+    let before = live(host, "minimap_renders");
+    tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    tab_overview::paint(host, &mut again, w, h);
+    assert!(
+        live(host, "minimap_renders") <= before + 1,
+        "live: at most the card that lost the selection is drawn again"
+    );
+    tab_overview::close(host);
+    host.reduced_motion = true;
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    assert_eq!(
+        host.tab_overview.as_ref().unwrap().status()["live"]["reduced_motion"],
+        true
+    );
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
+    tab_overview::paint(host, &mut again, w, h);
+    let before = live(host, "minimap_renders");
+    tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    tab_overview::paint(host, &mut again, w, h);
+    assert_eq!(
+        live(host, "minimap_renders"),
+        before + (tabs as u64 - 1),
+        "reduced motion: a new selection retakes every minimap"
+    );
+    tab_overview::close(host);
+    host.reduced_motion = false;
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+
+    // Card text follows the tabs while the overview is open: a tab renamed
+    // under it shows its new name after the next drain, on the same clock,
+    // and the selection stays on its card.
+    let titles = |host: &HostState| -> Vec<String> {
+        host.tab_overview.as_ref().unwrap().status()["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|card| card["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let selected_title = |host: &HostState| {
+        titles(host)[host.tab_overview.as_ref().unwrap().status()["selected"]
+            .as_u64()
+            .unwrap() as usize]
+            .clone()
+    };
+    let before_titles = titles(host);
+    let chosen = selected_title(host);
+    let renamed_window = host.mux.window_ids()[0];
+    host.mux
+        .set_fixed_tab_name(renamed_window, Some("renamed under the overview"))
+        .unwrap();
+    let start = Instant::now() + tab_overview::LIVE_INTERVAL * 20;
+    host.dirty = false;
+    tab_overview::poll(host, start, false);
+    assert_eq!(
+        titles(host),
+        before_titles,
+        "nothing touched: the text waits"
+    );
+    host.dirty = true; // what the pass that saw the change leaves behind
+    tab_overview::poll(host, start + tab_overview::LIVE_INTERVAL * 2, false);
+    assert!(
+        titles(host)
+            .iter()
+            .any(|title| title == "renamed under the overview"),
+        "the renamed tab's card shows its new name: {:?}",
+        titles(host)
+    );
+    assert!(host.dirty, "new card text repaints");
+    if chosen != before_titles[0] {
+        assert_eq!(
+            selected_title(host),
+            chosen,
+            "the selection stays on its card"
+        );
+    }
+    host.mux.set_fixed_tab_name(renamed_window, None).unwrap();
+
+    let target = if front == 0 { 1 } else { 0 };
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Home), None);
+    if target == 1 {
+        tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    }
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Enter), None);
+    assert!(host.tab_overview.is_none(), "Enter closes the overview");
+    assert_eq!(
+        host.mux.selected_tab_index(),
+        target,
+        "Enter opens the chosen tab"
+    );
+
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    tab_overview::apply_key(host, &Key::Named(NamedKey::ArrowRight), None);
+    tab_overview::apply_key(host, &Key::Named(NamedKey::Escape), None);
+    assert!(host.tab_overview.is_none());
+    assert_eq!(
+        host.mux.selected_tab_index(),
+        target,
+        "Escape changes nothing"
+    );
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    assert_eq!(dispatch(host, A::TabOverview), Dispatch::Handled);
+    assert!(host.tab_overview.is_none(), "the action toggles it closed");
+    host.space_rail.names.clear();
+    host.space_rail.set_current(None);
+}
+
 fn dispatch(host: &mut HostState, action: keybind::Action) -> Dispatch {
     dispatch_action(host, action, "/bin/true", &[])
 }
@@ -839,7 +1188,7 @@ fn verify_dispatch(host: &mut HostState) {
 
     let _ = host.emulator.feed(b"hello rail\r\n");
     assert_eq!(dispatch(host, A::SelectAll), Dispatch::Handled);
-    let selected = selected_clipboard_text(&host.selection, host.emulator.screen());
+    let selected = selected_clipboard_text(&host.selection, host.mux.focused().content());
     assert!(
         selected.as_deref().unwrap_or("").contains("hello rail"),
         "select all copies the viewport, got {selected:?}"
@@ -847,7 +1196,7 @@ fn verify_dispatch(host: &mut HostState) {
     assert_eq!(dispatch(host, A::Copy), Dispatch::Handled);
     assert_eq!(dispatch(host, A::ClearScrollback), Dispatch::Handled);
     assert_eq!(host.view_scroll, 0);
-    assert!(selected_clipboard_text(&host.selection, host.emulator.screen()).is_none());
+    assert!(selected_clipboard_text(&host.selection, host.mux.focused().content()).is_none());
 
     assert_eq!(dispatch(host, A::Paste), Dispatch::Handled);
 
@@ -972,8 +1321,29 @@ fn verify_dispatch(host: &mut HostState) {
 
     quiet(host);
     assert_eq!(dispatch(host, A::SpaceSettings), Dispatch::Handled);
-    assert_eq!(panel_header(host).as_deref(), Some("SPACES SETTINGS"));
+    assert!(
+        host.settings.is_some(),
+        "SpaceSettings opens Full Settings by default"
+    );
+    assert!(host.space_panel.is_none());
+
     quiet(host);
+    host.settings = None;
+    std::fs::write(config::config_path(), "settings_panel = false\n").unwrap();
+    assert_eq!(dispatch(host, A::SpaceSettings), Dispatch::Handled);
+    assert_eq!(panel_header(host).as_deref(), Some("SPACES SETTINGS"));
+    assert!(host.settings.is_none());
+
+    quiet(host);
+    host.settings = None;
+    assert_eq!(dispatch(host, A::FullSettings), Dispatch::Handled);
+    assert!(
+        host.settings.is_some(),
+        "FullSettings opens Full Settings even when settings_panel is false"
+    );
+    let _ = std::fs::remove_file(config::config_path());
+    quiet(host);
+    host.settings = None;
     assert_eq!(dispatch(host, A::UpdateRestart), Dispatch::Handled);
     assert_eq!(panel_header(host).as_deref(), Some("UPDATE AND RESTART"));
     quiet(host);
@@ -1050,7 +1420,6 @@ fn verify_dispatch(host: &mut HostState) {
     assert_eq!(dispatch(host, A::SpaceRailPrev), Dispatch::Handled);
     assert_eq!(toast_text(host), before, "no neighbour means no new toast");
 
-    assert_eq!(dispatch(host, A::RichFocus), Dispatch::Handled);
     assert!(host.palette.is_none());
     assert_eq!(dispatch(host, A::NewWindow), Dispatch::OpenWindow);
     assert_eq!(dispatch(host, A::OpenConfig), Dispatch::OpenConfig);

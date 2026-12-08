@@ -19,7 +19,11 @@ mod guest {
     use std::cell::{Cell, RefCell};
 
     use pmux_plugin_api::guest::pmux::{
-        activity::read, plugin::lifecycle, tool::call, view::frame,
+        activity::read,
+        keys::{actions, bindings},
+        plugin::lifecycle,
+        tool::call,
+        view::frame,
     };
 
     thread_local! {
@@ -115,6 +119,35 @@ mod guest {
                             "F"
                         }
                         .into();
+                    }
+                    // A key the user's keymap binds to one of this view's
+                    // actions spells the action after the F.
+                    // A key with no action spells the view's bindings
+                    // instead, when the host lists them: action:chord,chord,
+                    // with * when the user rebound it.
+                    if let frame::Event::Key(key) = &event.event {
+                        let shown = actions::action_for(event.id, *key).or_else(|| {
+                            let listed = bindings::chords(event.id)?;
+                            Some(
+                                listed
+                                    .iter()
+                                    .map(|binding| {
+                                        format!(
+                                            "{}:{}{}",
+                                            binding.action,
+                                            binding.chords.join(","),
+                                            if binding.rebound { "*" } else { "" }
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                            )
+                        });
+                        if let Some(shown) = shown {
+                            for (cell, letter) in cells.iter_mut().skip(1).zip(shown.chars()) {
+                                cell.text = letter.to_string();
+                            }
+                        }
                     }
                     Ok(lifecycle::Reply::Frame(lifecycle::ViewFrame {
                         next_tick_ms: 1000,

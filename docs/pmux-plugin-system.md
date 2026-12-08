@@ -1,8 +1,10 @@
-# Proposal: a versioned pmux plug-in system
+# The pmux plug-in system
 
-Status: proposed, for owner review before implementation. The commands,
-manifests and interfaces below do not exist yet. This proposal changes no
-runtime behavior and does not authorize merging the held connector.
+Status: implemented. The plug-in API is version 2.0.0, and the commands,
+manifests and interfaces below exist. `pmux plugin --help` lists the current
+commands. This page started as the design proposal, so some sections still
+explain the reasoning behind the design. It does not authorize merging the
+held connector.
 
 Use portable WebAssembly components with explicit host capabilities. Keep one
 plug-in manager in each existing pmuxd instance. The daemon continues to own
@@ -12,14 +14,13 @@ ambient filesystem, network or process access.
 
 ## What a user does
 
-All examples in this section describe the proposed interface.
-
 ```sh
-pmux plugin search activity
-pmux plugin install org.moonbase.activity-monitor@1.1.0
+pmux plugin discover
+pmux plugin install org.moonbase.activity-monitor
 pmux plugin inspect org.moonbase.activity-monitor
 pmux plugin enable org.moonbase.activity-monitor --allow activity.read:local
-pmux plugin run org.moonbase.activity-monitor:main
+pmux plugin run org.moonbase.activity-monitor
+pmux plugin update org.moonbase.activity-monitor
 pmux plugin disable org.moonbase.activity-monitor
 ```
 
@@ -29,15 +30,54 @@ normal [pmux target resolution](mux-cli.md). Run opens a view. Disable closes
 that instance's plug-in views and revokes its tool calls. Other instances and
 user sessions continue running.
 
-Default plug-ins: the official activity monitor and activity connector start
-enabled. When pmuxd starts, a background step looks at each of the two. If it
-has no saved selection (enabled or disabled) and the binary's own verified
-bundle carries it, the step installs that exact bundled version and enables it
-with `activity.read:local` only. It goes through the same manager transition,
-readiness check and journal as an explicit Install and Enable. A saved
-selection is never changed, so a disable stays in effect. A build without the
-official bundle seeds nothing. A failure is logged and never stops the daemon.
-`PRISMATTYC_DEFAULT_PLUGINS=0` skips the step, for proofs of the manual flow.
+`pmux plugin update [ID]` installs the newest compatible catalog version of one
+plug-in (or of every plug-in the daemon knows) and applies it with the
+permissions already granted. A plug-in that is off stays off: the update
+installs the version and says so. Each plug-in gets its own result (`updated`,
+`installed_stays_off`, `current` or `failed` with the reason), and one failure
+does not stop the others. `enable` without `--allow` grants the permissions the
+package's manifest requires. A refused scope lists the valid ones.
+
+The official plug-ins ship inside `pmuxd`, and the daemon installs its bundled
+versions when it starts. After an update the installed `pmuxd` can bundle newer
+versions than the running daemon set up; those wait for a daemon restart.
+`pmux plugin pending` lists each one with the version it changes from and to.
+The daemon asks the installed `pmuxd` (`pmuxd --bundled-plugins`), but only when
+that binary reports a newer version than its own, and leaves out a plug-in the
+user turned off. With no daemon running nothing is pending: the next start sets
+them up.
+
+Settings has the same on the **Plug-ins** page: each plug-in shows its
+installed version and its state, one row per permission in plain words (the
+manifest's required ones are pre-selected the first time), **Update to** and
+**Update to ... and enable** for a plug-in that is off. The command palette has
+**plugins_check** (check for plug-in updates) and **plugins_update** (update
+plug-ins: enabled ones move to the new version, ones you turned off stay off);
+both open the page and show the result there. They are on by
+default and bound to no key. When official plug-ins wait for the pmux server
+to restart, the page lists them and offers **Restart now**. That lists the
+running sessions and confirms **Save and restart** in the same step, which
+restarts the pmux server and brings the sessions back. **Restart when idle**
+waits until the last session ends, then restarts the pmux server so the
+pending plug-ins apply. It restarts only if the same release and the same
+pending plug-ins are still waiting, and Cancel or a completed restart
+withdraws it. The server program is still named `pmuxd`. The plain
+**Restart** rows postpone that restart while sessions run, so they do not
+finish the plug-in update.
+
+The official Activity Monitor and activity connector start enabled. On startup,
+pmuxd installs the newest compatible version in its verified bundle when a
+plug-in has no saved selection. Both get local activity read access. The monitor
+also gets local stopped-session cleanup. An enabled selection advances to a
+newer compatible bundled version with its existing grants. An explicitly
+disabled selection stays disabled.
+
+`pmux restart` waits for this startup step when it restarts the daemon. The
+`plugins` entry in the JSON result lists selections that changed and reports
+any failures. When live sessions defer the daemon restart, the entry reports
+`pending`. End those sessions when ready and run `pmux restart --daemon` again.
+A build without the official bundle has no packages to reconcile.
+`PRISMATTYC_DEFAULT_PLUGINS=0` skips the step for tests of manual plug-in setup.
 
 The app offers the same install, permission and enable operations in Settings.
 Installing or enabling the monitor does not turn on activity collection.
@@ -49,14 +89,16 @@ The connector is another package using the same installation and capability
 contracts:
 
 ```sh
-pmux plugin install org.moonbase.activity-connector@1.0.1
+pmux plugin install org.moonbase.activity-connector --version 1.1.0
 pmux plugin enable org.moonbase.activity-connector --allow activity.read:local
-pmux plugin invoke org.moonbase.activity-connector:seats --json '{}'
+pmux plugin invoke org.moonbase.activity-connector seats '{}'
+pmux plugin invoke org.moonbase.activity-connector wait '{"seat":"worker-a","kinds":["mail_received","room_message"],"timeout_ms":750}'
+pmux plugin invoke org.moonbase.activity-connector wait '{"seat":"worker-a","kinds":["mail_received"],"timeout_ms":0,"cursor":"a0:7"}'
 pmux-mcp --activity-only
 ```
 
 The last command preserves the held connector's intended client interface.
-It explicitly selects that package's four activity exports and advertises them
+It explicitly selects that package's activity exports and advertises them
 only while the package is enabled. A full MCP server retains its existing tools
 and accepts an explicit `--plugins org.moonbase.activity-connector` allowlist.
 Its default plug-in allowlist is empty. A package cannot replace a core tool
@@ -143,7 +185,7 @@ Its [configuration and packaging PR](https://github.com/moonbase2090/Prismattyc/
 at `4d2fbfd159d28720036974fa0d4b37f07a5b9068` establishes the migration contract
 below. That PR is unmerged at the time of this update, and its release version
 bump is separate. Confirm the final merged source before implementation;
-neither this proposal nor the plug-in port gates that delivery.
+neither this design nor the plug-in port gates that delivery.
 
 The new work is a reusable package, API, permission and lifecycle contract.
 Activity metadata is its first data capability. Installation and invocation
@@ -263,8 +305,32 @@ input_schema = "schemas/poll-input.json"
 output_schema = "schemas/poll-output.json"
 ```
 
+Manifest version 2 adds key actions: keys a view or command offers, which the
+user can rebind like the app's own keys. Each names its contribution, an
+action name, a description and default chords in the keymap's chord syntax.
+A manifest with key actions requires `pmux:keys/actions`:
+
+```toml
+manifest_version = 2
+# ...
+[requires]
+"pmux:view/frame" = ">=2.0.0, <3.0.0"
+"pmux:keys/actions" = ">=1.0.0, <2.0.0"
+
+[[keys]]
+contribution = "main"
+action = "refresh"
+description = "Reload the list"
+default = ["r", "f5"]
+```
+
+Key actions name only the package's own contributions, once each, with
+keyboard chords (at most 8 per action and 128 per package), and one view's
+default chords may not overlap: a manifest where one key press could match
+two of a view's actions is refused. Version 1 manifests load unchanged.
+
 IDs are publisher-qualified, validated identifiers. Paths are relative regular
-files within the verified package. Parsing rejects unknown required fields,
+files within the verified package. Parsing rejects unknown fields,
 duplicate contributions, unsupported kinds, path traversal, links/reparse
 entries, oversized files and invalid schemas. Install validates component
 imports/exports statically without instantiating it. Assets reach a component
@@ -291,9 +357,9 @@ Keep these versions separate:
 
 | Version | Meaning |
 | --- | --- |
-| Manifest version | Package metadata grammar, initially 1. |
+| Manifest version | Package metadata grammar: 1, and 2, which adds key actions. |
 | Plug-in API | Component lifecycle/event/reply contract, now `pmux:plugin@2.0.0`. |
-| Capability version | Each typed host contract: activity read, frame view and tool call. Frame view is at 2.0.0. |
+| Capability version | Each typed host contract: activity read, frame view, theme colors, key actions, key bindings and tool call. Frame view is at 2.0.0; theme colors, key actions and key bindings are at 1.0.0. |
 | Activity schema | Existing metadata record schema 1. |
 | Query JSON schema | Connector/CLI result contract, initially the held connector's schema 1. |
 | Core protocol and package release | Existing control protocol and independently versioned app/plug-in releases. Neither implies component compatibility. |
@@ -316,6 +382,56 @@ itself as incompatible, and a catalog keeps it only as a retained older version.
 An enabled plug-in whose selected package is incompatible moves to the newest
 bundled version that this core can run, keeping its grants. When the bundle has no
 such version it stays put and is reported as incompatible.
+
+`pmux:theme/colors@1.0.0` gives a view the colors of the host it is shown
+in: whether the theme is dark, its default text and background colors, and its
+16 ANSI colors. The registered host shares the focused window's theme beside
+its registration whenever it changes, and `current` returns the latest one, or
+none when no live host has shared one. A view that reads it while drawing
+follows a theme change on its next frame. Adding the interface changed no
+existing type, so components built without it keep working; a package that
+requires it is incompatible with cores that do not offer it. The activity
+monitor requires it and follows the host's theme unless
+`pmux plugin run --theme dark|light` picks a palette.
+
+`pmux:keys/actions@1.0.0` tells a view which of its own key actions a key it
+received triggers. `action-for(view, key)` answers from the manifest's key
+actions for that view, as the user rebinds them under
+`[key_contexts."plugin.<plug-in id>.<view>"]` in the shared config, and
+returns none when no action matches; the view then handles the key itself.
+Views still receive raw keys, so the frame contract is unchanged: like the
+theme interface, adding it changed no existing type, and components built
+without it keep working. This is a deliberate choice over delivering the
+action as a new frame event: a new case in the frame `event` variant would
+change an existing type, which under the rule above takes `pmux:view` and the
+plug-in API to 3.0.0 and leaves every packaged plug-in incompatible until it
+is rebuilt. A view that wants actions asks; one that does not is untouched.
+
+A config the daemon cannot read or parse, or an entry the keymap refuses for
+that context (an unknown action, a bad chord, two actions on one key), leaves
+the view with no actions rather than silently using its defaults; with no
+config at all, the defaults apply. A view gets actions only when the
+interface is negotiated as available for it.
+
+`pmux:keys/bindings@1.0.0` lets a view show the keys bound to its own key
+actions. `chords(view)` lists each of the view's key actions, in manifest
+order, with the chords bound to it in the keymap's config syntax (`q`,
+`shift+g`, `escape`) and `rebound`, which is true when the user's
+`[key_contexts]` entry replaces the manifest's defaults for that action. An
+action the user unbinds has no chords. It returns none when the view has no
+key actions. When the config cannot be read, or the keymap refuses it for
+that view, every action comes back with no chords and `rebound` set, just
+as `action-for` then gives no action. It is a separate interface of the
+`pmux:keys` package, so `pmux:keys/actions` is unchanged and components
+that only use actions keep working; a package that requires bindings is
+incompatible with cores that do not offer it. The activity monitor reads it
+on every frame and keeps its built-in label for any action that is not
+rebound.
+
+A typed character matches by the character itself, because terminals differ
+in whether they report the Shift that produced it: an uppercase letter is
+Shift plus that letter, so `G` matches `shift+g` and never `g`, and any other
+character is its own glyph without Shift, so `?` and `:` match as written.
 
 The initial `start` context contains the selected exact versions, admitted
 contributions, resource limits and feature flags. `ready` confirms that context
@@ -390,12 +506,12 @@ select the administrative invocation form.
 Supervision must preserve the original allowlist. `--activity-only` is an
 explicit four-export selection, not an implicit global registration policy.
 
-| Proposed module | Responsibility |
+| Module | Responsibility |
 | --- | --- |
 | `pmux-plugin-api` | Versioned WIT, pure domain types, generated guest bindings and validation metadata. |
 | `prismattyc-mux::plugins` | Per-instance desired state, grants, package selection, instances, dispatch, revocation and complete management operations. Wire/storage internals are private. |
 | Manager package store | Verified discovery and immutable publication. No enabled selection or independent grant policy. |
-| Manager runtime | Owned component workers, imports, resource limits, cancellation and version-bound launch. |
+| Manager runtime (`pmux-plugin-runtime`) | Owned component workers, imports, resource limits, cancellation and version-bound launch. |
 | Activity provider | Typed local reads and trusted configured endpoint I/O. It never exposes the full control protocol to a component. |
 | Native view and MCP adapters | Validated presentation/input and approved tool transport. No duplicate registry. |
 | Monitor and connector packages | Pure model/layout/query logic and event handlers using negotiated capabilities. |
@@ -442,7 +558,7 @@ nor component replies can supply executable paths or argv. The adapter owns
 validation, SSH-safe argument construction, rate limits, streaming output
 limits, deadlines and child cleanup. A read grant does not sandbox an
 owner-selected helper or authorize creating one. No bot-provider credential or
-outbound Grok API capability is needed for the four activity tools.
+outbound model API capability is needed for the activity tools.
 
 ## Safe terminal views
 
@@ -463,6 +579,10 @@ whole frame before output:
 - Check tile rectangles, dimensions and exactly four bytes per RGBA pixel with
   checked multiplication. Guests supply no terminal image identifiers or
   encoded escape sequences.
+- Hold a frame to at most 256 tiles and 6 MiB in all, so a full-pane Graphite
+  view fits. Earlier hosts allowed 32 tiles and 2 MiB. A guest reads which
+  applies from the `frame-bytes` limit its host grants: a host that grants
+  2 MiB accepts 32 tiles (`tile_limit` in `pmux-plugin-api`).
 - Construct all terminal commands in trusted code. Invalid frames return
   `invalid_frame` before any bytes reach the terminal.
 
@@ -529,7 +649,7 @@ Preserve the shared configuration key from the independent delivery:
 experimental_activity = false
 ```
 
-This proposal shipped with a default of false. The default is now true;
+This design shipped with a default of false. The default is now true;
 false opts out of metadata collection. pmuxd reads this
 setting during startup and watches the config for live changes. The existing
 `--experimental-activity` flag also works; the effective state is flag OR key.
@@ -707,6 +827,10 @@ The eventual implementation needs real packaged behavior proof:
   Mac, Windows and Linux matrix. Core/plugin upgrade and rollback are exercised
   from the separately shipped monitor release.
 
-This proposal has source and document validation only. Runtime containment,
-component portability, package activation and UI parity remain unimplemented
-and unproven.
+Runtime containment is implemented. `pmux-plugin-runtime` hosts each plug-in
+as a wasmtime component with no WASI imports: the linker provides only the
+declared plug-in interfaces. Each instance has a 64 MiB memory cap, a fuel
+budget per call and epoch interruption. Unit tests in `pmux-plugin-runtime`
+cover these limits, and the Contained plug-ins CI job runs the packaged
+plug-ins through the real CLI, daemon and workers on macOS, Windows and
+Ubuntu.

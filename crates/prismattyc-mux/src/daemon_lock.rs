@@ -40,6 +40,24 @@ impl DaemonLock {
     /// A starter can own the instance before its socket is ready. Callers
     /// must wait for that owner instead of reporting their losing child as
     /// a failed startup. The probe never creates or removes the lock file.
+    /// The lock file's descriptor, for a live update to keep across its exec.
+    #[cfg(unix)]
+    pub(crate) fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.0.as_raw_fd()
+    }
+
+    /// The lock a previous server kept across a live update. Its flock is
+    /// already held by this process. This process is recorded as its owner:
+    /// a rollback serves from the standby's process, not the one that took
+    /// the lock, and a dead owner makes the server look stopped.
+    #[cfg(unix)]
+    pub(crate) fn inherited(fd: std::os::fd::OwnedFd, socket: &Path) -> io::Result<Self> {
+        let mut file = File::from(fd);
+        crate::process_lock::record_owner(&mut file, &socket.with_extension("lock"))?;
+        Ok(Self(file))
+    }
+
     pub fn is_held(socket: &Path) -> io::Result<bool> {
         let file = match File::options()
             .read(true)
@@ -70,6 +88,24 @@ impl DaemonLock {
         .then_some(pid)
     }
 
+    /// The process recorded as holding the instance lock, while it is held.
+    pub fn recorded_holder_pid(socket: &Path) -> Option<u32> {
+        if !Self::is_held(socket).ok()? {
+            return None;
+        }
+        crate::process_lock::recorded_pid(&socket.with_extension("lock"))
+    }
+
+    /// Older servers leave no trial record. The lock holder's open private
+    /// hand-over file is evidence that it is transferring its live panes.
+    pub fn legacy_handoff_in_progress(socket: &Path) -> bool {
+        let Some(pid) = Self::recorded_holder_pid(socket) else {
+            return false;
+        };
+        let dir = socket.parent().filter(|dir| !dir.as_os_str().is_empty());
+        crate::procinfo::has_handoff_file(pid, dir.unwrap_or_else(|| Path::new(".")))
+    }
+
     pub fn holder_description(socket: &Path) -> String {
         crate::process_lock::holder(&socket.with_extension("lock"))
     }
@@ -87,6 +123,7 @@ fn repair_runtime_files(socket: &Path) -> io::Result<()> {
     for extension in [
         "log",
         "pid",
+        "fd-budget",
         "restart.log",
         "host.pid",
         "host.pid.lock",

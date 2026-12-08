@@ -1,4 +1,4 @@
-# PT-99 documentation sketch. Not coverage: needs a pre-existing space
+# Space attach documentation sketch. Not coverage: needs a pre-existing space
 # `today`, is not in termwright-e2e.sh (that runner rewrites command to
 # nested prismattyc), and `press: {key: "C-\\"}` is unverified against
 # termwright. Real coverage is

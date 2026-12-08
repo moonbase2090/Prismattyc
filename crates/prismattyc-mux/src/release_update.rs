@@ -15,7 +15,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod complete;
+pub use complete::{repair_monitor_launcher, Launcher};
 mod monitor_launcher;
+mod rollback_target;
+pub use rollback_target::{recheck, rollback_target, Check, RollbackTarget, TargetCheck};
+pub mod progress;
+use progress::Progress;
 
 pub const REPOSITORY: &str = "moonbase2090/Prismattyc";
 pub const BINARIES: [&str; 6] = [
@@ -27,6 +33,8 @@ pub const BINARIES: [&str; 6] = [
     "prismattyc-host",
 ];
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
+/// The most a release listing or release JSON reply may hold.
+pub(crate) const RELEASE_JSON_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct Release {
@@ -52,6 +60,10 @@ struct Receipt {
     version: String,
     target: String,
     bin_dir: PathBuf,
+    /// Each core binary's SHA-256 as installed (`sha256:<hex>`), by name.
+    /// Receipts written before digests were kept have none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    digests: std::collections::BTreeMap<String, String>,
 }
 #[derive(Default)]
 struct Options {
@@ -63,6 +75,8 @@ struct Options {
     bin_dir: Option<PathBuf>,
     repair_monitor: bool,
     from_monitor_version: Option<String>,
+    /// Report staged progress on stderr (see [`progress`]).
+    progress: bool,
 }
 
 fn options(args: &[String]) -> Result<Options> {
@@ -132,6 +146,7 @@ fn set_update_flag(options: &mut Options, arg: &str) -> bool {
         "--rollback" => options.rollback = true,
         "--repair-monitor-launcher" => options.repair_monitor = true,
         "--pre" => options.pre = true,
+        "--progress" => options.progress = true,
         "--all" => {}
         _ => return false,
     }
@@ -690,19 +705,13 @@ fn fetch_release_json_with(program: &str, url: &str, token: Option<&str>) -> Res
 
 fn run_release_json(program: &str, url: &str, auth_config: Option<&str>) -> Result<Vec<u8>> {
     let mut cmd = curl_with(program);
-    cmd.args([
-        "--header",
-        "Accept: application/vnd.github+json",
-        "--max-filesize",
-        "4194304",
-    ]);
+    // No --max-filesize: curl would stop at the limit with a bare failure, while
+    // the bounded read below stops it and says the reply was too large.
+    cmd.args(["--header", "Accept: application/vnd.github+json"]);
     if auth_config.is_some() {
         cmd.args(["--config", "-"]).stdin(Stdio::piped());
     }
-    let mut child = cmd
-        .arg(url)
-        .stdout(Stdio::piped())
-        .spawn()
+    let mut child = prismattyc_process::spawn(cmd.arg(url).stdout(Stdio::piped()))
         .context("start HTTPS download (curl is required)")?;
     if let Some(config) = auth_config {
         let mut stdin = child.stdin.take().context("curl stdin")?;
@@ -710,23 +719,28 @@ fn run_release_json(program: &str, url: &str, auth_config: Option<&str>) -> Resu
             .write_all(config.as_bytes())
             .context("send credentials to curl")?;
     }
-    read_capped_child_stdout(&mut child, 4_194_304)
+    read_capped_child_stdout(&mut child, url, RELEASE_JSON_LIMIT)
 }
 
 pub(crate) fn download_bounded(url: &str, cap: usize) -> Result<Vec<u8>> {
-    let mut child = curl()
-        .args(["--max-filesize", &cap.to_string()])
-        .arg(url)
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("start bounded HTTPS download")?;
-    read_capped_child_stdout(&mut child, cap)
+    let mut child = prismattyc_process::spawn(
+        curl()
+            .args(["--max-filesize", &cap.to_string()])
+            .arg(url)
+            .stdout(Stdio::piped()),
+    )
+    .context("start bounded HTTPS download")?;
+    read_capped_child_stdout(&mut child, url, cap)
 }
 
 /// Read up to `cap` bytes from a spawned child's stdout, killing it on
 /// overflow or error, and fail unless it exited cleanly within the cap.
 /// Split out of [`latest_release`] to keep each function's CRAP low.
-fn read_capped_child_stdout(child: &mut std::process::Child, cap: usize) -> Result<Vec<u8>> {
+fn read_capped_child_stdout(
+    child: &mut std::process::Child,
+    url: &str,
+    cap: usize,
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let result = child
         .stdout
@@ -741,8 +755,12 @@ fn read_capped_child_stdout(child: &mut std::process::Child, cap: usize) -> Resu
     let status = child.wait()?;
     result?;
     ensure!(
-        status.success() && bytes.len() <= cap,
-        "no usable release from {REPOSITORY}; releases start at 0.2.0. Nothing was installed"
+        bytes.len() <= cap,
+        "the reply from {url} is larger than {cap} bytes"
+    );
+    ensure!(
+        status.success(),
+        "could not fetch {url}: no network, or the download failed. Nothing was installed"
     );
     Ok(bytes)
 }
@@ -753,17 +771,7 @@ fn verify(path: &Path, asset: &Asset) -> Result<()> {
         "download size mismatch for {}",
         asset.name
     );
-    let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    let actual = format!("sha256:{:x}", hash.finalize());
+    let actual = file_sha256(path)?;
     ensure!(
         asset
             .digest
@@ -775,9 +783,34 @@ fn verify(path: &Path, asset: &Asset) -> Result<()> {
     Ok(())
 }
 
+/// A file's SHA-256 as `sha256:<hex>`.
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
+
 /// Bound both runtime and output, including descendants that inherit stdout.
 pub fn version_label(executable: &Path) -> Result<String> {
     executable_probe(executable, "--version", 4096, "version")
+}
+
+/// `pmuxd --bundled-plugins`: the official plug-in versions that binary bundles.
+pub fn bundled_plugins_label(executable: &Path) -> Result<String> {
+    executable_probe(
+        executable,
+        "--bundled-plugins",
+        16 * 1024,
+        "bundled plug-ins",
+    )
 }
 
 fn executable_probe(executable: &Path, argument: &str, cap: usize, label: &str) -> Result<String> {
@@ -790,7 +823,7 @@ fn executable_probe(executable: &Path, argument: &str, cap: usize, label: &str) 
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    let mut child = command.spawn()?;
+    let mut child = prismattyc_process::spawn(&mut command)?;
     #[cfg(windows)]
     let (mut child, probe_job) = crate::platform::spawn_probe(&mut command)?;
     let mut stdout = child.stdout.take().context("version stdout")?;
@@ -1079,7 +1112,16 @@ pub fn run(args: &[String]) -> Result<()> {
         print_update_help();
         return Ok(());
     }
-    let options = options(args)?;
+    let (complete, args) = complete::select(args)?;
+    if let Some(plan) = complete {
+        // Check the install's own flags before anything runs.
+        options(&args)?;
+        return complete::run(&plan);
+    }
+    let options = options(&args)?;
+    if options.progress {
+        progress::enable();
+    }
     let root = root()?;
     run_locked(&root, &options)
 }
@@ -1091,10 +1133,39 @@ fn run_locked(root: &Path, options: &Options) -> Result<()> {
     if options.repair_monitor {
         return monitor_launcher::run(root, options);
     }
+    if !options.check {
+        refuse_while_on_trial()?;
+    }
     if options.rollback {
         return run_rollback(root);
     }
     run_update_flow(root, options)
+}
+
+/// A live update on trial may need the installation it came from to go
+/// back to. Installing or rolling back now would replace it, so wait until
+/// the trial is decided. Looks beside the default socket and `PMUX_SOCKET`.
+fn refuse_while_on_trial() -> Result<()> {
+    let sockets = [
+        crate::default_socket_path("default").ok(),
+        std::env::var_os("PMUX_SOCKET").map(PathBuf::from),
+    ];
+    let now = crate::update_record::now_ms();
+    for dir in sockets
+        .iter()
+        .flatten()
+        .filter_map(|socket| socket.parent())
+    {
+        if let Some(record) = crate::update_record::live_trial_in(dir, now) {
+            bail!(
+                "an update from {} to {} is still on trial, and it may need the installed {} to go back to. Nothing was installed. Try again once that update has finished.",
+                record.from_version,
+                record.to_version,
+                record.from_version
+            );
+        }
+    }
+    Ok(())
 }
 
 /// True for `--help` / `-h`.
@@ -1103,7 +1174,7 @@ fn is_help_flag(arg: &String) -> bool {
 }
 
 fn print_update_help() {
-    println!("pmux update [--check] [--json] [--pre] [--bin-dir PATH]\nprismattyc update [--check] [--json] [--pre] [--bin-dir PATH]\npmux update --rollback\npmux update --repair-monitor-launcher [--from-monitor-version VERSION] [--bin-dir PATH] [--check] [--json]\npmux update --source [--host|--mux|--all]\n\nDownload a complete stable release from {REPOSITORY} (0.2.0 onward).\n--pre includes immutable prereleases such as v0.3.0-rc.3. The default channel and the app menu stay on stable releases such as v0.3.0.\nVerify immutable release metadata, asset sizes, and SHA-256 digests.\nOn Linux and Windows, stage all six binaries, then activate them together. --rollback restores that previous installation.\nOn macOS, verify SHA256SUMS-macos, Developer ID Team ID S24C53PD3Y, and Gatekeeper notarization. Keep the previous verified app for --rollback.\nThe explicit --repair-monitor-launcher operation verifies only the frontend matching the installed managed core, with a backup and independent receipt. --from-monitor-version establishes ownership of an unreceipted legacy frontend by its immutable official asset digest. --check verifies the plan without replacing the launcher, receipt, or backup. Core rollback remains a six-binary transaction. macOS uses normal app replacement.\nprismattyc update is the same command as pmux update.\nUpdating does not stop sessions. The app menu restarts the host and safely restarts the daemon when it has no active sessions.\n--source is an explicit development-only source build.");
+    println!("pmux update [--no-restart] [--pre] [--progress] [--bin-dir PATH]\npmux update --check [--json] [--pre]\npmux update --json [--restart|--no-restart] [--pre] [--progress] [--bin-dir PATH]\nprismattyc update takes the same options.\npmux update --rollback\npmux update --repair-monitor-launcher [--from-monitor-version VERSION] [--bin-dir PATH] [--check] [--json]\npmux update --source [--host|--mux|--all]\n\nWith no options, install the newest release, include its official monitor launcher (Linux and Windows), restart what can restart without stopping sessions, and print one receipt naming anything that has to wait and what to do next. Sessions keep running. --no-restart installs without restarting. --json alone only installs the six core executables or the app (the contract apps use); add --restart or --no-restart for the complete update with a JSON receipt.\n\nDownload a complete stable release from {REPOSITORY} (0.2.0 onward).\n--pre includes immutable prereleases such as v0.3.0-rc.3. The default channel and the app menu stay on stable releases such as v0.3.0.\n--progress writes staged progress (download bytes, verify and install steps) to stderr as lines starting with \"pmux-progress \" followed by JSON, in place of the human download lines.\nVerify immutable release metadata, asset sizes, and SHA-256 digests.\nOn Linux and Windows, stage all six binaries, then activate them together. --rollback restores that previous installation.\nOn macOS, verify SHA256SUMS-macos, Developer ID Team ID S24C53PD3Y, and Gatekeeper notarization. Keep the previous verified app for --rollback.\nThe explicit --repair-monitor-launcher operation verifies only the frontend matching the installed managed core, with a backup and independent receipt. --from-monitor-version establishes ownership of an unreceipted legacy frontend by its immutable official asset digest. --check verifies the plan without replacing the launcher, receipt, or backup. Core rollback remains a six-binary transaction. macOS uses normal app replacement.\nprismattyc update is the same command as pmux update.\nUpdating does not stop sessions. The daemon restarts only when it has no sessions; the app's Update and restart saves, stops and restores them.\n--source is an explicit development-only source build.");
 }
 
 /// Fetch the latest release, compare versions, and either report or install.
@@ -1382,6 +1453,9 @@ fn stage_and_activate(
 ) -> Result<()> {
     download_binary_set(staging, version, assets)?;
     verify_staged_versions(staging, version)?;
+    progress::emit(&Progress::Install {
+        item: "core binaries".into(),
+    });
     write_receipt(
         staging,
         &Receipt {
@@ -1389,44 +1463,70 @@ fn stage_and_activate(
             version: version.to_string(),
             target: target.into(),
             bin_dir: bin_dir.to_path_buf(),
+            digests: installed_digests(assets),
         },
     )?;
     fs::rename(staging, directory)?;
     activate(root, Path::new(directory_name), bin_dir)
 }
 
+/// The verified digest of each core binary, for the install receipt, so the
+/// installation can be checked again before a live update relies on it.
+fn installed_digests(assets: &[&Asset]) -> std::collections::BTreeMap<String, String> {
+    BINARIES
+        .iter()
+        .zip(assets)
+        .filter_map(|(binary, asset)| {
+            let digest = asset.digest.as_deref()?.to_ascii_lowercase();
+            Some(((*binary).to_owned(), digest))
+        })
+        .collect()
+}
+
 /// Download each binary into `staging`, verifying size, digest, and mode.
 fn download_binary_set(staging: &Path, version: &Version, assets: &[&Asset]) -> Result<()> {
+    let total = assets.iter().map(|asset| asset.size).sum();
+    let mut before = 0;
     for (binary, asset) in BINARIES.iter().zip(assets) {
-        eprintln!("Downloading {binary} {version}");
+        progress::say!("Downloading {binary} {version}");
+        let path = staging.join(crate::platform::executable_name(binary));
         download_one_binary(
-            &staging.join(crate::platform::executable_name(binary)),
-            binary,
+            &progress::Part {
+                item: binary,
+                path: &path,
+                before,
+                total,
+            },
             asset,
         )?;
+        before += asset.size;
     }
     Ok(())
 }
 
 /// Download, verify, and mark one binary executable. Split out of
 /// [`download_binary_set`] to keep each function's CRAP low.
-fn download_one_binary(path: &Path, binary: &str, asset: &Asset) -> Result<()> {
-    fetch_binary(path, binary, asset)?;
-    finalize_binary(path, asset)
+fn download_one_binary(part: &progress::Part<'_>, asset: &Asset) -> Result<()> {
+    fetch_binary(part, asset)?;
+    finalize_binary(part.path, asset)
 }
 
-/// Curl one asset to `path`, failing if the download did not succeed.
-fn fetch_binary(path: &Path, binary: &str, asset: &Asset) -> Result<()> {
-    let status = curl()
-        .arg("--max-filesize")
-        .arg(MAX_ASSET.to_string())
-        .arg("--output")
-        .arg(path)
-        .arg(&asset.browser_download_url)
-        .status()?;
+/// Curl one asset to `part.path`, reporting its size as it arrives, and fail
+/// if the download did not succeed.
+fn fetch_binary(part: &progress::Part<'_>, asset: &Asset) -> Result<()> {
+    let mut child = prismattyc_process::spawn(
+        curl()
+            .arg("--max-filesize")
+            .arg(MAX_ASSET.to_string())
+            .arg("--output")
+            .arg(part.path)
+            .arg(&asset.browser_download_url),
+    )?;
+    let status = progress::wait_download(&mut child, part, &mut progress::emit)?;
     ensure!(
         status.success(),
-        "download failed for {binary}; installed version unchanged"
+        "download failed for {}; installed version unchanged",
+        part.item
     );
     Ok(())
 }
@@ -1441,7 +1541,12 @@ fn finalize_binary(path: &Path, asset: &Asset) -> Result<()> {
 
 /// The complete set is trusted before any downloaded program executes.
 fn verify_staged_versions(staging: &Path, version: &Version) -> Result<()> {
-    for binary in BINARIES {
+    for (index, binary) in BINARIES.iter().enumerate() {
+        progress::emit(&Progress::Verify {
+            item: (*binary).into(),
+            index: index + 1,
+            count: BINARIES.len(),
+        });
         let text = version_label(&staging.join(crate::platform::executable_name(binary)))?;
         ensure!(
             text.split_whitespace()
@@ -1507,6 +1612,14 @@ fn read_macos_state(root: &Path) -> Result<MacosAppState> {
 
 #[cfg(target_os = "macos")]
 fn run_macos_rollback(root: &Path) -> Result<()> {
+    println!("{}", macos_rollback(root)?);
+    Ok(())
+}
+
+/// Put the kept app back in place of the installed one, verified before and
+/// after, and return the receipt line.
+#[cfg(target_os = "macos")]
+fn macos_rollback(root: &Path) -> Result<serde_json::Value> {
     let state = read_macos_state(root).context("no macOS update state is available")?;
     let previous = state
         .previous_app
@@ -1540,11 +1653,45 @@ fn run_macos_rollback(root: &Path) -> Result<()> {
     );
     recover_or_fail(&state.app, &swap, rolled_back)?;
     let leftover = discard_displaced(swap.displaced.as_deref());
-    println!(
-        "{}",
-        serde_json::json!({"status":"rolled_back","version":previous_version.to_string(),"restart_required":true,"app":state.app,"leftover_app":leftover})
-    );
-    Ok(())
+    Ok(
+        serde_json::json!({"status":"rolled_back","version":previous_version.to_string(),"restart_required":true,"app":state.app,"leftover_app":leftover}),
+    )
+}
+
+/// Put the checked installation `target` back as the installed release, for
+/// a live update that is being rolled back, and return its `pmuxd`. Nothing
+/// changes when it already is the installed release, as after a restart onto
+/// the same version.
+#[cfg(unix)]
+pub fn reinstate(target: &RollbackTarget) -> Result<PathBuf> {
+    let root = root()?;
+    #[cfg(target_os = "macos")]
+    {
+        let state = read_macos_state(&root).context("no macOS update state is available")?;
+        if state.version != target.version {
+            ensure!(
+                state.previous_version.as_deref() == Some(target.version.as_str()),
+                "the kept app is not {}",
+                target.version
+            );
+            macos_rollback(&root)?;
+        }
+        Ok(crate::standby::target_pmuxd(&state.app))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let same =
+            |link: &Path| fs::canonicalize(link).ok() == fs::canonicalize(&target.location).ok();
+        if !same(&root.join("current")) {
+            ensure!(
+                same(&root.join("previous")),
+                "{} is no longer the kept installation",
+                target.location.display()
+            );
+            rollback(&root)?;
+        }
+        Ok(crate::standby::target_pmuxd(&target.location))
+    }
 }
 
 /// Write `bytes` to `temporary`, fsync, then rename onto `path`. Split out of
@@ -1916,14 +2063,18 @@ fn ensure_parent_dir(destination: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn download_asset(asset: &Asset, path: &Path) -> Result<()> {
-    let status = curl()
-        .arg("--max-filesize")
-        .arg(asset.size.to_string())
-        .arg("--output")
-        .arg(path)
-        .arg(&asset.browser_download_url)
-        .status()
+fn download_asset(asset: &Asset, part: &progress::Part<'_>) -> Result<()> {
+    let path = part.path;
+    let mut child = prismattyc_process::spawn(
+        curl()
+            .arg("--max-filesize")
+            .arg(asset.size.to_string())
+            .arg("--output")
+            .arg(path)
+            .arg(&asset.browser_download_url),
+    )
+    .with_context(|| format!("download {}", asset.name))?;
+    let status = progress::wait_download(&mut child, part, &mut progress::emit)
         .with_context(|| format!("download {}", asset.name))?;
     ensure!(
         status.success(),
@@ -1936,22 +2087,59 @@ fn download_asset(asset: &Asset, path: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn verify_macos_trust(app: &Path, tag: &str, target: &str) -> Result<()> {
-    let codesign = Command::new("codesign")
-        .args(["--verify", "--strict", "--verbose=2"])
-        .arg(app)
-        .status()
-        .context("codesign is required to verify Prismattyc.app")?;
+    verify_macos_trust_within(app, tag, target, None)
+}
+
+/// [`verify_macos_trust`], finished by `deadline` when there is one. A check
+/// still running at the deadline is stopped and fails.
+#[cfg(target_os = "macos")]
+fn verify_macos_trust_within(
+    app: &Path,
+    tag: &str,
+    target: &str,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let run = |command: &mut Command, what: &str| -> std::io::Result<std::process::Output> {
+        match deadline {
+            Some(deadline) => crate::child_deadline::output(
+                command,
+                deadline.saturating_duration_since(Instant::now()),
+                what,
+            ),
+            None => {
+                prismattyc_process::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+                    .and_then(std::process::Child::wait_with_output)
+            }
+        }
+    };
+    let codesign = match deadline {
+        Some(_) => run(
+            Command::new("codesign")
+                .args(["--verify", "--strict", "--verbose=2"])
+                .arg(app),
+            "codesign --verify",
+        )
+        .map(|output| output.status),
+        None => prismattyc_process::status(
+            Command::new("codesign")
+                .args(["--verify", "--strict", "--verbose=2"])
+                .arg(app),
+        ),
+    }
+    .context("codesign is required to verify Prismattyc.app")?;
     ensure!(
         codesign.success(),
         "codesign rejected {} ({codesign}). The installed app was not changed because the downloaded bundle failed code signature verification. {}",
         app.display(),
         manual_update_instructions(tag, target)
     );
-    let identity = Command::new("codesign")
-        .args(["--display", "--verbose=4"])
-        .arg(app)
-        .output()
-        .context("codesign is required to inspect Prismattyc.app identity")?;
+    let identity = run(
+        prismattyc_process::capture_command("codesign")
+            .args(["--display", "--verbose=4"])
+            .arg(app),
+        "codesign --display",
+    )
+    .context("codesign is required to inspect Prismattyc.app identity")?;
     let identity_text = format!(
         "{}\n{}",
         String::from_utf8_lossy(&identity.stdout),
@@ -1966,11 +2154,13 @@ fn verify_macos_trust(app: &Path, tag: &str, target: &str) -> Result<()> {
         app.display(),
         manual_update_instructions(tag, target)
     );
-    let gatekeeper = Command::new("spctl")
-        .args(["--assess", "--verbose=4", "--type", "exec"])
-        .arg(app)
-        .output()
-        .context("spctl is required to assess Prismattyc.app")?;
+    let gatekeeper = run(
+        prismattyc_process::capture_command("spctl")
+            .args(["--assess", "--verbose=4", "--type", "exec"])
+            .arg(app),
+        "spctl --assess",
+    )
+    .context("spctl is required to assess Prismattyc.app")?;
     let assessment = format!(
         "{}\n{}",
         String::from_utf8_lossy(&gatekeeper.stdout),
@@ -1988,12 +2178,9 @@ fn verify_macos_trust(app: &Path, tag: &str, target: &str) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn extract_macos_zip(zip: &Path, dest: &Path, tag: &str, target: &str) -> Result<PathBuf> {
-    let status = Command::new("ditto")
-        .args(["-x", "-k"])
-        .arg(zip)
-        .arg(dest)
-        .status()
-        .context("ditto is required to unpack the macOS update")?;
+    let status =
+        prismattyc_process::status(Command::new("ditto").args(["-x", "-k"]).arg(zip).arg(dest))
+            .context("ditto is required to unpack the macOS update")?;
     ensure!(
         status.success(),
         "unpacking {} failed ({status}). The installed app was not changed. {}",
@@ -2012,15 +2199,19 @@ fn extract_macos_zip(zip: &Path, dest: &Path, tag: &str, target: &str) -> Result
 
 #[cfg(target_os = "macos")]
 fn clear_quarantine(app: &Path) {
-    let _ = Command::new("xattr")
-        .args(["-dr", "com.apple.quarantine"])
-        .arg(app)
-        .status();
+    let _ = prismattyc_process::status(
+        Command::new("xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(app),
+    );
 }
 
 #[cfg(target_os = "macos")]
 fn app_process_running(app: &Path) -> bool {
-    let Ok(output) = Command::new("/bin/ps").args(["-axo", "command="]).output() else {
+    let Ok(output) = prismattyc_process::spawn(
+        prismattyc_process::capture_command("/bin/ps").args(["-axo", "command="]),
+    )
+    .and_then(std::process::Child::wait_with_output) else {
         return true;
     };
     let text = String::from_utf8_lossy(&output.stdout);
@@ -2112,6 +2303,9 @@ fn install_macos_bundle_steps(
     } = download;
     let extracted =
         download_and_extract_macos_zip(staging, zip, checksums, manifest, version, tag, target)?;
+    progress::emit(&Progress::Install {
+        item: "Prismattyc.app".into(),
+    });
     let staged = stage_macos_bundle(destination, &extracted, tag, target)?;
     *incoming = Some(staged.clone());
     let swap = replace_app_bundle(destination, &staged)?;
@@ -2160,12 +2354,29 @@ fn download_macos_inputs(
     manifest: Option<&Asset>,
     version: &Version,
 ) -> Result<PathBuf> {
-    eprintln!("Downloading {MACOS_CHECKSUMS_NAME} {version}");
-    download_asset(checksums, &staging.join(MACOS_CHECKSUMS_NAME))?;
-    eprintln!("Downloading {} {version}", zip.name);
+    let total = checksums.size + zip.size + manifest.map_or(0, |asset| asset.size);
+    progress::say!("Downloading {MACOS_CHECKSUMS_NAME} {version}");
+    download_asset(
+        checksums,
+        &progress::Part {
+            item: MACOS_CHECKSUMS_NAME,
+            path: &staging.join(MACOS_CHECKSUMS_NAME),
+            before: 0,
+            total,
+        },
+    )?;
+    progress::say!("Downloading {} {version}", zip.name);
     let zip_path = staging.join(&zip.name);
-    download_asset(zip, &zip_path)?;
-    download_macos_manifest(staging, manifest, version)?;
+    download_asset(
+        zip,
+        &progress::Part {
+            item: &zip.name,
+            path: &zip_path,
+            before: checksums.size,
+            total,
+        },
+    )?;
+    download_macos_manifest(staging, manifest, version, checksums.size + zip.size, total)?;
     Ok(zip_path)
 }
 
@@ -2183,6 +2394,7 @@ fn confirm_and_extract_macos_zip(
     tag: &str,
     target: &str,
 ) -> Result<PathBuf> {
+    emit_macos_verify("checksums", 1);
     confirm_downloaded_macos_zip(staging, zip, checksums, manifest, version, target)?;
     let extracted = extract_macos_zip(zip_path, &staging.join("unpacked"), tag, target)?;
     clear_quarantine(&extracted);
@@ -2215,8 +2427,20 @@ fn verify_extracted_bundle(
     tag: &str,
     target: &str,
 ) -> Result<()> {
+    emit_macos_verify("signature and notarization", 2);
     verify_macos_trust(extracted, tag, target)?;
+    emit_macos_verify("version", 3);
     reported_release_version(&extracted.join("Contents/MacOS/pmux"), version)
+}
+
+/// One of the three checks of a downloaded macOS app.
+#[cfg(target_os = "macos")]
+fn emit_macos_verify(item: &str, index: usize) {
+    progress::emit(&Progress::Verify {
+        item: item.into(),
+        index,
+        count: 3,
+    });
 }
 
 /// Read the manifest bytes previously downloaded into `staging`, if any.
@@ -2234,12 +2458,22 @@ fn download_macos_manifest(
     staging: &Path,
     manifest: Option<&Asset>,
     version: &Version,
+    before: u64,
+    total: u64,
 ) -> Result<()> {
     let Some(manifest) = manifest else {
         return Ok(());
     };
-    eprintln!("Downloading {MACOS_MANIFEST_NAME} {version}");
-    download_asset(manifest, &staging.join(MACOS_MANIFEST_NAME))
+    progress::say!("Downloading {MACOS_MANIFEST_NAME} {version}");
+    download_asset(
+        manifest,
+        &progress::Part {
+            item: MACOS_MANIFEST_NAME,
+            path: &staging.join(MACOS_MANIFEST_NAME),
+            before,
+            total,
+        },
+    )
 }
 
 /// Copy the extracted bundle into a sibling `.Prismattyc.app.incoming-<pid>`
@@ -2270,10 +2504,7 @@ fn ditto_copy(extracted: &Path, staged: &Path) -> Result<()> {
     if staged.exists() {
         fs::remove_dir_all(staged)?;
     }
-    let copied = Command::new("ditto")
-        .arg(extracted)
-        .arg(staged)
-        .status()
+    let copied = prismattyc_process::status(Command::new("ditto").arg(extracted).arg(staged))
         .context("ditto is required to stage Prismattyc.app")?;
     ensure!(
         copied.success(),
@@ -2515,7 +2746,7 @@ mod windows_update {
     #[derive(serde::Serialize, serde::Deserialize)]
     pub(super) struct State {
         pub current: PathBuf,
-        previous: Option<PathBuf>,
+        pub(super) previous: Option<PathBuf>,
         pub(super) bin_dir: PathBuf,
     }
     fn validate_component(path: &Path) -> Result<()> {
@@ -2644,9 +2875,8 @@ mod windows_update {
             .join(state.current)
             .join(crate::platform::executable_name(binary));
         complete(target.parent().context("version directory")?)?;
-        let status = Command::new(target)
-            .args(std::env::args_os().skip(1))
-            .status()?;
+        let status =
+            prismattyc_process::status(Command::new(target).args(std::env::args_os().skip(1)))?;
         std::process::exit(status.code().unwrap_or(1));
     }
 }
@@ -2751,6 +2981,7 @@ mod tests {
             version: "0.2.0".into(),
             target: target().unwrap().into(),
             bin_dir: dir.join("custom-bin"),
+            digests: Default::default(),
         };
         let remembered = dir.join("legacy-bin");
         fs::write(
@@ -2961,12 +3192,11 @@ mod tests {
             }
         }
         let ready = dir.join("ready");
-        let mut child = ChildGuard(Command::new(&executable)
+        let mut child = ChildGuard(prismattyc_process::spawn(Command::new(&executable)
             .args(["--exact", "release_update::tests::displaced_app_keeps_mapped_executables_until_the_process_exits"])
             .env("PRISMATTYC_TEST_MAPPED_READY", &ready)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn().unwrap());
+            .stderr(Stdio::null())).unwrap());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready.exists() {
             assert!(
@@ -3599,6 +3829,20 @@ mod tests {
     }
 
     #[test]
+    fn progress_is_off_unless_asked_for() {
+        assert!(!options(&["--json".into()]).unwrap().progress);
+        let o = options(&["--json".into(), "--progress".into()]).unwrap();
+        assert!(o.progress && o.json);
+        // The app falls back to a plain update when an older command-line
+        // tool rejects --progress with this wording.
+        let error = options(&["--nope".into()]).err().unwrap().to_string();
+        assert!(
+            error.contains(r#"unknown release update option "--nope""#),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn set_update_flag_recognizes_booleans() {
         let mut o = Options::default();
         assert!(set_update_flag(&mut o, "--check"));
@@ -3625,6 +3869,58 @@ mod tests {
         assert!(!is_pid_suffix("abc"));
     }
 
+    /// Windows pane holders run pmuxd from the version directory of the
+    /// release that started them, possibly long after a newer release is
+    /// current. The update cleanup must never remove a version directory.
+    #[test]
+    fn update_cleanup_never_removes_a_version_directory() {
+        let dir = temporary();
+        let target = "x86_64-pc-windows-msvc";
+        let older = versioned_dir_name(&Version::parse("0.3.80").unwrap(), target).unwrap();
+        let newer = versioned_dir_name(&Version::parse("0.3.81").unwrap(), target).unwrap();
+        for name in ["legacy", older.as_str(), newer.as_str()] {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("pmuxd.exe"), b"server").unwrap();
+        }
+        fs::create_dir(dir.join(".stage-77")).unwrap();
+        clear_abandoned_stages(&dir).unwrap();
+        for name in ["legacy", older.as_str(), newer.as_str()] {
+            assert!(dir.join(name).join("pmuxd.exe").is_file(), "{name} kept");
+        }
+        assert!(!dir.join(".stage-77").exists(), "an abandoned stage goes");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same with a process running from the older version directory, as
+    /// a pane holder of that release would be.
+    #[cfg(windows)]
+    #[test]
+    fn update_cleanup_keeps_a_version_directory_a_running_process_uses() {
+        let dir = temporary();
+        let older =
+            versioned_dir_name(&Version::parse("0.3.80").unwrap(), "x86_64-pc-windows-msvc")
+                .unwrap();
+        fs::create_dir(dir.join(&older)).unwrap();
+        let running = dir.join(&older).join("holder.exe");
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
+        fs::copy(system.join("System32").join("ping.exe"), &running).unwrap();
+        let mut holder = prismattyc_process::spawn(
+            Command::new(&running)
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(Stdio::null()),
+        )
+        .unwrap();
+        fs::create_dir(dir.join(".stage-5")).unwrap();
+        let cleaned = clear_abandoned_stages(&dir);
+        let kept = running.is_file();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        cleaned.unwrap();
+        assert!(kept, "the running version directory was removed");
+        assert!(!dir.join(".stage-5").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn clear_abandoned_stages_removes_only_stage_pid_dirs() {
         let dir = temporary();
@@ -3646,21 +3942,20 @@ mod tests {
     #[test]
     fn read_capped_child_stdout_reads_and_caps() {
         // Within cap: returns the bytes.
-        let mut child = Command::new("printf")
-            .arg("hello")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let bytes = read_capped_child_stdout(&mut child, 64).unwrap();
+        let mut child =
+            prismattyc_process::spawn(Command::new("printf").arg("hello").stdout(Stdio::piped()))
+                .unwrap();
+        let bytes = read_capped_child_stdout(&mut child, "printf", 64).unwrap();
         assert_eq!(bytes, b"hello");
 
         // Over cap: errors and does not return oversized data.
-        let mut big = Command::new("sh")
-            .args(["-c", "printf 'aaaaaaaaaa'"]) // 10 bytes
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        assert!(read_capped_child_stdout(&mut big, 3).is_err());
+        let mut big = prismattyc_process::spawn(
+            Command::new("sh")
+                .args(["-c", "printf 'aaaaaaaaaa'"]) // 10 bytes
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        assert!(read_capped_child_stdout(&mut big, "printf", 3).is_err());
     }
 
     const API_URL: &str = "https://api.github.com/repos/o/r/releases/tags/t";
@@ -3753,6 +4048,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_release_listing_over_its_limit_says_so() {
+        let directory = fake_curl_dir("oversized");
+        let script = directory.join("curl");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nhead -c {} /dev/zero\n", RELEASE_JSON_LIMIT + 1),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = fetch_release_json_with(script.to_str().unwrap(), API_URL, None).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!("the reply from {API_URL} is larger than {RELEASE_JSON_LIMIT} bytes")
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn release_json_sends_no_token_for_other_hosts_or_when_unset() {
         let directory = fake_curl_dir("other");
         let program = fake_curl(&directory, false);
@@ -3762,6 +4076,25 @@ mod tests {
         assert!(!directory.join("stdin.txt").exists());
         let args = fs::read_to_string(directory.join("args.txt")).unwrap();
         assert!(!args.contains("--config"), "{args}");
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_download_says_the_fetch_failed() {
+        let directory = fake_curl_dir("offline");
+        let script = directory.join("curl");
+        fs::write(&script, "#!/bin/sh\nexit 7\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = fetch_release_json_with(script.to_str().unwrap(), API_URL, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no network") || error.contains("could not fetch"),
+            "{error}"
+        );
+        assert!(!error.contains("no usable release"), "{error}");
+        assert!(error.contains("Nothing was installed"), "{error}");
         fs::remove_dir_all(&directory).unwrap();
     }
 

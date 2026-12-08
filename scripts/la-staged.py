@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Staged Local Actions for the 32 GiB dogfood host (PT-305).
+"""Staged Local Actions for the 32 GiB dogfood host.
 
 A single `local-actions run --event pull_request` fires the full CI
 matrix and leaves zram full. Run stages in order. Reclaim after each
@@ -22,10 +22,10 @@ from pathlib import Path
 # runs. Keep in sync with ci.yml minus UNSTAGED_CI_JOBS.
 # Test: scripts/la-staged_test.py reads ci.yml and compares.
 #
-# phase3-rich stays in ci.yml for hand / --job dispatch. It is a frozen
-# regression pin, not a required light gate. Nightly covers periodic
-# exercise (.github/workflows/phase3-rich-nightly.yml).
-UNSTAGED_CI_JOBS: frozenset[str] = frozenset({"phase3-rich"})
+# phase3-transport stays in ci.yml for hand / --job dispatch. It is a
+# regression pin, not a required light gate. On GitHub it runs on every
+# push, including each commit to main.
+UNSTAGED_CI_JOBS: frozenset[str] = frozenset({"phase3-transport"})
 STAGES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "light",
@@ -247,7 +247,7 @@ def build_run_plan(
 
 
 def headroom_refuse_message() -> str:
-    return f"error: {HEADROOM_REFUSE} (PT-305)"
+    return f"error: {HEADROOM_REFUSE}"
 
 
 def _id_from_mapping(data: object) -> str | None:

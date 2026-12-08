@@ -201,7 +201,7 @@ struct Glyph {
 struct ChromeFont {
     regular: Font,
     semibold: Font,
-    mono: Font,
+    mono: std::sync::Arc<Font>,
     cache: Mutex<HashMap<(Face, char, u32), Arc<Glyph>>>,
 }
 
@@ -211,14 +211,42 @@ fn chrome_font() -> Option<&'static ChromeFont> {
     static FONT: OnceLock<Option<ChromeFont>> = OnceLock::new();
     FONT.get_or_init(|| {
         let load = |bytes: &[u8]| Font::from_bytes(bytes, FontSettings::default()).ok();
+        // Fontdue indexes every glyph while it parses, so parse the three
+        // faces at once. A face whose thread cannot start parses here.
+        let (regular, semibold, mono) = std::thread::scope(|scope| {
+            let semibold = std::thread::Builder::new()
+                .name("chrome-font".into())
+                .spawn_scoped(scope, move || load(PLEX_SEMIBOLD));
+            // The bundled mono face is shared with the terminal font.
+            let mono = std::thread::Builder::new()
+                .name("chrome-font".into())
+                .spawn_scoped(scope, crate::raster::parse_baked_mono);
+            let regular = load(PLEX_REGULAR);
+            let semibold = match semibold {
+                Ok(thread) => thread.join().ok().flatten(),
+                Err(_) => load(PLEX_SEMIBOLD),
+            };
+            let mono = match mono {
+                Ok(thread) => thread.join().ok().flatten(),
+                Err(_) => crate::raster::parse_baked_mono(),
+            };
+            (regular, semibold, mono)
+        });
         Some(ChromeFont {
-            regular: load(PLEX_REGULAR)?,
-            semibold: load(PLEX_SEMIBOLD)?,
-            mono: load(crate::raster::BAKED_MONO)?,
+            regular: regular?,
+            semibold: semibold?,
+            mono: mono?,
             cache: Mutex::new(HashMap::new()),
         })
     })
     .as_ref()
+}
+
+/// Parse the bundled chrome faces before the first Graphite window enters the
+/// event loop. Fontdue indexes every glyph on construction; leaving this lazy
+/// would charge that one-time work to the first layout or paint.
+pub(crate) fn preload_chrome_font() {
+    let _ = chrome_font();
 }
 
 impl ChromeFont {
@@ -641,7 +669,8 @@ pub(crate) fn legend_pack(
     )
 }
 
-/// Lay out the tabs bar using the renderer-independent core model.
+/// Lay out the tabs bar using the renderer-independent core model, shifting
+/// `Run a command` left when there is room for the Settings gear button beside it.
 pub(crate) fn bar_layout(
     chrome: ChromeGeom,
     width: usize,
@@ -651,7 +680,7 @@ pub(crate) fn bar_layout(
     chord: &str,
 ) -> BarLayout {
     let metrics = ChromeMetrics;
-    graphite_core::bar_layout(
+    let mut layout = graphite_core::bar_layout(
         &metrics,
         chrome.scale_milli,
         width,
@@ -659,7 +688,35 @@ pub(crate) fn bar_layout(
         space_label,
         tabs,
         chord,
-    )
+    );
+    if let Some(field) = layout.command {
+        let gear_w = field.h;
+        let gap = (field.h / 5).max(4);
+        let shift = gear_w.saturating_add(gap);
+        if field.x
+            >= layout
+                .plus
+                .right()
+                .saturating_add(shift)
+                .saturating_add(gap)
+        {
+            layout.command = Some(Rect::new(field.x - shift, field.y, field.w, field.h));
+        }
+    }
+    layout
+}
+
+/// Bounds of the Graphite top-bar Settings gear button beside `Run a command`.
+pub(crate) fn bar_settings_rect(layout: &BarLayout) -> Option<Rect> {
+    let field = layout.command?;
+    let gear_w = field.h;
+    let gap = (field.h / 5).max(4);
+    let x = field.right().saturating_add(gap);
+    if x.saturating_add(gear_w) <= layout.bar.right() {
+        Some(Rect::new(x, field.y, gear_w, field.h))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn shift_bar(layout: BarLayout, dx: usize) -> BarLayout {
@@ -672,6 +729,9 @@ pub(crate) fn bar_hit(
     py: usize,
     reserve_end: bool,
 ) -> Option<StripHit> {
+    if bar_settings_rect(layout).is_some_and(|gear| gear.contains(px, py)) {
+        return Some(StripHit::Settings);
+    }
     graphite_core::bar_hit(layout, px, py, reserve_end).map(|hit| match hit {
         graphite_core::BarHit::SpaceMenu => StripHit::SpaceMenu,
         graphite_core::BarHit::Tab { index, close } => StripHit::Tab { index, close },
@@ -861,6 +921,23 @@ pub(crate) fn paint_tabs_bar(buffer: &mut [u32], stride: usize, paint: &BarPaint
                 key.right(),
             );
         }
+    }
+
+    // Settings gear button beside `Run a command`.
+    if let Some(gear) = bar_settings_rect(layout) {
+        let hovered = paint.hover == Some(StripHit::Settings);
+        let fill = if hovered { tok.tab_hover } else { tok.field };
+        outlined_round_rect(buffer, stride, gear, s(CHIP_RADIUS), tok.field_line, fill);
+        let ink = if hovered { tok.tab_text } else { tok.muted };
+        settings_gear_icon(
+            buffer,
+            stride,
+            gear.x as f32 + gear.w as f32 / 2.0,
+            gear.center_y(),
+            s(14.0),
+            s(1.5),
+            ink,
+        );
     }
 
     // Drop highlight for a pane-header drag (issue #109): a dashed
@@ -1211,6 +1288,38 @@ fn search_icon(
     );
 }
 
+fn settings_gear_icon(
+    buffer: &mut [u32],
+    stride: usize,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    width: f32,
+    ink: Rgb,
+) {
+    let outer_r = size * 0.34;
+    let inner_r = size * 0.14;
+    stroke_circle(buffer, stride, cx, cy, outer_r, width, ink);
+    stroke_circle(buffer, stride, cx, cy, inner_r, width * 0.85, ink);
+    let tooth_start = size * 0.36;
+    let tooth_end = size * 0.52;
+    let tooth_w = (width * 1.15).max(1.25);
+    for i in 0..8 {
+        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = angle.sin_cos();
+        stroke_line(
+            buffer,
+            stride,
+            cx + cos * tooth_start,
+            cy + sin * tooth_start,
+            cx + cos * tooth_end,
+            cy + sin * tooth_end,
+            tooth_w,
+            ink,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rounded outlines
 
@@ -1456,6 +1565,28 @@ pub(crate) struct PaneHeader<'a> {
     /// The header handle (dot and name) is hovered: fill behind it and
     /// outline the pane (issue #109).
     pub handle_hover: bool,
+    /// The pane floats over its tile: a Dock button sits at the right of the
+    /// title row ([`pane_dock_rect`]).
+    pub dock: bool,
+}
+
+/// The label on a floating pane's Dock button.
+pub(crate) const DOCK_LABEL: &str = "Dock";
+
+/// Where a floating pane's Dock button sits in its title row, for painting
+/// and hit-testing alike. None when the pane is too narrow for it.
+pub(crate) fn pane_dock_rect(chrome: ChromeGeom, slot: Rect) -> Option<Rect> {
+    let s = |d: f32| d * chrome.scale_milli as f32 / 1000.0;
+    let head_h = chrome.px(PANE_HEADER_H).min(slot.h);
+    let w =
+        (text_width(Face::SemiBold, s(HEADER_TEXT), DOCK_LABEL) + s(10.0) * 2.0).ceil() as usize;
+    let h = head_h.saturating_sub(chrome.px(8.0));
+    if h == 0 || slot.w < w + chrome.px(120.0) {
+        return None;
+    }
+    let x = slot.right().saturating_sub(chrome.px(HEADER_PAD_X) / 2 + w);
+    let y = slot.y + head_h.saturating_sub(h) / 2;
+    Some(Rect::new(x, y, w, h))
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,9 +1749,12 @@ pub(crate) fn paint_pane_chrome(
     x += s(HEADER_DOT) + s(INNER_GAP);
     let px = s(HEADER_TEXT);
     let status_w = status_width(chrome, header.status);
+    let dock = header.dock.then(|| pane_dock_rect(chrome, slot)).flatten();
+    // The Dock button takes the right end; status and name move left of it.
+    let dock_reserve = dock.map_or(0, |rect| slot.right() - rect.x + p(INNER_GAP));
     let text_end = slot
         .right()
-        .saturating_sub(p(HEADER_PAD_X) + status_w.ceil() as usize + p(INNER_GAP));
+        .saturating_sub(p(HEADER_PAD_X) + status_w.ceil() as usize + p(INNER_GAP) + dock_reserve);
     let (face, name_ink) = if focus_row {
         (Face::SemiBold, tok.text_strong)
     } else {
@@ -1651,8 +1785,24 @@ pub(crate) fn paint_pane_chrome(
             text_end,
         );
     }
-    // Status on the right.
-    let mut sx = slot.right() as f32 - s(HEADER_PAD_X) - status_w;
+    if let Some(rect) = dock {
+        fill_round_rect(buffer, stride, rect, s(6.0), tok.title_hover, 0xff);
+        let label_w = text_width(Face::SemiBold, px, DOCK_LABEL);
+        draw_text(
+            buffer,
+            stride,
+            rect.x as f32 + (rect.w as f32 - label_w) / 2.0,
+            cy,
+            Face::SemiBold,
+            px,
+            DOCK_LABEL,
+            tok.text_strong,
+            rect.x,
+            rect.right(),
+        );
+    }
+    // Status on the right (left of a Dock button).
+    let mut sx = slot.right() as f32 - s(HEADER_PAD_X) - status_w - dock_reserve as f32;
     let muted = if focus_row {
         tok.muted_focus
     } else {
@@ -3578,6 +3728,15 @@ pub(crate) fn paint_tooltip(
     if chip.w == 0 || chip.h == 0 {
         return chip;
     }
+    crate::modal_scrim::frost_around(
+        buffer,
+        stride,
+        chip.x,
+        chip.y,
+        chip.w,
+        chip.h,
+        chrome.px(6.0),
+    );
     outlined_round_rect(
         buffer,
         stride,
@@ -4187,6 +4346,289 @@ mod sidebar_render_tests {
             std::fs::create_dir_all(&dir).expect("stills dir");
             write_still_png(&dir.join("focused-session.png"), &buffer, w, h);
         }
+    }
+
+    /// Headless presented-frame sequence: hover follows from row A to row B
+    /// and clears on leave. Set `PRISMATTYC_DUMP_SIDEBAR_HOVER` to a
+    /// directory to write the stills, pixel-diff bounds, and host damage
+    /// rects. A plain `cargo test` run still asserts the highlight and
+    /// damage without writing files.
+    #[test]
+    fn sidebar_hover_highlight_follows_and_clears_in_presented_frames() {
+        use crate::frame_damage::{
+            compose_frame_damage, ChromeSnapshot, FrameDamage, LayoutSnapshot, PixelRect,
+        };
+
+        let chrome = chrome();
+        let tok = &DARK;
+        let accent = rgb(0x5aa2ff);
+        let (w, h) = (800usize, 480usize);
+        let column_rect = Rect::new(0, 0, SIDEBAR_W.px(chrome), h);
+        let layout = sidebar_layout(chrome, column_rect, 4, 0);
+        let labels = ["work", "default", "lab", "notes"];
+        let row_a = 0usize;
+        let row_b = 2usize;
+        let selected = 1usize;
+        let toggle = sidebar_toggle_rect(chrome, column_rect, layout.head, false);
+        let tree_fold = sidebar_tree_fold_rect(chrome, column_rect, toggle, false, "Spaces");
+
+        let paint_rows = |hovered: Option<usize>| -> Vec<SidebarRow<'_>> {
+            layout
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| SidebarRow {
+                    slot: *slot,
+                    depth: usize::from(index % 2 == 1),
+                    chevron: (index % 2 == 0).then_some(false),
+                    dot: (index % 2 == 1).then_some(if index == selected {
+                        Dot::Working
+                    } else {
+                        Dot::Idle
+                    }),
+                    label: labels[index],
+                    mail: 0,
+                    needs_you: 0,
+                    selected: index == selected,
+                    hovered: hovered == Some(index),
+                })
+                .collect()
+        };
+
+        let paint_frame = |hovered: Option<usize>| -> Vec<u32> {
+            let mut buffer = vec![pack_argb(0xff, tok.ground); w * h];
+            let rows = paint_rows(hovered);
+            paint_sidebar(
+                &mut buffer,
+                w,
+                &SidebarPaint {
+                    chrome,
+                    tok,
+                    accent,
+                    layout: &layout,
+                    title: "Spaces",
+                    rows: &rows,
+                    actions: ["+ New tab", "+ New space", "Commands"],
+                    commands_hint: "",
+                    action_hovered: None,
+                    alpha: 0xff,
+                    grip_hot: false,
+                    dock_right: false,
+                    toggle,
+                    toggle_hovered: false,
+                    tree_fold,
+                    tree_fold_hovered: false,
+                    tree_fold_expand: false,
+                    row_seats: &[],
+                },
+            );
+            buffer
+        };
+
+        let fill_at = |buffer: &[u32], slot: Rect| {
+            buffer[(slot.y + slot.h / 2) * w + slot.x + slot.w.saturating_sub(16)]
+        };
+        let hover_fill = pack_argb(0xff, tok.tab_hover);
+        let ground_fill = pack_argb(0xff, tok.status_bar);
+        let selected_fill = pack_argb(0xff, tok.tab_active);
+
+        let idle = paint_frame(None);
+        let hover_a = paint_frame(Some(row_a));
+        let hover_b = paint_frame(Some(row_b));
+        let leave = paint_frame(None);
+
+        assert_eq!(
+            fill_at(&hover_a, layout.rows[row_a]),
+            hover_fill,
+            "row A carries the hover fill"
+        );
+        assert_ne!(
+            fill_at(&hover_a, layout.rows[row_b]),
+            hover_fill,
+            "row B is not hovered in the first frame"
+        );
+        assert_eq!(
+            fill_at(&hover_b, layout.rows[row_b]),
+            hover_fill,
+            "row B carries the hover fill after the move"
+        );
+        assert_ne!(
+            fill_at(&hover_b, layout.rows[row_a]),
+            hover_fill,
+            "row A is no longer hovered after the move"
+        );
+        assert_eq!(
+            fill_at(&leave, layout.rows[row_a]),
+            ground_fill,
+            "row A is clear after leave"
+        );
+        assert_eq!(
+            fill_at(&leave, layout.rows[row_b]),
+            ground_fill,
+            "row B is clear after leave"
+        );
+        assert_eq!(
+            fill_at(&hover_a, layout.rows[selected]),
+            fill_at(&leave, layout.rows[selected]),
+            "the selected row is unchanged by hover"
+        );
+        assert_eq!(fill_at(&leave, layout.rows[selected]), selected_fill);
+
+        let pixel_bounds =
+            |from: &[u32], to: &[u32]| -> Option<(usize, usize, usize, usize, usize)> {
+                let mut min_x = w;
+                let mut min_y = h;
+                let mut max_x = 0usize;
+                let mut max_y = 0usize;
+                let mut count = 0usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        if from[y * w + x] != to[y * w + x] {
+                            count += 1;
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                (count > 0).then_some((min_x, min_y, max_x, max_y, count))
+            };
+
+        let slot_rect = |slot: Rect| PixelRect::new(slot.x, slot.y, slot.w, slot.h);
+        let layout_snap = LayoutSnapshot { panes: Vec::new() };
+        let chrome_for = |hovered: Option<usize>| ChromeSnapshot {
+            hover_boxes: hovered
+                .map(|index| vec![slot_rect(layout.rows[index])])
+                .unwrap_or_default(),
+            ..ChromeSnapshot::default()
+        };
+        let damage_of = |prior: Option<usize>, current: Option<usize>| {
+            compose_frame_damage(
+                Some(&layout_snap),
+                &layout_snap,
+                Some(&chrome_for(prior)),
+                &chrome_for(current),
+                &[],
+                false,
+            )
+        };
+        let move_damage = damage_of(Some(row_a), Some(row_b));
+        let leave_damage = damage_of(Some(row_b), None);
+        assert!(
+            !matches!(move_damage, FrameDamage::Full),
+            "a hover move must not force a full-window repaint"
+        );
+        assert!(
+            !matches!(leave_damage, FrameDamage::Full),
+            "leaving hover must not force a full-window repaint"
+        );
+        let move_rects = move_damage.rects_slice();
+        let leave_rects = leave_damage.rects_slice();
+        assert!(
+            !move_rects.is_empty(),
+            "move damages the old and new hover boxes"
+        );
+        assert!(!leave_rects.is_empty(), "leave damages the last hover box");
+
+        let in_row = |bounds: (usize, usize, usize, usize, usize), a: Rect, b: Option<Rect>| {
+            let (min_x, min_y, max_x, max_y, _) = bounds;
+            let right = |r: Rect| r.x + r.w;
+            let bottom = |r: Rect| r.y + r.h;
+            let min_slot_x = a.x.min(b.map(|r| r.x).unwrap_or(a.x));
+            let min_slot_y = a.y.min(b.map(|r| r.y).unwrap_or(a.y));
+            let max_slot_x = right(a).max(b.map(right).unwrap_or(right(a)));
+            let max_slot_y = bottom(a).max(b.map(bottom).unwrap_or(bottom(a)));
+            min_x >= min_slot_x && min_y >= min_slot_y && max_x < max_slot_x && max_y < max_slot_y
+        };
+        let enter = pixel_bounds(&idle, &hover_a).expect("entering row A changes pixels");
+        let moved = pixel_bounds(&hover_a, &hover_b).expect("moving to row B changes pixels");
+        let left = pixel_bounds(&hover_b, &leave).expect("leaving hover changes pixels");
+        assert!(
+            in_row(enter, layout.rows[row_a], None),
+            "enter damage stays inside row A: {enter:?}"
+        );
+        assert!(
+            in_row(moved, layout.rows[row_a], Some(layout.rows[row_b])),
+            "move damage stays inside rows A and B: {moved:?}"
+        );
+        assert!(
+            in_row(left, layout.rows[row_b], None),
+            "leave damage stays inside row B: {left:?}"
+        );
+
+        let Some(dir) = std::env::var_os("PRISMATTYC_DUMP_SIDEBAR_HOVER") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("stills dir");
+        write_still_png(&dir.join("01-hover-row-a.png"), &hover_a, w, h);
+        write_still_png(&dir.join("02-hover-row-b.png"), &hover_b, w, h);
+        write_still_png(&dir.join("03-hover-cleared.png"), &leave, w, h);
+
+        let fmt_bounds = |b: (usize, usize, usize, usize, usize)| {
+            format!(
+                "x={} y={} w={} h={} changed_pixels={}",
+                b.0,
+                b.1,
+                b.2 - b.0 + 1,
+                b.3 - b.1 + 1,
+                b.4
+            )
+        };
+        let fmt_rects = |rects: &[PixelRect]| {
+            rects
+                .iter()
+                .map(|r| format!("x={} y={} w={} h={}", r.x, r.y, r.width, r.height))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let slot_line = |name: &str, i: usize| {
+            let s = layout.rows[i];
+            format!(
+                "{name}: label={} x={} y={} w={} h={}",
+                labels[i], s.x, s.y, s.w, s.h
+            )
+        };
+        let rev = std::env::var("PRISMATTYC_PROOF_REVISION")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let status = format!(
+            "headless presented-frame capture (graphite paint_sidebar)\n\
+             revision: {rev}\n\
+             size: {w}x{h}\n\
+             host_status:\n\
+               hover_01: Sidebar row A ({a})\n\
+               hover_02: Sidebar row B ({b}) after pointer move\n\
+               hover_03: none (pointer left the column)\n\
+             rows:\n\
+               {ra}\n\
+               selected: label=default x={sx} y={sy} w={sw} h={sh}\n\
+               {rb}\n\
+             damage (compose_frame_damage hover_boxes, not Full):\n\
+               move A->B: [{move}]\n\
+               leave B: [{leave}]\n\
+             pixel_diff bounds (presented frames):\n\
+               idle->A: {enter}\n\
+               A->B: {moved}\n\
+               B->cleared: {left}\n",
+            rev = rev,
+            a = labels[row_a],
+            b = labels[row_b],
+            ra = slot_line("row_A", row_a),
+            rb = slot_line("row_B", row_b),
+            sx = layout.rows[selected].x,
+            sy = layout.rows[selected].y,
+            sw = layout.rows[selected].w,
+            sh = layout.rows[selected].h,
+            move = fmt_rects(move_rects),
+            leave = fmt_rects(leave_rects),
+            enter = fmt_bounds(enter),
+            moved = fmt_bounds(moved),
+            left = fmt_bounds(left),
+        );
+        std::fs::write(dir.join("status.txt"), status).expect("status");
     }
 
     /// Job-only stills for design review (issue #113): set
@@ -4801,13 +5243,18 @@ mod tests {
         assert_eq!(bar_hit(&layout, x, y, false), Some(StripHit::NewTab));
         let (x, y) = mid(layout.command.unwrap());
         assert_eq!(bar_hit(&layout, x, y, false), Some(StripHit::Command));
+        let gear = bar_settings_rect(&layout).expect("wide bar keeps the settings gear");
+        let (x, y) = mid(gear);
+        assert_eq!(bar_hit(&layout, x, y, false), Some(StripHit::Settings));
         assert_eq!(bar_hit(&layout, 5, 60, false), None, "below the bar");
-        // Chips never overlap and stay left of the command field.
+        // Chips never overlap and stay left of the command field; gear sits right of it.
         let field = layout.command.unwrap();
         for pair in layout.tabs.windows(2) {
             assert!(pair[0].chip.right() <= pair[1].chip.x);
         }
         assert!(layout.plus.right() <= field.x);
+        assert!(field.right() < gear.x);
+        assert!(gear.right() <= layout.bar.right());
     }
 
     #[test]
@@ -4950,6 +5397,7 @@ mod tests {
                     status: PaneStatus::Focused,
                     focused: true,
                     handle_hover: false,
+                    dock: false,
                 },
                 true,
                 cycle,
@@ -5018,6 +5466,7 @@ mod tests {
                         status: PaneStatus::Focused,
                         focused: true,
                         handle_hover: false,
+                        dock: false,
                     },
                     true,
                     progress,
@@ -5065,6 +5514,7 @@ mod tests {
                     status: PaneStatus::decide(false, 0, false, false, focused),
                     focused,
                     handle_hover: false,
+                    dock: false,
                 },
                 true,
                 None,
@@ -5420,6 +5870,7 @@ mod tests {
                     status,
                     focused,
                     handle_hover: false,
+                    dock: false,
                 },
                 true,
                 None,
@@ -5807,6 +6258,7 @@ mod tests {
                     status: PaneStatus::Quiet,
                     focused: false,
                     handle_hover,
+                    dock: false,
                 },
                 false,
                 None,
@@ -5823,6 +6275,62 @@ mod tests {
             "hover outline reaches the frame"
         );
         assert!(!rest.contains(&outline), "rest keeps the hairline");
+    }
+
+    /// A floating pane's title row carries a Dock button at its right end,
+    /// where hit-testing finds it; other panes and narrow panes have none.
+    #[test]
+    fn a_floating_pane_title_row_carries_a_dock_button() {
+        let chrome = scale(1000);
+        let (w, h) = (400usize, 200usize);
+        let slot = Rect::new(20, 20, 360, 160);
+        let paint = |dock: bool| {
+            let mut buffer = vec![crate::raster::pack_argb(0xff, DARK.ground); w * h];
+            paint_pane_chrome(
+                &mut buffer,
+                w,
+                chrome,
+                &DARK,
+                rgb(0x5aa2ff),
+                slot,
+                rgb(0x121214),
+                &PaneHeader {
+                    name: "notes",
+                    meta: None,
+                    dot: Dot::Idle,
+                    status: PaneStatus::Running,
+                    focused: false,
+                    handle_hover: false,
+                    dock,
+                },
+                false,
+                None,
+                false,
+            );
+            buffer
+        };
+        let tiled = paint(false);
+        let floating = paint(true);
+        let button = pane_dock_rect(chrome, slot).expect("room for the button");
+        let head_h = chrome.px(PANE_HEADER_H);
+        assert!(button.y >= slot.y && button.y + button.h <= slot.y + head_h);
+        assert!(button.right() <= slot.right() && button.x > slot.x + slot.w / 2);
+        let fill = crate::raster::pack_argb(0xff, DARK.title_hover);
+        let inside = |buffer: &[u32]| {
+            (button.y..button.y + button.h)
+                .flat_map(|y| (button.x..button.right()).map(move |x| buffer[y * w + x]))
+                .filter(|pixel| *pixel == fill)
+                .count()
+        };
+        assert!(
+            inside(&floating) > button.w * button.h / 2,
+            "the button is painted where it is hit"
+        );
+        assert_eq!(inside(&tiled), 0, "a tiled pane has no Dock button");
+        assert!(
+            pane_dock_rect(chrome, Rect::new(0, 0, 90, 160)).is_none(),
+            "a narrow pane has no room for it"
+        );
     }
 
     #[test]

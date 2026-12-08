@@ -30,15 +30,15 @@ pub const BACKGROUND_OPACITY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
 pub const DEFAULT_BACKGROUND_BLUR_PX: u32 = 0;
 pub const BACKGROUND_BLUR_PX_RANGE: std::ops::RangeInclusive<u32> = 0..=64;
 pub const DEFAULT_PANE_OPACITY: f32 = 1.0;
-/// Fully opaque window. Below 1.0 the window ground carries alpha (PT-87).
+/// Fully opaque window. Below 1.0 the window ground carries alpha.
 pub const DEFAULT_WINDOW_OPACITY: f32 = 1.0;
 pub const DEFAULT_WINDOW_BLUR: bool = false;
 /// Immediate chrome-hover blend. Dark themes brighten; light themes darken.
 pub const DEFAULT_HOVER_BLEND: f32 = 0.10;
 pub const HOVER_BLEND_RANGE: std::ops::RangeInclusive<f32> = 0.0..=0.3;
-/// Spaces rail edge (PT-91).
+/// Spaces rail edge.
 pub const DEFAULT_SPACE_RAIL: &str = "bottom";
-/// Widest spaces-rail chip in cells; chips fit their labels (PT-123).
+/// Widest spaces-rail chip in cells; chips fit their labels.
 /// `0` means the built-in cap of 28.
 pub const DEFAULT_SPACE_RAIL_CHIP_COLS: usize = 0;
 pub const SPACE_RAIL_CHIP_COLS_RANGE: std::ops::RangeInclusive<usize> = 6..=40;
@@ -123,8 +123,8 @@ pub enum BarColor {
     Plum,
 }
 
-/// Multi-pane title row (PT-190). `focused` shows the focused pane's OSC
-/// title; `hover` keeps the PT-148 handle-hover preview only.
+/// Multi-pane title row. `focused` shows the focused pane's OSC
+/// title; `hover` keeps the preview shown while hovering a pane handle only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[derive(schemars::JsonSchema, serde::Serialize)]
@@ -199,6 +199,16 @@ macro_rules! config_choice {
         }
     };
 }
+/// How terminal panes are drawn. Absent means `cpu`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+pub enum RendererMode {
+    Gpu,
+    #[default]
+    Cpu,
+}
+
 config_choice!(FocusBorderAnimation { None => "none", LightCycle => "light-cycle" });
 config_choice!(SessionNaming { Ask => "ask", Auto => "auto", Blank => "blank" });
 config_choice!(SpaceStartup { Ask => "ask", Restore => "restore", Fresh => "fresh" });
@@ -209,7 +219,8 @@ config_choice!(SpaceStartup { Ask => "ask", Restore => "restore", Fresh => "fres
 pub struct ConfigFile {
     /// Tab strip visibility: `auto`, `always`, or `multi` (default `auto`).
     pub tab_strip: Option<TabStripMode>,
-    /// Enable the complete settings editor. Off by default during rollout.
+    /// Open Full Settings from Spaces settings. On by default; set false for
+    /// the compact menu.
     pub settings_panel: Option<bool>,
     /// Open links with a plain click (default) or require Cmd/Ctrl-click.
     pub link_click: Option<crate::link_click::Mode>,
@@ -241,6 +252,8 @@ pub struct ConfigFile {
     pub render_timer: Option<RenderTimer>,
     /// macOS present path: `tiles` (default) or `iosurface`. Startup only.
     pub macos_present: Option<String>,
+    /// Pane renderer. Opaque windows may opt into GPU drawing at startup.
+    pub renderer: Option<RendererMode>,
     /// Maximum PTY parsing time per event-loop pump in milliseconds. Default 8; hot-reloaded.
     pub pty_drain_budget_ms: Option<u64>,
     /// Log every rendered frame when `render_timer` includes `log`. Default false.
@@ -268,7 +281,7 @@ pub struct ConfigFile {
     /// Draw the bright "vehicle" box at the sweep's leading edge (default
     /// true); `false` leaves only the growing trail.
     pub focus_border_animation_head: Option<bool>,
-    /// Show the launch splash on a bare first window. Default true.
+    /// Show the launch splash on the first window. Default true.
     /// Startup only. `--no-splash` and `PRISMATTYC_NO_SPLASH` still hide it.
     pub splash: Option<bool>,
     /// Start the daemon at login and restore the saved workspace. An absent
@@ -349,7 +362,7 @@ pub struct ConfigFile {
     /// Bell toast linger in milliseconds (500–60000). Default 10000.
     pub bell_toaster_ms: Option<u64>,
     /// Show "Moving tab NAME → …" while a tab chip or pane handle is being
-    /// dragged (PT-79). Default true.
+    /// dragged. Default true.
     pub drag_toaster: Option<bool>,
     /// Status toasts: `all` (default), `errors`, or `off` (#171). Hot-reloaded.
     pub toasts: Option<ToastLevel>,
@@ -403,6 +416,15 @@ pub struct ConfigFile {
     /// default chords. See `crate::keybind`.
     #[serde(default)]
     pub keys: Option<std::collections::BTreeMap<String, crate::keybind::KeysValue>>,
+    /// `[key_contexts.<context>]`: bindings that act in one part of the app
+    /// (the terminal, the macOS menu). Same values as `[keys]`, plus tables
+    /// with `match`, `when` and `confirm_reserved`.
+    #[serde(default)]
+    pub key_contexts: Option<crate::keybind::KeyContexts>,
+    /// `[[key_sends]]`: chords that send fixed bytes to the program in the
+    /// terminal (at most 16 bytes each). Only a person edits these.
+    #[serde(default)]
+    pub key_sends: Option<Vec<crate::keybind::KeySend>>,
     /// Add standard macOS Command-key bindings before applying `[keys]`.
     /// Defaults off so these new shortcuts can be enabled explicitly.
     pub macos_shortcuts: Option<bool>,
@@ -415,7 +437,7 @@ pub struct ConfigFile {
     /// `[spaces]` arrangement autosave. See [`ConfigFile::space_autosave_enabled`].
     #[serde(default)]
     pub spaces: SpacesSection,
-    /// `[theme_overrides]` (PT-207). Recolours keys of the named theme;
+    /// `[theme_overrides]`. Recolours keys of the named theme;
     /// applied by [`load`] so hot reload and the picker both keep them.
     #[serde(default)]
     pub theme_overrides: Option<crate::theme::ThemeOverrides>,
@@ -428,7 +450,7 @@ pub struct ConfigFile {
     pub(crate) unknown_warnings: Vec<String>,
 }
 
-/// Host accessibility switches (PT-173 / PT-175).
+/// Host accessibility switches.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(schemars::JsonSchema, serde::Serialize)]
@@ -460,8 +482,10 @@ impl ConfigFile {
         // macOS moves focus_left/right to Ctrl+Option+arrows unless [keys]
         // sets them. The generated template leaves those two keys commented
         // so this overlay applies to a fresh config on every OS.
-        crate::keybind::KeyMap::from_config_with_platform(
+        crate::keybind::KeyMap::from_config_full(
             self.keys.as_ref(),
+            self.key_contexts.as_ref(),
+            self.key_sends.as_deref(),
             self.macos_shortcuts.unwrap_or(false),
             cfg!(target_os = "macos"),
         )
@@ -484,6 +508,20 @@ impl ConfigFile {
     /// included, and unknown action names never enter the executable keymap.
     pub fn unknown_key_warnings(&self) -> &[String] {
         &self.unknown_warnings
+    }
+
+    /// Warnings from building the keymap: reserved keys bound on purpose,
+    /// an unbound command palette.
+    pub fn keymap_warnings(&self) -> Vec<String> {
+        crate::keybind::KeyMap::from_config_full(
+            self.keys.as_ref(),
+            self.key_contexts.as_ref(),
+            self.key_sends.as_deref(),
+            self.macos_shortcuts(),
+            cfg!(target_os = "macos"),
+        )
+        .map(|map| map.warnings().to_vec())
+        .unwrap_or_default()
     }
 
     pub fn macos_override_warnings(&self) -> Vec<String> {
@@ -546,7 +584,7 @@ impl ConfigFile {
         self.layout.unwrap_or_default()
     }
 
-    /// Show the launch splash on a bare first window. Default true.
+    /// Show the launch splash on the first window. Default true.
     pub fn splash(&self) -> bool {
         self.splash.unwrap_or(true)
     }
@@ -920,8 +958,10 @@ pub(crate) fn parse(raw: &str, path: &Path) -> Result<ConfigFile> {
             "panes {panes} outside 1..={MAX_INITIAL_PANES}"
         );
     }
-    crate::keybind::KeyMap::from_config_with_platform(
+    crate::keybind::KeyMap::from_config_full(
         config.keys.as_ref(),
+        config.key_contexts.as_ref(),
+        config.key_sends.as_deref(),
         config.macos_shortcuts(),
         cfg!(target_os = "macos"),
     )
@@ -1758,7 +1798,7 @@ future_remote = { values = [3, 4] }
         let children: Vec<_> = ["font", "padding"]
             .into_iter()
             .map(|role| {
-                std::process::Command::new(std::env::current_exe().unwrap())
+                prismattyc_process::spawn(std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
                         "config::tests::separate_process_edits_merge_against_the_latest_document",
@@ -1766,8 +1806,7 @@ future_remote = { values = [3, 4] }
                     .env(CHILD, &dir)
                     .env("PRISMATTYC_CONFIG_WRITER_ROLE", role)
                     .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
+                    .stderr(std::process::Stdio::piped()))
                     .unwrap()
             })
             .collect();
@@ -1792,6 +1831,30 @@ future_remote = { values = [3, 4] }
         assert_eq!(loaded.font_px, Some(17.5));
         assert_eq!(loaded.window_padding_px, Some(11));
         assert!(std::fs::read_to_string(&path).unwrap().contains("# keep"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Rich mode is gone, so a `rich_focus` binding left in an older config
+    /// is ignored with a warning instead of failing the whole file.
+    #[test]
+    fn a_leftover_rich_focus_binding_is_ignored_with_a_warning() {
+        let dir = temp_dir("rich-focus-binding");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[keys]\nrich_focus = \"ctrl+shift+g\"\ncopy = \"ctrl+shift+c\"\n",
+        )
+        .unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(
+            loaded.unknown_key_warnings(),
+            ["unknown config key \"keys.rich_focus\"; ignored"]
+        );
+        let keymap = loaded.loaded_keymap();
+        assert_eq!(
+            keymap.chords(crate::keybind::Action::Copy),
+            [crate::keybind::Chord::parse("ctrl+shift+c").unwrap()]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1826,7 +1889,7 @@ future_remote = { values = [3, 4] }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// PT-207: `[theme_overrides]` recolours the named theme and rejects
+    /// `[theme_overrides]` recolours the named theme and rejects
     /// bad values the way a bad theme file does.
     #[test]
     fn theme_overrides_recolour_and_validate() {

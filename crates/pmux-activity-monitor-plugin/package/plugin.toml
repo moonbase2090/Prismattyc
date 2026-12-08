@@ -1,14 +1,24 @@
-manifest_version = 1
+manifest_version = 2
 id = "org.moonbase.activity-monitor"
-version = "1.3.3"
+version = "1.6.2"
 plugin_api = "^2.0.0"
 component = "monitor.wasm"
-notices = ["LICENSE"]
+notices = [
+    "LICENSE",
+    "fonts/IBMPlexSans-OFL.txt",
+    "fonts/Inter-OFL.txt",
+    "fonts/JetBrainsMono-OFL.txt",
+    "fonts/NotoEmoji-OFL.txt",
+    "fonts/NotoSans-OFL.txt",
+]
 
 [requires]
 "pmux:activity/read" = "^1.0.0"
 "pmux:activity/manage" = "^1.3.0"
 "pmux:view/frame" = "^2.0.0"
+"pmux:theme/colors" = "^1.0.0"
+"pmux:keys/actions" = "^1.0.0"
+"pmux:keys/bindings" = "^1.0.0"
 
 [[contributions]]
 kind = "view"
@@ -24,3 +34,527 @@ title = "Activity monitor (block graphs)"
 kind = "view"
 id = "ascii"
 title = "Activity monitor (ASCII graphs)"
+
+# Each view's key actions. Rebind them under
+# [key_contexts."plugin.org.moonbase.activity-monitor.<view>"].
+[[keys]]
+contribution = "main"
+action = "quit"
+description = "Quit the monitor; in a prompt or the command picker, cancel it"
+default = ["q"]
+
+[[keys]]
+contribution = "main"
+action = "interrupt"
+description = "Quit the monitor, unless a prompt or the command picker is open"
+default = ["ctrl+c", "ctrl+shift+c"]
+
+[[keys]]
+contribution = "main"
+action = "help"
+description = "Show the keys"
+default = ["?"]
+
+[[keys]]
+contribution = "main"
+action = "pixels"
+description = "Turn pixel lanes on or off"
+default = ["p"]
+
+[[keys]]
+contribution = "main"
+action = "ids"
+description = "Show or hide run and operation ids"
+default = ["i"]
+
+[[keys]]
+contribution = "main"
+action = "up"
+description = "Move the selection up; scroll the timeline or details"
+default = ["up", "k"]
+
+[[keys]]
+contribution = "main"
+action = "down"
+description = "Move the selection down; scroll the timeline or details"
+default = ["down", "j"]
+
+[[keys]]
+contribution = "main"
+action = "page_up"
+description = "Move up one page"
+default = ["pageup"]
+
+[[keys]]
+contribution = "main"
+action = "page_down"
+description = "Move down one page"
+default = ["pagedown"]
+
+[[keys]]
+contribution = "main"
+action = "first"
+description = "Go to the first row or line"
+default = ["home", "g"]
+
+[[keys]]
+contribution = "main"
+action = "last"
+description = "Go to the last row or line"
+default = ["end", "shift+g"]
+
+[[keys]]
+contribution = "main"
+action = "next_host"
+description = "Jump to the next host"
+default = ["tab"]
+
+[[keys]]
+contribution = "main"
+action = "previous_host"
+description = "Jump to the previous host"
+default = ["shift+tab"]
+
+[[keys]]
+contribution = "main"
+action = "select"
+description = "Open the timeline from the list, expand a details line, or confirm a removal"
+default = ["enter"]
+
+[[keys]]
+contribution = "main"
+action = "open"
+description = "Open the selected seat's timeline"
+default = ["right", "l"]
+
+[[keys]]
+contribution = "main"
+action = "back"
+description = "Go back to the list; in a prompt or the command picker, cancel it"
+default = ["escape", "left", "h", "backspace"]
+
+[[keys]]
+contribution = "main"
+action = "details"
+description = "Open the selected seat's details"
+default = ["d"]
+
+[[keys]]
+contribution = "main"
+action = "filter"
+description = "Cycle the filter: all, needs attention, working"
+default = ["f"]
+
+[[keys]]
+contribution = "main"
+action = "sort"
+description = "Cycle the sort: name, most recent, state"
+default = ["s"]
+
+[[keys]]
+contribution = "main"
+action = "remove"
+description = "Remove the selected row"
+default = ["x"]
+
+[[keys]]
+contribution = "main"
+action = "clear_stopped"
+description = "Clear all stopped sessions"
+default = ["shift+x"]
+
+[[keys]]
+contribution = "main"
+action = "rescan"
+description = "Poll the live panes now"
+default = ["shift+r"]
+
+[[keys]]
+contribution = "main"
+action = "palette"
+description = "Open the command picker"
+default = [":"]
+
+[[keys]]
+contribution = "main"
+action = "toggle_line"
+description = "Expand or collapse the selected details line"
+default = ["space"]
+
+[[keys]]
+contribution = "main"
+action = "toggle_all"
+description = "Expand or collapse every details line"
+default = ["e"]
+
+[[keys]]
+contribution = "main"
+action = "confirm"
+description = "Confirm a removal"
+default = ["y", "shift+y"]
+
+[[keys]]
+contribution = "main"
+action = "deny"
+description = "Cancel a removal"
+default = ["n", "shift+n"]
+
+[[keys]]
+contribution = "main"
+action = "palette_remove"
+description = "In the command picker, remove the selected row"
+default = ["1"]
+
+[[keys]]
+contribution = "main"
+action = "palette_clear"
+description = "In the command picker, clear all stopped sessions"
+default = ["2"]
+
+[[keys]]
+contribution = "block"
+action = "quit"
+description = "Quit the monitor; in a prompt or the command picker, cancel it"
+default = ["q"]
+
+[[keys]]
+contribution = "block"
+action = "interrupt"
+description = "Quit the monitor, unless a prompt or the command picker is open"
+default = ["ctrl+c", "ctrl+shift+c"]
+
+[[keys]]
+contribution = "block"
+action = "help"
+description = "Show the keys"
+default = ["?"]
+
+[[keys]]
+contribution = "block"
+action = "pixels"
+description = "Turn pixel lanes on or off"
+default = ["p"]
+
+[[keys]]
+contribution = "block"
+action = "ids"
+description = "Show or hide run and operation ids"
+default = ["i"]
+
+[[keys]]
+contribution = "block"
+action = "up"
+description = "Move the selection up; scroll the timeline or details"
+default = ["up", "k"]
+
+[[keys]]
+contribution = "block"
+action = "down"
+description = "Move the selection down; scroll the timeline or details"
+default = ["down", "j"]
+
+[[keys]]
+contribution = "block"
+action = "page_up"
+description = "Move up one page"
+default = ["pageup"]
+
+[[keys]]
+contribution = "block"
+action = "page_down"
+description = "Move down one page"
+default = ["pagedown"]
+
+[[keys]]
+contribution = "block"
+action = "first"
+description = "Go to the first row or line"
+default = ["home", "g"]
+
+[[keys]]
+contribution = "block"
+action = "last"
+description = "Go to the last row or line"
+default = ["end", "shift+g"]
+
+[[keys]]
+contribution = "block"
+action = "next_host"
+description = "Jump to the next host"
+default = ["tab"]
+
+[[keys]]
+contribution = "block"
+action = "previous_host"
+description = "Jump to the previous host"
+default = ["shift+tab"]
+
+[[keys]]
+contribution = "block"
+action = "select"
+description = "Open the timeline from the list, expand a details line, or confirm a removal"
+default = ["enter"]
+
+[[keys]]
+contribution = "block"
+action = "open"
+description = "Open the selected seat's timeline"
+default = ["right", "l"]
+
+[[keys]]
+contribution = "block"
+action = "back"
+description = "Go back to the list; in a prompt or the command picker, cancel it"
+default = ["escape", "left", "h", "backspace"]
+
+[[keys]]
+contribution = "block"
+action = "details"
+description = "Open the selected seat's details"
+default = ["d"]
+
+[[keys]]
+contribution = "block"
+action = "filter"
+description = "Cycle the filter: all, needs attention, working"
+default = ["f"]
+
+[[keys]]
+contribution = "block"
+action = "sort"
+description = "Cycle the sort: name, most recent, state"
+default = ["s"]
+
+[[keys]]
+contribution = "block"
+action = "remove"
+description = "Remove the selected row"
+default = ["x"]
+
+[[keys]]
+contribution = "block"
+action = "clear_stopped"
+description = "Clear all stopped sessions"
+default = ["shift+x"]
+
+[[keys]]
+contribution = "block"
+action = "rescan"
+description = "Poll the live panes now"
+default = ["shift+r"]
+
+[[keys]]
+contribution = "block"
+action = "palette"
+description = "Open the command picker"
+default = [":"]
+
+[[keys]]
+contribution = "block"
+action = "toggle_line"
+description = "Expand or collapse the selected details line"
+default = ["space"]
+
+[[keys]]
+contribution = "block"
+action = "toggle_all"
+description = "Expand or collapse every details line"
+default = ["e"]
+
+[[keys]]
+contribution = "block"
+action = "confirm"
+description = "Confirm a removal"
+default = ["y", "shift+y"]
+
+[[keys]]
+contribution = "block"
+action = "deny"
+description = "Cancel a removal"
+default = ["n", "shift+n"]
+
+[[keys]]
+contribution = "block"
+action = "palette_remove"
+description = "In the command picker, remove the selected row"
+default = ["1"]
+
+[[keys]]
+contribution = "block"
+action = "palette_clear"
+description = "In the command picker, clear all stopped sessions"
+default = ["2"]
+
+[[keys]]
+contribution = "ascii"
+action = "quit"
+description = "Quit the monitor; in a prompt or the command picker, cancel it"
+default = ["q"]
+
+[[keys]]
+contribution = "ascii"
+action = "interrupt"
+description = "Quit the monitor, unless a prompt or the command picker is open"
+default = ["ctrl+c", "ctrl+shift+c"]
+
+[[keys]]
+contribution = "ascii"
+action = "help"
+description = "Show the keys"
+default = ["?"]
+
+[[keys]]
+contribution = "ascii"
+action = "pixels"
+description = "Turn pixel lanes on or off"
+default = ["p"]
+
+[[keys]]
+contribution = "ascii"
+action = "ids"
+description = "Show or hide run and operation ids"
+default = ["i"]
+
+[[keys]]
+contribution = "ascii"
+action = "up"
+description = "Move the selection up; scroll the timeline or details"
+default = ["up", "k"]
+
+[[keys]]
+contribution = "ascii"
+action = "down"
+description = "Move the selection down; scroll the timeline or details"
+default = ["down", "j"]
+
+[[keys]]
+contribution = "ascii"
+action = "page_up"
+description = "Move up one page"
+default = ["pageup"]
+
+[[keys]]
+contribution = "ascii"
+action = "page_down"
+description = "Move down one page"
+default = ["pagedown"]
+
+[[keys]]
+contribution = "ascii"
+action = "first"
+description = "Go to the first row or line"
+default = ["home", "g"]
+
+[[keys]]
+contribution = "ascii"
+action = "last"
+description = "Go to the last row or line"
+default = ["end", "shift+g"]
+
+[[keys]]
+contribution = "ascii"
+action = "next_host"
+description = "Jump to the next host"
+default = ["tab"]
+
+[[keys]]
+contribution = "ascii"
+action = "previous_host"
+description = "Jump to the previous host"
+default = ["shift+tab"]
+
+[[keys]]
+contribution = "ascii"
+action = "select"
+description = "Open the timeline from the list, expand a details line, or confirm a removal"
+default = ["enter"]
+
+[[keys]]
+contribution = "ascii"
+action = "open"
+description = "Open the selected seat's timeline"
+default = ["right", "l"]
+
+[[keys]]
+contribution = "ascii"
+action = "back"
+description = "Go back to the list; in a prompt or the command picker, cancel it"
+default = ["escape", "left", "h", "backspace"]
+
+[[keys]]
+contribution = "ascii"
+action = "details"
+description = "Open the selected seat's details"
+default = ["d"]
+
+[[keys]]
+contribution = "ascii"
+action = "filter"
+description = "Cycle the filter: all, needs attention, working"
+default = ["f"]
+
+[[keys]]
+contribution = "ascii"
+action = "sort"
+description = "Cycle the sort: name, most recent, state"
+default = ["s"]
+
+[[keys]]
+contribution = "ascii"
+action = "remove"
+description = "Remove the selected row"
+default = ["x"]
+
+[[keys]]
+contribution = "ascii"
+action = "clear_stopped"
+description = "Clear all stopped sessions"
+default = ["shift+x"]
+
+[[keys]]
+contribution = "ascii"
+action = "rescan"
+description = "Poll the live panes now"
+default = ["shift+r"]
+
+[[keys]]
+contribution = "ascii"
+action = "palette"
+description = "Open the command picker"
+default = [":"]
+
+[[keys]]
+contribution = "ascii"
+action = "toggle_line"
+description = "Expand or collapse the selected details line"
+default = ["space"]
+
+[[keys]]
+contribution = "ascii"
+action = "toggle_all"
+description = "Expand or collapse every details line"
+default = ["e"]
+
+[[keys]]
+contribution = "ascii"
+action = "confirm"
+description = "Confirm a removal"
+default = ["y", "shift+y"]
+
+[[keys]]
+contribution = "ascii"
+action = "deny"
+description = "Cancel a removal"
+default = ["n", "shift+n"]
+
+[[keys]]
+contribution = "ascii"
+action = "palette_remove"
+description = "In the command picker, remove the selected row"
+default = ["1"]
+
+[[keys]]
+contribution = "ascii"
+action = "palette_clear"
+description = "In the command picker, clear all stopped sessions"
+default = ["2"]

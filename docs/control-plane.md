@@ -6,10 +6,40 @@ for the command-line interface.
 `prismattyc-mux::control` owns the display-free v0 protocol and reference server.
 The transport is newline-delimited JSON over a Unix socket.
 
+### Generations and features
+
+The protocol version is its generation. Within one generation requests and
+replies only grow: new requests, new reply kinds and new fields, never a
+changed meaning. A client and a server from different releases of one
+generation work together, and a client turns off what an older server lacks.
+A request from another generation is refused with `incompatible_version`. The
+reply's envelope carries the server's own generation.
+
+- `Hello { version, request_id }` is the bootstrap question. Its shape never
+  changes, a client always sends it with `version` `1`, and the server answers
+  it whatever the client's generation:
+  `Hello { generation, package_version, features }`. A client ignores feature
+  names it does not know.
+- A server from before `Hello` answers it as an unknown request
+  (`invalid_json` with `request_id` 0). The client then asks `ServerInfo` for
+  the server's release and takes its features from the release each one first
+  shipped in (`prismattyc_mux::compat::FEATURES`).
+- Features a client checks: `pane_directory` (`PaneDirectory`, for Go to
+  directory, since 0.3.84), and `pane_stream` (the [binary pane
+  stream](#binary-pane-stream)). `pane_stream` is reported by `Hello` alone,
+  so a server from before `Hello` never has it.
+- The app asks on its background server probe, when the server comes up, after
+  an update and once a minute. A compatible server's missing feature is turned
+  off with a notice; another generation shows the server card instead, naming
+  which side to update. The card offers no live update to an older server:
+  the update flow's own requests use the app's generation, which that server
+  refuses. `pmux doctor`
+  prints the server's generation and any features it lacks.
+
 ### Transport and trust boundary
 
 - Protocol version is `1`; every request carries `version` and a non-zero
-  `request_id`.
+  `request_id`. The version is the protocol's generation, described below.
 - Request IDs increase monotonically per connection. Replays or reordering are
   rejected as `stale_request_id`.
 - The socket is chmod `0600`. On Linux, every accepted connection is also
@@ -29,6 +59,9 @@ The transport is newline-delimited JSON over a Unix socket.
 
 A snapshot contains the domain hierarchy, immutable layout tree, stable IDs,
 pane metadata, and authoritative integer-cell geometry at sequence `S`.
+A pane's optional `resume` record appears only for the registered connection
+holding that pane's controller lease. Other readers receive the pane metadata
+without the record. Server-side workspace checkpoints retain the full record.
 Mutations append one event to a domain-wide monotonically increasing sequence.
 
 Clients must take a new snapshot after each connection. They then request event
@@ -101,6 +134,17 @@ Split accepts only a structured `SpawnSpec { program, argv, cwd, env }`.
 There is no shell command-string field. CWD must be absolute and strings,
 counts, and aggregate metadata size are bounded.
 
+`HandoffUpgrade { version, request_id, client_id, binary }` (macOS and Linux)
+asks for a live update to the pmuxd at `binary`. The server first runs
+`binary --handoff-probe` and checks that it reads this server's hand-over
+record. It then stops each pane's reader and writer, leaving unread output in
+the pane's PTY, and records the sessions. A failure in any of these is an
+`invalid_request` error, and the server carries on unchanged. Otherwise it
+answers `ShutdownAccepted`, refuses later requests, and execs `binary` in its
+own process with `--handoff-fd`. Each pane's PTY, the listening socket and the
+instance lock stay open, so the programs keep running and the new server
+serves on the same socket. Clients must reconnect.
+
 `ShutdownServer { version, request_id, client_id }` requires a registered
 `client_id` (same tier as session verbs; no pane lease). The server writes
 `ShutdownAccepted` to that caller **before** teardown; that ordering is
@@ -120,6 +164,17 @@ second winit path. `ControlPlane` is the topology/control reference owner;
 binding its accepted mutations to live `prismattyc-host` PTY runtimes is a
 host adapter step. The connection-bound controller extension is documented in
 the connection-bound controller lease.
+
+### Program resume
+
+`Snapshot` panes carry an optional `resume` record: the command a program in
+the pane reported with OSC 7577 (see [Program resume](program-resume.md)).
+`ResumeStart { handoff, pid }` is sent by `pmux resume-run` in a restored
+pane. `handoff` is the one-time id the server typed into that pane, and `pid`
+must be a process inside the pane, running as the server's user; it becomes
+the record's owner. The reply is `ResumeCommand { argv, cwd }`. An id is
+used once. `ResumeFailed { handoff }` reports that the claimed resume could
+not start, and the server drops the record so it is not tried again.
 
 ### Mail attention and gated inject
 
@@ -182,6 +237,60 @@ period of `timeout_ms` (capped like `MailWait`) or the pane is gone.
 Each frame is one NDJSON `ControlResponse` with the same `request_id`.
 The last frame has `done: true`. A dedicated subscribe socket is
 rejected: one connection already owns a thread.
+
+### Binary pane stream
+
+`open_pane_stream` gives a client, such as a terminal in a web page, one
+pane's output and input over a compact binary framing instead of NDJSON.
+
+```json
+{"type":"open_pane_stream","version":1,"request_id":1,"pane_id":3,"from_seq":0,"cols":100,"rows":30}
+```
+
+The connection registers a client for itself when it has none. The reply is
+one ordinary JSON line, with the success fields under `response`:
+`{"kind":"pane_stream_opened","seq","cols","rows","lease","client_id"}`.
+`seq` is the pane log's newest event, `lease` is the client holding the
+pane's input lease or `null`, and `cols` and `rows` are the pane's size after
+the client's own size is applied. An unknown pane is an ordinary error reply
+(`stale_id`) and no frames follow.
+
+After the reply the connection carries only frames: a one-byte kind, a
+little-endian `u32` length and at most 65536 bytes of payload. Integers are
+little-endian.
+
+| Server frame | Kind | Payload |
+| --- | --- | --- |
+| `OUTPUT` | `0x01` | `u64` event seq, then output bytes. A long event spans frames with the same seq. |
+| `SNAPSHOT` | `0x02` | `u64` through seq, `u64` total length, `u64` offset, then that piece of the emulator state as JSON. |
+| `LEASE` | `0x03` | `u64` client holding the input lease, `0` when free. |
+| `SIZE` | `0x04` | `u64` event seq, `u16` cols, `u16` rows. |
+| `EXIT` | `0x05` | `i32` exit status, `-1` when the pane is gone. The stream then ends. |
+| `PONG` | `0x06` | `u64` token from the `PING`. |
+
+| Client frame | Kind | Payload |
+| --- | --- | --- |
+| `INPUT` | `0x81` | Bytes for the pane. |
+| `RESIZE` | `0x82` | `u16` cols, `u16` rows, `u16` cell width and `u16` cell height in pixels (`0` when unknown). |
+| `ACK` | `0x83` | `u64` newest event seq the client has drawn. |
+| `PING` | `0x84` | `u64` token, echoed in `PONG`. |
+
+- The stream starts with `LEASE`. With `from_seq` `0`, or a `from_seq` no
+  longer in the pane log, a `SNAPSHOT` follows; after it, no `OUTPUT` carries
+  a seq at or below its through seq. Otherwise output resumes after
+  `from_seq`.
+- A `SNAPSHOT` carries the pane's newest 1,000 scrollback rows at most. The
+  pane keeps its whole history; only the copy sent to the stream is shorter.
+- A client more than 1 MiB of output past its last `ACK` gets no more
+  `OUTPUT` until it acknowledges. If the log moves past it meanwhile, it gets a
+  fresh `SNAPSHOT`. The pane's program is never paused for a slow client.
+- The first `INPUT` byte takes the pane's input lease, and the lease is given
+  back 750 ms after the last key. While another client holds the lease, input
+  is not written and the stream answers with `LEASE` naming the holder.
+- `RESIZE`, and the size in the open request, size the pane's window as any
+  viewer's size does under the remote size policy. Every stream on the pane
+  sees the result as `SIZE`. When a viewer leaves and no desktop host shows
+  the window, a page stream still open keeps the window at its size.
 
 Recovery checkpoints do not run in request handlers. Maintenance captures
 at most one changed pane per tick and releases the control lock between

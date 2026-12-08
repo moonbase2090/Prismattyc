@@ -40,11 +40,15 @@ pub fn secure_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(all(windows, test))]
+pub(crate) use windows::current_user_sid;
+#[cfg(all(windows, test))]
 pub(crate) use windows::private_to_user;
 #[cfg(windows)]
+pub(crate) use windows::UserOnlyDescriptor;
+#[cfg(windows)]
 pub use windows::{
-    owned_socket, process_alive, require_private_directory, secure_directory, set_mode,
-    user_directory,
+    grant_installer_access, owned_socket, process_alive, require_private_directory,
+    secure_directory, set_mode, user_directory,
 };
 #[cfg(windows)]
 mod windows {
@@ -77,6 +81,48 @@ mod windows {
             }
         }
     }
+    /// A security descriptor that grants only the current user, protected
+    /// from inherited entries. For named pipes a pmux server and its pane
+    /// holders share. The descriptor lives as long as this value.
+    pub(crate) struct UserOnlyDescriptor(Local);
+
+    impl UserOnlyDescriptor {
+        pub(crate) fn new() -> io::Result<Self> {
+            let sid = user_sid()?;
+            let sddl = wide(std::ffi::OsStr::new(&format!("D:P(A;;GA;;;{sid})")));
+            let mut sd = ptr::null_mut();
+            // SAFETY: `sddl` is NUL-terminated; on success `sd` is a
+            // LocalAlloc'd descriptor that `Local` frees.
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(Local(sd)))
+        }
+
+        /// Attributes that apply this descriptor and are not inherited.
+        pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.0 .0,
+                bInheritHandle: 0,
+            }
+        }
+    }
+
+    /// The current user's SID as a string, for tests.
+    #[cfg(test)]
+    pub(crate) fn current_user_sid() -> io::Result<String> {
+        user_sid()
+    }
+
     fn user_sid() -> io::Result<String> {
         unsafe {
             let mut token = ptr::null_mut();
@@ -178,6 +224,53 @@ mod windows {
                 | DACL_SECURITY_INFORMATION
                 | PROTECTED_DACL_SECURITY_INFORMATION;
             set_security(path, info, owner, acl)?;
+        }
+        Ok(())
+    }
+    /// Let Windows Installer replace a file the in-app updater published into
+    /// the install directory. `set_mode` leaves a protected user-only DACL.
+    /// The installer service cannot read that descriptor, so setup fails
+    /// while getting file security. SYSTEM and Administrators are added
+    /// without taking the file from the user. A reparse point is refused.
+    pub fn grant_installer_access(path: &Path) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to widen a reparse point",
+            ));
+        }
+        if meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "installer access is for a published file",
+            ));
+        }
+        let sid = user_sid()?;
+        let sddl = wide(std::ffi::OsStr::new(&format!(
+            "D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)"
+        )));
+        unsafe {
+            let mut sd = ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let _guard = Local(sd);
+            if SetFileSecurityW(
+                wide(path.as_os_str()).as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                sd,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(())
     }
@@ -581,6 +674,43 @@ mod windows {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn file_dacl_has_sid(path: &Path, sid: &str) -> bool {
+        unsafe {
+            let mut dacl = ptr::null_mut();
+            let mut sd = ptr::null_mut();
+            let code = GetNamedSecurityInfoW(
+                wide(path.as_os_str()).as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            );
+            if code != 0 || dacl.is_null() {
+                return false;
+            }
+            let _guard = Local(sd);
+            for index in 0..u32::from((*dacl).AceCount) {
+                let mut ace = ptr::null_mut();
+                if GetAce(dacl, index, &mut ace) == 0 {
+                    return false;
+                }
+                let header = &*ace.cast::<ACE_HEADER>();
+                if header.AceType != 0 {
+                    continue;
+                }
+                let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                if sid_eq((&allowed.SidStart as *const u32).cast_mut().cast(), sid) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
     /// The Windows counterpart of mode 0o600: owned by the current user, with
     /// a protected DACL whose only entry gives that user full access.
     #[cfg(test)]
@@ -656,6 +786,37 @@ mod windows {
         }
 
         #[test]
+        fn grant_installer_access_keeps_the_user_and_adds_system() {
+            let dir = std::env::temp_dir()
+                .join(format!("prismattyc-installer-acl-{}", std::process::id()));
+            let _cleanup = RemoveDir(&dir);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("pmux-activity-monitor.exe");
+            fs::write(&file, b"x").unwrap();
+            set_mode(&file, 0o755).unwrap();
+            assert!(
+                file_dacl_is_private_user(&file),
+                "the updater-shaped file starts user-only"
+            );
+            grant_installer_access(&file).unwrap();
+            assert!(
+                !file_dacl_is_private_user(&file),
+                "a user-only file is still unreadable by setup"
+            );
+            let user = user_sid().unwrap();
+            assert!(file_dacl_has_sid(&file, &user), "the user lost access");
+            assert!(
+                file_dacl_has_sid(&file, "S-1-5-18"),
+                "SYSTEM cannot read it"
+            );
+            assert!(
+                file_dacl_has_sid(&file, "S-1-5-32-544"),
+                "Administrators cannot read it"
+            );
+        }
+
+        #[test]
         #[ignore = "planting an Administrators owner needs an elevated token"]
         fn secure_directory_claims_an_administrators_owner() {
             let dir = std::env::temp_dir().join(format!("prismattyc-claim-{}", std::process::id()));
@@ -723,21 +884,6 @@ mod windows {
 }
 
 #[cfg(unix)]
-pub use std::os::unix::process::CommandExt as Exec;
-#[cfg(windows)]
-pub trait Exec {
-    fn exec(&mut self) -> io::Error;
-}
-#[cfg(windows)]
-impl Exec for std::process::Command {
-    fn exec(&mut self) -> io::Error {
-        match self.status() {
-            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-            Err(error) => error,
-        }
-    }
-}
-#[cfg(unix)]
 pub use rustix::process::Signal;
 #[cfg(windows)]
 #[derive(Clone, Copy)]
@@ -785,6 +931,13 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
     command
 }
 
+/// Capture output without allocating a console window on Windows.
+pub fn hidden_capture_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = prismattyc_process::capture_command(program);
+    hide_console(&mut command);
+    command
+}
+
 /// Hide a console child's window. No effect on Unix. Do not call this on a
 /// command that then goes through [`detach_command`]: the later call replaces
 /// these flags.
@@ -822,6 +975,37 @@ pub fn detach_command(command: &mut std::process::Command) {
     }
 }
 
+/// Stop this process's standard handles from passing to children unasked.
+///
+/// A Windows child inherits every inheritable handle its parent holds, not
+/// only the three it is given. A command whose output a caller reads through
+/// a pipe would then pass that pipe on to anything it starts, and a daemon
+/// started that way keeps the caller waiting for the end of output until the
+/// daemon exits. A child that asks to inherit a standard handle still gets
+/// it: the standard library duplicates the handle for that child. Elsewhere
+/// this does nothing; Unix descriptors above 2 are closed on exec already.
+pub fn keep_std_handles_private() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: GetStdHandle has no preconditions; SetHandleInformation
+            // only changes flags on a valid handle this process owns.
+            unsafe {
+                let handle = GetStdHandle(id);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+}
+
 /// Detach `command` and spawn it without inheriting the caller's stdio pipes.
 ///
 /// On Windows, `Command` sets `bInheritHandles`, so a detached `pmuxd` keeps
@@ -838,12 +1022,15 @@ pub fn spawn_detached(command: &mut std::process::Command) -> io::Result<std::pr
     }
     #[cfg(not(windows))]
     {
-        command.spawn()
+        prismattyc_process::spawn(command)
     }
 }
 
+/// Start `command` without handing it this process's own standard handles.
+/// A Windows child otherwise inherits every inheritable handle, so a
+/// long-lived child would keep this process's log file open after it exits.
 #[cfg(windows)]
-fn spawn_without_parent_stdio(
+pub(crate) fn spawn_without_parent_stdio(
     command: &mut std::process::Command,
 ) -> io::Result<std::process::Child> {
     use std::sync::Mutex;
@@ -916,7 +1103,7 @@ fn spawn_without_parent_stdio(
                 restore.restore[index] = true;
             }
         }
-        let child = command.spawn();
+        let child = prismattyc_process::spawn(command);
         drop(restore);
         child
     }
@@ -972,6 +1159,34 @@ pub fn home_dir() -> Option<std::ffi::OsString> {
         }
     })
 }
+/// Where a daemon's first pane starts. A daemon started in the folder that
+/// holds its executable, or in the install folder above it, starts the pane in
+/// `home`: the installer and the app start it there, and a shell left in that
+/// folder keeps it in use.
+pub fn first_pane_dir(
+    launch: std::path::PathBuf,
+    executable: &Path,
+    home: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    let bin = executable.parent();
+    let in_install = [bin, bin.and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .any(|dir| same_directory(dir, &launch));
+    match home {
+        Some(home) if in_install => home,
+        _ => launch,
+    }
+}
+
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right
+        || matches!(
+            (fs::canonicalize(left), fs::canonicalize(right)),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
 pub fn config_home() -> Option<std::ffi::OsString> {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -1007,6 +1222,37 @@ pub fn executable_name(name: &str) -> String {
         name.into()
     }
 }
+/// This machine's host name, if the platform reports one.
+pub fn host_name() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; 256];
+        // SAFETY: the buffer is writable for its whole length.
+        let rc = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let end = buffer
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(buffer.len());
+        std::str::from_utf8(&buffer[..end])
+            .ok()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|name| !name.is_empty())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 pub fn default_shell() -> String {
     let configured = configured_shell();
     #[cfg(windows)]
@@ -1111,9 +1357,21 @@ pub fn format_pane_shell_report(shell: &PaneShell, windows: bool) -> String {
     )
 }
 
-/// A private job whose drop terminates the probe and every descendant.
+/// A private job holding a probe and its descendants. Made by
+/// [`spawn_probe`], its drop terminates them all; made by [`spawn_in_job`]
+/// without kill-on-close, only [`ProbeJob::terminate`] does.
 #[cfg(windows)]
 pub struct ProbeJob(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl ProbeJob {
+    /// End every process still in the job.
+    pub fn terminate(&self) {
+        // SAFETY: the handle is this job's, open until drop.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
 #[cfg(windows)]
 impl Drop for ProbeJob {
     fn drop(&mut self) {
@@ -1125,6 +1383,20 @@ impl Drop for ProbeJob {
 #[cfg(windows)]
 pub fn spawn_probe(
     command: &mut std::process::Command,
+) -> io::Result<(std::process::Child, ProbeJob)> {
+    spawn_in_job(
+        command,
+        windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    )
+}
+
+/// Start `command` suspended in a new private job with `limit_flags`, then
+/// let it run, so everything it starts is in the job from its first
+/// instruction.
+#[cfg(windows)]
+pub fn spawn_in_job(
+    command: &mut std::process::Command,
+    limit_flags: u32,
 ) -> io::Result<(std::process::Child, ProbeJob)> {
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use windows_sys::Win32::{
@@ -1138,7 +1410,7 @@ pub fn spawn_probe(
         }
         let job = ProbeJob(job);
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags = limit_flags;
         if SetInformationJobObject(
             job.0,
             JobObjectExtendedLimitInformation,
@@ -1149,7 +1421,7 @@ pub fn spawn_probe(
             return Err(io::Error::last_os_error());
         }
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-        let mut child = command.spawn()?;
+        let mut child = prismattyc_process::spawn(command)?;
         if AssignProcessToJobObject(job.0, child.as_raw_handle()) == 0 {
             let error = io::Error::last_os_error();
             let _ = child.kill();
@@ -1158,7 +1430,9 @@ pub fn spawn_probe(
         }
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            job.terminate();
+            return Err(error);
         }
         let mut entry: THREADENTRY32 = std::mem::zeroed();
         entry.dwSize = std::mem::size_of_val(&entry) as u32;
@@ -1180,6 +1454,7 @@ pub fn spawn_probe(
         }
         CloseHandle(snapshot);
         if !resumed {
+            job.terminate();
             return Err(io::Error::other("could not resume version probe"));
         }
         Ok((child, job))
@@ -1531,5 +1806,64 @@ mod console_flags {
         );
         assert_eq!(super::choose_windows_shell(None, Some("")), "cmd.exe");
         assert_eq!(super::choose_windows_shell(None, Some("  ")), "cmd.exe");
+    }
+}
+
+#[cfg(test)]
+mod first_pane_dir_tests {
+    use super::first_pane_dir;
+    use std::path::PathBuf;
+
+    /// A fresh install layout: `<root>/Prismattyc/bin/pmuxd`, a home folder
+    /// and a project folder, all real directories.
+    fn layout(name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("pmux-first-pane-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("Prismattyc");
+        let bin = install.join("bin");
+        let home = root.join("home");
+        let project = root.join("project");
+        for dir in [&bin, &home, &project] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        (
+            bin.join(super::executable_name("pmuxd")),
+            home,
+            project,
+            root,
+        )
+    }
+
+    #[test]
+    fn started_in_the_executable_folder_the_first_pane_starts_at_home() {
+        let (exe, home, _, root) = layout("bin");
+        let bin = exe.parent().unwrap().to_path_buf();
+        assert_eq!(first_pane_dir(bin, &exe, Some(home.clone())), home);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn started_in_the_install_folder_the_first_pane_starts_at_home() {
+        let (exe, home, _, root) = layout("install");
+        let install = exe.parent().unwrap().parent().unwrap().to_path_buf();
+        assert_eq!(first_pane_dir(install, &exe, Some(home.clone())), home);
+        // The same folder spelled another way still counts.
+        let spelled = exe.parent().unwrap().join("..");
+        assert_eq!(first_pane_dir(spelled, &exe, Some(home.clone())), home);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn started_anywhere_else_the_first_pane_keeps_that_folder() {
+        let (exe, home, project, root) = layout("project");
+        assert_eq!(
+            first_pane_dir(project.clone(), &exe, Some(home.clone())),
+            project
+        );
+        // Without a home folder the launch folder is the only choice.
+        let bin = exe.parent().unwrap().to_path_buf();
+        assert_eq!(first_pane_dir(bin.clone(), &exe, None), bin);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

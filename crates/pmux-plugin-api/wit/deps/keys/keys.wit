@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MIT
+
+package pmux:keys@1.0.0;
+
+/// The user's keymap for a plug-in's own key actions.
+interface actions {
+    use pmux:view/frame@2.0.0.{key};
+
+    /// The action `key` triggers in view `view` (the id its view events
+    /// carry) under the user's keymap: the defaults the manifest gives the
+    /// view's key actions, as the user rebinds them under
+    /// [key_contexts."plugin.<plug-in id>.<view>"]. None when no action
+    /// matches; the view then handles the key itself, as before.
+    action-for: func(view: u64, key: key) -> option<string>;
+}
+
+/// The chords the user's keymap binds to a plug-in view's own key actions,
+/// so the view can show them in its hints.
+interface bindings {
+    /// One key action and the chords bound to it, in the keymap's config
+    /// syntax: "q", "shift+g", "ctrl+c", "escape". `rebound` says the user's
+    /// [key_contexts] entry replaces the manifest's defaults for it; an
+    /// action the user unbound has no chords.
+    record binding {
+        action: string,
+        chords: list<string>,
+        rebound: bool,
+    }
+
+    /// The bindings of every key action the manifest gives view `view` (the
+    /// id its view events carry), in manifest order. None when the view has
+    /// no key actions. A config the host cannot read, or one the keymap
+    /// refuses for this view, gives every action no chords, matching
+    /// actions.action-for, which then gives no action either.
+    chords: func(view: u64) -> option<list<binding>>;
+}

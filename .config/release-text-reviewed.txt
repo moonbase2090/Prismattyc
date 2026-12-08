@@ -1,0 +1,44 @@
+# Release text lines reviewed as ordinary product text that a private denylist
+# term also matches. One entry per line: the full SHA-256 of the line's exact
+# text (without a trailing carriage return), then the file it was reviewed in,
+# for reference only. An entry covers that text in any scanned file, so a
+# reviewed changelog line also passes in the generated release notes.
+# scripts/check-release-text.sh lets these lines pass the denylist only;
+# editing a line makes it fail again.
+# Add an entry from scripts/check-release-text.sh --root . --review-hashes after
+# reading the line it names.
+072fe0ffbd6c8e82ceb25b41ac02889f85343aef158876950ae590d5fb899978  CHANGELOG.md
+19ac8c0f7c599a6a3ab7f4efd57bbb9840f2930bc96c27d1582cd94bbd431ccb  CHANGELOG.md
+95231e0a1c8d2e6c581beec9796432e87fe5209fbe44b02c80671d38d81561bd  CHANGELOG.md
+a9336ddc0a06518bbe4b1807afb97c4d5b9f9d0809f43bc5faa1c3dc68c9e61a  CHANGELOG.md
+cb05b43833a1654907665d21522397201fe2e5d46099e1a2b3a661be0403c8ce  CHANGELOG.md
+d19b7b4c19f2061fba0add8e07eb27418786a3ccfad7120abbd8c8a391d3a625  CHANGELOG.md
+05a823710d6da98fa3f994fd4c82c43889d8a2c19945fe5ce087a2b219613d2e  README.md
+3330f000ae375c3ed0cdd67c6c73f36ce752eb8a9a3e06cefd4a69951bcde704  docs/agent-activity-feed.md
+0e10a6b70781e85d18a582aa736c71989f48eb61c4dead01b44b5b3fae1bfdaa  docs/mux-cli.md
+270d9d3febc9160633e167f526ee7eeea9583c15e7e9b87534ba31e7faf34760  docs/mux-cli.md
+2755205a4bb3da7316db6f9dbb75bf6f96d47c0e4d7892c01aa7fbbc67722ad8  docs/mux-cli.md
+2c82ca53ac1b96be5762f55dfc219aaab08bc024d1e3ee5b51ceba5db6556a01  docs/mux-cli.md
+2fc04b920bdeb30432cf0c3b00f0f434a64812d95dd5a8b27fa2536bedbd5763  docs/mux-cli.md
+30e934239006f901bc230bdf462db9296620c2a586a7e21ab7cc013f9f9e9498  docs/mux-cli.md
+3a3d9d3b42dbf0cec806d4fc54c3266d901de88ebc86cfefbec9f8000a842a27  docs/mux-cli.md
+54b6ee51b95967161e61df2735d537f145d3601a5208e95a4704e030b8609ffc  docs/mux-cli.md
+60d8ea43b4f49231c6e465306784e0f1a9eeba50f1acd207faf19850c11a3f28  docs/mux-cli.md
+79ac1b44c4b6c331bab9fb88090cf4fd9d1f66fa39641c61dab49cac2443f6e5  docs/mux-cli.md
+7a2a7f095b2bc4fdff0b2ccb7bd6de14b3a12d1bfed54b03ae6ac0984c120f03  docs/mux-cli.md
+8b85bea0e0553ccd54782dce0fd305ed1a7b2f8b7a9e55d107aaf8cc8a25f291  docs/mux-cli.md
+8db5bc33f4834ba27eeee4183214d5697651c81a787bd17ac8c623616b079cad  docs/mux-cli.md
+9e5bc0deb17f5f5dbe21d618b4a62e5e554a934fdc6bd7e5ea30d177f693537b  docs/mux-cli.md
+9fb21132b0fbef97a6ed1adc2d3e13ff8b322d5dbe3bb47da79bc86c03b12270  docs/mux-cli.md
+a11d89c53e69b920671ed39e73cfc5cc5eb36142f085e57c3ca8a06620ec0b28  docs/mux-cli.md
+b047a437e601e6b01af5784474a694f92f0210fdabbe1b41f3410894f19ef5dd  docs/mux-cli.md
+ce85e7c86474ade1bafad1dc9108e37de8ffcc95703a44b6b48c27096f573a51  docs/mux-cli.md
+e0bd791e23e0424586e501a9cadf66dc91db80ca2f108cbb35abfa2f0883051a  docs/mux-cli.md
+e469d012ed76110293ca7971c22442cda73c4d8d17a2a0396fba740cf256e6d7  docs/mux-cli.md
+edb44c8f0b2900a000bd7af6dade3ce9008ab45c823296618fcec05f2ae7365d  docs/mux-cli.md
+f022b0c5031e49ee776dc4f15834fd84de4f0355c09fd4f7165cba600984eb11  docs/mux-cli.md
+fb9217821e68b2fb4649c5988016b692392d1a296e646f5db28ff304390b1f94  docs/mux-cli.md
+1c397a54957ba582e8a319d840d664eb4744106ce15594cd783ea611c8e229dc  docs/pane-write-protocol.md
+8e2b5fec4ac31e78135c79be57ff43e4d8b8c756c1ce4c888885b1f3a61c1742  docs/pane-write-protocol.md
+ef8c036accbdc6ae4340fe5ad5e1e36bfb71a71d03c65e828dca9daa3a9b80c0  docs/pane-write-protocol.md
+717c7523f8d9d7bf9c39ef01ae101d18b917b9f163d0890930c383108a1e8d85  docs/release-notes-v0.2.28.md

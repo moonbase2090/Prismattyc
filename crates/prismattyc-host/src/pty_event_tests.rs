@@ -157,6 +157,7 @@ fn verify_bell_presentation(host: &mut HostState) {
         until: Instant::now() + Duration::from_secs(10),
         label: "old".to_string(),
         status: None,
+        opens_update: false,
     });
     run_printf(host, r"\007OK%d\n", 5);
     assert_eq!(toast_labels(host), vec![" bell "]);
@@ -255,6 +256,7 @@ fn verify_timers_and_hover(host: &mut HostState) {
         until: Instant::now() - Duration::from_secs(1),
         label: " bell ".to_string(),
         status: None,
+        opens_update: false,
     });
     host.title_notice = Some(LiveTitleNotice {
         tab: 0,
@@ -295,14 +297,11 @@ fn verify_timers_and_hover(host: &mut HostState) {
     host.mux
         .focused_mut()
         .emulator
-        .feed(b"\x1b[Hhttps://moonbase2090.com/");
-    host.hyperlink_hover.update(
-        host.mux.focused_id(),
-        host.mux.focused().emulator.screen(),
-        0,
-        0,
-        0,
-    );
+        // Erase the row first. An earlier printf can leave `OK%d` on it, and
+        // the hover reads through the cells that follow the URL.
+        .feed(b"\x1b[H\x1b[2Khttps://moonbase2090.com/");
+    host.hyperlink_hover
+        .update(host.mux.focused_id(), host.mux.focused().content(), 0, 0);
     assert_eq!(
         host.hyperlink_hover.url(),
         Some("https://moonbase2090.com/")

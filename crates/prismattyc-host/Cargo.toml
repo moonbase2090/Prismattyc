@@ -12,11 +12,16 @@ name = "prismattyc-host"
 path = "src/main.rs"
 
 [features]
-default = []
-# opt-in wgpu present. Softbuffer stays the default path.
-gpu = ["dep:wgpu", "dep:pollster"]
+default = ["gpu"]
+# GPU pane renderer. Softbuffer remains the fallback when no adapter is available.
+gpu = ["dep:prismattyc-gpu", "dep:wgpu", "dep:pollster"]
+# Enables the software wgpu backend used by the adapter enumeration test.
+noop = ["gpu", "wgpu/noop"]
+# Test only, never in a release: see prismattyc-mux's feature of this name.
+test-next-generation = ["prismattyc-mux/test-next-generation"]
 
 [dependencies]
+prismattyc-process = { path = "../prismattyc-process" }
 schemars = { version = "1", features = ["derive"] }
 anyhow.workspace = true
 mutants = "0.0.3"
@@ -27,9 +32,11 @@ graphite-core = { git = "https://github.com/moonbase2090/graphite", rev = "2a59b
 portable-pty.workspace = true
 prismattyc-core = { path = "../prismattyc-core" }
 prismattyc-emulator = { path = "../prismattyc-emulator" }
+prismattyc-keys = { path = "../prismattyc-keys" }
 prismattyc-mux = { path = "../prismattyc-mux" }
 prismattyc-protocol = { path = "../prismattyc-protocol" }
 prismattyc-render = { path = "../prismattyc-render" }
+prismattyc-gpu = { path = "../prismattyc-gpu", optional = true }
 png = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -55,7 +62,10 @@ arboard = { version = "3.6", default-features = false, features = [
     "image-data",
     "wayland-data-control",
 ] }
-# PT-118: native Wayland alpha present (wl_shm ARGB8888 on the winit
+# Checks for the Wayland data-control clipboard before arboard would fall
+# back to X11; the same version arboard uses.
+wl-clipboard-rs = "0.9"
+# Native Wayland alpha present (wl_shm ARGB8888 on the winit
 # surface). Versions must stay in lockstep with winit's Wayland stack so the
 # guest backend wraps the same libwayland connection.
 rustix = { version = "1.1", features = ["event", "fs"] }
@@ -68,6 +78,11 @@ yeslogic-fontconfig-sys = { version = "6", features = ["dlopen"] }
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 arboard = "3.6"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+sha2 = "0.10.9"
+unicode-segmentation = "1.13.3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
 objc2-io-surface = { version = "0.3.2", default-features = false, features = [
@@ -77,6 +92,7 @@ objc2-io-surface = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSApplication",
+    "NSAccessibility",
     "NSAlert",
     "NSBox",
     "NSButton",
@@ -94,6 +110,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSView",
     "NSVisualEffectView",
     "NSWindow",
+    "NSWorkspace",
     "objc2-core-foundation",
     "objc2-quartz-core",
 ] }
@@ -127,4 +144,4 @@ rustix = { version = "1.1", features = ["process"] }
 x11rb = "=0.13.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

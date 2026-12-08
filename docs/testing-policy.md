@@ -28,7 +28,7 @@ not `/tmp`, otherwise
 Do not use `/tmp/prismattyc-la`. Docker creates that bind as
 `root:root` mode 755, and the runner uid cannot write `owner`.
 Acquire creates the lock dir mode 1777 when it can. If the dir is
-not writable, acquire fails with a PT-305 message. It does not raise
+not writable, acquire fails with a message that names the lock. It does not raise
 a raw `PermissionError`.
 Only the process that received the owner token may release the lock.
 A second process in the same job, or another job on the same host,
@@ -46,6 +46,7 @@ Unit tests use a temp lock dir and do not append tokens to
 | Box e2e caption | `walkthrough-caption-e2e` | `tests/native/walkthrough-caption-e2e.sh` in the native test container; X11; double-click `[show me]` advances one step and does not skip; never skip the job |
 | Box e2e Wayland | `spaces-e2e-wayland` | `tests/native/spaces-e2e-wayland.sh`; weston headless `--socket=pt290-wayland`; native `wl_shm` ARGB8888 |
 | Render bench | `render-bench` | `tests/native/render-bench.sh` in the native test container; per-frame cells max/mean; archive under `build/render-bench/<version>` |
+| Test rules | `check` | `scripts/check-test-rules.py`: fixed sleeps in test code stay at or below the pinned per-file counts; no nextest retries; nextest kill timeouts only go down |
 CRAP and mutation are not merge gates. A new test must be able to fail:
 break the code it covers and watch it go red, and say so in the PR. The
 proof in the PR (commands run and their output, or a screenshot from a
@@ -53,6 +54,37 @@ clean VM of the relevant OS) and the end-to-end flows carry the weight.
 [Mutation testing](mutation-testing.md) describes a manual pass for
 critical crates; it is an aid, not a gate. Scorecard still reports CRAP as
 advice.
+
+## Fixed sleeps and retries
+
+Tests wait for the operation or a signal it emits, not for a fixed time.
+Advance time with a fake or paused clock. A test that fails now and then
+is fixed, not retried: CI and nextest config set no test retries, and
+nextest kill timeouts (`slow-timeout` with `terminate-after`) only go down.
+
+`scripts/check-test-rules.py` enforces this in the `check` job. It counts
+fixed sleeps (`thread::sleep`, `tokio::time::sleep` and similar) in test
+code: files under a `tests/` directory, items behind a `cfg` that needs
+`test`, `#[test]` functions, and module files declared from test code.
+`.config/test-rules-baseline.toml` pins the existing count per file and
+each nextest kill timeout. The check fails when a number goes up or a new
+entry appears. It also fails when a number goes down, until you lower the
+baseline:
+
+```sh
+python3 scripts/check-test-rules.py --write
+```
+
+`--write` only lowers the baseline. It refuses when a count went up.
+
+A fixture child process that sleeps to stay alive is the one exception.
+Mark the sleep with a `keep-alive:` comment that gives the reason, on the
+same line or on its own line just above:
+
+```rust
+// keep-alive: the parent test kills this child when it is done
+std::thread::sleep(Duration::from_secs(60));
+```
 
 ## Validate new work incrementally
 
@@ -65,7 +97,7 @@ new failure or a shared-code change justifies it.
 ## Run Local Actions in stages
 
 Use `scripts/la-staged-pr.sh` on the 32 GiB host. The stages are
-`light` and `e2e`. `phase3-rich` stays in
+`light` and `e2e`. `phase3-transport` stays in
 `ci.yml` for hand and nightly runs. It is not a required light-stage
 job. `local-actions run --job` returns when the job is queued
 (exit 0). That is not a pass. The script waits on
@@ -149,6 +181,9 @@ is nothing, the step is wrong.
 
 Linux host tests require `Xvfb` and the X11 client libraries that winit loads.
 On Debian or Ubuntu, run `./scripts/install-render-test-deps.sh` to install them.
+CI sets `APT_DEBS_DIR` to a cached directory so the script installs from saved
+`.deb` files and downloads only what that directory lacks; leave it unset to
+download as usual.
 On Arch Linux, install `xorg-server-xvfb`, `libxcursor`, `libxi`, `libxrandr`,
 and `libxkbcommon-x11`. A missing executable or library fails the test.
 
@@ -181,17 +216,17 @@ A failed or timed-out baseline must fail the gate. Choose a suite timeout from
 an observed baseline; the duration of the focused window test does not measure
 the full host suite.
 
-## Present backends (PT-290)
+## Present backends
 
 The owner runs KDE Wayland (KWin). The native test container has two e2e jobs on one
 image:
 
 | Job | Present path | What it proves | What it does not prove |
 | --- | --- | --- | --- |
-| `spaces-e2e` | X11 softbuffer via Xvfb + Openbox | X11 layout, xdotool steps, PT-243 partial raster | Native `wl_shm` |
-| `walkthrough-caption-e2e` | X11 softbuffer via Xvfb + Openbox | Double-click `[show me]` advances the caption by one step and does not skip (PT-295 / PT-297) | Native `wl_shm` |
+| `spaces-e2e` | X11 softbuffer via Xvfb + Openbox | X11 layout, xdotool steps, partial raster | Native `wl_shm` |
+| `walkthrough-caption-e2e` | X11 softbuffer via Xvfb + Openbox | Double-click `[show me]` advances the caption by one step and does not skip | Native `wl_shm` |
 | `spaces-e2e-wayland` run 1 | weston headless `--socket=pt290-wayland`, `window_opacity = 0.95`, host `wl_shm` ARGB8888 | `wl_shm`, buffer rotation, and our damage handling against a conforming compositor | KWin buffer-release timing |
-| `spaces-e2e-wayland` run 2 | same weston socket, `window_opacity = 1.0`, `window_blur = false`, host softbuffer | Opaque native Wayland does not take `wl_shm`; splash pixels are gone across two presents after dismiss and type (PT-294) | KWin buffer-release timing |
+| `spaces-e2e-wayland` run 2 | same weston socket, `window_opacity = 1.0`, `window_blur = false`, host softbuffer | Opaque native Wayland does not take `wl_shm`; splash pixels are gone across two presents after dismiss and type | KWin buffer-release timing |
 
 Do not treat the Wayland job as owner-KWin equivalence. Buffer-release
 timing and how long a compositor holds a buffer are what buffer-age
@@ -199,7 +234,7 @@ code depends on. A KWin-specific difference is the class that job
 cannot catch. The owner machine is the final check for that class.
 
 The job uses weston headless `--socket=pt290-wayland`. That is the
-socket this job creates. No `--privileged` (PT-278).
+socket this job creates. No `--privileged`.
 
 ### Env contracts
 
@@ -244,7 +279,7 @@ present1 and present2 are distinct presents. Splash signature pixels are SPECTRU
 so the job sets `PRISMATTYC_E2E_DISMISS_SPLASH_MS` (off by default).
 After N ms the host feeds one Enter through `dispatch_splash_key`,
 the same function `WindowEvent::KeyboardInput` uses, which calls
-`splash::key_action`. Typed text goes through `pmux send` (PT-126)
+`splash::key_action`. Typed text goes through `pmux send`
 into the real session PTY. X11 `spaces-e2e` still uses xdotool. Do
 not wait on grim or weston-screenshooter. Do not skip.
 

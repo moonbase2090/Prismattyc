@@ -40,6 +40,25 @@ impl Section {
         Self::Keybindings,
         Self::Advanced,
     ];
+    pub fn chip_labels() -> &'static [&'static str] {
+        &[
+            "Appearance",
+            "Fonts",
+            "Layout",
+            "Spaces",
+            "Input",
+            "Notifications",
+            "Startup",
+            "Accessibility",
+            "Colors",
+            "Remote",
+            "Mux",
+            "Plug-ins",
+            "Keybindings",
+            "Advanced",
+        ]
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
@@ -129,6 +148,21 @@ fn choice(key: &str) -> Kind {
     assert!(!values.is_empty(), "finite serde choice for {key}");
     Kind::Choice(values)
 }
+fn config_key_choice(key: &str) -> Kind {
+    let range = CONFIG_KEYS
+        .iter()
+        .find(|meta| meta.name == key)
+        .expect("CONFIG_KEYS entry for choice")
+        .range;
+    let values: Vec<String> = range
+        .split('|')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert!(!values.is_empty(), "CONFIG_KEYS choice values for {key}");
+    Kind::Choice(values)
+}
 fn row(section: Section, key: &str, kind: Kind) -> Control {
     let meta = CONFIG_KEYS.iter().find(|meta| meta.name == key);
     let mux_meta = key.strip_prefix("mux.").and_then(|name| {
@@ -154,7 +188,8 @@ fn row(section: Section, key: &str, kind: Kind) -> Control {
             prismattyc_mux::MuxKeyKind::Bool(v) => Some(v.into()),
             prismattyc_mux::MuxKeyKind::String(v) => Some(v.into()),
             prismattyc_mux::MuxKeyKind::CommentedPath(_)
-            | prismattyc_mux::MuxKeyKind::CommentedString(_) => None,
+            | prismattyc_mux::MuxKeyKind::CommentedString(_)
+            | prismattyc_mux::MuxKeyKind::CommentedValue(_) => None,
         })
     });
     let title = key.rsplit('.').next().unwrap_or(key).replace('_', " ");
@@ -178,7 +213,7 @@ fn row(section: Section, key: &str, kind: Kind) -> Control {
 }
 fn timing(key: &str) -> &'static str {
     match key {
-        "macos_present" | "async_file_writes" | "snapshot_client" | "a11y.os_tree" => {
+        "renderer" | "macos_present" | "async_file_writes" | "snapshot_client" | "a11y.os_tree" => {
             "Next host launch"
         }
         "panes" | "splash" | "space_startup" => "Next startup",
@@ -200,6 +235,9 @@ fn timing(key: &str) -> &'static str {
             "Live after config reload"
         }
         "mux.shell" => "Next shell selection",
+        "mux.resume_trusted" | "mux.resume_allow_elevated" => "Next pmux server start",
+        "mux.live_update" => "Next Save and restart",
+        "mux.pty_holder" => "Next new pane",
         "window_opacity" | "chrome_opacity" => {
             "Live with alpha support; opaque non-macOS windows may need restart"
         }
@@ -214,7 +252,7 @@ fn timing(key: &str) -> &'static str {
 
 pub(super) fn catalog() -> Vec<Control> {
     let mut rows = vec![
-        row(Section::Appearance, "settings_panel", Kind::Bool),
+        row(Section::Advanced, "settings_panel", Kind::Bool),
         row(Section::Appearance, "tab_strip", choice("tab_strip")),
         row(Section::Input, "link_click", choice("link_click")),
         row(Section::Input, "async_paste", Kind::Bool),
@@ -226,7 +264,12 @@ pub(super) fn catalog() -> Vec<Control> {
         row(Section::Layout, "sidebar_collapsed", Kind::Bool),
         row(Section::Layout, "sidebar_harness_icons", Kind::Bool),
         row(Section::Advanced, "render_timer", choice("render_timer")),
-        row(Section::Advanced, "macos_present", Kind::Text),
+        row(Section::Advanced, "renderer", choice("renderer")),
+        row(
+            Section::Advanced,
+            "macos_present",
+            config_key_choice("macos_present"),
+        ),
         row(
             Section::Advanced,
             "pty_drain_budget_ms",
@@ -279,7 +322,7 @@ pub(super) fn catalog() -> Vec<Control> {
         row(Section::Spaces, "restore_blank_terminals", Kind::Bool),
         row(Section::Input, "alt_screen_scrollback", Kind::Bool),
         row(Section::Spaces, "space_rail_pane_names", Kind::Bool),
-        row(Section::Spaces, "space_autosave", Kind::Bool),
+        row(Section::Advanced, "space_autosave", Kind::Bool),
         row(Section::Spaces, "session_naming", choice("session_naming")),
         row(Section::Spaces, "space_startup", choice("space_startup")),
         row(Section::Notifications, "visual_bell", Kind::Bool),
@@ -381,6 +424,10 @@ pub(super) fn catalog() -> Vec<Control> {
         ),
         row(Section::Mux, "mux.activity_webhook_url", Kind::Text),
         row(Section::Mux, "mux.activity_webhook_secret_file", Kind::Text),
+        row(Section::Mux, "mux.resume_trusted", Kind::Strings),
+        row(Section::Mux, "mux.resume_allow_elevated", Kind::Bool),
+        row(Section::Mux, "mux.live_update", Kind::Bool),
+        row(Section::Mux, "mux.pty_holder", Kind::Bool),
     ];
     for row in &mut rows {
         if matches!(row.kind, Kind::Pair) {
@@ -418,7 +465,7 @@ pub(super) fn catalog() -> Vec<Control> {
             &format!("keys.{}", action.name()),
             Kind::Binding(action),
         );
-        control.label = action.name().replace('_', " ");
+        control.label = action.title();
         control.help = action.describe();
         rows.push(control);
     }

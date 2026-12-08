@@ -3,6 +3,10 @@
 mod local;
 pub(crate) use local::Recipe as LocalRecipe;
 
+#[cfg(all(test, native_transport))]
+#[path = "mux_native_tests.rs"]
+mod native_tests;
+
 use crate::space_rail::RailSide;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -17,13 +21,17 @@ use prismattyc_core::{Cursor, GridDamage, Selection};
 use prismattyc_emulator::{CursorShape, Emulator, PlacedImage, PtySession};
 use prismattyc_mux::{
     apply_arrangement, even_horizontal_row, even_two_row_grid, even_vertical_column,
-    layout_to_rects, Arrangement, Axis, CellRect, ClientView, Domain, PaneId, PaneLayout,
-    SessionId, SizeOwner, WindowId, DEFAULT_MIN_COLS, DEFAULT_MIN_ROWS,
+    layout_to_rects, rects_with_float, Arrangement, Axis, CellRect, ClientView, Domain, PaneId,
+    PaneLayout, SavedFloat, SavedFloats, SessionId, SizeOwner, WindowId, DEFAULT_MIN_COLS,
+    DEFAULT_MIN_ROWS,
 };
-use prismattyc_protocol::{InputModifiers, PointerPhase, ViewerId};
+use prismattyc_protocol::ViewerId;
 
 use crate::attach_log::{self, LogMessage};
-use crate::rich::{self, CapabilityGrant, ChildWrite, RichSession};
+pub(crate) use crate::capability::Experimental;
+#[cfg(native_transport)]
+use crate::capability::QueryReply;
+use crate::capability::{self, CapabilityGrant, ChildWrite};
 
 const FROM_PTY_CAP: usize = 64;
 const TO_CHILD_CAP: usize = 32;
@@ -227,7 +235,7 @@ pub(crate) struct HostGeom {
     pub top_chrome_px: usize,
     /// Pane arrangement header below the tab strip.
     pub pane_header_px: usize,
-    /// Right gutter reserved for the host scrollbar (PT-80). Subtracted from
+    /// Right gutter reserved for the host scrollbar. Subtracted from
     /// the content box before PTY cols. Zero when `inner_pad` already fits
     /// `SCROLLBAR_GUTTER_PX` (the bar sits in the right padding).
     pub scrollbar_gutter_px: usize,
@@ -237,7 +245,7 @@ pub(crate) struct HostGeom {
     pub slack_x: usize,
     /// Vertical counterpart of [`Self::slack_x`].
     pub slack_y: usize,
-    /// Spaces rail edge (PT-91). `Off` reserves nothing.
+    /// Spaces rail edge. `Off` reserves nothing.
     pub rail_side: RailSide,
     /// Reserved thickness of the spaces rail: a row height on the bottom or
     /// top edge, `rail_chip_cols` cells on the left or right edge.
@@ -301,7 +309,7 @@ pub(crate) fn scrollbar_gutter_for(inner_pad: usize) -> usize {
     }
 }
 
-/// Palette / `[keys]` retile of the current tab's existing panes (PT-70).
+/// Palette / `[keys]` retile of the current tab's existing panes.
 /// None of these spawn or close a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayoutPreset {
@@ -362,7 +370,7 @@ pub(crate) enum ArrangeOutcome {
     Unchanged,
 }
 
-/// Attach pane after its child exited (PT-68).
+/// Attach pane after its child exited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Placeholder {
     pub reason: String,
@@ -389,30 +397,30 @@ pub(crate) struct TabInfo {
     pub unseen: bool,
     pub active: bool,
     pub attention: bool,
-    /// The client-local zoom (PT-57) hides this tab's other panes.
+    /// The client-local zoom hides this tab's other panes.
     pub zoomed: bool,
     /// Pane handles ([`pane_handle_w`] wide) at the left of the chip when the tab has
-    /// more than one pane (PT-69). Zero means the chip is the only handle.
+    /// more than one pane. Zero means the chip is the only handle.
     pub handles: usize,
     /// Handle index for the focused pane, when this tab has pane handles.
     pub focused_handle: Option<usize>,
-    /// Hover label per handle (PT-148/PT-160): the pane title, else the
+    /// Hover label per handle: the pane title, else the
     /// attach name, else the attach session, else `pane N`. Same length as
     /// `handles`.
     pub handle_titles: Vec<String>,
     /// Per-handle live output (`is_active()`). Same length as `handles`.
     pub handle_active: Vec<bool>,
-    /// Focused pane OSC title when set (PT-148 / PT-190). Single-pane tabs
+    /// Focused pane OSC title when set. Single-pane tabs
     /// always carry it; selected multi-pane tabs carry the focused pane.
     pub pane_title: Option<String>,
     pub git_label: Option<String>,
 }
 
-/// Normalise an OSC 0/2 title into a pane title (PT-148). pmux-attach sends
+/// Normalise an OSC 0/2 title into a pane title. pmux-attach sends
 /// `pmux: NAME` when nothing is set and appends ` — N mail` while letters
 /// wait; both are chrome, not a title.
 /// Whether an OSC title replaces the pane's current title: never while the
-/// user's rename is pinned, else only when it differs (PT-221).
+/// user's rename is pinned, else only when it differs.
 pub(crate) fn accept_osc_title(
     pinned: bool,
     current: &Option<String>,
@@ -453,7 +461,7 @@ pub(crate) fn pane_drop_swap_target(
     }
 }
 
-/// Hit in the tab strip (PT-69).
+/// Hit in the tab strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StripHit {
     /// Tab chip body, or its close glyph.
@@ -472,9 +480,11 @@ pub(crate) enum StripHit {
     NewTab,
     /// Graphite: the `Run a command` field.
     Command,
+    /// Graphite: the Settings gear button beside `Run a command`.
+    Settings,
 }
 
-/// One draggable gap between the two halves of a split (PT-133).
+/// One draggable gap between the two halves of a split.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Divider {
     /// Path from the window's root: `false` = first child, `true` = second.
@@ -768,7 +778,99 @@ enum Backing {
     Log(attach_log::LogPane),
 }
 
-/// Marker inherited by nested `pmux-attach` (PT-208). Attach suppresses the
+#[derive(Clone, Copy)]
+enum PtyRoute {
+    DirectLocal,
+    Forwarded,
+}
+
+#[cfg(native_transport)]
+struct NativeFlow<'a> {
+    owner: &'a mut crate::native::launch::BoundNative,
+    session: &'a PtySession,
+    columns: usize,
+    rows: &'a mut usize,
+    outer_rows: usize,
+    cell_width: usize,
+    cell_height: usize,
+    now: Instant,
+}
+
+#[cfg(native_transport)]
+impl capability::CapabilityHost for NativeFlow<'_> {
+    fn before_bytes(&mut self, _emulator: &Emulator) -> bool {
+        self.owner.authority.pty_bytes(self.now).unwrap_or(true)
+    }
+
+    fn capability_reply(
+        &mut self,
+        query: prismattyc_protocol::CapabilityQuery,
+        emulator: &mut Emulator,
+        to_child: &mpsc::SyncSender<ChildWrite>,
+    ) -> QueryReply {
+        use crate::native::{authority::Geometry, profile};
+        if query.max_version.major != 0
+            || query.max_version.minor < 4
+            || !self.owner.authority.available()
+        {
+            return QueryReply::Pass;
+        }
+        let geometry = (|| {
+            Geometry::new(
+                self.columns.try_into().ok()?,
+                self.outer_rows.try_into().ok()?,
+                self.cell_width.try_into().ok()?,
+                self.cell_height.try_into().ok()?,
+            )
+        })();
+        let Some(geometry) = geometry else {
+            self.owner.authority.close();
+            return QueryReply::Pass;
+        };
+        let now = self.now;
+        if self.owner.authority.geometry() != geometry
+            && self.owner.authority.resize(geometry, now).is_err()
+        {
+            return QueryReply::Pass;
+        }
+        if *self.rows != self.outer_rows {
+            if self
+                .session
+                .resize(pty_size(
+                    self.columns,
+                    self.outer_rows,
+                    self.cell_width,
+                    self.cell_height,
+                ))
+                .is_err()
+            {
+                self.owner.authority.close();
+                return QueryReply::Pass;
+            }
+            emulator.resize(self.columns, self.outer_rows);
+            *self.rows = self.outer_rows;
+        }
+        let id = std::num::NonZeroU32::new(query.request_id.get()).unwrap();
+        let offer = match self.owner.authority.prepare_offer(id, now) {
+            Ok(offer) => offer,
+            Err(_) => {
+                self.owner.authority.close();
+                return QueryReply::Pass;
+            }
+        };
+        let Some(bytes) = profile::encode_reply(&offer) else {
+            self.owner.authority.close();
+            return QueryReply::Pass;
+        };
+        let message = ChildWrite::capability(bytes, CapabilityGrant::Native(offer.receipt));
+        if to_child.try_send(message).is_err() {
+            let _ = self.owner.authority.pty_bytes(now);
+        }
+        QueryReply::Answered
+    }
+}
+
+/// Marker inherited by nested `pmux-attach`. Attach suppresses the
 /// space/session identity overlay when this is set; the host rail and tab
 /// title already show those names.
 fn host_pane_env() -> BTreeMap<String, String> {
@@ -807,7 +909,7 @@ impl AttachPlan {
 }
 
 /// Resolve a `pmux attach --session-id ID` spawn to a pane-log plan, unless
-/// `PRISMATTYC_ATTACH_PTY=1` asks for the pre-PT-111 nested child.
+/// `PRISMATTYC_ATTACH_PTY=1` asks for the older nested child.
 fn attach_plan(
     program: &str,
     child_args: &[String],
@@ -843,7 +945,7 @@ fn attach_plan(
 }
 
 /// Resolve a `pmux attach --session-id ID` spawn to a live pane log, unless
-/// `PRISMATTYC_ATTACH_PTY=1` asks for the pre-PT-111 nested child.
+/// `PRISMATTYC_ATTACH_PTY=1` asks for the older nested child.
 fn log_backed_attach(
     program: &str,
     child_args: &[String],
@@ -868,12 +970,12 @@ fn log_backed_attach(
 fn new_emulator(
     cols: usize,
     rows: usize,
-    experimental_rich: bool,
+    experimental: Experimental,
     alt_screen_scrollback: bool,
     cell_w: usize,
     cell_h: usize,
 ) -> Emulator {
-    let mut emulator = if experimental_rich {
+    let mut emulator = if experimental.collects_apc() {
         Emulator::new_experimental(cols, rows, MAX_SCROLLBACK)
     } else {
         Emulator::new(cols, rows, MAX_SCROLLBACK)
@@ -940,7 +1042,7 @@ fn start_connect(
 
 /// One leaf's independent PTY/emulator and client-local view state.
 ///
-/// Two backings (PT-111). A **PTY pane** owns `session` and reads bytes off
+/// Two backings. A **PTY pane** owns `session` and reads bytes off
 /// `from_pty_rx`. A **log-backed pane** owns `log` instead: it subscribes to
 /// a pmuxd pane event log and feeds the same emulator, so an attached mux
 /// session no longer costs a nested `pmux attach` child and a second
@@ -948,13 +1050,17 @@ fn start_connect(
 pub(crate) struct PaneRuntime {
     pub(crate) emulator: Emulator,
     session: Option<PtySession>,
+    #[cfg(native_transport)]
+    native: Option<crate::native::launch::BoundNative>,
+    #[cfg(native_transport)]
+    last_native_damage: Option<crate::native::frame::FrameContext>,
     from_pty_rx: Option<mpsc::Receiver<std::io::Result<Vec<u8>>>>,
     /// Set on a log-backed attach pane. Mutually exclusive with `session`.
     log: Option<attach_log::LogPane>,
     pending_log_batch: Option<PendingLogBatch>,
     /// Last ordered state snapshot accepted from the attach reader.
     restore_state_seq: Option<u64>,
-    /// Exit text from a log `Exited` event, for the PT-68 placeholder.
+    /// Exit text from a log `Exited` event, for the gone-pane placeholder.
     log_exit_reason: Option<String>,
     /// Toast after a log-backed writer dies. Pane stays read-only.
     log_write_notice: Option<String>,
@@ -965,15 +1071,15 @@ pub(crate) struct PaneRuntime {
     policy_frames: usize,
     pub(crate) to_child_tx: mpsc::SyncSender<ChildWrite>,
     grant_rx: mpsc::Receiver<CapabilityGrant>,
-    pub(crate) rich: RichSession,
-    rich_viewer_id: ViewerId,
-    experimental_rich: bool,
+    view_id: ViewerId,
+    experimental: Experimental,
     /// Opt-in alternate-screen scrollback retention (B1 gate, default off).
     pub(crate) alt_screen_scrollback: bool,
     pub(crate) cols: usize,
-    /// Full pane content height before a rich workspace reservation.
+    /// Full pane content height.
     pub(crate) outer_rows: usize,
-    /// Current guest PTY height after subtracting a granted workspace.
+    /// Current guest PTY height. Equal to `outer_rows` once a resize has
+    /// been applied to the guest.
     pub(crate) rows: usize,
     pub(crate) selection: Selection,
     pub(crate) keyboard_select_mode: bool,
@@ -989,15 +1095,15 @@ pub(crate) struct PaneRuntime {
     /// lets attached-pane cleanup distinguish a successful exit from a
     /// failed one after `try_wait` has consumed the status.
     exit_status: Option<portable_pty::ExitStatus>,
-    /// Pane title from the child's OSC 0/2 (PT-148): a `pmux rename-pane`
+    /// Pane title from the child's OSC 0/2: a `pmux rename-pane`
     /// title or guest status relayed by pmux-attach, or a local shell's own
     /// title. Shown on the strip handle hover.
     pub(crate) title: Option<String>,
-    /// The user renamed this pane (PT-221). While set, OSC 0/2 titles from
+    /// The user renamed this pane. While set, OSC 0/2 titles from
     /// the child are ignored, like tmux `allow-rename off`; an empty rename
     /// clears it and the child's title shows again.
     pub(crate) title_pinned: bool,
-    /// Mux session this pane attached, if any (PT-68). Local shells are None.
+    /// Mux session this pane attached, if any. Local shells are None.
     attach_session: Option<String>,
     attach_name: Option<String>,
     /// Shown after an attach child exits; the layout slot stays.
@@ -1020,9 +1126,13 @@ pub(crate) struct PaneRuntime {
     visibility_storm: VisibilityStorm,
     /// Unfocused pane was streaming when focus left; badge once it goes quiet.
     finish_watch: bool,
+    /// Until then, content changes are the host's own doing (a resize it
+    /// asked for and the program's redraw, or the catch-up replay of an
+    /// attach), not new output: they do not badge the pane.
+    output_quiet_until: Option<Instant>,
     /// Latest agent-attention message for this pane until it is focused.
     pub(crate) attention: Option<String>,
-    /// Server-reported size owner for the chip (PT-202).
+    /// Server-reported size owner for the chip.
     pub(crate) size_owner: Option<SizeOwner>,
     /// Cell pixel size reported on the PTY (`ws_xpixel`/`ws_ypixel` are the
     /// full window in pixels = cols*cell_w, rows*cell_h). Zero used to make
@@ -1043,10 +1153,70 @@ struct PendingLogBatch {
 }
 
 impl PaneRuntime {
+    pub(crate) fn content(&self) -> crate::content::Content<'_> {
+        crate::content::Content::select(
+            self.emulator.screen(),
+            self.view_scroll,
+            #[cfg(native_transport)]
+            self.native
+                .as_ref()
+                .and_then(|native| native.authority.scene())
+                .map(Arc::as_ref),
+        )
+    }
+
+    pub(crate) fn selectable_content(
+        &mut self,
+    ) -> (crate::content::Content<'_>, &mut Selection, &mut usize) {
+        let content = crate::content::Content::select(
+            self.emulator.screen(),
+            self.view_scroll,
+            #[cfg(native_transport)]
+            self.native
+                .as_ref()
+                .and_then(|native| native.authority.scene())
+                .map(Arc::as_ref),
+        );
+        (content, &mut self.selection, &mut self.view_scroll)
+    }
+
+    #[cfg(native_transport)]
+    pub(crate) fn invalidate_native_paint(&mut self) {
+        self.last_native_damage = None;
+    }
+
+    pub(crate) fn native_diagnostics(&self) -> Option<serde_json::Value> {
+        #[cfg(native_transport)]
+        {
+            let native = self.native.as_ref()?;
+            let frame = native.authority.scene().map(|scene| scene.frame());
+            Some(serde_json::json!({
+                "available": native.authority.available(),
+                "worker_max_turn_us": native.authority.max_turn_us(),
+                "ui_poll_last_us": native.authority.ui_poll_last_us(),
+                "ui_poll_max_us": native.authority.ui_poll_max_us(),
+                "generation": native.authority.epoch().get(),
+                "child_pid": native.identity().pid(),
+                "child_birth": native.identity().birth(),
+                "installed_frame": frame.map(|frame| serde_json::json!({
+                    "sequence": frame.context.sequence.get(),
+                    "metrics": frame.context.metrics.get(),
+                    "columns": frame.context.columns,
+                    "rows": frame.context.rows,
+                    "placements": frame.placements.len(),
+                })),
+            }))
+        }
+        #[cfg(not(native_transport))]
+        {
+            None
+        }
+    }
+
     /// Minted for every runtime, including plain terminals. A replacement in
     /// the same pane slot must not inherit transient chrome from its predecessor.
     pub(crate) fn view_identity(&self) -> ViewerId {
-        self.rich_viewer_id
+        self.view_id
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1057,7 +1227,7 @@ impl PaneRuntime {
         cols: usize,
         rows: usize,
         cwd: Option<&Path>,
-        experimental_rich: bool,
+        experimental: Experimental,
         alt_screen_scrollback: bool,
         wake: Option<Wake>,
         cell_w: usize,
@@ -1076,7 +1246,7 @@ impl PaneRuntime {
                 grant_rx,
                 cols,
                 rows,
-                experimental_rich,
+                experimental,
                 alt_screen_scrollback,
                 cell_w,
                 cell_h,
@@ -1107,7 +1277,7 @@ impl PaneRuntime {
                     fallback,
                     cols,
                     rows,
-                    experimental_rich,
+                    experimental,
                     alt_screen_scrollback,
                     wake,
                     cell_w,
@@ -1115,7 +1285,7 @@ impl PaneRuntime {
                 );
             }
         }
-        // PT-111: `pmux attach --session-id ID` becomes a log subscription,
+        // `pmux attach --session-id ID` becomes a log subscription,
         // not a PTY child. Any failure here keeps the old nested child.
         if let Some(connection) = log_backed_attach(program, child_args, space_id)? {
             match Self::spawn_log_backed(
@@ -1123,7 +1293,7 @@ impl PaneRuntime {
                 connection,
                 cols,
                 rows,
-                experimental_rich,
+                experimental,
                 alt_screen_scrollback,
                 wake.clone(),
                 cell_w,
@@ -1143,15 +1313,27 @@ impl PaneRuntime {
             cols,
             rows,
             cwd,
-            experimental_rich,
+            experimental,
             alt_screen_scrollback,
             wake,
             cell_w,
             cell_h,
+            if attach_log::attach_target(program, child_args).is_some()
+                || matches!(
+                    Path::new(program)
+                        .file_name()
+                        .and_then(|name| name.to_str()),
+                    Some("ssh" | "mosh" | "rsh")
+                )
+            {
+                PtyRoute::Forwarded
+            } else {
+                PtyRoute::DirectLocal
+            },
         )
     }
 
-    /// A nested PTY child, the pre-PT-111 backing and the fallback when a log
+    /// A nested PTY child, the older backing and the fallback when a log
     /// connect fails.
     #[allow(clippy::too_many_arguments)]
     fn spawn_pty(
@@ -1161,11 +1343,12 @@ impl PaneRuntime {
         cols: usize,
         rows: usize,
         cwd: Option<&Path>,
-        experimental_rich: bool,
+        experimental: Experimental,
         alt_screen_scrollback: bool,
         wake: Option<Wake>,
         cell_w: usize,
         cell_h: usize,
+        route: PtyRoute,
     ) -> Result<Self> {
         #[cfg(all(test, windows))]
         let test_shell = (child_args.is_empty() && matches!(program, "/bin/sh" | "sh"))
@@ -1173,6 +1356,7 @@ impl PaneRuntime {
         #[cfg(all(test, windows))]
         let program = test_shell.as_deref().unwrap_or(program);
         let pty_size = pty_size(cols, rows, cell_w, cell_h);
+        #[cfg(not(native_transport))]
         let mut session =
             PtySession::spawn_config(program, child_args, cwd, &host_pane_env(), pty_size)
                 .with_context(|| {
@@ -1182,6 +1366,40 @@ impl PaneRuntime {
                             .unwrap_or_default()
                     )
                 })?;
+        #[cfg(not(native_transport))]
+        let _ = route;
+        #[cfg(native_transport)]
+        let (mut session, mut native) = {
+            let geometry = (|| {
+                if !experimental.native || !matches!(route, PtyRoute::DirectLocal) || wake.is_none()
+                {
+                    return None;
+                }
+                crate::native::authority::Geometry::new(
+                    cols.try_into().ok()?,
+                    rows.try_into().ok()?,
+                    cell_w.try_into().ok()?,
+                    cell_h.try_into().ok()?,
+                )
+            })();
+            let launched = crate::native::launch::spawn(
+                program,
+                child_args,
+                cwd,
+                &host_pane_env(),
+                pty_size,
+                geometry,
+            )
+            .with_context(|| format!("spawn {program:?} for pane {pane}"))?;
+            (launched.session, launched.native)
+        };
+        #[cfg(native_transport)]
+        if let (Some(owner), Some(wake)) = (&mut native, &wake) {
+            if owner.authority.set_wake(wake.clone()).is_err() {
+                owner.authority.close();
+                native = None;
+            }
+        }
         let mut child_writer = session.take_input_writer()?;
         let mut pty_reader = session.take_reader()?;
 
@@ -1189,11 +1407,15 @@ impl PaneRuntime {
         let (grant_tx, grant_rx) = mpsc::channel();
         let writer = crate::paste_job::PtyWriter::new(to_child_rx);
         let exit_writer = writer.clone();
+        let grant_wake = wake.clone();
         thread::Builder::new()
             .name(format!("prism-pane-{pane}-write"))
             .spawn(move || {
                 writer.run(&mut child_writer, |features| {
                     let _ = grant_tx.send(features);
+                    if let Some(wake) = &grant_wake {
+                        wake();
+                    }
                 });
             })?;
 
@@ -1246,7 +1468,7 @@ impl PaneRuntime {
                 }
             })?;
 
-        Self::assemble(
+        let runtime = Self::assemble(
             Backing::Pty {
                 session,
                 from_pty_rx,
@@ -1255,14 +1477,21 @@ impl PaneRuntime {
             grant_rx,
             cols,
             rows,
-            experimental_rich,
+            experimental,
             alt_screen_scrollback,
             cell_w,
             cell_h,
-        )
+        )?;
+        #[cfg(native_transport)]
+        let runtime = {
+            let mut runtime = runtime;
+            runtime.native = native;
+            runtime
+        };
+        Ok(runtime)
     }
 
-    /// Attach a pmuxd session by subscribing to its pane event log (PT-111).
+    /// Attach a pmuxd session by subscribing to its pane event log.
     /// No PTY child, one emulator, real scrollback.
     #[allow(clippy::too_many_arguments)]
     fn spawn_log_backed(
@@ -1270,14 +1499,14 @@ impl PaneRuntime {
         connection: attach_log::LogConnection,
         cols: usize,
         rows: usize,
-        experimental_rich: bool,
+        experimental: Experimental,
         alt_screen_scrollback: bool,
         wake: Option<Wake>,
         cell_w: usize,
         cell_h: usize,
     ) -> Result<Self> {
         let (to_child_tx, to_child_rx) = mpsc::sync_channel::<ChildWrite>(TO_CHILD_CAP);
-        // Capability grants come from a rich guest over its own PTY; a log
+        // Capability grants come from a native guest over its own PTY; a log
         // replica never sees one, so this end stays empty.
         let (_grant_tx, grant_rx) = mpsc::channel();
         let session_key = connection.session_key().to_string();
@@ -1293,7 +1522,7 @@ impl PaneRuntime {
             grant_rx,
             cols,
             rows,
-            experimental_rich,
+            experimental,
             alt_screen_scrollback,
             cell_w,
             cell_h,
@@ -1322,7 +1551,7 @@ impl PaneRuntime {
         fallback: PtyFallback,
         cols: usize,
         rows: usize,
-        experimental_rich: bool,
+        experimental: Experimental,
         alt_screen_scrollback: bool,
         wake: Option<Wake>,
         cell_w: usize,
@@ -1336,7 +1565,7 @@ impl PaneRuntime {
             grant_rx,
             cols,
             rows,
-            experimental_rich,
+            experimental,
             alt_screen_scrollback,
             cell_w,
             cell_h,
@@ -1461,11 +1690,12 @@ impl PaneRuntime {
             self.cols,
             self.outer_rows,
             fallback.cwd.as_deref(),
-            self.experimental_rich,
+            self.experimental,
             self.alt_screen_scrollback,
             wake,
             self.cell_w,
             self.cell_h,
+            PtyRoute::Forwarded,
         ) {
             Ok(mut pty) => {
                 // Keys accepted while "Connecting..." showed go to the child.
@@ -1567,16 +1797,20 @@ impl PaneRuntime {
                 wake,
             )
             .with_context(|| format!("subscribe pane for session {session_key}"))?;
+        #[cfg(native_transport)]
+        if let Some(mut native) = self.native.take() {
+            native.authority.close();
+        }
         self.emulator = new_emulator(
             self.cols,
             self.outer_rows,
-            self.experimental_rich,
+            self.experimental,
             self.alt_screen_scrollback,
             self.cell_w,
             self.cell_h,
         );
         self.log = Some(log);
-        self.rich = RichSession::default();
+        self.output_quiet_until = Some(Instant::now() + QUIET_GAP);
         self.restore_state_seq = None;
         self.log_exit_reason = None;
         self.log_write_notice = None;
@@ -1601,7 +1835,7 @@ impl PaneRuntime {
         grant_rx: mpsc::Receiver<CapabilityGrant>,
         cols: usize,
         rows: usize,
-        experimental_rich: bool,
+        experimental: Experimental,
         alt_screen_scrollback: bool,
         cell_w: usize,
         cell_h: usize,
@@ -1609,7 +1843,7 @@ impl PaneRuntime {
         let emulator = new_emulator(
             cols,
             rows,
-            experimental_rich,
+            experimental,
             alt_screen_scrollback,
             cell_w,
             cell_h,
@@ -1617,7 +1851,7 @@ impl PaneRuntime {
         let last_content_epoch = emulator.screen().content_epoch();
         let mut viewer_bytes = [0u8; 16];
         getrandom::fill(&mut viewer_bytes)
-            .map_err(|error| anyhow::anyhow!("mint rich viewer identity: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("mint pane view identity: {error}"))?;
         let (session, from_pty_rx, log) = match backing {
             Backing::Empty => (None, None, None),
             Backing::Pty {
@@ -1629,6 +1863,10 @@ impl PaneRuntime {
         Ok(Self {
             emulator,
             session,
+            #[cfg(native_transport)]
+            native: None,
+            #[cfg(native_transport)]
+            last_native_damage: None,
             from_pty_rx,
             log,
             pending_log_batch: None,
@@ -1641,9 +1879,8 @@ impl PaneRuntime {
             policy_frames: 0,
             to_child_tx,
             grant_rx,
-            rich: RichSession::default(),
-            rich_viewer_id: ViewerId::from_bytes(viewer_bytes),
-            experimental_rich,
+            view_id: ViewerId::from_bytes(viewer_bytes),
+            experimental,
             alt_screen_scrollback,
             cols,
             outer_rows: rows,
@@ -1670,6 +1907,7 @@ impl PaneRuntime {
             last_output_at: None,
             visibility_storm: VisibilityStorm::new(),
             finish_watch: false,
+            output_quiet_until: None,
             attention: None,
             size_owner: None,
             cell_w,
@@ -1755,15 +1993,17 @@ impl PaneRuntime {
         {
             return Ok(());
         }
+        #[cfg(native_transport)]
+        self.resize_native(cols, rows, cell_w, cell_h);
         self.cell_w = cell_w;
         self.cell_h = cell_h;
         self.cols = cols;
         self.outer_rows = rows;
-        self.reconcile_workspace_geometry()?;
-        Ok(())
+        self.resize_guest(cols, rows.max(1))
     }
 
     fn resize_guest(&mut self, cols: usize, rows: usize) -> Result<()> {
+        self.output_quiet_until = Some(Instant::now() + QUIET_GAP);
         // AC4: a log-backed pane owns no PTY. Host geometry goes to the
         // server as `Resize`; the server logs it at its byte position and
         // the replica emulator follows when that event arrives, so the
@@ -1777,6 +2017,8 @@ impl PaneRuntime {
             return Ok(());
         }
         let size = pty_size(cols, rows, self.cell_w, self.cell_h);
+        #[cfg(native_transport)]
+        self.resize_native(cols, rows, self.cell_w, self.cell_h);
         let cells_changed = self.emulator.screen().columns() != cols || self.rows != rows;
         if let Some(session) = self.session.as_ref() {
             session.resize(size)?;
@@ -1796,30 +2038,29 @@ impl PaneRuntime {
         Ok(())
     }
 
-    fn reconcile_workspace_geometry(&mut self) -> Result<()> {
-        let pane_rows = u16::try_from(self.outer_rows).unwrap_or(u16::MAX);
-        let pane_cols = u16::try_from(self.cols).unwrap_or(u16::MAX);
-        let workspace_rows = match self.rich.workspace_layout(pane_rows, pane_cols) {
-            Ok(layout) => layout.map_or(0, |layout| usize::from(layout.rows)),
-            Err(_) => {
-                self.rich.drop_workspace();
-                0
-            }
+    #[cfg(native_transport)]
+    fn resize_native(&mut self, cols: usize, rows: usize, cell_w: usize, cell_h: usize) {
+        let Some(native) = &mut self.native else {
+            return;
         };
-        self.resize_guest(
-            self.cols,
-            self.outer_rows.saturating_sub(workspace_rows).max(1),
-        )
-    }
-
-    pub(crate) fn workspace_layout(&self) -> Option<prismattyc_render::WorkspaceLayout> {
-        self.rich
-            .workspace_layout(
-                u16::try_from(self.outer_rows).unwrap_or(u16::MAX),
-                u16::try_from(self.cols).unwrap_or(u16::MAX),
+        let geometry = (|| {
+            crate::native::authority::Geometry::new(
+                cols.try_into().ok()?,
+                rows.try_into().ok()?,
+                cell_w.try_into().ok()?,
+                cell_h.try_into().ok()?,
             )
-            .ok()
-            .flatten()
+        })();
+        match geometry {
+            Some(geometry) if geometry != native.authority.geometry() => {
+                let _ = native.authority.resize(geometry, Instant::now());
+            }
+            None => native.authority.close(),
+            _ => {}
+        }
+        if !native.authority.available() {
+            self.native = None;
+        }
     }
 
     pub(crate) fn child_pid(&self) -> Option<u32> {
@@ -1850,7 +2091,7 @@ impl PaneRuntime {
 
     /// Best-effort working directory for a new split: OSC 7 from the emulator,
     /// else the child process cwd (`/proc` on Linux, libproc on macOS).
-    fn cwd_for_split(&self) -> Option<PathBuf> {
+    pub(crate) fn cwd_for_split(&self) -> Option<PathBuf> {
         if let Some(path) = self.emulator.cwd() {
             if path.is_absolute() {
                 // Prefer existing dirs; still return path if it vanished mid-flight.
@@ -1870,17 +2111,72 @@ impl PaneRuntime {
         self.drain_until(None)
     }
 
+    fn drain_grants(&mut self) {
+        #[cfg(native_transport)]
+        while let Ok(CapabilityGrant::Native(receipt)) = self.grant_rx.try_recv() {
+            if let Some(native) = &mut self.native {
+                native.authority.authorize_written_offer(receipt);
+            }
+        }
+        // Without native sessions no grant exists, so nothing can arrive.
+        #[cfg(not(native_transport))]
+        let _ = self.grant_rx.try_recv();
+    }
+
     fn drain_until(&mut self, deadline: Option<Instant>) -> (bool, bool, bool) {
+        self.drain_grants();
         // Observe the backing first (EOF, child exit) so a finished connect
         // is judged against what the pane is doing now. A swap asks for
         // another pass to read the new replica's first frames.
         let (dirty, content_changed, more) = self.drain_backing(deadline);
+        #[cfg(native_transport)]
+        let native_changed = !more && self.poll_native_at(Instant::now());
+        #[cfg(not(native_transport))]
+        let native_changed = false;
         let swapped = self.poll_connect();
         (
-            dirty || swapped,
-            content_changed || swapped,
+            dirty || swapped || native_changed,
+            content_changed || swapped || native_changed,
             more || swapped,
         )
+    }
+
+    #[cfg(native_transport)]
+    fn poll_native_at(&mut self, now: Instant) -> bool {
+        let Some(native) = &mut self.native else {
+            return false;
+        };
+        let before = native.authority.scene().cloned();
+        let changed = match native.authority.poll(now) {
+            Ok(changed) => changed,
+            Err(error) => {
+                eprintln!("prismattyc-host: {error}");
+                self.native = None;
+                true
+            }
+        };
+        if changed {
+            let after = self.native_scene();
+            let grid_changed = match (before.as_ref(), after) {
+                (Some(before), Some(after)) => {
+                    before.frame().cells != after.frame().cells
+                        || before.frame().clusters != after.frame().clusters
+                }
+                _ => true,
+            };
+            if grid_changed {
+                self.selection.clear();
+                self.keyboard_select_mode = false;
+            }
+            self.view_scroll = 0;
+            self.last_output_at = Some(now);
+        }
+        changed
+    }
+
+    #[cfg(native_transport)]
+    pub(crate) fn native_scene(&self) -> Option<&Arc<crate::native::scene::NativeScene>> {
+        self.native.as_ref()?.authority.scene()
     }
 
     fn drain_backing(&mut self, deadline: Option<Instant>) -> (bool, bool, bool) {
@@ -1897,6 +2193,10 @@ impl PaneRuntime {
     }
 
     fn mark_child_exited(&mut self) {
+        #[cfg(native_transport)]
+        if let Some(mut native) = self.native.take() {
+            native.authority.close();
+        }
         self.child_alive = false;
         self.emulator.reset_input_reporting();
         if self.exit_status.is_none() {
@@ -1905,6 +2205,33 @@ impl PaneRuntime {
                 .as_mut()
                 .and_then(|session| session.try_wait().ok().flatten());
         }
+    }
+
+    /// Feed one PTY chunk through native sessions or the plain emulator.
+    /// True when a native session revoked what the pane showed.
+    fn feed_pty_chunk(&mut self, bytes: &[u8]) -> bool {
+        #[cfg(native_transport)]
+        if let Some((owner, session)) = self.native.as_mut().zip(self.session.as_ref()) {
+            let mut flow = NativeFlow {
+                owner,
+                session,
+                columns: self.cols,
+                rows: &mut self.rows,
+                outer_rows: self.outer_rows,
+                cell_width: self.cell_w,
+                cell_height: self.cell_h,
+                now: Instant::now(),
+            };
+            return capability::process_native_chunk(
+                &mut self.emulator,
+                &self.to_child_tx,
+                bytes,
+                &mut flow,
+            );
+        }
+        let _ = self.emulator.feed(bytes);
+        capability::drain_emulator_replies(&mut self.emulator, &self.to_child_tx);
+        false
     }
 
     fn drain_pty(
@@ -1927,26 +2254,13 @@ impl PaneRuntime {
                 }
                 Ok(Ok(bytes)) => {
                     let before = self.snapshot_chunk();
-                    while let Ok(grant) = self.grant_rx.try_recv() {
-                        self.rich.apply_grant(grant);
-                    }
-                    if self.experimental_rich {
-                        rich::process_rich_chunk(
-                            &mut self.emulator,
-                            &mut self.rich,
-                            &self.to_child_tx,
-                            &bytes,
-                        );
-                        if self.reconcile_workspace_geometry().is_err() {
-                            self.rich.drop_workspace();
-                            let _ = self.resize_guest(self.cols, self.outer_rows.max(1));
-                        }
-                    } else {
-                        let _ = self.emulator.feed(&bytes);
-                        let replies = self.emulator.take_pending_replies();
-                        for reply in replies {
-                            let _ = self.to_child_tx.try_send(ChildWrite::bytes(reply));
-                        }
+                    let revoked = self.feed_pty_chunk(&bytes);
+                    if revoked {
+                        dirty = true;
+                        content_changed = true;
+                        self.selection.clear();
+                        self.keyboard_select_mode = false;
+                        self.view_scroll = 0;
                     }
                     self.view_scroll = self
                         .view_scroll
@@ -2009,7 +2323,7 @@ impl PaneRuntime {
         (dirty, content_changed, more)
     }
 
-    /// Apply pane-log frames to the replica emulator (PT-111). Same
+    /// Apply pane-log frames to the replica emulator. Same
     /// bookkeeping as [`Self::drain_pty`], different source.
     fn drain_log(&mut self, deadline: Option<Instant>) -> (bool, bool, bool) {
         let before_drain = self.snapshot_chunk();
@@ -2103,14 +2417,14 @@ impl PaneRuntime {
                     Ok(LogMessage::Reset) => {
                         // StaleSequence: the retained log was rebuilt. Drop replica
                         // history so a replay from seq 1 does not stack into it.
-                        let mut emulator = if self.experimental_rich {
-                            Emulator::new_experimental(self.cols, self.rows, MAX_SCROLLBACK)
-                        } else {
-                            Emulator::new(self.cols, self.rows, MAX_SCROLLBACK)
-                        };
-                        emulator.set_retain_alt_history(self.alt_screen_scrollback);
-                        emulator.set_cell_pixels(self.cell_w as u32, self.cell_h as u32);
-                        self.emulator = emulator;
+                        self.emulator = new_emulator(
+                            self.cols,
+                            self.rows,
+                            self.experimental,
+                            self.alt_screen_scrollback,
+                            self.cell_w,
+                            self.cell_h,
+                        );
                         self.restore_state_seq = None;
                         self.selection.clear();
                         self.keyboard_select_mode = false;
@@ -2124,6 +2438,10 @@ impl PaneRuntime {
                     Ok(LogMessage::WriteFailed { reason }) => {
                         eprintln!("prismattyc-host: attach write failed: {reason}");
                         self.log_write_notice = Some(attach_log::WRITE_FAILED_TOAST.to_string());
+                    }
+                    Ok(LogMessage::InputDropped { reason }) => {
+                        eprintln!("prismattyc-host: attach keys dropped: {reason}");
+                        self.log_write_notice = Some(attach_log::INPUT_DROPPED_TOAST.to_string());
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.child_alive = false;
@@ -2308,7 +2626,7 @@ impl PaneRuntime {
             }
             // Title, Cwd, Status and Attention are all derivable from the
             // Output bytes the replica already applied. Re-applying them
-            // would double-count PT-53 attention.
+            // would double-count attention.
             PaneEvent::Title { .. }
             | PaneEvent::Cwd { .. }
             | PaneEvent::Status { .. }
@@ -2341,10 +2659,6 @@ impl PaneRuntime {
     pub(crate) fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), mpsc::SendError<ChildWrite>> {
         self.to_child_tx.send(ChildWrite::bytes(bytes))
     }
-
-    pub(crate) fn experimental_rich(&self) -> bool {
-        self.experimental_rich
-    }
 }
 
 impl MuxRuntime {
@@ -2356,118 +2670,6 @@ impl MuxRuntime {
             pane.alt_screen_scrollback = retain;
             pane.emulator.set_retain_alt_history(retain);
         }
-    }
-
-    pub(crate) fn toggle_rich_focus(&mut self) -> bool {
-        if !self.focused().experimental_rich() {
-            return false;
-        }
-        let viewer_id = self.focused().rich_viewer_id;
-        let bytes = self
-            .focused_mut()
-            .rich
-            .toggle_structured_focus(viewer_id)
-            .or_else(|| self.focused_mut().rich.toggle_focus());
-        let Some(bytes) = bytes else {
-            return false;
-        };
-        let _ = self.focused().try_send_bytes(bytes);
-        true
-    }
-
-    pub(crate) fn rich_focus_active(&self) -> bool {
-        let pane = self.focused();
-        pane.experimental_rich()
-            && (pane.rich.focus_id().is_some()
-                || pane.rich.structured_focus_active(pane.rich_viewer_id))
-    }
-
-    pub(crate) fn send_rich_focus_key(&mut self, key: &str, modifiers: InputModifiers) -> bool {
-        if !self.rich_focus_active() {
-            return false;
-        }
-        let viewer_id = self.focused().rich_viewer_id;
-        let bytes = self
-            .focused_mut()
-            .rich
-            .encode_structured_key(viewer_id, key.to_string(), modifiers)
-            .or_else(|| self.focused().rich.encode_focused_key(key));
-        let Some(bytes) = bytes else {
-            return false;
-        };
-        self.focused().try_send_bytes(bytes).is_ok()
-    }
-
-    pub(crate) fn focused_rich_region(&self) -> Option<(i32, u16, u16, u16)> {
-        self.focused()
-            .rich
-            .focused_attachment()
-            .map(|(_, row, col, rows, cols)| (row, col, rows, cols))
-    }
-
-    pub(crate) fn revoke_rich_focus(&mut self, pane: PaneId) {
-        let Some(runtime) = self.panes.get_mut(&pane) else {
-            return;
-        };
-        let bytes = runtime
-            .rich
-            .revoke_structured_focus(runtime.rich_viewer_id)
-            .or_else(|| runtime.rich.revoke_focus());
-        if let Some(bytes) = bytes {
-            let _ = runtime.try_send_bytes(bytes);
-        }
-    }
-
-    pub(crate) fn workspace_hit(
-        &self,
-        pane: PaneId,
-        row: u16,
-        col: u16,
-    ) -> Option<crate::rich::WorkspaceHit> {
-        let runtime = self.panes.get(&pane)?;
-        runtime.rich.workspace_hit(
-            u16::try_from(runtime.outer_rows).ok()?,
-            u16::try_from(runtime.cols).ok()?,
-            row,
-            col,
-        )
-    }
-
-    pub(crate) fn send_rich_pointer(
-        &mut self,
-        pane: PaneId,
-        hit: crate::rich::WorkspaceHit,
-        phase: PointerPhase,
-    ) -> bool {
-        let Some(runtime) = self.panes.get_mut(&pane) else {
-            return false;
-        };
-        let Some(bytes) =
-            runtime
-                .rich
-                .encode_structured_pointer(runtime.rich_viewer_id, hit, phase)
-        else {
-            return false;
-        };
-        runtime.try_send_bytes(bytes).is_ok()
-    }
-
-    pub(crate) fn send_rich_scroll(
-        &mut self,
-        pane: PaneId,
-        hit: crate::rich::WorkspaceHit,
-        delta: i16,
-    ) -> bool {
-        let Some(runtime) = self.panes.get_mut(&pane) else {
-            return false;
-        };
-        let Some(bytes) = runtime
-            .rich
-            .encode_structured_scroll(runtime.rich_viewer_id, hit, delta)
-        else {
-            return false;
-        };
-        runtime.try_send_bytes(bytes).is_ok()
     }
 }
 
@@ -2580,6 +2782,214 @@ pub(crate) fn tab_close_left_with_inset(
     Some(x0 + width - need)
 }
 
+/// One client-local overlay. The server tree stays tiled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FloatPlacement {
+    pane: PaneId,
+    rect: CellRect,
+}
+
+/// Which border of a floating pane a pointer is resizing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Pixels inside and outside a floating pane's border that start a resize.
+pub(crate) const FLOAT_RESIZE_BAND: usize = 6;
+
+/// How often a resize drag may change the PTY. The frame follows every cell;
+/// the child is updated on this cadence and again when the button is released.
+const FLOAT_PTY_THROTTLE: Duration = Duration::from_millis(50);
+
+/// Edge under `(x, y)` for a slot, or `None` in the body.
+///
+/// The band is `band` pixels on each side of the border, and it shrinks on a
+/// tiny slot so the center stays a move target.
+pub(crate) fn float_border_edge(
+    x: usize,
+    y: usize,
+    slot_x: usize,
+    slot_y: usize,
+    slot_w: usize,
+    slot_h: usize,
+    band: usize,
+) -> Option<FloatEdge> {
+    if slot_w == 0 || slot_h == 0 {
+        return None;
+    }
+    let band_x = band.min(slot_w.saturating_sub(1) / 2);
+    let band_y = band.min(slot_h.saturating_sub(1) / 2);
+    let right = slot_x.saturating_add(slot_w);
+    let bottom = slot_y.saturating_add(slot_h);
+    let inside = |pos: usize, start: usize, end: usize, band: usize| {
+        pos >= start.saturating_sub(band) && pos < end.saturating_add(band)
+    };
+    if !inside(x, slot_x, right, band_x) || !inside(y, slot_y, bottom, band_y) {
+        return None;
+    }
+    let near = |pos: usize, edge: usize, band: usize| {
+        band > 0 && pos >= edge.saturating_sub(band) && pos < edge.saturating_add(band)
+    };
+    let left = near(x, slot_x, band_x);
+    let right_edge = near(x, right, band_x);
+    let top = near(y, slot_y, band_y);
+    let bottom_edge = near(y, bottom, band_y);
+    let horizontal = match (left, right_edge) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        (true, true) => Some(x.saturating_sub(slot_x) > right.saturating_sub(x)),
+        (false, false) => None,
+    };
+    let vertical = match (top, bottom_edge) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        (true, true) => Some(y.saturating_sub(slot_y) > bottom.saturating_sub(y)),
+        (false, false) => None,
+    };
+    match (horizontal, vertical) {
+        (Some(false), Some(false)) => Some(FloatEdge::TopLeft),
+        (Some(true), Some(false)) => Some(FloatEdge::TopRight),
+        (Some(false), Some(true)) => Some(FloatEdge::BottomLeft),
+        (Some(true), Some(true)) => Some(FloatEdge::BottomRight),
+        (Some(false), None) => Some(FloatEdge::Left),
+        (Some(true), None) => Some(FloatEdge::Right),
+        (None, Some(false)) => Some(FloatEdge::Top),
+        (None, Some(true)) => Some(FloatEdge::Bottom),
+        (None, None) => None,
+    }
+}
+
+/// Move the edges `edge` names by `dcol`/`drow` cells. The opposite edge stays
+/// put. The result stays inside `bounds` and at least `min_cols` by `min_rows`.
+pub(crate) fn anchored_float_rect(
+    origin: CellRect,
+    bounds: CellRect,
+    min_cols: usize,
+    min_rows: usize,
+    edge: FloatEdge,
+    dcol: isize,
+    drow: isize,
+) -> CellRect {
+    let min_cols = min_cols.max(1).min(bounds.cols.max(1));
+    let min_rows = min_rows.max(1).min(bounds.rows.max(1));
+    let mut left = origin.col as isize;
+    let mut top = origin.row as isize;
+    let mut right = left + origin.cols as isize;
+    let mut bottom = top + origin.rows as isize;
+    let b_left = bounds.col as isize;
+    let b_top = bounds.row as isize;
+    let b_right = b_left + bounds.cols as isize;
+    let b_bottom = b_top + bounds.rows as isize;
+    let move_left = matches!(
+        edge,
+        FloatEdge::Left | FloatEdge::TopLeft | FloatEdge::BottomLeft
+    );
+    let move_right = matches!(
+        edge,
+        FloatEdge::Right | FloatEdge::TopRight | FloatEdge::BottomRight
+    );
+    let move_top = matches!(
+        edge,
+        FloatEdge::Top | FloatEdge::TopLeft | FloatEdge::TopRight
+    );
+    let move_bottom = matches!(
+        edge,
+        FloatEdge::Bottom | FloatEdge::BottomLeft | FloatEdge::BottomRight
+    );
+    if move_left {
+        left += dcol;
+    }
+    if move_right {
+        right += dcol;
+    }
+    if move_top {
+        top += drow;
+    }
+    if move_bottom {
+        bottom += drow;
+    }
+    if right - left < min_cols as isize {
+        if move_left && !move_right {
+            left = right - min_cols as isize;
+        } else {
+            right = left + min_cols as isize;
+        }
+    }
+    if bottom - top < min_rows as isize {
+        if move_top && !move_bottom {
+            top = bottom - min_rows as isize;
+        } else {
+            bottom = top + min_rows as isize;
+        }
+    }
+    if left < b_left {
+        left = b_left;
+        if right - left < min_cols as isize {
+            right = (left + min_cols as isize).min(b_right);
+        }
+    }
+    if right > b_right {
+        right = b_right;
+        if right - left < min_cols as isize {
+            left = (right - min_cols as isize).max(b_left);
+        }
+    }
+    if top < b_top {
+        top = b_top;
+        if bottom - top < min_rows as isize {
+            bottom = (top + min_rows as isize).min(b_bottom);
+        }
+    }
+    if bottom > b_bottom {
+        bottom = b_bottom;
+        if bottom - top < min_rows as isize {
+            top = (bottom - min_rows as isize).max(b_top);
+        }
+    }
+    if right - left > (b_right - b_left) {
+        left = b_left;
+        right = b_right;
+    }
+    if bottom - top > (b_bottom - b_top) {
+        top = b_top;
+        bottom = b_bottom;
+    }
+    CellRect {
+        col: left.max(b_left) as usize,
+        row: top.max(b_top) as usize,
+        cols: (right - left).max(min_cols as isize) as usize,
+        rows: (bottom - top).max(min_rows as isize) as usize,
+    }
+}
+
+/// Pixel drag of one overlay. `origin` is the visible rectangle when the
+/// press landed. Later motion is measured from the press, in whole cells.
+/// A resize keeps the new rectangle on screen immediately and changes the
+/// PTY on [`FLOAT_PTY_THROTTLE`], then once more when the button is released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FloatDrag {
+    gesture: FloatGesture,
+    origin: CellRect,
+    start_x: usize,
+    start_y: usize,
+    last_pty: Instant,
+    pty_pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatGesture {
+    Move,
+    Resize(FloatEdge),
+}
+
 /// Domain topology plus one live runtime per pane leaf.
 pub(crate) struct MuxRuntime {
     /// Unique per runtime in this process. Pane ids restart at 1 in every
@@ -2587,12 +2997,12 @@ pub(crate) struct MuxRuntime {
     instance: u64,
     pub(crate) space_id: Option<String>,
     git_info: crate::git_info::Cache,
-    /// Previously focused pane per window, for `focus_last_pane` (PT-127).
+    /// Previously focused pane per window, for `focus_last_pane`.
     last_pane: HashMap<WindowId, PaneId>,
     /// Graphite tabs bar as last painted (#104). Hit-testing reads it so a
     /// click lands on the chip the user saw. `None` in classic.
     graphite_bar: Option<crate::graphite::BarLayout>,
-    /// Previously selected tab, for `select_last_tab` (PT-127).
+    /// Previously selected tab, for `select_last_tab`.
     last_window: Option<WindowId>,
     /// Explicit labels for host tabs, kept out of the shared Domain because
     /// its Window type also represents daemon windows.
@@ -2604,7 +3014,7 @@ pub(crate) struct MuxRuntime {
     cols: usize,
     rows: usize,
     geom: HostGeom,
-    experimental_rich: bool,
+    experimental: Experimental,
     alt_screen_scrollback: bool,
     wake: Option<Wake>,
     /// Connect and promote pmuxd panes off the main thread (render thread plan
@@ -2625,6 +3035,14 @@ pub(crate) struct MuxRuntime {
     /// mutation). While set, the pane takes the whole window of the tab that
     /// owns it and its siblings keep their PTY sizes untouched in the tree.
     zoomed: Option<PaneId>,
+    /// Client-local overlay for one pane. The server tree stays tiled.
+    /// Siblings reflow, and this pane is drawn at `rect`.
+    floated: Option<FloatPlacement>,
+    /// Armed while the pointer is dragging the overlay.
+    float_drag: Option<FloatDrag>,
+    /// Space whose saved overlay was applied. A later layout refresh for the
+    /// same space does not pull the pane back.
+    float_restored_space: Option<String>,
 }
 
 impl MuxRuntime {
@@ -2693,10 +3111,11 @@ impl MuxRuntime {
         cols: usize,
         rows: usize,
         geom: HostGeom,
-        experimental_rich: bool,
+        experimental: impl Into<Experimental>,
         alt_screen_scrollback: bool,
         wake: Option<Wake>,
     ) -> Result<Self> {
+        let experimental = experimental.into();
         let mut domain = Domain::bootstrap("default")?;
         let session = domain.sessions().next().context("bootstrap session")?.id;
         let window = domain
@@ -2710,7 +3129,7 @@ impl MuxRuntime {
         let async_connect = attach_log::async_connect_requested();
         let client = domain.mint_client()?;
         let view = ClientView::attach_session(&domain, client, session);
-        let rects = rects_for(&domain, window, cols, rows, geom, None)?;
+        let rects = rects_for(&domain, window, cols, rows, geom, None, None)?;
         let root_rect = rects
             .iter()
             .find_map(|(id, rect)| (*id == pane).then_some(*rect))
@@ -2723,7 +3142,7 @@ impl MuxRuntime {
             pty_cols,
             pty_rows,
             None,
-            experimental_rich,
+            experimental,
             alt_screen_scrollback,
             wake.clone(),
             geom.cell_w,
@@ -2744,7 +3163,7 @@ impl MuxRuntime {
             cols,
             rows,
             geom,
-            experimental_rich,
+            experimental,
             alt_screen_scrollback,
             wake,
             async_connect,
@@ -2759,6 +3178,9 @@ impl MuxRuntime {
             last_window: None,
             fixed_tab_names: HashMap::new(),
             zoomed: None,
+            floated: None,
+            float_drag: None,
+            float_restored_space: None,
         })
     }
 
@@ -2769,7 +3191,7 @@ impl MuxRuntime {
             self.cols,
             self.rows,
             self.geom,
-            self.experimental_rich,
+            self.experimental,
             self.alt_screen_scrollback,
             self.wake.clone(),
         )
@@ -3247,9 +3669,25 @@ impl MuxRuntime {
         axis: Axis,
         ratio: f64,
     ) -> Result<PaneId> {
+        self.split_focused_in(program, child_args, axis, ratio, None)
+    }
+
+    /// Split the focused pane, starting the new pane in `cwd`, or in the
+    /// focused pane's directory when `cwd` is `None`.
+    pub(crate) fn split_focused_in(
+        &mut self,
+        program: &str,
+        child_args: &[String],
+        axis: Axis,
+        ratio: f64,
+        cwd: Option<&Path>,
+    ) -> Result<PaneId> {
         self.unzoom()?;
         let prior = self.focused_id();
-        let inherit_cwd = self.panes.get(&prior).and_then(PaneRuntime::cwd_for_split);
+        let inherit_cwd = match cwd {
+            Some(cwd) => Some(cwd.to_path_buf()),
+            None => self.panes.get(&prior).and_then(PaneRuntime::cwd_for_split),
+        };
         let prior_rects = self.rects.clone();
         let pane = self.domain.split_pane(
             self.active_window(),
@@ -3285,7 +3723,7 @@ impl MuxRuntime {
             pty_cols,
             pty_rows,
             inherit_cwd.as_deref(),
-            self.experimental_rich,
+            self.experimental,
             self.alt_screen_scrollback,
             self.wake.clone(),
             self.geom.cell_w,
@@ -3314,7 +3752,7 @@ impl MuxRuntime {
             return Err(error);
         }
         // Recorded only after the whole split (domain, focus, rects) held, so
-        // a rolled-back split leaves the last-pane history untouched (PT-127).
+        // a rolled-back split leaves the last-pane history untouched.
         self.last_pane.insert(self.active_window(), prior);
         Ok(pane)
     }
@@ -3393,7 +3831,7 @@ impl MuxRuntime {
 
     /// Retile the active tab's existing panes. Never spawns or closes a pane.
     /// Unzooms first, except `Single` with more than one pane (no-op; zoom
-    /// stays PT-57). A retile that cannot satisfy minima leaves the layout
+    /// stays). A retile that cannot satisfy minima leaves the layout
     /// unchanged.
     pub(crate) fn apply_preset(&mut self, preset: LayoutPreset) -> Result<PresetOutcome> {
         let n = self.active_pane_count();
@@ -3527,13 +3965,17 @@ impl MuxRuntime {
         })
     }
 
-    /// Toggle the client-local zoom of the focused pane (PT-57). Zoom is a
+    /// Toggle the client-local zoom of the focused pane. Zoom is a
     /// view projection: the split tree stays as it is, the focused pane
     /// takes the whole tab, and hidden siblings keep their PTY geometry.
     /// Returns `Ok(false)` when the tab has a single pane.
+    /// Zooming the floated pane docks it. The two views do not stack.
     pub(crate) fn toggle_zoom(&mut self) -> Result<bool> {
         if self.zoomed_here().is_some() {
             return self.set_zoom(None);
+        }
+        if self.floated_here() == Some(self.focused_id()) {
+            return self.dock_float();
         }
         if self.active_pane_count() < 2 {
             return Ok(false);
@@ -3613,29 +4055,590 @@ impl MuxRuntime {
     }
 
     fn set_zoom(&mut self, zoomed: Option<PaneId>) -> Result<bool> {
-        let prior = self.zoomed;
+        let prior_zoom = self.zoomed;
+        let prior_float = self.floated;
+        let prior_drag = self.float_drag;
         self.zoomed = zoomed;
+        if zoomed.is_some() {
+            self.floated = None;
+            self.float_drag = None;
+        }
         let applied = self
             .window_rects(self.active_window())
             .and_then(|rects| self.apply_rects(rects, self.geom));
         if let Err(error) = applied {
-            self.zoomed = prior;
+            self.zoomed = prior_zoom;
+            self.floated = prior_float;
+            self.float_drag = prior_drag;
             return Err(error);
         }
         Ok(true)
     }
 
+    /// Lift `pane` into a client overlay at `rect` and reflow the tile.
+    /// Clears zoom. `Ok(false)` when `pane` is not on the active tab.
+    /// The placement is rolled back when the rectangles cannot be applied.
+    pub(crate) fn float_pane(&mut self, pane: PaneId, rect: CellRect) -> Result<bool> {
+        let on_tab = self
+            .domain
+            .window(self.active_window())
+            .is_some_and(|window| window.layout.contains_pane(pane));
+        if !on_tab || !self.panes.contains_key(&pane) {
+            return Ok(false);
+        }
+        let prior_zoom = self.zoomed;
+        let prior_float = self.floated;
+        self.zoomed = None;
+        self.floated = Some(FloatPlacement { pane, rect });
+        let applied = self
+            .window_rects(self.active_window())
+            .and_then(|rects| self.apply_rects(rects, self.geom));
+        if let Err(error) = applied {
+            self.zoomed = prior_zoom;
+            self.floated = prior_float;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// The floated pane when it is on the active tab.
+    pub(crate) fn floated_pane(&self) -> Option<PaneId> {
+        self.floated_here()
+    }
+
+    /// Float `pane`, or dock it when it is already the overlay.
+    /// A tab with one pane stays tiled. `Ok(false)` when `pane` cannot float.
+    pub(crate) fn toggle_float(&mut self, pane: PaneId) -> Result<bool> {
+        if self.floated_here() == Some(pane) {
+            return self.dock_float();
+        }
+        if self.active_pane_count() < 2 {
+            return Ok(false);
+        }
+        let rect = CellRect {
+            col: self.cols / 8,
+            row: self.rows / 6,
+            cols: (self.cols / 2).max(1),
+            rows: (self.rows / 3).max(1),
+        };
+        self.float_pane(pane, rect)
+    }
+
+    /// Move the overlay to `col`, `row`. The size stays. `Ok(false)` when
+    /// nothing is floating. The stored place is the visible rectangle, so a
+    /// request past the window edge is kept inside it.
+    pub(crate) fn move_float(&mut self, col: usize, row: usize) -> Result<bool> {
+        let Some(prior) = self.floated else {
+            return Ok(false);
+        };
+        self.floated = Some(FloatPlacement {
+            pane: prior.pane,
+            rect: CellRect {
+                col,
+                row,
+                cols: prior.rect.cols,
+                rows: prior.rect.rows,
+            },
+        });
+        let applied = self
+            .window_rects(self.active_window())
+            .and_then(|rects| self.apply_rects(rects, self.geom));
+        if let Err(error) = applied {
+            self.floated = Some(prior);
+            return Err(error);
+        }
+        let visible = self
+            .rects
+            .iter()
+            .rev()
+            .find_map(|(pane, rect)| (*pane == prior.pane).then_some(*rect));
+        if let Some(rect) = visible {
+            self.floated = Some(FloatPlacement {
+                pane: prior.pane,
+                rect,
+            });
+        }
+        Ok(true)
+    }
+
+    /// The resize edge under `(x, y)`, including the band just outside the slot.
+    pub(crate) fn float_edge_at(&self, x: usize, y: usize) -> Option<FloatEdge> {
+        let pane = self.floated_here()?;
+        let (_, rect) = self.rects.iter().find(|(id, _)| *id == pane)?;
+        let (sx, sy, sw, sh) = self.geom.pane_slot_px(*rect);
+        float_border_edge(x, y, sx, sy, sw, sh, FLOAT_RESIZE_BAND)
+    }
+
+    /// The edge being dragged, when the armed gesture is a resize.
+    pub(crate) fn float_drag_edge(&self) -> Option<FloatEdge> {
+        match self.float_drag?.gesture {
+            FloatGesture::Resize(edge) => Some(edge),
+            FloatGesture::Move => None,
+        }
+    }
+
+    /// Arm a move or a resize when the press is on the overlay. A press in
+    /// the border band resizes; a press in the body moves. Focus follows.
+    /// A press on the tile underneath returns `false`.
+    pub(crate) fn begin_float_drag(&mut self, x: usize, y: usize) -> bool {
+        let Some(placement) = self.floated else {
+            return false;
+        };
+        if self.floated_here() != Some(placement.pane) {
+            return false;
+        }
+        let gesture = if let Some(edge) = self.float_edge_at(x, y) {
+            FloatGesture::Resize(edge)
+        } else if self.pane_at_px(x, y) == Some(placement.pane) {
+            FloatGesture::Move
+        } else {
+            return false;
+        };
+        self.float_drag = Some(FloatDrag {
+            gesture,
+            origin: placement.rect,
+            start_x: x,
+            start_y: y,
+            last_pty: Instant::now()
+                .checked_sub(FLOAT_PTY_THROTTLE)
+                .unwrap_or_else(Instant::now),
+            pty_pending: false,
+        });
+        self.focus(placement.pane);
+        true
+    }
+
+    /// Move or resize the overlay by the whole cells since the press.
+    /// A resize shows the new rectangle immediately and resizes the PTY at
+    /// most every [`FLOAT_PTY_THROTTLE`]. `Ok(false)` when no drag is armed.
+    pub(crate) fn update_float_drag(&mut self, x: usize, y: usize) -> Result<bool> {
+        self.update_float_drag_at(x, y, Instant::now())
+    }
+
+    fn update_float_drag_at(&mut self, x: usize, y: usize, now: Instant) -> Result<bool> {
+        let Some(drag) = self.float_drag else {
+            return Ok(false);
+        };
+        let cell_w = self.geom.cell_w.max(1);
+        let cell_h = self.geom.cell_h.max(1);
+        let dcol = (x as isize).saturating_sub(drag.start_x as isize) / cell_w as isize;
+        let drow = (y as isize).saturating_sub(drag.start_y as isize) / cell_h as isize;
+        let gesture = drag.gesture;
+        let origin = drag.origin;
+        let due = now.saturating_duration_since(drag.last_pty) >= FLOAT_PTY_THROTTLE;
+        match gesture {
+            FloatGesture::Move => {
+                let col = (origin.col as isize).saturating_add(dcol).max(0) as usize;
+                let row = (origin.row as isize).saturating_add(drow).max(0) as usize;
+                self.move_float(col, row)?;
+            }
+            FloatGesture::Resize(edge) => {
+                let bounds = CellRect {
+                    col: 0,
+                    row: 0,
+                    cols: self.cols,
+                    rows: self.rows,
+                };
+                let next = anchored_float_rect(
+                    origin,
+                    bounds,
+                    self.geom.min_cols(),
+                    self.geom.min_rows(),
+                    edge,
+                    dcol,
+                    drow,
+                );
+                self.preview_float_rect(next)?;
+                let visible = self.floated.map(|placement| placement.rect).unwrap_or(next);
+                let pane = self.floated.map(|placement| placement.pane);
+                let size_changed = pane.is_some_and(|pane| {
+                    self.panes.get(&pane).is_some_and(|runtime| {
+                        let (cols, rows) = self.geom.content_cells(visible);
+                        runtime.cols != cols || runtime.rows != rows
+                    })
+                });
+                if let Some(drag) = self.float_drag.as_mut() {
+                    drag.pty_pending = size_changed;
+                }
+                if size_changed && due {
+                    self.commit_float_pty_at(now)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Show `rect` without changing the child. The stored placement is the
+    /// rectangle after clamping it into the window.
+    fn preview_float_rect(&mut self, rect: CellRect) -> Result<()> {
+        let Some(prior) = self.floated else {
+            return Ok(());
+        };
+        let drag = self.float_drag;
+        self.floated = Some(FloatPlacement {
+            pane: prior.pane,
+            rect,
+        });
+        let rects = match self.window_rects(self.active_window()) {
+            Ok(rects) => rects,
+            Err(error) => {
+                self.floated = Some(prior);
+                return Err(error);
+            }
+        };
+        self.rects = rects;
+        self.float_drag = drag;
+        if let Some(visible) = self
+            .rects
+            .iter()
+            .rev()
+            .find_map(|(pane, rect)| (*pane == prior.pane).then_some(*rect))
+        {
+            self.floated = Some(FloatPlacement {
+                pane: prior.pane,
+                rect: visible,
+            });
+        }
+        Ok(())
+    }
+
+    /// Resize the floating pane's PTY to the rectangle already on screen.
+    fn commit_float_pty_at(&mut self, now: Instant) -> Result<()> {
+        let Some(placement) = self.floated else {
+            return Ok(());
+        };
+        let drag = self.float_drag;
+        let rects = self.window_rects(self.active_window())?;
+        self.float_drag = drag;
+        self.apply_rects(rects, self.geom)?;
+        self.float_drag = drag;
+        if let Some(visible) = self
+            .rects
+            .iter()
+            .rev()
+            .find_map(|(pane, rect)| (*pane == placement.pane).then_some(*rect))
+        {
+            self.floated = Some(FloatPlacement {
+                pane: placement.pane,
+                rect: visible,
+            });
+        }
+        if let Some(drag) = self.float_drag.as_mut() {
+            drag.pty_pending = false;
+            drag.last_pty = now;
+        }
+        Ok(())
+    }
+
+    /// Grow or shrink the focused floating pane by whole cells from its right
+    /// and bottom edges. `Ok(false)` when nothing is floating, another pane
+    /// has focus, or the rectangle cannot change.
+    pub(crate) fn nudge_float(&mut self, dcols: isize, drows: isize) -> Result<bool> {
+        let Some(placement) = self.floated else {
+            return Ok(false);
+        };
+        if self.floated_here() != Some(placement.pane) || self.focused_id() != placement.pane {
+            return Ok(false);
+        }
+        if dcols == 0 && drows == 0 {
+            return Ok(false);
+        }
+        let edge = match (dcols != 0, drows != 0) {
+            (true, false) => FloatEdge::Right,
+            (false, true) => FloatEdge::Bottom,
+            _ => FloatEdge::BottomRight,
+        };
+        let bounds = CellRect {
+            col: 0,
+            row: 0,
+            cols: self.cols,
+            rows: self.rows,
+        };
+        let next = anchored_float_rect(
+            placement.rect,
+            bounds,
+            self.geom.min_cols(),
+            self.geom.min_rows(),
+            edge,
+            dcols,
+            drows,
+        );
+        if next == placement.rect {
+            return Ok(false);
+        }
+        self.floated = Some(FloatPlacement {
+            pane: placement.pane,
+            rect: next,
+        });
+        let rects = match self.window_rects(self.active_window()) {
+            Ok(rects) => rects,
+            Err(error) => {
+                self.floated = Some(placement);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.apply_rects(rects, self.geom) {
+            self.floated = Some(placement);
+            return Err(error);
+        }
+        if let Some(visible) = self
+            .rects
+            .iter()
+            .rev()
+            .find_map(|(pane, rect)| (*pane == placement.pane).then_some(*rect))
+        {
+            self.floated = Some(FloatPlacement {
+                pane: placement.pane,
+                rect: visible,
+            });
+        }
+        Ok(true)
+    }
+
+    /// Drop the armed overlay drag. A resize that has not yet reached the
+    /// child is applied now. `true` when a drag was armed.
+    pub(crate) fn end_float_drag(&mut self) -> bool {
+        let Some(drag) = self.float_drag.take() else {
+            return false;
+        };
+        if drag.pty_pending {
+            let _ = self.commit_float_pty_at(Instant::now());
+        }
+        true
+    }
+
+    /// True while an overlay drag is armed.
+    pub(crate) fn float_drag_active(&self) -> bool {
+        self.float_drag.is_some()
+    }
+
+    /// Put the floated pane back in the tile. `Ok(false)` when nothing is floating.
+    pub(crate) fn dock_float(&mut self) -> Result<bool> {
+        let Some(prior) = self.floated.take() else {
+            self.float_drag = None;
+            return Ok(false);
+        };
+        let prior_drag = self.float_drag.take();
+        let applied = self
+            .window_rects(self.active_window())
+            .and_then(|rects| self.apply_rects(rects, self.geom));
+        if let Err(error) = applied {
+            self.floated = Some(prior);
+            self.float_drag = prior_drag;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Window slot of the overlay, before a later edit moves or closes that tab.
+    /// The overlay's tab does not have to be the selected one.
+    pub(crate) fn floated_window_slot(&self) -> Option<u32> {
+        let placement = self.floated?;
+        let window = self.domain.pane_owner(placement.pane)?;
+        let slot = self.window_ids().iter().position(|id| *id == window)?;
+        u32::try_from(slot).ok()
+    }
+
+    /// True while an overlay placement exists, including on a tab that is not selected.
+    pub(crate) fn overlay_placed(&self) -> bool {
+        self.floated.is_some()
+    }
+
+    /// The active overlay as a record keyed by session and place.
+    pub(crate) fn float_record(&self, space: &str) -> Option<SavedFloat> {
+        let placement = self.floated?;
+        let session = self.pane_session_name(placement.pane)?;
+        let window = self.domain.pane_owner(placement.pane)?;
+        let window_slot = self.window_ids().iter().position(|id| *id == window)?;
+        let pane_slot = self
+            .domain
+            .window(window)?
+            .layout
+            .panes()
+            .iter()
+            .position(|id| *id == placement.pane)?;
+        Some(SavedFloat {
+            space: space.to_string(),
+            session,
+            window_slot: u32::try_from(window_slot).ok()?,
+            pane_slot: u32::try_from(pane_slot).ok()?,
+            col: u32::try_from(placement.rect.col).ok()?,
+            row: u32::try_from(placement.rect.row).ok()?,
+            cols: u32::try_from(placement.rect.cols).ok()?,
+            rows: u32::try_from(placement.rect.rows).ok()?,
+        })
+    }
+
+    /// Replace this window's saved overlay with the live one, or drop it
+    /// when the window is tiled.
+    pub(crate) fn sync_saved_float(&self, space: &str, records: &mut SavedFloats) {
+        self.sync_saved_float_window(space, records, None);
+    }
+
+    /// Like `sync_saved_float`, but `prior_window` is the overlay's tab
+    /// before an edit that moves or closes that tab. The selected tab
+    /// afterwards can be a different window, and clearing only that index
+    /// leaves the old record to float another pane.
+    pub(crate) fn sync_saved_float_window(
+        &self,
+        space: &str,
+        records: &mut SavedFloats,
+        prior_window: Option<u32>,
+    ) {
+        let Some(session) = self
+            .floated
+            .and_then(|placement| self.pane_session_name(placement.pane))
+            .or_else(|| self.pane_session_name(self.focused_id()))
+        else {
+            return;
+        };
+        let Ok(window_slot) = prior_window
+            .map(Ok)
+            .unwrap_or_else(|| u32::try_from(self.selected_tab_index()))
+        else {
+            return;
+        };
+        records.floats.retain(|saved| {
+            !(saved.space == space && saved.session == session && saved.window_slot == window_slot)
+        });
+        if let Some(record) = self.float_record(space) {
+            records.upsert(record);
+        }
+    }
+
+    /// Drop or rekey the saved overlay after a tab edit.
+    ///
+    /// `prior_slot` is the overlay's window index before the edit. Closing
+    /// an earlier tab leaves the overlay up and moves it to a lower index,
+    /// and the record has to follow. An overlay that is gone is dropped.
+    /// An overlay that still occupies `prior_slot` is left alone.
+    pub(crate) fn sync_float_after_tab_edit(
+        &self,
+        space: &str,
+        records: &mut SavedFloats,
+        prior_slot: u32,
+    ) -> bool {
+        if self.overlay_placed() {
+            match self.floated_window_slot() {
+                // Same index: the record already names this tab.
+                Some(slot) if slot == prior_slot => return false,
+                // The pane is placed, but its tab index is not visible.
+                // Dropping the record here would lose a live overlay.
+                None => return false,
+                Some(_) => {}
+            }
+        }
+        let before = records.floats.clone();
+        self.sync_saved_float_window(space, records, Some(prior_slot));
+        records.floats != before
+    }
+
+    /// Float the pane named by this space's record for the active window.
+    /// `Ok(false)` when that place was not saved or is not in the window.
+    pub(crate) fn restore_space_float(
+        &mut self,
+        space: &str,
+        records: &SavedFloats,
+    ) -> Result<bool> {
+        if self.floated.is_some() && self.floated_here().is_none() {
+            self.floated = None;
+            self.float_drag = None;
+        }
+        let Some(session) = self.pane_session_name(self.focused_id()) else {
+            return Ok(false);
+        };
+        let Ok(window_slot) = u32::try_from(self.selected_tab_index()) else {
+            return Ok(false);
+        };
+        let Some(saved) = records.floats.iter().find(|saved| {
+            saved.space == space && saved.session == session && saved.window_slot == window_slot
+        }) else {
+            return Ok(false);
+        };
+        self.restore_float(saved)
+    }
+
+    /// Apply `records` for `space` the first time that space's layout is shown.
+    /// A later refresh of the same space leaves a moved overlay where it is.
+    /// A record that cannot be applied yet stays pending for the next refresh.
+    pub(crate) fn apply_open_space_float(
+        &mut self,
+        space: &str,
+        records: &SavedFloats,
+    ) -> Result<bool> {
+        if self.float_restored_space.as_deref() == Some(space) {
+            return Ok(false);
+        }
+        let applied = self.restore_space_float(space, records)?;
+        let pending = records.floats.iter().any(|saved| saved.space == space) && !applied;
+        if !pending {
+            self.float_restored_space = Some(space.to_string());
+        }
+        Ok(applied)
+    }
+
+    /// Float the pane named by `saved` when it is on the active session and tab.
+    pub(crate) fn restore_float(&mut self, saved: &SavedFloat) -> Result<bool> {
+        let session = self
+            .domain
+            .session(self.session_id())
+            .map(|session| session.name.clone());
+        if session.as_deref() != Some(saved.session.as_str()) {
+            return Ok(false);
+        }
+        let Some(&window) = self.window_ids().get(saved.window_slot as usize) else {
+            return Ok(false);
+        };
+        if window != self.active_window() {
+            return Ok(false);
+        }
+        let Some(pane) = self
+            .domain
+            .window(window)
+            .and_then(|window| window.layout.panes().get(saved.pane_slot as usize).copied())
+        else {
+            return Ok(false);
+        };
+        self.float_pane(
+            pane,
+            CellRect {
+                col: saved.col as usize,
+                row: saved.row as usize,
+                cols: saved.cols as usize,
+                rows: saved.rows as usize,
+            },
+        )
+    }
+
     /// Leave zoom before a topology edit (split, retile, move); tmux does
-    /// the same so the new pane is visible. Clears zoom even when it
-    /// lives on an inactive tab.
+    /// the same so the new pane is visible. Also docks a float. Clears zoom
+    /// even when it lives on an inactive tab.
     pub(crate) fn unzoom(&mut self) -> Result<()> {
+        if self.floated.is_some() {
+            self.dock_float()?;
+        }
         if self.zoomed.is_some() {
             self.set_zoom(None)?;
         }
         Ok(())
     }
 
-    fn window_rects(&self, window: WindowId) -> Result<Vec<(PaneId, CellRect)>> {
+    fn floated_rect(&self) -> Option<(PaneId, CellRect)> {
+        self.floated
+            .map(|placement| (placement.pane, placement.rect))
+    }
+
+    /// The floated pane when it lives in the active tab.
+    fn floated_here(&self) -> Option<PaneId> {
+        self.floated.and_then(|placement| {
+            self.domain
+                .window(self.active_window())
+                .is_some_and(|window| window.layout.contains_pane(placement.pane))
+                .then_some(placement.pane)
+        })
+    }
+
+    pub(crate) fn window_rects(&self, window: WindowId) -> Result<Vec<(PaneId, CellRect)>> {
         rects_for(
             &self.domain,
             window,
@@ -3643,6 +4646,7 @@ impl MuxRuntime {
             self.rows,
             self.geom,
             self.zoomed,
+            self.floated_rect(),
         )
     }
 
@@ -3664,6 +4668,7 @@ impl MuxRuntime {
             rows,
             geom,
             self.zoomed,
+            self.floated_rect(),
         )?;
         self.apply_rects(rects, geom)?;
         self.cols = cols;
@@ -3710,8 +4715,14 @@ impl MuxRuntime {
         let prior_view = self.view.clone();
         let prior_rects = self.rects.clone();
         let prior_zoom = self.zoomed;
+        let prior_float = self.floated;
+        let prior_drag = self.float_drag;
         if prior_zoom == Some(pane) {
             self.zoomed = None;
+        }
+        if prior_float.is_some_and(|placement| placement.pane == pane) {
+            self.floated = None;
+            self.float_drag = None;
         }
         let prior_focus = self.view.focused_pane(window).unwrap_or(pane);
         let next_focus = self
@@ -3728,6 +4739,8 @@ impl MuxRuntime {
                     self.domain = prior_domain;
                     self.view = prior_view;
                     self.zoomed = prior_zoom;
+                    self.floated = prior_float;
+                    self.float_drag = prior_drag;
                     return Err(error);
                 }
             };
@@ -3736,6 +4749,8 @@ impl MuxRuntime {
                 self.view = prior_view;
                 self.rects = prior_rects;
                 self.zoomed = prior_zoom;
+                self.floated = prior_float;
+                self.float_drag = prior_drag;
                 return Err(error);
             }
             if let Some(runtime) = self.panes.get_mut(&next_focus) {
@@ -3767,7 +4782,6 @@ impl MuxRuntime {
                         old.finish_watch = true;
                     }
                 }
-                self.revoke_rich_focus(prior);
                 self.last_pane.insert(self.active_window(), prior);
             }
             self.view.set_focused_pane(self.active_window(), pane);
@@ -3901,10 +4915,6 @@ impl MuxRuntime {
             .expect("live mux window always has one pane")
     }
 
-    pub(crate) fn take_semantic_copy(&mut self) -> Option<String> {
-        self.focused_mut().rich.take_semantic_copy()
-    }
-
     pub(crate) fn focused(&self) -> &PaneRuntime {
         self.panes
             .get(&self.focused_id())
@@ -3937,34 +4947,55 @@ impl MuxRuntime {
             .filter_map(|(pane, rect)| self.panes.get(pane).map(|runtime| (*pane, runtime, *rect)))
     }
 
-    /// Take per-pane emulator damage for the next frame (PT-243).
+    /// Take per-pane emulator damage for the next frame.
     pub(crate) fn take_pane_damage(&mut self) -> HashMap<PaneId, prismattyc_core::GridDamage> {
         self.panes
             .iter_mut()
-            .map(|(id, pane)| (*id, pane.emulator.take_damage()))
+            .map(|(id, pane)| {
+                let damage = pane.emulator.take_damage();
+                #[cfg(native_transport)]
+                {
+                    let current = pane.native_scene().map(|scene| scene.frame().context);
+                    let changed = current != pane.last_native_damage;
+                    pane.last_native_damage = current;
+                    if changed {
+                        let content = pane.content();
+                        return (
+                            *id,
+                            prismattyc_core::GridDamage::full(content.rows(), content.columns()),
+                        );
+                    }
+                    if let Some(current) = current {
+                        return (
+                            *id,
+                            prismattyc_core::GridDamage::empty(
+                                current.rows as usize,
+                                current.columns as usize,
+                            ),
+                        );
+                    }
+                }
+                (*id, damage)
+            })
             .collect()
     }
 
-    pub(crate) fn rects(&self) -> impl Iterator<Item = (PaneId, CellRect)> + '_ {
+    pub(crate) fn rects(&self) -> impl DoubleEndedIterator<Item = (PaneId, CellRect)> + '_ {
         self.rects.iter().copied()
-    }
-
-    pub(crate) fn workspace_rows(&self, pane: PaneId) -> usize {
-        self.panes
-            .get(&pane)
-            .and_then(PaneRuntime::workspace_layout)
-            .map_or(0, |layout| usize::from(layout.rows))
     }
 
     #[cfg(test)]
     pub(crate) fn pane_at_cell(&self, col: usize, row: usize) -> Option<(PaneId, usize, usize)> {
-        self.rects.iter().find_map(|(pane, rect)| {
-            let inside = col >= rect.col
-                && row >= rect.row
-                && col < rect.col.saturating_add(rect.cols)
-                && row < rect.row.saturating_add(rect.rows);
-            inside.then_some((*pane, row - rect.row, col - rect.col))
-        })
+        self.rects_back_to_front()
+            .into_iter()
+            .rev()
+            .find_map(|(pane, rect)| {
+                let inside = col >= rect.col
+                    && row >= rect.row
+                    && col < rect.col.saturating_add(rect.cols)
+                    && row < rect.row.saturating_add(rect.rows);
+                inside.then(|| (pane, row - rect.row, col - rect.col))
+            })
     }
 
     pub(crate) const fn cols(&self) -> usize {
@@ -4096,7 +5127,7 @@ impl MuxRuntime {
             .collect()
     }
 
-    /// Panes that rang BEL since the previous take (PT-39 visual bell /
+    /// Panes that rang BEL since the previous take (visual bell /
     /// OS notification). Independent of the unseen-output badge.
     pub(crate) fn take_pending_bells(&mut self) -> Vec<PaneId> {
         std::mem::take(&mut self.pending_bells)
@@ -4179,12 +5210,47 @@ impl MuxRuntime {
         self.drain_all_with_deadline(Some(deadline))
     }
 
+    pub(crate) fn native_deadline(&self) -> Option<Instant> {
+        #[cfg(native_transport)]
+        return self
+            .panes
+            .values()
+            .filter_map(|pane| pane.native.as_ref()?.authority.next_wakeup())
+            .min();
+        #[cfg(not(native_transport))]
+        None
+    }
+
     fn drain_all_with_deadline(&mut self, deadline: Option<Instant>) -> (bool, bool) {
+        #[cfg(native_transport)]
+        let native_dirty = {
+            let mut dirty = false;
+            for pane in self.panes.values_mut() {
+                let Some(native) = &mut pane.native else {
+                    continue;
+                };
+                let expired = native.authority.take_revocation();
+                let unavailable = !native.authority.available();
+                if unavailable {
+                    pane.native = None;
+                }
+                if expired || unavailable {
+                    pane.selection.clear();
+                    pane.keyboard_select_mode = false;
+                    pane.view_scroll = 0;
+                    dirty = true;
+                }
+            }
+            dirty
+        };
+        #[cfg(not(native_transport))]
+        let native_dirty = false;
         let Some(deadline) = deadline else {
-            return self.drain_all_pass(None);
+            let (dirty, more) = self.drain_all_pass(None);
+            return (dirty || native_dirty, more);
         };
 
-        let mut dirty = false;
+        let mut dirty = native_dirty;
         loop {
             if Instant::now() >= deadline {
                 return (dirty, true);
@@ -4280,13 +5346,14 @@ impl MuxRuntime {
                         toasts.push((pane, label));
                     }
                     let prior_unseen = runtime.unseen_output;
+                    let host_caused = runtime.output_quiet_until.is_some_and(|until| now < until);
                     apply_unseen_v2(
                         &mut runtime.unseen_output,
                         &mut runtime.last_output_at,
                         &mut runtime.finish_watch,
                         now,
                         pane == focused,
-                        content_changed,
+                        content_changed && !host_caused,
                         bell,
                     );
                     dirty |= pane_dirty || runtime.unseen_output != prior_unseen;
@@ -4448,7 +5515,7 @@ impl MuxRuntime {
             grant_rx,
             old.cols,
             old.outer_rows,
-            old.experimental_rich,
+            old.experimental,
             old.alt_screen_scrollback,
             old.cell_w,
             old.cell_h,
@@ -4489,7 +5556,7 @@ impl MuxRuntime {
             })
     }
 
-    /// True when the pane paints from a pane-log subscription (PT-111).
+    /// True when the pane paints from a pane-log subscription.
     pub(crate) fn is_log_backed(&self, pane: PaneId) -> bool {
         self.panes
             .get(&pane)
@@ -4498,7 +5565,7 @@ impl MuxRuntime {
 
     /// Replace a nested PTY attach with a log replica of `session_key`.
     ///
-    /// Used when a host pane's shell ran `pmux-attach` (PT-306). Failure
+    /// Used when a host pane's shell ran `pmux-attach`. Failure
     /// leaves the PTY child in place.
     pub(crate) fn promote_to_log_replica(
         &mut self,
@@ -4546,7 +5613,7 @@ impl MuxRuntime {
         let rows = runtime.outer_rows;
         let cell_w = runtime.cell_w;
         let cell_h = runtime.cell_h;
-        let experimental_rich = runtime.experimental_rich;
+        let experimental = runtime.experimental;
         let alt_screen_scrollback = runtime.alt_screen_scrollback;
         let resolved = connection.session_key().to_string();
         let mut replacement = PaneRuntime::spawn_log_backed(
@@ -4554,7 +5621,7 @@ impl MuxRuntime {
             connection,
             cols,
             rows,
-            experimental_rich,
+            experimental,
             alt_screen_scrollback,
             self.wake.clone(),
             cell_w,
@@ -4571,7 +5638,7 @@ impl MuxRuntime {
         Ok(true)
     }
 
-    /// Drop an attach mark: an adopted nested attach exited (PT-210).
+    /// Drop an attach mark: an adopted nested attach exited.
     pub(crate) fn clear_attach_session(&mut self, pane: PaneId) {
         if let Some(runtime) = self.panes.get_mut(&pane) {
             runtime.attach_session = None;
@@ -4610,7 +5677,7 @@ impl MuxRuntime {
             .and_then(|runtime| runtime.attach_session.as_deref())
     }
 
-    /// Pane title shown on the strip handle hover (PT-148).
+    /// Pane title shown on the strip handle hover.
     pub(crate) fn pane_title(&self, pane: PaneId) -> Option<&str> {
         self.panes
             .get(&pane)
@@ -4619,8 +5686,7 @@ impl MuxRuntime {
 
     /// Set the pane title locally (the server copy follows through
     /// `pmux rename-pane`; the attach re-emits it as OSC 2). A name pins
-    /// the title against the child's OSC updates; an empty name unpins it
-    /// (PT-221).
+    /// the title against the child's OSC updates; an empty name unpins it.
     pub(crate) fn set_pane_title(&mut self, pane: PaneId, title: Option<String>) {
         if let Some(runtime) = self.panes.get_mut(&pane) {
             runtime.title = title.filter(|title| !title.trim().is_empty());
@@ -4628,7 +5694,7 @@ impl MuxRuntime {
         }
     }
 
-    /// Adopt the server pane title and pin from a mux snapshot (PT-230).
+    /// Adopt the server pane title and pin from a mux snapshot.
     pub(crate) fn apply_server_pane_title(&mut self, pane: PaneId, title: &str, pinned: bool) {
         if let Some(runtime) = self.panes.get_mut(&pane) {
             runtime.apply_server_title(title, pinned);
@@ -4659,7 +5725,7 @@ impl MuxRuntime {
         let rows = runtime.outer_rows;
         let cell_w = runtime.cell_w;
         let cell_h = runtime.cell_h;
-        let experimental_rich = runtime.experimental_rich;
+        let experimental = runtime.experimental;
         let alt_screen_scrollback = runtime.alt_screen_scrollback;
         let attach_session = runtime.attach_session.clone();
         let attach_name = runtime.attach_name.clone();
@@ -4671,7 +5737,7 @@ impl MuxRuntime {
             cols,
             rows,
             cwd.as_deref(),
-            experimental_rich,
+            experimental,
             alt_screen_scrollback,
             self.wake.clone(),
             cell_w,
@@ -4709,6 +5775,17 @@ impl MuxRuntime {
     }
 
     pub(crate) fn new_tab(&mut self, program: &str, child_args: &[String]) -> Result<WindowId> {
+        self.new_tab_in(program, child_args, None)
+    }
+
+    /// Open a tab whose first pane starts in `cwd` (the default directory
+    /// when `None`).
+    pub(crate) fn new_tab_in(
+        &mut self,
+        program: &str,
+        child_args: &[String],
+        cwd: Option<&Path>,
+    ) -> Result<WindowId> {
         let (window, pane) = self
             .domain
             .create_window(self.session_id(), "tab")
@@ -4731,8 +5808,8 @@ impl MuxRuntime {
             child_args,
             pty_cols,
             pty_rows,
-            None,
-            self.experimental_rich,
+            cwd,
+            self.experimental,
             self.alt_screen_scrollback,
             self.wake.clone(),
             self.geom.cell_w,
@@ -4812,6 +5889,13 @@ impl MuxRuntime {
         {
             self.zoomed = None;
         }
+        if self
+            .floated
+            .is_some_and(|placement| !self.panes.contains_key(&placement.pane))
+        {
+            self.floated = None;
+            self.float_drag = None;
+        }
         // The closed tab cannot be returned to; the tab we land on is the
         // sensible "last" only if it was already the previous one.
         if self.last_window == Some(window) {
@@ -4837,7 +5921,6 @@ impl MuxRuntime {
                 old.finish_watch = true;
             }
         }
-        self.revoke_rich_focus(prior);
         let rects = self.window_rects(window)?;
         self.last_window = self.view.window;
         self.view.window = Some(window);
@@ -4918,6 +6001,35 @@ impl MuxRuntime {
             Some(StripHit::Pane { tab, .. }) => Some((tab, false)),
             _ => None,
         }
+    }
+
+    /// Painted tab rectangles in tab order, for accessibility bounds: the
+    /// slots [`Self::tab_strip_hit`] resolves to that tab without a drag
+    /// reserve. `None` for a tab the strip does not show.
+    pub(crate) fn tab_rects(&self, stride_px: usize) -> Vec<Option<crate::graphite::Rect>> {
+        let n = self.tab_count();
+        let chrome = self.geom.top_chrome_px;
+        if self.geom.chrome.graphite {
+            let bar = self.graphite_bar.as_ref().filter(|_| chrome > 0);
+            return (0..n)
+                .map(|i| bar.and_then(|bar| bar.tabs.get(i)).map(|slot| slot.chip))
+                .collect();
+        }
+        if chrome == 0 || stride_px == 0 {
+            return vec![None; n];
+        }
+        let origin = effective_tab_end_pad(self.geom.window_pad, stride_px);
+        let right = stride_px.saturating_sub(origin);
+        let y = self.geom.tab_strip_y();
+        (0..n)
+            .map(|i| {
+                let (x0, width) =
+                    tab_slot_bounds(i, n, stride_px, self.geom.window_pad, self.geom.rail_gap)?;
+                let left = x0.max(origin);
+                let end = x0.saturating_add(width).min(right);
+                (end > left).then(|| crate::graphite::Rect::new(left, y, end - left, chrome))
+            })
+            .collect()
     }
 
     /// Strip hit testing. `reserve_end` leaves a one-cell empty drop
@@ -5003,7 +6115,10 @@ impl MuxRuntime {
     }
 
     /// Every split of the active window as a draggable divider, in
-    /// depth-first order. Empty when zoomed or single-pane.
+    /// depth-first order. Empty when zoomed or single-pane. A floating pane
+    /// leaves the tile, so only the splits between the tiled panes that remain
+    /// are listed; a click under the floating pane is not theirs (see
+    /// [`Self::divider_at`]).
     pub(crate) fn dividers(&self) -> Vec<Divider> {
         if self.zoomed.is_some() {
             return Vec::new();
@@ -5011,14 +6126,26 @@ impl MuxRuntime {
         let Some(window) = self.domain.window(self.active_window()) else {
             return Vec::new();
         };
-        let rects: HashMap<PaneId, CellRect> = self.rects.iter().copied().collect();
+        let floated = self.floated_here();
+        let rects: HashMap<PaneId, CellRect> = self
+            .rects
+            .iter()
+            .copied()
+            .filter(|(pane, _)| Some(*pane) != floated)
+            .collect();
         let mut out = Vec::new();
         collect_dividers(&window.layout, &rects, &mut Vec::new(), &mut out);
         out
     }
 
     /// The divider under a window pixel, if any.
+    ///
+    /// A floating pane owns every pixel of its slot, so a divider that runs
+    /// underneath it is not a hit.
     pub(crate) fn divider_at(&self, px: usize, py: usize, slop: usize) -> Option<Divider> {
+        if self.float_owns_px(px, py) {
+            return None;
+        }
         self.dividers().into_iter().find(|divider| {
             let (x, y, w, h) = self.geom.divider_px(divider, slop);
             px >= x && px < x.saturating_add(w) && py >= y && py < y.saturating_add(h)
@@ -5055,7 +6182,7 @@ impl MuxRuntime {
     }
 
     /// Replace the active window's tree and re-fit every pane; `Ok(false)`
-    /// when the layout cannot fit (left unchanged) (PT-125).
+    /// when the layout cannot fit (left unchanged).
     fn replace_layout(&mut self, next: PaneLayout) -> Result<bool> {
         let window = self.active_window();
         let Some(current) = self.domain.window(window).map(|win| win.layout.clone()) else {
@@ -5079,7 +6206,7 @@ impl MuxRuntime {
     }
 
     /// Exchange the focused pane with its neighbour `delta` slots away in
-    /// depth-first order (wrapping); focus follows the pane (PT-125).
+    /// depth-first order (wrapping); focus follows the pane.
     pub(crate) fn swap_focused(&mut self, delta: i32) -> Result<bool> {
         self.unzoom()?;
         let window = self.active_window();
@@ -5102,14 +6229,43 @@ impl MuxRuntime {
         self.replace_layout(next)
     }
 
-    /// The pane in the active window whose full slot, chrome included,
-    /// contains the pixel. Used by a pane-header drag released over another
-    /// pane's body.
+    /// Back to front. Tiled panes keep layout order. Floating panes are a
+    /// layer above every tile, and the focused floating pane is last so it
+    /// paints and hits above the others.
+    fn rects_back_to_front(&self) -> Vec<(PaneId, CellRect)> {
+        let floated = self.floated_here();
+        let focused = self.focused_id();
+        let mut tiled = Vec::new();
+        let mut floating = Vec::new();
+        for (pane, rect) in self.rects() {
+            if Some(pane) == floated {
+                floating.push((pane, rect));
+            } else {
+                tiled.push((pane, rect));
+            }
+        }
+        floating.sort_by_key(|(pane, _)| u8::from(*pane == focused));
+        tiled.extend(floating);
+        tiled
+    }
+
+    /// The topmost pane whose full slot, chrome included, contains the
+    /// pixel. Floating panes sit above every tiled heading, border, divider
+    /// and status mark. Among floating panes the focused one is on top.
     pub(crate) fn pane_at_px(&self, x: usize, y: usize) -> Option<PaneId> {
-        self.rects.iter().find_map(|(pane, rect)| {
-            let (sx, sy, sw, sh) = self.geom.pane_slot_px(*rect);
-            (x >= sx && x < sx + sw && y >= sy && y < sy + sh).then_some(*pane)
-        })
+        self.rects_back_to_front()
+            .into_iter()
+            .rev()
+            .find_map(|(pane, rect)| {
+                let (sx, sy, sw, sh) = self.geom.pane_slot_px(rect);
+                (x >= sx && x < sx + sw && y >= sy && y < sy + sh).then_some(pane)
+            })
+    }
+
+    /// True when the topmost slot at this pixel is the floating pane.
+    pub(crate) fn float_owns_px(&self, x: usize, y: usize) -> bool {
+        self.pane_at_px(x, y)
+            .is_some_and(|pane| self.floated_here() == Some(pane))
     }
 
     /// Exchange two panes of the active window; focus stays where it was.
@@ -5127,7 +6283,7 @@ impl MuxRuntime {
     }
 
     /// Rotate every pane of the active window one slot (+1 forward, -1
-    /// back); focus stays with the same pane (PT-125).
+    /// back); focus stays with the same pane.
     pub(crate) fn rotate_panes(&mut self, delta: i32) -> Result<bool> {
         self.unzoom()?;
         let window = self.active_window();
@@ -5575,21 +6731,30 @@ fn rects_for(
     rows: usize,
     geom: HostGeom,
     zoomed: Option<PaneId>,
+    floated: Option<(PaneId, CellRect)>,
 ) -> Result<Vec<(PaneId, CellRect)>> {
     let layout = &domain.window(window).context("mux window missing")?.layout;
-    let zoomed_leaf = zoomed
-        .filter(|pane| layout.contains_pane(*pane))
-        .map(PaneLayout::leaf);
-    Ok(layout_to_rects(
-        zoomed_leaf.as_ref().unwrap_or(layout),
-        CellRect {
-            col: 0,
-            row: 0,
-            cols,
-            rows,
-        },
+    let bounds = CellRect {
+        col: 0,
+        row: 0,
+        cols,
+        rows,
+    };
+    if let Some(pane) = zoomed.filter(|pane| layout.contains_pane(*pane)) {
+        return Ok(layout_to_rects(
+            &PaneLayout::leaf(pane),
+            bounds,
+            geom.min_cols(),
+            geom.min_rows(),
+        )?);
+    }
+    let floated = floated.filter(|(pane, _)| layout.contains_pane(*pane));
+    Ok(rects_with_float(
+        layout,
+        bounds,
         geom.min_cols(),
         geom.min_rows(),
+        floated,
     )?)
 }
 
@@ -6030,7 +7195,8 @@ mod tests {
         let pane = runtime.focused_mut();
         pane.log = Some(attach_log::LogPane::from_events_for_test(1, rx));
 
-        let (_, _, more) = pane.drain_log(Some(Instant::now() + Duration::from_millis(8)));
+        // Use the fixed per-pass work cap so scheduling cannot expire the test's budget.
+        let (_, _, more) = pane.drain_log(None);
         assert!(more, "one budgeted pass cannot finish the oversized replay");
         assert_eq!(
             pane.restore_state_seq,
@@ -6042,7 +7208,11 @@ mod tests {
             "restored history lands with the swap, ahead of the replay tail"
         );
         assert!(
-            !visible_text(pane).contains("REPLAY_FINAL_MARKER"),
+            !visible_text(pane)
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+                .contains("REPLAY_FINAL_MARKER"),
             "the replay tail waits for later budgeted passes"
         );
 
@@ -6050,7 +7220,7 @@ mod tests {
         loop {
             passes += 1;
             assert!(passes <= 20, "budgeted passes must make progress");
-            let (_, _, more) = pane.drain_log(Some(Instant::now() + Duration::from_millis(8)));
+            let (_, _, more) = pane.drain_log(None);
             if !more {
                 break;
             }
@@ -6257,45 +7427,50 @@ mod tests {
             command.env_remove(key);
         }
         let mut guard = PrivateMuxServer {
-            child: command
-                .arg("--socket")
-                .arg(&socket)
-                .args(["--", "/bin/sh", "-c", "exec sleep 999"])
-                .env("XDG_DATA_HOME", &data)
-                .env("XDG_CONFIG_HOME", &data)
-                .env("PMUX_SESSION_AGENTS", data.join("session-agents.json"))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn target/debug/pmuxd; build prismattyc-mux first"),
+            child: prismattyc_process::spawn(
+                command
+                    .arg("--socket")
+                    .arg(&socket)
+                    .args(["--", "/bin/sh", "-c", "exec sleep 999"])
+                    .env("XDG_DATA_HOME", &data)
+                    .env("XDG_CONFIG_HOME", &data)
+                    .env("PMUX_SESSION_AGENTS", data.join("session-agents.json"))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            )
+            .expect("spawn target/debug/pmuxd; build prismattyc-mux first"),
             socket: socket.clone(),
             data: root,
         };
+        // The socket file appears when pmuxd binds it, a moment before it
+        // listens; wait until a client is accepted.
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if socket.exists() {
+            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
                 return guard;
             }
             if let Some(status) = guard.child.try_wait().expect("poll private pmuxd") {
                 panic!(
-                    "private pmuxd exited with {status} before publishing {}",
+                    "private pmuxd exited with {status} before accepting on {}",
                     socket.display()
                 );
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("private pmuxd did not publish {}", socket.display());
+        panic!("private pmuxd did not accept on {}", socket.display());
     }
 
     #[cfg(unix)]
     fn create_scrollback_session(server: &PrivateMuxServer, name: &str) {
         let script = "printf 'PERSISTED_SCROLLBACK_MARKER\\n'; for i in $(seq 1 100); do printf 'scroll line %03d\\n' \"$i\"; done; exec cat";
-        let output = Command::new(mux_binary("pmux"))
-            .arg("--socket")
-            .arg(&server.socket)
-            .args(["new", "--no-attach", name, "--", "/bin/sh", "-c", script])
-            .output()
-            .expect("start scrollback fixture session");
+        let output = prismattyc_process::spawn(
+            prismattyc_process::capture_command(mux_binary("pmux"))
+                .arg("--socket")
+                .arg(&server.socket)
+                .args(["new", "--no-attach", name, "--", "/bin/sh", "-c", script]),
+        )
+        .and_then(std::process::Child::wait_with_output)
+        .expect("start scrollback fixture session");
         assert!(output.status.success(), "start session: {output:?}");
     }
 
@@ -6499,7 +7674,7 @@ mod tests {
             },
             80,
             24,
-            false,
+            Experimental::default(),
             false,
             None,
             1,
@@ -6583,11 +7758,12 @@ mod tests {
 
     #[cfg(unix)]
     fn signal_server(server: &PrivateMuxServer, signal: &str) {
-        let status = Command::new("kill")
-            .arg(signal)
-            .arg(server.child.id().to_string())
-            .status()
-            .expect("run kill");
+        let status = prismattyc_process::status(
+            Command::new("kill")
+                .arg(signal)
+                .arg(server.child.id().to_string()),
+        )
+        .expect("run kill");
         assert!(status.success(), "kill {signal} pmuxd");
     }
 
@@ -6838,10 +8014,9 @@ mod tests {
     fn async_promote_is_dropped_when_the_nested_attach_is_killed_mid_connect() {
         let server = private_mux_server();
         let (mut runtime, pane, attach, mut adopted) = pending_real_promote(&server);
-        let status = Command::new("kill")
-            .args(["-KILL", &attach.to_string()])
-            .status()
-            .unwrap();
+        let status =
+            prismattyc_process::status(Command::new("kill").args(["-KILL", &attach.to_string()]))
+                .unwrap();
         assert!(status.success());
         let deadline = Instant::now() + Duration::from_secs(5);
         while prismattyc_mux::procinfo::pid_alive(attach) {
@@ -8296,6 +9471,785 @@ mod tests {
     }
 
     #[test]
+    fn float_lifts_one_pane_over_the_reflowed_sibling_and_dock_restores_the_tile() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let left = runtime.focused_id();
+        let gone = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(runtime.close_focused().unwrap());
+        assert!(
+            !runtime.float_pane(gone, overlay).unwrap(),
+            "a pane that has left the tile cannot float"
+        );
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let tiled = runtime.rects().collect::<Vec<_>>();
+        assert_eq!(runtime.dividers().len(), 1);
+
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        assert_eq!(runtime.zoomed_pane(), None);
+        assert_eq!(runtime.active_pane_count(), 2, "the tree stays tiled");
+        let floated = runtime.rects().collect::<Vec<_>>();
+        assert_eq!(floated, vec![(left, full_rect(&runtime)), (right, overlay)]);
+        assert!(runtime.dividers().is_empty());
+        let (cols, rows) = runtime.geom().content_cells(overlay);
+        assert_eq!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            (cols, rows)
+        );
+        runtime.resize(90, 28).unwrap();
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, overlay)],
+            "a resize keeps the overlay and reflows the sibling"
+        );
+        runtime.resize(80, 24).unwrap();
+
+        let record = runtime.float_record("work").unwrap();
+        assert_eq!(record.space, "work");
+        assert_eq!(record.session, "default");
+        assert_eq!(record.window_slot, 0);
+        assert_eq!(record.pane_slot, 1);
+        assert_eq!(
+            (record.col, record.row, record.cols, record.rows),
+            (10, 4, 30, 8)
+        );
+
+        assert!(runtime.dock_float().unwrap());
+        assert!(!runtime.dock_float().unwrap());
+        assert!(runtime.float_record("work").is_none());
+        assert_eq!(runtime.rects().collect::<Vec<_>>(), tiled);
+        assert_eq!(runtime.dividers().len(), 1);
+
+        let mut other = record.clone();
+        other.session = "elsewhere".to_string();
+        assert!(!runtime.restore_float(&other).unwrap());
+        assert_eq!(runtime.rects().collect::<Vec<_>>(), tiled);
+        assert!(runtime.restore_float(&record).unwrap());
+        assert_eq!(runtime.rects().collect::<Vec<_>>(), floated);
+
+        assert!(runtime.focus(left));
+        assert!(runtime.toggle_zoom().unwrap());
+        assert_eq!(runtime.zoomed_pane(), Some(left));
+        assert!(runtime.float_record("work").is_none());
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime))]
+        );
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        assert_eq!(runtime.zoomed_pane(), None);
+        assert_eq!(runtime.rects().collect::<Vec<_>>(), floated);
+    }
+
+    #[test]
+    fn move_float_repositions_the_overlay_and_keeps_the_tile() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        assert!(!runtime.move_float(20, 6).unwrap());
+        let left = runtime.focused_id();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let tiled = runtime.rects().collect::<Vec<_>>();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        let pty = (runtime.panes[&right].cols, runtime.panes[&right].rows);
+
+        assert!(runtime.move_float(20, 6).unwrap());
+        let moved = CellRect {
+            col: 20,
+            row: 6,
+            cols: 30,
+            rows: 8,
+        };
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, moved)]
+        );
+        assert_eq!(runtime.active_pane_count(), 2);
+        assert_eq!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            pty,
+            "a move keeps the overlay size"
+        );
+        let record = runtime.float_record("work").unwrap();
+        assert_eq!(
+            (record.col, record.row, record.cols, record.rows),
+            (20, 6, 30, 8)
+        );
+
+        assert!(runtime.move_float(70, 20).unwrap());
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![
+                (left, full_rect(&runtime)),
+                (
+                    right,
+                    CellRect {
+                        col: 50,
+                        row: 16,
+                        cols: 30,
+                        rows: 8,
+                    }
+                )
+            ],
+            "a move past the edge stays inside the window"
+        );
+        let record = runtime.float_record("work").unwrap();
+        assert_eq!((record.col, record.row), (50, 16));
+        assert!(runtime.dock_float().unwrap());
+        assert_eq!(runtime.rects().collect::<Vec<_>>(), tiled);
+    }
+
+    #[test]
+    fn float_edges_cover_a_band_inside_and_outside_the_border() {
+        let band = FLOAT_RESIZE_BAND;
+        assert!(band >= 4, "the resize zone is at least a few pixels");
+        let (x, y, w, h) = (100, 80, 200, 120);
+        assert_eq!(
+            float_border_edge(x + w / 2, y + h / 2, x, y, w, h, band),
+            None
+        );
+        assert_eq!(
+            float_border_edge(x + 2, y + h / 2, x, y, w, h, band),
+            Some(FloatEdge::Left)
+        );
+        assert_eq!(
+            float_border_edge(x.saturating_sub(3), y + h / 2, x, y, w, h, band),
+            Some(FloatEdge::Left),
+            "the band reaches outside the border"
+        );
+        assert_eq!(
+            float_border_edge(x.saturating_sub(band + 1), y + h / 2, x, y, w, h, band),
+            None
+        );
+        assert_eq!(
+            float_border_edge(x + w - 2, y + h / 2, x, y, w, h, band),
+            Some(FloatEdge::Right)
+        );
+        assert_eq!(
+            float_border_edge(x + w / 2, y + 2, x, y, w, h, band),
+            Some(FloatEdge::Top)
+        );
+        assert_eq!(
+            float_border_edge(x + w / 2, y + h + 2, x, y, w, h, band),
+            Some(FloatEdge::Bottom)
+        );
+        assert_eq!(
+            float_border_edge(x + 2, y + 2, x, y, w, h, band),
+            Some(FloatEdge::TopLeft)
+        );
+        assert_eq!(
+            float_border_edge(x + w + 2, y + h - 2, x, y, w, h, band),
+            Some(FloatEdge::BottomRight)
+        );
+    }
+
+    #[test]
+    fn resizing_a_float_keeps_the_anchored_edge_and_the_minimum() {
+        let bounds = CellRect {
+            col: 0,
+            row: 0,
+            cols: 80,
+            rows: 24,
+        };
+        let origin = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        let wider = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Right, 5, 0);
+        assert_eq!(wider.col, 10, "the left edge stays");
+        assert_eq!(wider.cols, 35);
+        let past = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Right, 100, 0);
+        assert_eq!(past.col, 10);
+        assert_eq!(
+            past.col + past.cols,
+            80,
+            "the right edge clamps to the window"
+        );
+        let narrow = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Right, -100, 0);
+        assert_eq!(narrow.cols, 2, "the pane does not shrink below the minimum");
+        assert_eq!(narrow.col, 10);
+        let left = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Left, -4, 0);
+        assert_eq!(left.col, 6);
+        assert_eq!(left.col + left.cols, origin.col + origin.cols);
+        let left_wall = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::Left, -100, 0);
+        assert_eq!(left_wall.col, 0);
+        assert_eq!(left_wall.col + left_wall.cols, origin.col + origin.cols);
+        let corner = anchored_float_rect(origin, bounds, 2, 1, FloatEdge::BottomRight, 2, 3);
+        assert_eq!((corner.cols, corner.rows), (32, 11));
+        assert_eq!((corner.col, corner.row), (10, 4));
+    }
+
+    #[test]
+    fn resizing_a_float_updates_the_pty_on_release_and_the_saved_size() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let left = runtime.focused_id();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 10,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        let before = (runtime.panes[&right].cols, runtime.panes[&right].rows);
+        let geom = runtime.geom();
+        let (sx, sy, sw, sh) = geom.pane_slot_px(overlay);
+        let on_right = (sx + sw - 1, sy + sh / 2);
+        assert_eq!(
+            runtime.float_edge_at(on_right.0, on_right.1),
+            Some(FloatEdge::Right)
+        );
+        assert!(runtime.begin_float_drag(on_right.0, on_right.1));
+        let started = Instant::now();
+        assert!(runtime
+            .update_float_drag_at(on_right.0 + geom.cell_w * 4, on_right.1, started)
+            .unwrap());
+        let preview = runtime
+            .rects()
+            .find(|(pane, _)| *pane == right)
+            .map(|(_, rect)| rect)
+            .unwrap();
+        assert!(
+            preview.cols > overlay.cols,
+            "the frame grows during the drag"
+        );
+        let mid_pty = (runtime.panes[&right].cols, runtime.panes[&right].rows);
+        assert!(runtime
+            .update_float_drag_at(
+                on_right.0 + geom.cell_w * 6,
+                on_right.1,
+                started + Duration::from_millis(10),
+            )
+            .unwrap());
+        assert_eq!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            mid_pty,
+            "a second nudge inside the throttle does not resize the PTY again"
+        );
+        assert!(runtime.end_float_drag());
+        let visible = runtime
+            .rects()
+            .find(|(pane, _)| *pane == right)
+            .map(|(_, rect)| rect)
+            .unwrap();
+        let (cols, rows) = geom.content_cells(visible);
+        assert_eq!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            (cols, rows),
+            "release sizes the PTY to the visible grid"
+        );
+        assert_ne!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            before
+        );
+        let record = runtime.float_record("work").unwrap();
+        assert_eq!(
+            (record.cols as usize, record.rows as usize),
+            (visible.cols, visible.rows)
+        );
+        assert!(runtime.dock_float().unwrap());
+        assert!(runtime.restore_float(&record).unwrap());
+        let restored = runtime
+            .rects()
+            .find(|(pane, _)| *pane == right)
+            .map(|(_, rect)| rect)
+            .unwrap();
+        assert_eq!(restored, visible, "relaunch keeps the resized overlay");
+        assert_eq!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            (cols, rows)
+        );
+        runtime.focus(right);
+        assert!(runtime.nudge_float(-1, 0).unwrap());
+        assert_eq!(runtime.floated_rect().unwrap().1.cols, visible.cols - 1);
+        assert!(!runtime.nudge_float(0, 0).unwrap());
+        runtime.focus(left);
+        assert!(
+            !runtime.nudge_float(1, 0).unwrap(),
+            "another pane's keys do not resize it"
+        );
+    }
+
+    #[test]
+    fn dragging_the_overlay_moves_it_and_a_press_on_the_tile_does_not() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        assert!(!runtime.begin_float_drag(12, 6));
+        assert!(!runtime.update_float_drag(17, 8).unwrap());
+        let left = runtime.focused_id();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let tiled = runtime.rects().collect::<Vec<_>>();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        runtime.focus(left);
+        let pty = (runtime.panes[&right].cols, runtime.panes[&right].rows);
+
+        assert_eq!(runtime.pane_at_px(12, 6), Some(right));
+        assert_eq!(runtime.pane_at_px(0, 0), Some(left));
+        assert_eq!(runtime.pane_at_cell(12, 6), Some((right, 2, 2)));
+        assert!(!runtime.begin_float_drag(0, 0));
+        assert!(!runtime.update_float_drag(17, 8).unwrap());
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, overlay)]
+        );
+        assert_eq!(runtime.focused_id(), left);
+
+        assert!(runtime.begin_float_drag(25, 8));
+        assert_eq!(runtime.focused_id(), right);
+        assert!(runtime.update_float_drag(30, 10).unwrap());
+        let moved = CellRect {
+            col: 15,
+            row: 6,
+            cols: 30,
+            rows: 8,
+        };
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, moved)],
+            "a drag moves the overlay by whole cells"
+        );
+        assert!(runtime.update_float_drag(30, 10).unwrap());
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, moved)]
+        );
+        assert!(runtime.update_float_drag(13, 2).unwrap());
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![
+                (left, full_rect(&runtime)),
+                (
+                    right,
+                    CellRect {
+                        col: 0,
+                        row: 0,
+                        cols: 30,
+                        rows: 8,
+                    }
+                )
+            ]
+        );
+        assert!(runtime.update_float_drag(200, 40).unwrap());
+        let clamped = CellRect {
+            col: 50,
+            row: 16,
+            cols: 30,
+            rows: 8,
+        };
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, clamped)]
+        );
+        let record = runtime.float_record("work").unwrap();
+        assert_eq!(
+            (record.col, record.row, record.cols, record.rows),
+            (50, 16, 30, 8)
+        );
+        assert_eq!(runtime.active_pane_count(), 2);
+        assert_eq!(
+            (runtime.panes[&right].cols, runtime.panes[&right].rows),
+            pty
+        );
+
+        assert!(runtime.end_float_drag());
+        assert!(!runtime.update_float_drag(12, 6).unwrap());
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, clamped)]
+        );
+
+        assert!(runtime.begin_float_drag(65, 20));
+        assert!(runtime.dock_float().unwrap());
+        assert!(!runtime.update_float_drag(60, 20).unwrap());
+        assert_eq!(runtime.rects().collect::<Vec<_>>(), tiled);
+    }
+
+    #[test]
+    fn zooming_or_closing_the_floated_pane_ends_its_drag() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let left = runtime.focused_id();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        assert!(runtime.begin_float_drag(12, 6));
+        runtime.focus(left);
+        assert!(runtime.toggle_zoom().unwrap());
+        assert!(!runtime.update_float_drag(17, 8).unwrap());
+        assert_eq!(runtime.zoomed_pane(), Some(left));
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime))]
+        );
+
+        assert!(runtime.toggle_zoom().unwrap());
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        assert!(runtime.begin_float_drag(12, 6));
+        assert!(runtime.close_focused().unwrap());
+        assert!(!runtime.update_float_drag(17, 8).unwrap());
+        assert_eq!(runtime.zoomed_pane(), None);
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime))]
+        );
+    }
+
+    #[test]
+    fn toggle_float_lifts_the_pane_and_a_second_call_docks_it() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let only = runtime.focused_id();
+        assert!(!runtime.toggle_float(only).unwrap());
+        let left = only;
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let tiled = runtime.rects().collect::<Vec<_>>();
+        runtime.focus(right);
+        assert!(runtime.toggle_zoom().unwrap());
+        assert!(runtime.toggle_float(right).unwrap());
+        assert_eq!(runtime.zoomed_pane(), None);
+        assert_eq!(runtime.floated_pane(), Some(right));
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 40,
+            rows: 8,
+        };
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, overlay)],
+            "the menu float uses one inset overlay"
+        );
+        assert_eq!(runtime.active_pane_count(), 2);
+        assert!(runtime.toggle_float(right).unwrap());
+        assert_eq!(runtime.floated_pane(), None);
+        assert_eq!(runtime.rects().collect::<Vec<_>>(), tiled);
+    }
+
+    #[test]
+    fn opening_a_space_applies_the_saved_overlay_and_a_later_refresh_keeps_a_move() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let left = runtime.focused_id();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        let mut records = SavedFloats::default();
+        runtime.sync_saved_float("work", &mut records);
+        assert_eq!(records.floats.len(), 1);
+        let saved = &records.floats[0];
+        assert_eq!(saved.space, "work");
+        assert_eq!(saved.session, "default");
+        assert_eq!(
+            (saved.window_slot, saved.pane_slot),
+            (0, 1),
+            "the record names the window and the depth-first pane"
+        );
+        assert_eq!(
+            (saved.col, saved.row, saved.cols, saved.rows),
+            (10, 4, 30, 8)
+        );
+
+        assert!(runtime.dock_float().unwrap());
+        assert!(
+            runtime.apply_open_space_float("work", &records).unwrap(),
+            "opening the space applies the saved overlay"
+        );
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, overlay)]
+        );
+        assert_eq!(runtime.active_pane_count(), 2);
+
+        assert!(runtime.move_float(20, 6).unwrap());
+        let moved = CellRect {
+            col: 20,
+            row: 6,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(
+            !runtime.apply_open_space_float("work", &records).unwrap(),
+            "a later layout refresh leaves the moved overlay"
+        );
+        assert_eq!(
+            runtime.rects().collect::<Vec<_>>(),
+            vec![(left, full_rect(&runtime)), (right, moved)],
+            "a later layout refresh does not snap the overlay back"
+        );
+
+        assert!(runtime.dock_float().unwrap());
+        runtime.sync_saved_float("work", &mut records);
+        assert!(
+            records.floats.is_empty(),
+            "docking drops this window's saved overlay"
+        );
+    }
+
+    #[test]
+    fn split_after_a_float_drops_the_saved_slot() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let left = runtime.focused_id();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        let mut records = SavedFloats::default();
+        runtime.sync_saved_float("work", &mut records);
+        assert_eq!(records.floats[0].pane_slot, 1);
+
+        runtime.focus(left);
+        let inserted = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        assert_eq!(runtime.floated_pane(), None, "a split docks the overlay");
+        let order = runtime.active_pane_ids();
+        assert_eq!(
+            order.get(1).copied(),
+            Some(inserted),
+            "the saved slot now names the pane the split inserted"
+        );
+        assert_ne!(order.get(1).copied(), Some(right));
+
+        runtime.sync_saved_float("work", &mut records);
+        assert!(
+            records.floats.is_empty(),
+            "the layout edit drops the saved overlay"
+        );
+        assert!(
+            !runtime.apply_open_space_float("work", &records).unwrap(),
+            "reopening does not restore the old slot"
+        );
+        assert_eq!(runtime.floated_pane(), None);
+        assert!(runtime.rects().all(|(_, rect)| rect != overlay));
+    }
+
+    #[test]
+    fn reorder_after_a_float_drops_the_saved_window() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        runtime.new_tab("/bin/sh", &[]).unwrap();
+        runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        runtime.select_tab(0).unwrap();
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        let mut records = SavedFloats::default();
+        runtime.sync_saved_float("work", &mut records);
+        assert_eq!(records.floats[0].window_slot, 0);
+        assert_eq!(records.floats[0].pane_slot, 1);
+
+        let prior = runtime.floated_window_slot();
+        assert_eq!(prior, Some(0));
+        assert!(runtime.reorder_tab(0, 1).unwrap());
+        assert_eq!(runtime.floated_pane(), None, "a reorder docks the overlay");
+        assert_eq!(runtime.selected_tab_index(), 1);
+        runtime.sync_saved_float_window("work", &mut records, prior);
+        assert!(records.floats.is_empty(), "the old window slot is cleared");
+        runtime.select_tab(0).unwrap();
+        assert!(
+            !runtime.apply_open_space_float("work", &records).unwrap(),
+            "the tab that slid into the old slot does not float"
+        );
+        runtime.select_tab(1).unwrap();
+        assert!(!runtime.apply_open_space_float("work", &records).unwrap());
+        assert_eq!(runtime.floated_pane(), None);
+    }
+
+    #[test]
+    fn close_after_a_float_drops_the_saved_window() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        runtime.new_tab("/bin/sh", &[]).unwrap();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        let mut records = SavedFloats::default();
+        runtime.sync_saved_float("work", &mut records);
+        assert_eq!(records.floats[0].window_slot, 1);
+
+        let prior = runtime.floated_window_slot();
+        assert_eq!(prior, Some(1));
+        assert!(runtime.close_tab().unwrap());
+        assert_eq!(runtime.tab_count(), 1);
+        assert_eq!(
+            runtime.floated_pane(),
+            None,
+            "closing the tab drops the overlay"
+        );
+        assert!(
+            runtime.sync_float_after_tab_edit("work", &mut records, prior.unwrap()),
+            "the closed tab's saved overlay is dropped"
+        );
+        assert!(records.floats.is_empty());
+        assert!(
+            !runtime.apply_open_space_float("work", &records).unwrap(),
+            "the remaining tab does not restore the closed slot"
+        );
+        assert_eq!(runtime.floated_pane(), None);
+    }
+
+    #[test]
+    fn close_of_the_floated_pane_drops_the_saved_slot() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let left = runtime.focused_id();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        let mut records = SavedFloats::default();
+        runtime.sync_saved_float("work", &mut records);
+        assert_eq!(records.floats[0].pane_slot, 1);
+        runtime.focus(right);
+        assert!(runtime.close_focused().unwrap());
+        assert_eq!(runtime.floated_pane(), None);
+        assert_eq!(runtime.focused_id(), left);
+        runtime.sync_saved_float("work", &mut records);
+        assert!(
+            records.floats.is_empty(),
+            "closing the floated pane drops its saved slot"
+        );
+        assert!(!runtime.apply_open_space_float("work", &records).unwrap());
+        assert_eq!(runtime.floated_pane(), None);
+    }
+
+    #[test]
+    fn floated_window_slot_follows_the_overlay_off_the_selected_tab() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        runtime.new_tab("/bin/sh", &[]).unwrap();
+        runtime.select_tab(0).unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        assert_eq!(runtime.floated_window_slot(), Some(0));
+        assert!(runtime.select_tab(1).unwrap());
+        assert_eq!(
+            runtime.floated_pane(),
+            None,
+            "the overlay is not on this tab"
+        );
+        assert_eq!(
+            runtime.floated_window_slot(),
+            Some(0),
+            "the overlay's tab is still known after leaving it"
+        );
+    }
+
+    #[test]
+    fn closing_an_earlier_tab_rekeys_the_saved_overlay() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        runtime.new_tab("/bin/sh", &[]).unwrap();
+        let right = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 10,
+            row: 4,
+            cols: 30,
+            rows: 8,
+        };
+        assert!(runtime.float_pane(right, overlay).unwrap());
+        let mut records = SavedFloats::default();
+        runtime.sync_saved_float("work", &mut records);
+        assert_eq!(records.floats[0].window_slot, 1);
+        let prior = runtime.floated_window_slot().unwrap();
+        assert_eq!(prior, 1);
+        assert!(runtime.close_tab_at(0).unwrap());
+        assert_eq!(runtime.tab_count(), 1);
+        assert_eq!(
+            runtime.floated_window_slot(),
+            Some(0),
+            "closing an earlier tab moves the overlay"
+        );
+        assert!(
+            runtime.sync_float_after_tab_edit("work", &mut records, prior),
+            "the saved overlay follows the tab"
+        );
+        assert_eq!(records.floats.len(), 1);
+        assert_eq!(records.floats[0].window_slot, 0);
+        assert_eq!(records.floats[0].pane_slot, 1);
+        assert!(runtime.dock_float().unwrap());
+        assert!(
+            runtime.apply_open_space_float("work", &records).unwrap(),
+            "the rekeyed record restores the overlay"
+        );
+        assert_eq!(runtime.floated_pane(), Some(right));
+    }
+
+    #[test]
     fn zoom_is_a_noop_on_a_single_pane() {
         let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
         assert!(!runtime.toggle_zoom().unwrap());
@@ -8580,6 +10534,42 @@ mod tests {
         assert_eq!(runtime.unseen_count(), 0);
     }
 
+    /// Output the host itself causes (a resize it asked for, as when a saved
+    /// floating pane is laid out again on reopen) does not badge a hidden pane;
+    /// real output after the quiet window still does.
+    #[cfg(unix)]
+    #[test]
+    fn a_resize_echo_does_not_badge_but_later_output_does() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let first = runtime.focused_id();
+        let second = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        runtime.focus(first);
+        let pane = runtime.panes.get_mut(&second).unwrap();
+        pane.unseen_output = false;
+        pane.last_output_at = Some(Instant::now() - QUIET_GAP - Duration::from_millis(20));
+        pane.resize_guest(30, 20).unwrap();
+        pane.send_bytes(b"printf 'AFTER_RESIZE\n'\n".to_vec())
+            .unwrap();
+        drain_until(&mut runtime, "AFTER_RESIZE");
+        assert!(
+            !runtime.panes[&second].unseen_output,
+            "the host's own resize must not read as new output"
+        );
+
+        let pane = runtime.panes.get_mut(&second).unwrap();
+        pane.output_quiet_until = Some(Instant::now() - Duration::from_millis(1));
+        pane.last_output_at = Some(Instant::now() - QUIET_GAP - Duration::from_millis(20));
+        pane.send_bytes(b"printf 'REAL_OUTPUT\n'\n".to_vec())
+            .unwrap();
+        drain_until(&mut runtime, "REAL_OUTPUT");
+        assert!(
+            runtime.panes[&second].unseen_output,
+            "real output still badges"
+        );
+    }
+
     #[test]
     fn output_marks_pane_active_and_activity_decays() {
         let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
@@ -8635,26 +10625,27 @@ mod tests {
     #[test]
     fn reopening_log_pane_restores_output_without_replaying_alerts() {
         let server = private_mux_server();
-        let created = Command::new(mux_binary("pmux"))
+        let created = prismattyc_process::spawn(prismattyc_process::capture_command(mux_binary("pmux"))
             .arg("--socket")
             .arg(&server.socket)
             .args([
                 "new", "--no-attach", "alerts", "--", "/bin/sh", "-c",
                 "printf '\\007\\033]9;old alert\\007OLD_OUTPUT\\n'; while IFS= read -r label; do printf '\\007\\033]9;%s\\007%s\\n' \"$label\" \"$label\"; done",
-            ])
-            .output()
+            ])).and_then(std::process::Child::wait_with_output)
             .unwrap();
         assert!(created.status.success(), "{created:?}");
 
         // Wait for the server to retain the initial output before attaching.
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
-            let output = Command::new(mux_binary("pmux"))
-                .arg("--socket")
-                .arg(&server.socket)
-                .args(["attach", "alerts", "--json"])
-                .output()
-                .unwrap();
+            let output = prismattyc_process::spawn(
+                prismattyc_process::capture_command(mux_binary("pmux"))
+                    .arg("--socket")
+                    .arg(&server.socket)
+                    .args(["attach", "alerts", "--json"]),
+            )
+            .and_then(std::process::Child::wait_with_output)
+            .unwrap();
             if String::from_utf8_lossy(&output.stdout).contains("OLD_OUTPUT") {
                 break;
             }
@@ -9047,6 +11038,104 @@ mod tests {
         assert_eq!(runtime.tab_count(), 1);
     }
 
+    /// Accessibility bounds for a tab must be where a click on that tab lands.
+    #[test]
+    fn tab_rects_are_where_the_strip_hit_finds_each_tab() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        runtime.new_tab("/bin/sh", &[]).unwrap();
+        runtime.new_tab("/bin/sh", &[]).unwrap();
+        let classic = HostGeom {
+            cell_w: 10,
+            cell_h: 16,
+            window_pad: 6,
+            slack_x: 0,
+            slack_y: 0,
+            pane_gap: 0,
+            rail_gap: 0,
+            inner_pad: 2,
+            top_chrome_px: 32,
+            pane_header_px: 0,
+            scrollbar_gutter_px: 0,
+            rail_side: RailSide::Off,
+            rail_px: 0,
+            rail_chip_cols: 0,
+            sidebar_px: 0,
+            chrome: ChromeGeom::CLASSIC,
+        };
+        runtime.set_geom(classic).unwrap();
+        let stride = 600;
+        let agree = |runtime: &MuxRuntime, stride: usize| {
+            let rects = runtime.tab_rects(stride);
+            assert_eq!(rects.len(), runtime.tab_count());
+            for (index, rect) in rects.iter().enumerate() {
+                let Some(rect) = rect else { continue };
+                assert!(rect.w > 0 && rect.h > 0, "tab {index}: {rect:?}");
+                for (x, y) in [
+                    (rect.x, rect.y),
+                    (rect.x + rect.w / 2, rect.y + rect.h / 2),
+                    (rect.right() - 1, rect.y + rect.h - 1),
+                ] {
+                    let hit = runtime.tab_strip_hit(x, y, stride, false);
+                    assert!(
+                        matches!(hit, Some(StripHit::Tab { index: i, .. }) | Some(StripHit::Pane { tab: i, .. }) if i == index),
+                        "tab {index} at ({x}, {y}) hit {hit:?}"
+                    );
+                }
+                assert_eq!(
+                    runtime.tab_strip_hit(rect.x, rect.y + rect.h, stride, false),
+                    None
+                );
+            }
+            rects
+        };
+        let rects = agree(&runtime, stride);
+        assert!(rects.iter().all(Option::is_some), "{rects:?}");
+        assert_eq!(rects[0].unwrap().x, effective_tab_end_pad(6, stride));
+
+        // Graphite: the painted bar's chips; tabs that do not fit have none.
+        runtime
+            .set_geom(HostGeom {
+                top_chrome_px: 40,
+                chrome: ChromeGeom {
+                    graphite: true,
+                    scale_milli: 1000,
+                },
+                ..classic
+            })
+            .unwrap();
+        let text = |label: &str| crate::graphite::TabText {
+            label: label.into(),
+            meta: None,
+            dot: graphite_core::Dot::Idle,
+            attention: false,
+            selected: false,
+        };
+        let labels = [
+            text("main"),
+            text("logs"),
+            text("a much longer third tab title"),
+        ];
+        let chrome = runtime.geom().chrome;
+        let bar = |width| crate::graphite::bar_layout(chrome, width, 0, "default", &labels, "");
+        assert_eq!(bar(stride).tabs.len(), 3);
+        // The widest bar that leaves the last tab out but still shows the first.
+        let narrow = (100..stride)
+            .rev()
+            .find(|&width| (1..3).contains(&bar(width).tabs.len()))
+            .expect("some width drops a tab");
+        for width in [stride, narrow] {
+            runtime.set_graphite_bar(Some(bar(width)));
+            let rects = agree(&runtime, width);
+            assert!(rects[0].is_some(), "{width}: {rects:?}");
+            assert_eq!(rects[2].is_none(), width == narrow, "{width}: {rects:?}");
+        }
+        runtime.set_graphite_bar(None);
+        assert!(runtime.tab_rects(stride).iter().all(Option::is_none));
+    }
+
     #[test]
     fn tab_strip_hit_chip_pane_handle_and_empty_end() {
         let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
@@ -9416,65 +11505,14 @@ mod tests {
     fn flag_off_emulator_does_not_collect_apc() {
         let runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
         assert!(!runtime.focused().emulator.collects_apc());
-        assert!(!runtime.focused().experimental_rich());
-    }
-
-    #[test]
-    fn rich_focus_toggle_is_noop_when_flag_off() {
-        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
-        assert!(!runtime.focused().experimental_rich());
-        assert!(!runtime.toggle_rich_focus());
-        assert!(!runtime.rich_focus_active());
-    }
-
-    #[test]
-    fn closing_a_rich_pane_drops_its_regions() {
-        let mut runtime = MuxRuntime::spawn_experimental("/bin/sh", &[], 80, 24).unwrap();
-        let first = runtime.focused_id();
-        {
-            let pane = runtime.focused_mut();
-            pane.rich.apply_grant(CapabilityGrant {
-                features: prismattyc_protocol::Feature::V1.into_iter().collect(),
-                region_limit: 8,
-            });
-            let attach = prismattyc_protocol::encode_attach_cell_rect(
-                &prismattyc_protocol::AttachCellRect {
-                    id: 1,
-                    row: 0,
-                    col: 0,
-                    rows: 1,
-                    cols: 4,
-                    text: "STAT".into(),
-                },
-            )
-            .unwrap();
-            rich::process_rich_chunk(
-                &mut pane.emulator,
-                &mut pane.rich,
-                &pane.to_child_tx,
-                &attach,
-            );
-            assert_eq!(pane.rich.attachments_len_for_test(), 1);
-        }
-        let second = runtime
-            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
-            .unwrap();
-        runtime.focus(first);
-        assert!(runtime.close_focused().unwrap());
-        assert!(!runtime.panes.contains_key(&first));
-        assert!(runtime.panes.contains_key(&second));
-        assert_eq!(
-            runtime.panes[&second].rich.attachments_len_for_test(),
-            0,
-            "surviving pane must not inherit the closed pane's regions"
-        );
     }
 
     #[test]
     fn flag_on_emulator_collects_apc() {
+        #[cfg(native_transport)]
+        let _clock = crate::native::service::PausedClockScope::enter();
         let mut runtime = MuxRuntime::spawn_experimental("/bin/sh", &[], 80, 24).unwrap();
         assert!(runtime.focused().emulator.collects_apc());
-        assert!(runtime.focused().experimental_rich());
         let second = runtime
             .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
             .unwrap();
@@ -9986,6 +12024,80 @@ mod tests {
         assert_eq!(order(&runtime), vec![c, b, a]);
         assert_eq!(runtime.focused_id(), b);
         assert!(!runtime.swap_panes(a, a).unwrap(), "same pane is a no-op");
+    }
+
+    #[test]
+    fn a_floating_pane_owns_a_point_on_the_divider_under_it() {
+        let mut runtime = MuxRuntime::spawn("/bin/sh", &[], 80, 24).unwrap();
+        let _top = runtime.focused_id();
+        let bottom = runtime
+            .split_focused("/bin/sh", &[], Axis::Vertical, 0.5)
+            .unwrap();
+        assert!(runtime.focus(bottom));
+        let corner = runtime
+            .split_focused("/bin/sh", &[], Axis::Horizontal, 0.5)
+            .unwrap();
+        let overlay = CellRect {
+            col: 0,
+            row: 6,
+            cols: 50,
+            rows: 14,
+        };
+        assert!(runtime.float_pane(corner, overlay).unwrap());
+        let geom = HostGeom {
+            cell_w: 10,
+            cell_h: 20,
+            window_pad: 0,
+            slack_x: 0,
+            slack_y: 0,
+            pane_gap: 4,
+            rail_gap: 0,
+            inner_pad: 0,
+            top_chrome_px: 0,
+            pane_header_px: 0,
+            scrollbar_gutter_px: 0,
+            rail_side: RailSide::Off,
+            rail_px: 0,
+            rail_chip_cols: 0,
+            sidebar_px: 0,
+            chrome: ChromeGeom::CLASSIC,
+        };
+        runtime.set_geom(geom).unwrap();
+        assert!(
+            !runtime.dividers().is_empty(),
+            "hiding one pane of three leaves a split"
+        );
+        let float_rect = runtime
+            .rects()
+            .find(|(pane, _)| *pane == corner)
+            .map(|(_, rect)| rect)
+            .expect("the overlay is laid out");
+        let (fx, fy, fw, fh) = geom.pane_slot_px(float_rect);
+        let inside = (fx + fw / 2, fy + fh / 2);
+        assert_eq!(runtime.pane_at_px(inside.0, inside.1), Some(corner));
+        assert!(runtime.float_owns_px(inside.0, inside.1));
+        let divider = runtime
+            .dividers()
+            .into_iter()
+            .find(|divider| {
+                let (x, y, w, h) = geom.divider_px(divider, 3);
+                let sx = x + w / 2;
+                let sy = y + h / 2;
+                sx >= fx && sx < fx + fw && sy >= fy && sy < fy + fh
+            })
+            .expect("the overlay covers a tiled divider");
+        let (x, y, w, h) = geom.divider_px(&divider, 3);
+        let (sx, sy) = (x + w / 2, y + h / 2);
+        assert_eq!(
+            runtime.divider_at(sx, sy, 3),
+            None,
+            "a click on the floating pane must not grab the divider under it"
+        );
+        assert_eq!(runtime.pane_at_px(sx, sy), Some(corner));
+        assert_eq!(
+            runtime.pane_at_cell(float_rect.col + 1, float_rect.row + 1),
+            Some((corner, 1, 1))
+        );
     }
 
     #[test]

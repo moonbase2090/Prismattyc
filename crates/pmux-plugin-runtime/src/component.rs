@@ -7,9 +7,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use pmux_plugin_api::host::pmux::{
-    activity::{manage, read},
+    activity::{arrivals, manage, read},
+    keys::bindings,
     plugin::host,
     plugin::lifecycle,
+    theme::colors,
     view::frame,
 };
 use pmux_plugin_api::host::{Plugin, PluginPre};
@@ -38,6 +40,24 @@ pub trait ActivityProvider: Send {
     ) -> Result<domain::ActivityPage, read::Error>;
     fn remove_stopped(&mut self, endpoint: u64, session_id: u64)
         -> Result<manage::Removal, String>;
+    /// The colors of the host the view is shown in, when it has shared them.
+    fn theme(&mut self) -> Option<colors::Theme> {
+        None
+    }
+    /// The plug-in's own key action `key` triggers in view `view` under the
+    /// user's keymap, if any.
+    fn key_action(
+        &mut self,
+        _view: u64,
+        _key: pmux_plugin_api::host::pmux::view::frame::Key,
+    ) -> Option<String> {
+        None
+    }
+    /// The chords bound to each of view `view`'s key actions under the
+    /// user's keymap, or none when the view has no key actions.
+    fn key_bindings(&mut self, _view: u64) -> Option<Vec<bindings::Binding>> {
+        None
+    }
 }
 
 pub struct Runtime {
@@ -117,6 +137,14 @@ impl Runtime {
             .capabilities
             .iter()
             .any(|capability| capability.name == "pmux:activity/read" && capability.available);
+        let keys = context
+            .capabilities
+            .iter()
+            .any(|capability| capability.name == "pmux:keys/actions" && capability.available);
+        let key_bindings = context
+            .capabilities
+            .iter()
+            .any(|capability| capability.name == "pmux:keys/bindings" && capability.available);
         let session_manage = context
             .capabilities
             .iter()
@@ -128,6 +156,8 @@ impl Runtime {
                 phase: Phase::Prepared,
                 activity,
                 session_manage,
+                keys,
+                key_bindings,
                 provider,
                 assets,
                 started: Instant::now(),
@@ -258,6 +288,11 @@ impl ActiveComponent {
         }
     }
 
+    /// Fuel left after the most recent operation, and the allowance for that operation.
+    pub fn call_fuel(&self) -> Result<(u64, u64)> {
+        Ok((self.0.store.get_fuel()?, CALL_FUEL))
+    }
+
     pub fn stop(mut self) -> Result<()> {
         self.0.store.data_mut().phase = Phase::Revoked;
         reset_budget(&mut self.0.store)?;
@@ -291,6 +326,10 @@ struct HostState {
     phase: Phase,
     activity: bool,
     session_manage: bool,
+    /// Whether `pmux:keys/actions` was negotiated as available.
+    keys: bool,
+    /// Whether `pmux:keys/bindings` was negotiated as available.
+    key_bindings: bool,
     provider: Box<dyn ActivityProvider>,
     assets: BTreeMap<String, Vec<u8>>,
     started: Instant,
@@ -316,6 +355,45 @@ impl manage::Host for HostState {
         }
         self.calls += 1;
         self.provider.remove_stopped(endpoint, session_id)
+    }
+}
+impl colors::Host for HostState {
+    fn current(&mut self) -> Option<colors::Theme> {
+        if !matches!(self.phase, Phase::Active)
+            || self.calls >= pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL
+        {
+            return None;
+        }
+        self.calls += 1;
+        self.provider.theme()
+    }
+}
+impl pmux_plugin_api::host::pmux::keys::actions::Host for HostState {
+    fn action_for(
+        &mut self,
+        view: u64,
+        key: pmux_plugin_api::host::pmux::view::frame::Key,
+    ) -> Option<String> {
+        if !self.keys
+            || !matches!(self.phase, Phase::Active)
+            || self.calls >= pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL
+        {
+            return None;
+        }
+        self.calls += 1;
+        self.provider.key_action(view, key)
+    }
+}
+impl bindings::Host for HostState {
+    fn chords(&mut self, view: u64) -> Option<Vec<bindings::Binding>> {
+        if !self.key_bindings
+            || !matches!(self.phase, Phase::Active)
+            || self.calls >= pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL
+        {
+            return None;
+        }
+        self.calls += 1;
+        self.provider.key_bindings(view)
     }
 }
 impl pmux_plugin_api::host::pmux::tool::call::Host for HostState {}
@@ -372,6 +450,80 @@ impl read::Host for HostState {
         limit: u16,
     ) -> Result<read::Page, read::Error> {
         Ok(convert_page(self.activity_page(endpoint, after, limit)?))
+    }
+}
+
+impl arrivals::Host for HostState {
+    fn wait(
+        &mut self,
+        endpoint: u64,
+        seat: String,
+        kinds: Vec<String>,
+        timeout_ms: u32,
+        after: Option<read::Cursor>,
+    ) -> Result<arrivals::Batch, read::Error> {
+        self.admit_read()?;
+        let seat = prismattyc_core::AgentId::new(seat).map_err(|_| read::Error::InvalidRequest)?;
+        let kinds = kinds
+            .iter()
+            .map(|kind| {
+                serde_json::from_value::<domain::ActivityKind>(serde_json::Value::String(
+                    kind.clone(),
+                ))
+                .map_err(|_| read::Error::InvalidRequest)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if kinds.is_empty() {
+            return Err(read::Error::InvalidRequest);
+        }
+        let timeout_ms =
+            u64::from(timeout_ms).min(prismattyc_core::activity::PLUGIN_ACTIVITY_WAIT_MS);
+        let started = std::time::Instant::now();
+        let mut last_page: Option<domain::ActivityPage> = None;
+        let resume = after.map(|cursor| domain::ActivityCursor {
+            epoch: cursor.epoch,
+            sequence: cursor.sequence,
+        });
+        let page = prismattyc_core::activity::wait_for_activity(
+            |after| loop {
+                match self.provider.poll(endpoint, after.cloned(), 256) {
+                    Err(read::Error::RateLimited) => {
+                        if started.elapsed() >= std::time::Duration::from_millis(timeout_ms) {
+                            return match last_page.take() {
+                                Some(mut page) => {
+                                    page.records.clear();
+                                    page.has_more = false;
+                                    Ok(page)
+                                }
+                                None => self.provider.poll(endpoint, after.cloned(), 256),
+                            };
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            prismattyc_core::activity::WAIT_SLICE_MS,
+                        ));
+                    }
+                    Ok(page) => {
+                        last_page = Some(page.clone());
+                        return Ok(page);
+                    }
+                    Err(error) => return Err(error),
+                }
+            },
+            |slice| std::thread::sleep(std::time::Duration::from_millis(slice)),
+            || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            &seat,
+            &kinds,
+            resume.as_ref(),
+            timeout_ms,
+        )?;
+        if page
+            .records
+            .iter()
+            .any(|record| record.event.validate_metadata().is_err())
+        {
+            return Err(read::Error::InvalidRequest);
+        }
+        Ok(convert_batch(page))
     }
 }
 
@@ -511,6 +663,7 @@ fn convert_page(page: domain::ActivityPage) -> read::Page {
         records: page
             .records
             .into_iter()
+            .filter(|record| record.event.kind != domain::ActivityKind::RoomMessage)
             .map(|record| read::ActivityRecord {
                 sequence: record.sequence,
                 received_at_ms: record.received_at_ms,
@@ -532,7 +685,7 @@ fn convert_page(page: domain::ActivityPage) -> read::Page {
                         duration_ms: detail.duration_ms,
                         exit_code: detail.exit_code,
                         task: detail.task,
-                        operation_id: detail.operation_id,
+                        operation_id: detail.operation_id.or(detail.sender_id),
                         model: detail.model,
                     }),
                 },
@@ -575,6 +728,70 @@ fn convert_kind(kind: domain::ActivityKind) -> read::Kind {
         K::Stopped => read::Kind::Stopped,
         K::MailSent => read::Kind::MailSent,
         K::MailReceived => read::Kind::MailReceived,
+        // Room arrivals stay on the arrivals contract. A published reader
+        // cannot represent that kind, and this arm is not reached for them.
+        K::RoomMessage => read::Kind::MailReceived,
+    }
+}
+
+fn convert_source(source: domain::ActivitySource) -> read::Source {
+    match source {
+        domain::ActivitySource::Notify => read::Source::Notify,
+        domain::ActivitySource::Hooks => read::Source::Hooks,
+        domain::ActivitySource::Runtime => read::Source::Runtime,
+    }
+}
+
+fn convert_reset(reset: domain::ActivityReset) -> read::Reset {
+    match reset {
+        domain::ActivityReset::Restarted => read::Reset::Restarted,
+        domain::ActivityReset::RetentionGap => read::Reset::RetentionGap,
+        domain::ActivityReset::AheadOfFeed => read::Reset::AheadOfFeed,
+    }
+}
+
+fn convert_batch(page: domain::ActivityPage) -> arrivals::Batch {
+    arrivals::Batch {
+        epoch: page.epoch.clone(),
+        oldest_sequence: page.oldest_sequence,
+        current_sequence: page.current_sequence,
+        cursor_sequence: page.cursor.sequence,
+        has_more: page.has_more,
+        reset: page.reset.map(convert_reset),
+        notices: page
+            .records
+            .into_iter()
+            .map(|record| {
+                let kind = serde_json::to_value(record.event.kind)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                arrivals::Notice {
+                    sequence: record.sequence,
+                    received_at_ms: record.received_at_ms,
+                    schema_version: record.event.schema_version,
+                    seat: record.event.seat.to_string(),
+                    run_id: record.event.run_id,
+                    event_id: record.event.event_id,
+                    source: convert_source(record.event.source),
+                    kind,
+                    detail: record.event.detail.map(|detail| arrivals::Detail {
+                        tool: detail.tool,
+                        file: detail.file,
+                        command: detail.command,
+                        duration_ms: detail.duration_ms,
+                        exit_code: detail.exit_code,
+                        task: detail.task,
+                        operation_id: detail.operation_id,
+                        model: detail.model,
+                        sender_id: detail.sender_id,
+                        room_id: detail.room_id,
+                        message_id: detail.message_id,
+                        count: detail.count,
+                    }),
+                }
+            })
+            .collect(),
     }
 }
 
@@ -669,6 +886,206 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn published_read_page_omits_room_arrivals_and_the_batch_keeps_event_metadata() {
+        let seat = prismattyc_core::AgentId::new("worker-a").unwrap();
+        let room = domain::ActivityInput::arrival(
+            seat.clone(),
+            domain::ActivityKind::RoomMessage,
+            "m-1",
+            Some("room-7"),
+            Some("operator-b"),
+            None,
+        )
+        .unwrap();
+        let tool = domain::ActivityInput {
+            schema_version: 1,
+            seat,
+            run_id: "run-1".into(),
+            event_id: "event-9".into(),
+            source: domain::ActivitySource::Hooks,
+            kind: domain::ActivityKind::ToolFinished,
+            detail: Some(domain::ActivityDetail {
+                tool: Some("cargo".into()),
+                ..domain::ActivityDetail::default()
+            }),
+            process_ids: Vec::new(),
+        };
+        let page = domain::ActivityPage {
+            epoch: "e0".into(),
+            oldest_sequence: 1,
+            current_sequence: 2,
+            records: vec![
+                domain::ActivityRecord {
+                    sequence: 1,
+                    received_at_ms: 10,
+                    event: room,
+                },
+                domain::ActivityRecord {
+                    sequence: 2,
+                    received_at_ms: 11,
+                    event: tool,
+                },
+            ],
+            cursor: domain::ActivityCursor {
+                epoch: "e0".into(),
+                sequence: 2,
+            },
+            has_more: false,
+            reset: Some(domain::ActivityReset::Restarted),
+            sessions: None,
+        };
+        let published = convert_page(page.clone());
+        assert_eq!(published.records.len(), 1);
+        assert_eq!(published.records[0].sequence, 2);
+        assert_eq!(published.records[0].event.kind, read::Kind::ToolFinished);
+        assert_eq!(
+            published.records[0]
+                .event
+                .detail
+                .as_ref()
+                .unwrap()
+                .tool
+                .as_deref(),
+            Some("cargo")
+        );
+        let batch = convert_batch(page);
+        assert_eq!(batch.notices.len(), 2);
+        assert!(matches!(batch.reset, Some(read::Reset::Restarted)));
+        assert_eq!(batch.notices[0].kind, "room_message");
+        assert_eq!(batch.notices[0].schema_version, 1);
+        let room_detail = batch.notices[0].detail.as_ref().unwrap();
+        assert_eq!(room_detail.room_id.as_deref(), Some("room-7"));
+        assert_eq!(room_detail.sender_id.as_deref(), Some("operator-b"));
+        assert_eq!(room_detail.message_id.as_deref(), Some("m-1"));
+        assert_eq!(batch.notices[1].kind, "tool_finished");
+        assert!(matches!(batch.notices[1].source, read::Source::Hooks));
+        assert_eq!(
+            batch.notices[1].detail.as_ref().unwrap().tool.as_deref(),
+            Some("cargo")
+        );
+    }
+
+    #[test]
+    fn host_wait_returns_a_match_past_the_first_page() {
+        struct Backlog {
+            calls: Arc<AtomicUsize>,
+        }
+        impl ActivityProvider for Backlog {
+            fn endpoints(&mut self) -> Result<Vec<read::Endpoint>, read::Error> {
+                Ok(Vec::new())
+            }
+            fn remove_stopped(&mut self, _: u64, _: u64) -> Result<manage::Removal, String> {
+                Ok(manage::Removal::Missing)
+            }
+            fn poll(
+                &mut self,
+                endpoint: u64,
+                after: Option<domain::ActivityCursor>,
+                limit: u16,
+            ) -> Result<domain::ActivityPage, read::Error> {
+                assert_eq!(endpoint, 7);
+                assert_eq!(limit, 256);
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let start = after.as_ref().map(|cursor| cursor.sequence).unwrap_or(0);
+                let seat = prismattyc_core::AgentId::new("worker-a").unwrap();
+                let records = (start + 1..=257)
+                    .take(256)
+                    .map(|sequence| {
+                        let event_id = format!("event-{sequence}");
+                        let event = if sequence == 257 {
+                            domain::ActivityInput::arrival(
+                                seat.clone(),
+                                domain::ActivityKind::MailReceived,
+                                &event_id,
+                                None,
+                                Some("operator-b"),
+                                None,
+                            )
+                            .unwrap()
+                        } else {
+                            domain::ActivityInput {
+                                schema_version: 1,
+                                seat: seat.clone(),
+                                run_id: "run-1".into(),
+                                event_id,
+                                source: domain::ActivitySource::Runtime,
+                                kind: domain::ActivityKind::Working,
+                                detail: None,
+                                process_ids: Vec::new(),
+                            }
+                        };
+                        domain::ActivityRecord {
+                            sequence,
+                            received_at_ms: sequence,
+                            event,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let through = records
+                    .last()
+                    .map(|record| record.sequence)
+                    .unwrap_or(start);
+                Ok(domain::ActivityPage {
+                    epoch: "e0".into(),
+                    oldest_sequence: 1,
+                    current_sequence: 257,
+                    records,
+                    cursor: domain::ActivityCursor {
+                        epoch: "e0".into(),
+                        sequence: through,
+                    },
+                    has_more: through < 257,
+                    reset: None,
+                    sessions: None,
+                })
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut host = HostState {
+            limits: StoreLimitsBuilder::new().build(),
+            phase: Phase::Active,
+            activity: true,
+            session_manage: false,
+            keys: false,
+            key_bindings: false,
+            provider: Box::new(Backlog {
+                calls: calls.clone(),
+            }),
+            assets: BTreeMap::new(),
+            started: Instant::now(),
+            imports: BTreeMap::new(),
+            calls: 0,
+        };
+        let batch = arrivals::Host::wait(
+            &mut host,
+            7,
+            "worker-a".into(),
+            vec!["mail_received".into()],
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(batch.notices.len(), 1);
+        assert_eq!(batch.notices[0].event_id, "event-257");
+        assert_eq!(batch.notices[0].kind, "mail_received");
+
+        let again = arrivals::Host::wait(
+            &mut host,
+            7,
+            "worker-a".into(),
+            vec!["mail_received".into()],
+            0,
+            Some(read::Cursor {
+                epoch: batch.epoch,
+                sequence: batch.cursor_sequence,
+            }),
+        )
+        .unwrap();
+        assert!(again.notices.is_empty());
+    }
+
+    #[test]
     fn static_validation_does_not_run_a_core_start_function() {
         use wasm_encoder::Section;
         let mut function = None;
@@ -736,6 +1153,12 @@ mod tests {
     impl ActivityProvider for Provider {
         fn remove_stopped(&mut self, _: u64, _: u64) -> Result<manage::Removal, String> {
             Ok(manage::Removal::Missing)
+        }
+
+        /// The fixture's view binds `p` to `ping` in view 7.
+        fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
+            (view == 7 && key.code == frame::KeyCode::Character('p') && key.modifiers == 0)
+                .then(|| "ping".into())
         }
 
         fn endpoints(&mut self) -> Result<Vec<read::Endpoint>, read::Error> {
@@ -988,6 +1411,77 @@ mod tests {
     }
 
     #[test]
+    fn a_real_view_asks_the_keymap_for_its_actions() {
+        let runtime = Runtime::new().unwrap();
+        let role = lifecycle::Role::View(lifecycle::ViewReference {
+            preferences: frame::Preferences::default(),
+            id: 7,
+            contribution: "main".into(),
+            viewport: frame::Viewport {
+                columns: 8,
+                rows: 1,
+                pixels: None,
+            },
+        });
+        let press = |c| {
+            lifecycle::Message::View(lifecycle::ViewEvent {
+                id: 7,
+                event: frame::Event::Key(frame::Key {
+                    code: frame::KeyCode::Character(c),
+                    modifiers: 0,
+                }),
+            })
+        };
+        let text = |reply| {
+            let lifecycle::Reply::Frame(frame) = reply else {
+                panic!("expected frame");
+            };
+            frame
+                .content
+                .cells
+                .iter()
+                .map(|cell| cell.text.clone())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        let keys = |available| lifecycle::Capability {
+            name: "pmux:keys/actions".into(),
+            version: CONTRACTS
+                .iter()
+                .find(|(name, _)| *name == "pmux:keys/actions")
+                .map(|(_, version)| version.to_string())
+                .expect("the keys contract"),
+            available,
+        };
+        // Negotiated: the view is told its action.
+        let mut negotiated = context(false, role.clone());
+        negotiated.capabilities.push(keys(true));
+        let (first, _, _) = provider();
+        let mut active = runtime
+            .prepare(component(), negotiated, first, BTreeMap::new())
+            .unwrap()
+            .activate();
+        assert_eq!(text(active.handle(press('p')).unwrap()), "Fping");
+        assert_eq!(
+            text(active.handle(press('q')).unwrap()),
+            "F",
+            "an unbound key has no action"
+        );
+        active.stop().unwrap();
+        // Not available in the negotiated range: no actions.
+        let mut unavailable = context(false, role);
+        unavailable.capabilities.push(keys(false));
+        let (second, _, _) = provider();
+        let mut active = runtime
+            .prepare(component(), unavailable, second, BTreeMap::new())
+            .unwrap()
+            .activate();
+        assert_eq!(text(active.handle(press('p')).unwrap()), "F");
+        active.stop().unwrap();
+    }
+
+    #[test]
     fn a_real_component_cannot_grow_past_its_memory_limit() {
         let runtime = Runtime::new().unwrap();
         let (provider, _, _) = provider();
@@ -1027,5 +1521,123 @@ mod tests {
             Some(wasmtime::Trap::OutOfFuel | wasmtime::Trap::Interrupt)
         ));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod key_action_tests {
+    use super::*;
+    use pmux_plugin_api::host::pmux::keys::actions::Host as _;
+
+    /// A provider that names the view and key it was asked about.
+    struct Keys;
+    impl ActivityProvider for Keys {
+        fn endpoints(&mut self) -> Result<Vec<read::Endpoint>, read::Error> {
+            Ok(vec![])
+        }
+        fn poll(
+            &mut self,
+            _: u64,
+            _: Option<domain::ActivityCursor>,
+            _: u16,
+        ) -> Result<domain::ActivityPage, read::Error> {
+            Err(read::Error::NotActivated)
+        }
+        fn remove_stopped(&mut self, _: u64, _: u64) -> Result<manage::Removal, String> {
+            Err("unused".into())
+        }
+        fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
+            match key.code {
+                frame::KeyCode::Character(c) => Some(format!("{view}:{c}")),
+                _ => None,
+            }
+        }
+        fn key_bindings(&mut self, view: u64) -> Option<Vec<bindings::Binding>> {
+            Some(vec![bindings::Binding {
+                action: format!("view {view}"),
+                chords: vec!["q".into()],
+                rebound: true,
+            }])
+        }
+    }
+
+    fn state(phase: Phase) -> HostState {
+        HostState {
+            limits: StoreLimitsBuilder::new().build(),
+            phase,
+            activity: false,
+            session_manage: false,
+            keys: true,
+            key_bindings: true,
+            provider: Box::new(Keys),
+            assets: BTreeMap::new(),
+            started: Instant::now(),
+            imports: BTreeMap::new(),
+            calls: 0,
+        }
+    }
+
+    #[test]
+    fn action_for_asks_the_provider_only_while_active_and_within_budget() {
+        let key = frame::Key {
+            code: frame::KeyCode::Character('p'),
+            modifiers: 0,
+        };
+        assert_eq!(
+            state(Phase::Prepared).action_for(7, key),
+            None,
+            "not before activation"
+        );
+        assert_eq!(
+            state(Phase::Revoked).action_for(7, key),
+            None,
+            "not after revocation"
+        );
+        let mut unavailable = state(Phase::Active);
+        unavailable.keys = false;
+        assert_eq!(
+            unavailable.action_for(7, key),
+            None,
+            "not unless negotiated"
+        );
+        let mut active = state(Phase::Active);
+        assert_eq!(active.action_for(7, key).as_deref(), Some("7:p"));
+        active.calls = pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL;
+        assert_eq!(active.action_for(7, key), None, "the call budget applies");
+    }
+
+    #[test]
+    fn chords_ask_the_provider_only_while_active_negotiated_and_within_budget() {
+        use pmux_plugin_api::host::pmux::keys::bindings::Host as _;
+        assert_eq!(
+            state(Phase::Prepared).chords(7),
+            None,
+            "not before activation"
+        );
+        assert_eq!(
+            state(Phase::Revoked).chords(7),
+            None,
+            "not after revocation"
+        );
+        let mut unavailable = state(Phase::Active);
+        unavailable.key_bindings = false;
+        assert_eq!(unavailable.chords(7), None, "not unless negotiated");
+        let mut actions_only = state(Phase::Active);
+        actions_only.key_bindings = false;
+        assert!(actions_only.keys, "key actions alone do not offer chords");
+        assert_eq!(actions_only.chords(7), None);
+        let mut active = state(Phase::Active);
+        let bound = active.chords(7).unwrap();
+        assert_eq!(
+            (
+                bound[0].action.as_str(),
+                bound[0].chords.as_slice(),
+                bound[0].rebound
+            ),
+            ("view 7", ["q".to_string()].as_slice(), true)
+        );
+        assert_eq!(active.calls, 1, "a chords call counts toward the budget");
+        active.calls = pmux_plugin_api::MAX_HOST_IMPORTS_PER_CALL;
+        assert_eq!(active.chords(7), None, "the call budget applies");
     }
 }

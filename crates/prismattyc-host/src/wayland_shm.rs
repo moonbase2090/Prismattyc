@@ -1,4 +1,4 @@
-//! Native Wayland `wl_shm` present with per-pixel alpha (PT-118).
+//! Native Wayland `wl_shm` present with per-pixel alpha.
 //!
 //! softbuffer 0.4 hardcodes `wl_shm` `Xrgb8888`, so its Wayland path drops
 //! the alpha byte. This module presents `Argb8888` buffers on the winit
@@ -265,6 +265,7 @@ impl WaylandShmPresent {
     /// Repair the selected shm slot for its age, attach it, and commit.
     pub fn present(&mut self, damage: FrameDamage) -> Result<()> {
         let slot_generation = self.buffers[self.back].generation;
+        let compositor_damage = damage.clone();
         let generation = {
             // The pool only grows and stays mapped for the buffer's lifetime,
             // so the mapping cannot be invalidated under the repair pass.
@@ -274,13 +275,26 @@ impl WaylandShmPresent {
         };
         self.buffers[self.back].generation = Some(generation);
         self.buffers[self.back].attach(&self.surface);
-        // Keep compositor damage full-surface for now. CPU-side buffer repair
-        // above is independent from surface-coordinate damage, especially at
-        // fractional scale factors. PT-290 provides isolated compositor proof
-        // before that optimization is attempted.
-        // `damage` (v1) is used instead of `damage_buffer` (v4) because the
-        // surface version belongs to winit's bind, not to this proxy.
-        self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        // `damage` (v1) is surface coordinates. The host's damage rects are
+        // in buffer pixels; fractional scale still uploads those pixels and
+        // the compositor clips them to the surface.
+        match &compositor_damage {
+            FrameDamage::Full => {
+                self.surface.damage(0, 0, i32::MAX, i32::MAX);
+            }
+            FrameDamage::Rects(rects) if rects.is_empty() => {}
+            FrameDamage::Rects(rects) => {
+                for rect in rects {
+                    let x = i32::try_from(rect.x).unwrap_or(0);
+                    let y = i32::try_from(rect.y).unwrap_or(0);
+                    let w = i32::try_from(rect.width).unwrap_or(i32::MAX);
+                    let h = i32::try_from(rect.height).unwrap_or(i32::MAX);
+                    if w > 0 && h > 0 {
+                        self.surface.damage(x, y, w, h);
+                    }
+                }
+            }
+        }
         self.surface.commit();
         self.queue.flush().context("wayland flush")?;
         self.front = self.back;

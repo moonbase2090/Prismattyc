@@ -186,6 +186,15 @@ def main():
             quartz.CFRelease(event)
         time.sleep(.15)
 
+    def choose_option(label):
+        """Pick a choice in the Update and restart modal by its label."""
+        rows = status()['restart_modal']['rows']
+        index = next(i for i, text in enumerate(rows) if text.startswith(label + ':'))
+        key(115)  # Home.
+        for _ in range(index):
+            key(125)  # Down.
+        key(36)  # Enter.
+
     def choose(label):
         def ready_rows():
             panel = status().get('space_details')
@@ -193,8 +202,10 @@ def main():
             return rows if any(text.startswith(label + ':') for text in rows) else None
         rows = wait(ready_rows, 'action ' + label)
         index = next(i for i, text in enumerate(rows) if text.startswith(label + ':'))
+        # Arrow keys visit only focusable rows; detail lines are skipped.
+        focusable = status()['space_details'].get('focusable', list(range(len(rows))))
         key(115)  # Home.
-        for _ in range(index):
+        for _ in range(focusable.index(index)):
             key(125)  # Down.
         key(36)  # Enter.
 
@@ -262,30 +273,29 @@ def main():
             key(32, (1 << 18) | (1 << 19))  # Ctrl-Alt-U.
             wait(lambda: status().get('space_details'), 'maintenance menu')
             choose('Update and restart all components')
-            wait(lambda: any('Save and continue:' in r for r in status()['space_details']['rows']), 'session consent')
+            wait(lambda: status().get('restart_modal'), 'session consent')
             capture('session-consent')
-            choose('Cancel')
+            choose_option('Cancel')
             assert json.loads(cli('versions'))['daemon']['pid'] == old_pid
             assert marker.read_text() == 'x'
             record('cancel preserves daemon and command')
             key(53)  # Escape.
             key(32, (1 << 18) | (1 << 19))
             choose('Update and restart all components')
-            wait(lambda: any('Save and continue:' in r for r in status()['space_details']['rows']), 'second consent')
-            choose('Save and continue')
-            wait(lambda: render_status()['host_instance'] != initial_instance and any('Restore sessions:' in r for r in (status().get('space_details') or {}).get('rows', [])), 'replacement host restore offer', timeout=90)
-            (out / 'before-restore.json').write_text(json.dumps(snapshot(), indent=2))
-            assert not any(s['name'] == 'work' for s in snapshot()['sessions']), 'startup recreated a session before restore consent'
-            capture('restore-offer')
+            wait(lambda: status().get('restart_modal'), 'second consent')
+            choose_option('Save and restart')
+            # The restarted daemon brings the session back by itself and the
+            # replacement app reports it, with no second question.
+            wait(lambda: render_status()['host_instance'] != initial_instance and any(r.startswith('Restored ') for r in (status().get('space_details') or {}).get('rows', [])), 'replacement host restore result', timeout=90)
+            (out / 'after-restart.json').write_text(json.dumps(snapshot(), indent=2))
+            assert not any('Restore sessions:' in r for r in (status().get('space_details') or {}).get('rows', [])), 'the app asked again'
             backups = list((out / 'data').rglob('session-configurations/update-*.json'))
             assert len(backups) == 1, backups
             saved_view = json.loads(backups[0].read_text())['view']
             assert saved_view['focused_session'] == 'work', saved_view
             assert saved_view['tabs'] == [{'title': 'work', 'sessions': ['work']}], saved_view
             assert saved_view['session_names']['work'] == 'work', saved_view
-            choose('Restore sessions')
             wait(lambda: marker.read_text() == 'xx', 'saved command relaunched')
-            wait(lambda: any('Session restoration finished.' in r for r in (status().get('space_details') or {}).get('rows', [])), 'restoration result')
             def restored_focus():
                 target = status().get('focused_session')
                 sessions = snapshot()['sessions']

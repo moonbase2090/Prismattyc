@@ -1,6 +1,7 @@
 //! Optional team details in the existing keyboard-accessible Space menu.
 
 use super::*;
+use crate::palette::{RowKind, StatusTone};
 use prismattyc_mux::space_team::TeamDetails;
 use prismattyc_mux::space_template::TemplatePreview;
 use std::sync::mpsc::{self, Receiver};
@@ -42,6 +43,9 @@ enum Choice {
     },
     Result,
     Retry,
+    /// Save every session, then stop the pmux server (asks first).
+    StopServer,
+    StartServer,
 }
 
 #[derive(Clone)]
@@ -54,6 +58,8 @@ enum Page {
     Templates,
     Preview(String, String),
     Text(String),
+    /// A maintenance command's result: status, details and actions.
+    Result(Report),
     Update(String, Vec<(String, update_flow::Action)>),
     /// Recent messages (#171): (message, age and state) rows, newest first.
     Messages(Vec<(String, String)>),
@@ -70,12 +76,16 @@ struct Row {
     label: String,
     detail: String,
     choice: Choice,
+    /// Only actions take focus. Update and restart information is
+    /// `Detail` or `Status` and is never selected.
+    kind: RowKind,
 }
 enum Payload {
     Details(TeamDetails),
     Templates(Vec<String>),
     Preview(TemplatePreview),
     Text(String),
+    Report(Report),
     Created(String),
 }
 
@@ -95,12 +105,23 @@ pub(super) struct Panel {
     /// Live `layout` while Graphite chrome is on, else None. The Layout rows
     /// are shown only when this is set (#150).
     chrome_layout: Option<config::LayoutMode>,
+    /// The pmux server answers: the update menu offers Stop, else Start.
+    server_running: bool,
+    /// Stop was chosen once; the next Enter on it saves and stops.
+    stop_armed: bool,
 }
 
 impl Panel {
     fn row(&mut self, label: impl Into<String>, detail: impl Into<String>, choice: Choice) {
         let label = label.into();
         let detail = detail.into();
+        // Update and restart pages show information that does nothing when
+        // chosen, so it is never focusable there.
+        let info = if self.update_pages() {
+            RowKind::Detail
+        } else {
+            RowKind::Action
+        };
         if matches!(choice, Choice::None) {
             let text = if detail.is_empty() {
                 label
@@ -112,6 +133,7 @@ impl Panel {
                     label: line,
                     detail: String::new(),
                     choice: Choice::None,
+                    kind: info,
                 });
             }
         } else if space_rail::name_cells(&detail) > self.columns.saturating_sub(36).max(12) {
@@ -119,12 +141,27 @@ impl Panel {
                 label,
                 detail: String::new(),
                 choice,
+                kind: RowKind::Action,
             });
-            for line in wrap_text(&detail, self.columns.max(12)) {
+            // On update pages the wrapped description stays in the
+            // description column, under its action, as information, so it
+            // wraps to that column's width.
+            let wrap = if info == RowKind::Detail {
+                self.columns.saturating_sub(36).max(12)
+            } else {
+                self.columns.max(12)
+            };
+            for line in wrap_text(&detail, wrap) {
+                let (label, detail) = if info == RowKind::Detail {
+                    (String::new(), line)
+                } else {
+                    (line, String::new())
+                };
                 self.rows.push(Row {
-                    label: line,
-                    detail: String::new(),
+                    label,
+                    detail,
                     choice: Choice::None,
+                    kind: info,
                 });
             }
         } else {
@@ -132,8 +169,61 @@ impl Panel {
                 label,
                 detail,
                 choice,
+                kind: RowKind::Action,
             });
         }
+    }
+
+    /// The Update and restart menu, its progress pages and its results.
+    fn update_pages(&self) -> bool {
+        match self.page {
+            Page::Maintenance | Page::Update(..) | Page::Result(_) => true,
+            Page::Text(_) => self.maintenance,
+            _ => false,
+        }
+    }
+
+    /// A labelled value in the details block. Never focusable.
+    fn detail_row(&mut self, label: impl Into<String>, value: impl Into<String>) {
+        self.rows.push(Row {
+            label: label.into(),
+            detail: value.into(),
+            choice: Choice::None,
+            kind: RowKind::Detail,
+        });
+    }
+
+    /// Explanation text, wrapped to the panel. Never focusable.
+    fn note_rows(&mut self, text: &str) {
+        for line in wrap_text(text, self.columns.max(12)) {
+            self.rows.push(Row {
+                label: line,
+                detail: String::new(),
+                choice: Choice::None,
+                kind: RowKind::Detail,
+            });
+        }
+    }
+
+    /// Indices into `rows` of the rows that take focus, in order. The menu's
+    /// selection is a position in this list.
+    fn focusable(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.kind.focusable())
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The row a menu selection points at.
+    fn row_at(&self, selected: usize) -> Option<usize> {
+        self.focusable().get(selected).copied()
+    }
+
+    /// The menu selection for a row, if that row takes focus.
+    fn selection_of(&self, row: usize) -> Option<usize> {
+        self.focusable().iter().position(|&index| index == row)
     }
 
     /// Bars or Sidebar, with the live choice marked. Only for Graphite chrome.
@@ -267,10 +357,9 @@ impl Panel {
         self.rows.clear();
         match self.page.clone() {
             Page::Maintenance => {
-                self.row(
+                self.detail_row(
                     "Update source",
                     "Moonbase2090/Prismattyc releases, starting at 0.2.0",
-                    Choice::None,
                 );
                 #[cfg_attr(target_os = "macos", allow(unused_mut))]
                 let mut actions = vec![(
@@ -325,6 +414,27 @@ impl Panel {
                         Choice::Command(args.into_iter().map(str::to_owned).collect()),
                     );
                 }
+                if self.server_running {
+                    self.row(
+                        "Stop the pmux server…",
+                        "Save every session, then stop; Start brings them back",
+                        Choice::StopServer,
+                    );
+                    if self.stop_armed {
+                        let sessions = attach_log::live_snapshot()
+                            .map_or(0, |snapshot| snapshot.sessions.len());
+                        self.note_rows(&format!(
+                            "Enter again saves {sessions} {} and stops the server · Esc cancels",
+                            if sessions == 1 { "session" } else { "sessions" }
+                        ));
+                    }
+                } else {
+                    self.row(
+                        "Start the pmux server",
+                        "Start it and restore the saved sessions",
+                        Choice::StartServer,
+                    );
+                }
             }
             Page::Layout => {
                 self.layout_rows();
@@ -338,7 +448,7 @@ impl Panel {
                 self.layout_rows();
                 let config = config::load(&config::config_path()).unwrap_or_default();
                 self.row(
-                    "Enable full settings (preview)",
+                    "Full settings",
                     "Configure all preferences with arrow keys",
                     Choice::Preference("settings_panel".into(), "true".into()),
                 );
@@ -454,6 +564,7 @@ impl Panel {
                         label: detail,
                         detail: message,
                         choice: Choice::Message,
+                        kind: RowKind::Action,
                     });
                 }
                 self.row("Back to settings", "", Choice::Settings);
@@ -595,11 +706,42 @@ impl Panel {
             }
             Page::Update(text, actions) => {
                 for line in text.lines() {
-                    self.row(line, "", Choice::None);
+                    self.note_rows(line);
                 }
                 for (label, action) in actions {
                     self.row(label, "", Choice::FullUpdate(action));
                 }
+            }
+            Page::Result(report) => {
+                if let Some((tone, badge)) = &report.status {
+                    let line = match (&report.update_to, tone) {
+                        (Some(version), _) => format!("Prismattyc {version} is ready to install"),
+                        (None, StatusTone::Good) if badge == "Up to date" => {
+                            "You have the latest release".into()
+                        }
+                        _ => String::new(),
+                    };
+                    self.rows.push(Row {
+                        label: badge.clone(),
+                        detail: line,
+                        choice: Choice::None,
+                        kind: RowKind::Status(*tone),
+                    });
+                }
+                for line in &report.lines {
+                    match line {
+                        ReportLine::Detail(label, value) => self.detail_row(label, value),
+                        ReportLine::Note(text) => self.note_rows(text),
+                    }
+                }
+                if let Some(version) = &report.update_to {
+                    self.row(
+                        "Update and restart all components",
+                        format!("Install {version}, then restart"),
+                        Choice::FullUpdate(update_flow::Action::Start),
+                    );
+                }
+                self.row("Back to update and restart", "", Choice::Maintenance);
             }
             Page::Text(text) => {
                 for line in text.lines() {
@@ -687,6 +829,7 @@ pub(super) fn update_page(
             .rows
             .iter()
             .position(|row| matches!(row.choice, Choice::FullUpdate(_)))
+            .and_then(|row| panel.selection_of(row))
             .unwrap_or(0);
     }
     host.dirty = true;
@@ -694,16 +837,17 @@ pub(super) fn update_page(
 }
 
 fn action_label(panel: &Panel, index: Option<usize>) -> Option<String> {
-    let row = panel.rows.get(index?)?;
+    let row = panel.rows.get(panel.row_at(index?)?)?;
     (!matches!(row.choice, Choice::None)).then(|| row.label.clone())
 }
 
 fn action_index(panel: &Panel, label: Option<&str>) -> Option<usize> {
     let label = label?;
-    panel
+    let row = panel
         .rows
         .iter()
-        .position(|row| row.label == label && !matches!(row.choice, Choice::None))
+        .position(|row| row.label == label && !matches!(row.choice, Choice::None))?;
+    panel.selection_of(row)
 }
 
 fn update_columns(
@@ -720,7 +864,7 @@ fn update_columns(
             panel.rebuild();
         }
     }
-    let last = panel.rows.len().saturating_sub(1);
+    let last = panel.focusable().len().saturating_sub(1);
     (
         action_index(panel, selected_action.as_deref())
             .or_else(|| selected.map(|index| index.min(last))),
@@ -752,10 +896,45 @@ pub(super) fn maintenance(host: &mut HostState) {
         .rows
         .iter()
         .position(|r| matches!(r.choice, Choice::Command(_)))
+        .and_then(|row| panel.selection_of(row))
         .unwrap_or(0);
     if let Some(menu) = host.context_menu.as_mut() {
         menu.selected = first;
     }
+}
+
+/// Open Update and restart on Stop the pmux server, already asking for the
+/// confirming Enter (the `stop_server` palette action).
+pub(super) fn stop_server(host: &mut HostState) {
+    maintenance(host);
+    let Some(panel) = host.space_panel.as_mut() else {
+        return;
+    };
+    if !panel.server_running {
+        return;
+    }
+    panel.stop_armed = true;
+    panel.rebuild();
+    let selection = panel
+        .rows
+        .iter()
+        .position(|row| matches!(row.choice, Choice::StopServer))
+        .and_then(|row| panel.selection_of(row));
+    if let (Some(selection), Some(menu)) = (selection, host.context_menu.as_mut()) {
+        menu.selected = selection;
+    }
+    host.dirty = true;
+    host.window.request_redraw();
+}
+
+/// The row that starts Update and restart all components. Its description may
+/// wrap onto rows of its own, which do nothing when chosen.
+#[cfg(test)]
+fn full_update_row(panel: &Panel) -> Option<usize> {
+    panel
+        .rows
+        .iter()
+        .position(|r| matches!(r.choice, Choice::FullUpdate(_)))
 }
 
 /// Open the Layout page (#150). Graphite chrome only; classic has one layout.
@@ -771,6 +950,7 @@ pub(super) fn layout(host: &mut HostState) {
         .rows
         .iter()
         .position(|r| matches!(r.choice, Choice::Layout(mode) if Some(mode) == panel.chrome_layout))
+        .and_then(|row| panel.selection_of(row))
         .unwrap_or(0);
     if let Some(menu) = host.context_menu.as_mut() {
         menu.selected = current;
@@ -800,8 +980,12 @@ fn show_messages(host: &mut HostState) {
 }
 
 pub(super) fn settings(host: &mut HostState) {
-    if config::load(&config::config_path()).is_ok_and(|file| file.settings_panel.unwrap_or(false)) {
-        crate::settings::open(host);
+    if config::load(&config::config_path())
+        .ok()
+        .and_then(|file| file.settings_panel)
+        .unwrap_or(true)
+    {
+        crate::settings::open_spaces(host);
         return;
     }
     open_settings_menu(host);
@@ -838,7 +1022,7 @@ fn command(host: &mut HostState, args: Vec<String>, kind: &'static str) {
     let socket = host_mux_socket();
     std::thread::spawn(move || {
         let result = (|| -> Result<Payload, String> {
-            let mut cmd = pmux_command();
+            let mut cmd = pmux_capture_command();
             if let Some(socket) = socket {
                 cmd.arg("--socket").arg(socket);
             }
@@ -846,9 +1030,8 @@ fn command(host: &mut HostState, args: Vec<String>, kind: &'static str) {
             if kind == "maintenance" {
                 cmd.arg("--json");
             }
-            let output = cmd
-                .stdin(std::process::Stdio::null())
-                .output()
+            let output = prismattyc_process::spawn(cmd.stdin(std::process::Stdio::null()))
+                .and_then(std::process::Child::wait_with_output)
                 .map_err(|e| e.to_string())?;
             if !output.status.success() {
                 return Err(format!(
@@ -861,7 +1044,7 @@ fn command(host: &mut HostState, args: Vec<String>, kind: &'static str) {
             }
             let text = String::from_utf8_lossy(&output.stdout).into_owned();
             match kind {
-                "maintenance" => Ok(Payload::Text(maintenance_result(&text))),
+                "maintenance" => Ok(Payload::Report(maintenance_report(&text))),
                 "details" => serde_json::from_str(&text)
                     .map(Payload::Details)
                     .map_err(|e| e.to_string()),
@@ -903,6 +1086,8 @@ pub(super) fn open(host: &mut HostState, name: String) {
         columns: panel_columns(host),
         chrome_layout: (host.spacing.chrome_style == config::ChromeStyle::Graphite)
             .then_some(host.spacing.layout),
+        server_running: host.server == crate::server_state::ServerState::Running,
+        stop_armed: false,
     });
     command(
         host,
@@ -919,6 +1104,7 @@ pub(super) fn rows(host: &HostState) -> Option<(String, Vec<PaletteRow>)> {
         match &panel.page {
             Page::Maintenance => "UPDATE AND RESTART".into(),
             Page::Update(..) => "UPDATE AND RESTART".into(),
+            Page::Result(_) => "UPDATE AND RESTART RESULT".into(),
             Page::Text(_) if panel.maintenance => "UPDATE AND RESTART RESULT".into(),
             Page::Settings => "SPACES SETTINGS".into(),
             Page::Layout => "LAYOUT".into(),
@@ -936,24 +1122,64 @@ pub(super) fn rows(host: &HostState) -> Option<(String, Vec<PaletteRow>)> {
             String::new(),
         )]
     } else {
-        panel
-            .rows
-            .iter()
-            .map(|r| {
+        palette_rows(panel)
+    };
+    Some((header, rows))
+}
+
+/// The panel's rows as palette rows. Information keeps its kind, so the
+/// palette paints it without ever selecting it.
+fn palette_rows(panel: &Panel) -> Vec<PaletteRow> {
+    panel
+        .rows
+        .iter()
+        .map(|r| match r.kind {
+            RowKind::Action => {
                 let mut row = PaletteRow::plain(r.label.clone(), r.detail.clone(), String::new());
                 row.full_width = matches!(r.choice, Choice::None);
                 row
-            })
-            .collect()
+            }
+            RowKind::Detail => PaletteRow::detail(r.label.clone(), r.detail.clone()),
+            RowKind::Status(tone) => PaletteRow::status(tone, r.label.clone(), r.detail.clone()),
+        })
+        .collect()
+}
+
+/// The update panel's page and selected row index, for the opt-in UI change
+/// lines (see `ui_events`). Only the update panel reports, and only positions.
+pub(super) fn update_state(host: &HostState) -> Option<serde_json::Value> {
+    let panel = host
+        .space_panel
+        .as_ref()
+        .filter(|panel| panel.maintenance)?;
+    let page = match panel.page {
+        Page::Maintenance => "maintenance",
+        Page::Update(..) => "update",
+        Page::Text(_) | Page::Result(_) => "result",
+        _ => "other",
     };
-    Some((header, rows))
+    Some(serde_json::json!({
+        "page": page,
+        "selected": selected_row(host),
+        "rows": panel.rows.len(),
+        "loading": panel.pending.is_some(),
+    }))
+}
+
+/// The row the menu selection is on, as an index into the panel's rows.
+/// The menu itself counts only focusable rows.
+pub(super) fn selected_row(host: &HostState) -> Option<usize> {
+    let panel = host.space_panel.as_ref()?;
+    panel.row_at(host.context_menu.as_ref()?.selected)
 }
 
 pub(super) fn status(host: &HostState) -> Option<serde_json::Value> {
     let (header, rows) = rows(host)?;
     Some(
         serde_json::json!({"header":header,"rows":rows.iter().map(|row| format!("{}: {}", row.name, row.describe)).collect::<Vec<_>>(),
-        "loading":host.space_panel.as_ref()?.pending.is_some()}),
+        "loading":host.space_panel.as_ref()?.pending.is_some(),
+        "selected":selected_row(host),
+        "focusable":rows.iter().enumerate().filter(|(_, row)| row.kind.focusable()).map(|(index, _)| index).collect::<Vec<_>>()}),
     )
 }
 
@@ -975,7 +1201,7 @@ pub(super) fn poll(host: &mut HostState) {
         if panel.columns != columns
             && matches!(
                 panel.page,
-                Page::Text(_) | Page::Update(..) | Page::Maintenance
+                Page::Text(_) | Page::Result(_) | Page::Update(..) | Page::Maintenance
             )
         {
             panel.columns = columns;
@@ -1092,10 +1318,18 @@ pub(super) fn poll(host: &mut HostState) {
             panel.page = Page::Text(text);
             panel.rebuild();
         }
+        Ok(Payload::Report(report)) => {
+            panel.submitted = None;
+            panel.page = Page::Result(report);
+            panel.rebuild();
+        }
         Err(text) => {
             if let Some(mut input) = panel.submitted.take() {
                 input.label = format!("{} — {text}", input.label);
                 panel.input = Some(input);
+            } else if panel.maintenance {
+                panel.page = Page::Result(Report::failed(&text));
+                panel.rebuild();
             } else {
                 panel.page = Page::Text(text);
                 panel.rebuild();
@@ -1118,8 +1352,8 @@ pub(super) fn activate(host: &mut HostState, index: usize) {
         return;
     };
     let choice = panel
-        .rows
-        .get(index)
+        .row_at(index)
+        .and_then(|row| panel.rows.get(row))
         .map(|r| r.choice.clone())
         .unwrap_or(Choice::None);
     let name = panel.space.clone();
@@ -1133,6 +1367,24 @@ pub(super) fn activate(host: &mut HostState, index: usize) {
         }
         Choice::Command(args) => {
             command(host, args, "maintenance");
+        }
+        Choice::StopServer if !panel.stop_armed => {
+            panel.stop_armed = true;
+            panel.rebuild();
+            host.dirty = true;
+            host.window.request_redraw();
+            // Keep the selection on Stop for the confirming Enter.
+            return;
+        }
+        Choice::StopServer => {
+            host.server_card_request = Some(crate::server_state::CardAction::Stop);
+            close_context_menu(host);
+            return;
+        }
+        Choice::StartServer => {
+            host.server_card_request = Some(crate::server_state::CardAction::Start);
+            close_context_menu(host);
+            return;
         }
         Choice::None | Choice::Message => return,
         Choice::Settings => {
@@ -1394,22 +1646,43 @@ pub(super) fn activate(host: &mut HostState, index: usize) {
 /// `winit::event::KeyEvent` cannot be built outside winit: its platform
 /// field is crate-private. The event loop calls this; tests call
 /// [`input_key_logical`] with the same logical key.
-pub(super) fn input_key(host: &mut HostState, event: &winit::event::KeyEvent) -> bool {
-    input_key_logical(host, &event.logical_key)
+/// True when the panel's text field has the keyboard.
+pub(super) fn field_open(host: &HostState) -> bool {
+    host.space_panel
+        .as_ref()
+        .is_some_and(|panel| panel.input.is_some())
 }
 
+pub(super) fn input_key(host: &mut HostState, event: &winit::event::KeyEvent) -> bool {
+    let action = crate::overlay_action(host, crate::keybind::Context::SpaceField, event);
+    input_key_resolved(host, &event.logical_key, action)
+}
+
+/// Handle a key under the default keymap (Linux panel tests).
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn input_key_logical(host: &mut HostState, logical_key: &Key) -> bool {
+    let action = crate::keybind::default_overlay_action(
+        crate::keybind::Context::SpaceField,
+        logical_key,
+        host.modifiers,
+    );
+    input_key_resolved(host, logical_key, action)
+}
+
+/// Handle a key in the panel's text field. `action` is the space_field
+/// context's action for it; other keys type.
+fn input_key_resolved(host: &mut HostState, logical_key: &Key, action: Option<&str>) -> bool {
     let Some(panel) = host.space_panel.as_mut() else {
         return false;
     };
     let Some(input) = panel.input.as_mut() else {
         return false;
     };
-    match logical_key {
-        Key::Named(NamedKey::Escape) => {
+    match action {
+        Some("cancel") => {
             panel.input = None;
         }
-        Key::Named(NamedKey::Backspace) => {
+        Some("delete_back") => {
             if input.select_all {
                 input.value.clear();
                 input.select_all = false;
@@ -1417,11 +1690,9 @@ pub(super) fn input_key_logical(host: &mut HostState, logical_key: &Key) -> bool
                 input.value.pop();
             }
         }
-        Key::Character(text) if host.modifiers.control_key() && text.eq_ignore_ascii_case("a") => {
-            input.select_all = true
-        }
-        Key::Character(text) if host.modifiers.control_key() && text.eq_ignore_ascii_case("v") => {
-            if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+        Some("select_all") => input.select_all = true,
+        Some("paste") => {
+            if let Ok(text) = crate::clipboard_open::open().and_then(|mut c| c.get_text()) {
                 if input.select_all {
                     input.value.clear();
                     input.select_all = false;
@@ -1434,20 +1705,7 @@ pub(super) fn input_key_logical(host: &mut HostState, logical_key: &Key) -> bool
                 }
             }
         }
-        Key::Character(text)
-            if !host.modifiers.control_key()
-                && !host.modifiers.alt_key()
-                && !host.modifiers.super_key() =>
-        {
-            if input.select_all {
-                input.value.clear();
-                input.select_all = false;
-            }
-            if input.value.len() + text.len() <= 4096 && !text.chars().any(char::is_control) {
-                input.value.push_str(text);
-            }
-        }
-        Key::Named(NamedKey::Enter) => {
+        Some("submit") => {
             if panel.pending.is_some() {
                 return true;
             }
@@ -1503,7 +1761,24 @@ pub(super) fn input_key_logical(host: &mut HostState, logical_key: &Key) -> bool
                 _ => {}
             }
         }
-        _ => {}
+        // Everything else types. Ctrl, Alt and Super never do.
+        _ => {
+            if let Key::Character(text) = logical_key {
+                if !host.modifiers.control_key()
+                    && !host.modifiers.alt_key()
+                    && !host.modifiers.super_key()
+                {
+                    if input.select_all {
+                        input.value.clear();
+                        input.select_all = false;
+                    }
+                    if input.value.len() + text.len() <= 4096 && !text.chars().any(char::is_control)
+                    {
+                        input.value.push_str(text);
+                    }
+                }
+            }
+        }
     }
     host.dirty = true;
     host.window.request_redraw();
@@ -1598,12 +1873,71 @@ fn focus_pending(host: &mut HostState) {
     }
 }
 
+/// One line of a maintenance result: a labelled value, or a sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReportLine {
+    Detail(String, String),
+    Note(String),
+}
+
+/// A maintenance result as information: an optional status badge, the lines
+/// in order, and the release an update would install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Report {
+    pub(super) status: Option<(StatusTone, String)>,
+    pub(super) lines: Vec<ReportLine>,
+    pub(super) update_to: Option<String>,
+}
+
+impl Report {
+    fn failed(text: &str) -> Self {
+        Report {
+            status: Some((StatusTone::Failed, "Failed".into())),
+            lines: text
+                .lines()
+                .map(|line| ReportLine::Note(line.into()))
+                .collect(),
+            update_to: None,
+        }
+    }
+
+    /// The plain-text form used by toasts and the update flow.
+    pub(super) fn to_text(&self) -> String {
+        self.lines
+            .iter()
+            .map(|line| match line {
+                ReportLine::Detail(label, value) => format!("{label}: {value}"),
+                ReportLine::Note(text) => text.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 pub(super) fn maintenance_result(text: &str) -> String {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return text.to_owned();
+    maintenance_report(text).to_text()
+}
+
+pub(super) fn maintenance_report(text: &str) -> Report {
+    let mut report = Report {
+        status: None,
+        lines: Vec::new(),
+        update_to: None,
     };
-    let mut lines = Vec::new();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        report.lines.push(ReportLine::Note(text.to_owned()));
+        return report;
+    };
+    let lines = &mut report.lines;
     if let Some(components) = value["components"].as_array() {
+        let mut worst: Option<StatusTone> = None;
+        let mut raise = |tone: StatusTone| {
+            worst = Some(match (worst, tone) {
+                (Some(StatusTone::Failed), _) | (_, StatusTone::Failed) => StatusTone::Failed,
+                (Some(StatusTone::Notice), _) | (_, StatusTone::Notice) => StatusTone::Notice,
+                _ => StatusTone::Good,
+            });
+        };
         for component in components {
             let result = component.get("response").unwrap_or(component);
             let name = component["component"].as_str().unwrap_or("Component");
@@ -1613,7 +1947,8 @@ pub(super) fn maintenance_result(text: &str) -> String {
                 "mcp" => "MCP server",
                 other => other,
             };
-            let message = match result["status"].as_str().unwrap_or("") {
+            let status = result["status"].as_str().unwrap_or("");
+            let message = match status {
                 "restarted" => "restarted successfully",
                 "not_registered" if name == "mcp" => "not running, nothing to restart",
                 "not_registered" => {
@@ -1626,20 +1961,37 @@ pub(super) fn maintenance_result(text: &str) -> String {
                 "failed" => "restart failed",
                 _ => "could not confirm the restart; check running versions",
             };
+            match status {
+                "restarted" => raise(StatusTone::Good),
+                "not_registered" if name == "mcp" => {}
+                "failed" => raise(StatusTone::Failed),
+                _ => raise(StatusTone::Notice),
+            }
             let detail = result["detail"].as_str().unwrap_or("");
-            lines.push(format!("{label}: {message}."));
+            lines.push(ReportLine::Detail(label.into(), format!("{message}.")));
             if !detail.is_empty() && result["status"] != "not_registered" {
-                lines.push(detail.into());
+                lines.push(ReportLine::Note(detail.into()));
             }
         }
+        report.status = worst.map(|tone| {
+            let badge = match tone {
+                StatusTone::Good => "Restarted",
+                StatusTone::Notice => "Restart incomplete",
+                StatusTone::Failed => "Restart failed",
+            };
+            (tone, badge.into())
+        });
     } else if let Some(installed) = value["installed"].as_array() {
         for component in installed {
             let Some(version) = component["version"].as_str() else {
                 continue;
             };
-            lines.push(format!(
-                "Installed {}: {version}",
-                component["component"].as_str().unwrap_or("component")
+            lines.push(ReportLine::Detail(
+                format!(
+                    "Installed {}",
+                    component["component"].as_str().unwrap_or("component")
+                ),
+                version.into(),
             ));
         }
         let daemon = if value["daemon"]["status"] == "not_running" {
@@ -1649,43 +2001,490 @@ pub(super) fn maintenance_result(text: &str) -> String {
                 .as_str()
                 .unwrap_or("version cannot be read; restart to update it")
         };
-        lines.push(format!("Running daemon: {daemon}"));
+        lines.push(ReportLine::Detail("Running daemon".into(), daemon.into()));
         if let Some(running) = value["running"].as_array() {
             for component in running {
-                lines.push(format!(
-                    "Running {}: {}",
-                    component["component"].as_str().unwrap_or("component"),
+                lines.push(ReportLine::Detail(
+                    format!(
+                        "Running {}",
+                        component["component"].as_str().unwrap_or("component")
+                    ),
                     component["version"]
                         .as_str()
                         .unwrap_or("version cannot be read")
+                        .into(),
                 ));
             }
         }
     } else if value["status"] == "checked" {
         let installed = value["installed"].as_str().unwrap_or("unknown");
         let available = value["available"].as_str().unwrap_or("unknown");
-        lines.push(format!(
-            "Installed release: {installed}\nLatest release: {available}"
+        lines.push(ReportLine::Detail(
+            "Installed release".into(),
+            installed.into(),
         ));
-        lines.push(if value["update_available"] == true { "An update is available. Choose Update and restart all components to install it." } else { "The installed release is up to date. Check installed and running versions to see whether a restart is needed." }.into());
+        lines.push(ReportLine::Detail(
+            "Latest release".into(),
+            available.into(),
+        ));
+        if value["update_available"] == true {
+            report.status = Some((StatusTone::Notice, "Update available".into()));
+            report.update_to = Some(available.into());
+            lines.push(ReportLine::Note(
+                "An update is available. Choose Update and restart all components to install it."
+                    .into(),
+            ));
+        } else {
+            report.status = Some((StatusTone::Good, "Up to date".into()));
+            lines.push(ReportLine::Note(
+                "The installed release is up to date. Check installed and running versions to see whether a restart is needed."
+                    .into(),
+            ));
+        }
     } else {
         let version = value["version"].as_str().unwrap_or("");
-        lines.push(match value["status"].as_str().unwrap_or("") {
+        let status = value["status"].as_str().unwrap_or("");
+        report.status = match status {
+            "installed" | "updated" => Some((StatusTone::Good, "Installed".into())),
+            "rolled_back" => Some((StatusTone::Good, "Rolled back".into())),
+            "scheduled" => Some((StatusTone::Notice, "Restart scheduled".into())),
+            _ => None,
+        };
+        lines.push(ReportLine::Note(match status {
             "installed" | "updated" => format!("Prismattyc {version} was installed. Running components must restart to use it."),
             "rolled_back" => format!("Prismattyc was restored to {version}. Restart running components to use it."),
             "scheduled" => "The restart is running in the background. Check running versions to confirm it finished.".into(),
             _ => "The operation returned no recognized result. Check installed and running versions.".into(),
-        });
+        }));
         if let Some(message) = value["message"].as_str() {
-            lines.push(message.into());
+            lines.push(ReportLine::Note(message.into()));
         }
     }
-    lines.join("\n")
+    report
 }
 
 #[cfg(test)]
 mod maintenance_tests {
     use super::*;
+
+    fn update_panel(page: Page, columns: usize) -> Panel {
+        let mut panel = Panel {
+            space: "demo".into(),
+            maintenance: true,
+            owner: None,
+            details: None,
+            page,
+            rows: vec![],
+            input: None,
+            submitted: None,
+            pending: None,
+            update_action: None,
+            scroll: 0,
+            columns,
+            chrome_layout: None,
+            server_running: true,
+            stop_armed: false,
+        };
+        panel.rebuild();
+        panel
+    }
+
+    /// Every row the menu can land on, by label.
+    fn focusable_labels(panel: &Panel) -> Vec<String> {
+        panel
+            .focusable()
+            .into_iter()
+            .map(|row| panel.rows[row].label.clone())
+            .collect()
+    }
+
+    fn row<'a>(panel: &'a Panel, label: &str) -> &'a Row {
+        panel
+            .rows
+            .iter()
+            .find(|row| row.label == label)
+            .unwrap_or_else(|| panic!("no row {label}"))
+    }
+
+    #[test]
+    fn the_update_menu_offers_stop_with_a_second_enter_or_start_when_stopped() {
+        let mut panel = update_panel(Page::Maintenance, 100);
+        let stop = panel
+            .rows
+            .iter()
+            .position(|row| matches!(row.choice, Choice::StopServer))
+            .expect("Stop while the server runs");
+        assert_eq!(panel.rows[stop].label, "Stop the pmux server…");
+        assert!(panel.rows[stop].kind.focusable());
+        assert!(!panel
+            .rows
+            .iter()
+            .any(|row| row.label.starts_with("Enter again")));
+        // The first Enter only arms it: a non-focusable line asks again.
+        panel.stop_armed = true;
+        panel.rebuild();
+        let note = &panel.rows[stop + 1];
+        assert!(
+            note.label.starts_with("Enter again saves"),
+            "{}",
+            note.label
+        );
+        assert!(!note.kind.focusable());
+        assert!(!panel
+            .rows
+            .iter()
+            .any(|row| matches!(row.choice, Choice::StartServer)));
+        // Stopped: Start takes Stop's place.
+        panel.server_running = false;
+        panel.stop_armed = false;
+        panel.rebuild();
+        assert!(!panel
+            .rows
+            .iter()
+            .any(|row| matches!(row.choice, Choice::StopServer)));
+        let start = panel
+            .rows
+            .iter()
+            .find(|row| matches!(row.choice, Choice::StartServer))
+            .expect("Start while the server is stopped");
+        assert_eq!(start.label, "Start the pmux server");
+    }
+
+    #[test]
+    fn update_source_is_detail_text_and_only_actions_take_focus() {
+        let panel = update_panel(Page::Maintenance, 100);
+        assert_eq!(row(&panel, "Update source").kind, RowKind::Detail);
+        for row in &panel.rows {
+            assert_eq!(
+                row.kind.focusable(),
+                !matches!(row.choice, Choice::None),
+                "{} focusable mismatch",
+                row.label
+            );
+        }
+        let focusable = focusable_labels(&panel);
+        assert_eq!(
+            focusable.first().map(String::as_str),
+            Some("Update and restart all components")
+        );
+        assert!(focusable.contains(&"Restart daemon".to_string()));
+        assert!(!focusable.contains(&"Update source".to_string()));
+    }
+
+    #[test]
+    fn arrow_keys_cycle_through_actions_and_never_reach_information() {
+        let panel = update_panel(Page::Maintenance, 100);
+        // The count the key handler passes: focusable rows only.
+        let count = panel.focusable().len();
+        assert!(count < panel.rows.len(), "the page has information rows");
+        let mut menu = ContextMenu::new(ContextMenuKind::SpaceChip);
+        let mut seen = Vec::new();
+        for _ in 0..count * 2 {
+            let _ = menu.key(
+                &Key::Named(NamedKey::ArrowDown),
+                ModifiersState::empty(),
+                count,
+            );
+            let row = panel.row_at(menu.selected).expect("selection is on a row");
+            seen.push(panel.rows[row].label.clone());
+            assert!(
+                panel.rows[row].kind.focusable(),
+                "landed on {}",
+                panel.rows[row].label
+            );
+        }
+        assert!(!seen.iter().any(|label| label == "Update source"));
+        let _ = menu.key(&Key::Named(NamedKey::End), ModifiersState::empty(), count);
+        let last = panel.row_at(menu.selected).unwrap();
+        assert_eq!(panel.rows[last].label, "Stop the pmux server…");
+    }
+
+    #[test]
+    fn wrapped_action_descriptions_stay_visible_but_not_focusable() {
+        let panel = update_panel(Page::Maintenance, 60);
+        let start = panel
+            .rows
+            .iter()
+            .position(|row| row.label == "Update and restart all components")
+            .unwrap();
+        let wrapped: Vec<_> = panel.rows[start + 1..]
+            .iter()
+            .take_while(|row| matches!(row.choice, Choice::None))
+            .collect();
+        assert!(!wrapped.is_empty(), "the description wraps at 60 columns");
+        assert!(wrapped.iter().all(|row| row.kind == RowKind::Detail));
+        assert!(wrapped.iter().all(|row| row.label.is_empty()));
+        let text: Vec<_> = wrapped.iter().map(|row| row.detail.as_str()).collect();
+        assert_eq!(
+            text.join(" "),
+            "Review running sessions and optionally save their configuration"
+        );
+    }
+
+    #[test]
+    fn up_to_date_result_shows_status_and_details_with_back_as_the_only_action() {
+        let report = maintenance_report(
+            r#"{"status":"checked","installed":"0.3.41","available":"0.3.41","update_available":false}"#,
+        );
+        let panel = update_panel(Page::Result(report), 100);
+        assert_eq!(panel.rows[0].kind, RowKind::Status(StatusTone::Good));
+        assert_eq!(panel.rows[0].label, "Up to date");
+        assert_eq!(row(&panel, "Installed release").detail, "0.3.41");
+        assert_eq!(row(&panel, "Installed release").kind, RowKind::Detail);
+        assert_eq!(row(&panel, "Latest release").kind, RowKind::Detail);
+        assert_eq!(focusable_labels(&panel), vec!["Back to update and restart"]);
+        let back = panel.row_at(0).unwrap();
+        assert!(matches!(panel.rows[back].choice, Choice::Maintenance));
+    }
+
+    #[test]
+    fn update_available_result_offers_the_update_first_then_back() {
+        let report = maintenance_report(
+            r#"{"status":"checked","installed":"0.3.38","available":"0.3.41","update_available":true}"#,
+        );
+        let panel = update_panel(Page::Result(report), 100);
+        assert_eq!(panel.rows[0].kind, RowKind::Status(StatusTone::Notice));
+        assert_eq!(panel.rows[0].label, "Update available");
+        assert_eq!(
+            focusable_labels(&panel),
+            vec![
+                "Update and restart all components",
+                "Back to update and restart"
+            ]
+        );
+        let primary = panel.row_at(0).unwrap();
+        assert!(matches!(
+            panel.rows[primary].choice,
+            Choice::FullUpdate(update_flow::Action::Start)
+        ));
+        assert_eq!(panel.rows[primary].detail, "Install 0.3.41, then restart");
+    }
+
+    #[test]
+    fn restart_results_take_the_worst_component_status() {
+        let deferred = maintenance_report(
+            r#"{"components":[{"component":"daemon","response":{"status":"deferred","detail":"live sessions"}},{"component":"host","status":"restarted","detail":"ready"}]}"#,
+        );
+        assert_eq!(
+            deferred.status,
+            Some((StatusTone::Notice, "Restart incomplete".into()))
+        );
+        let failed = maintenance_report(
+            r#"{"components":[{"component":"host","status":"restarted"},{"component":"daemon","status":"failed"}]}"#,
+        );
+        assert_eq!(
+            failed.status,
+            Some((StatusTone::Failed, "Restart failed".into()))
+        );
+        let restarted = maintenance_report(
+            r#"{"components":[{"component":"host","status":"restarted"},{"component":"mcp","status":"not_registered"}]}"#,
+        );
+        assert_eq!(
+            restarted.status,
+            Some((StatusTone::Good, "Restarted".into()))
+        );
+    }
+
+    #[test]
+    fn a_failed_command_shows_a_failed_status_and_its_message() {
+        let panel = update_panel(
+            Page::Result(Report::failed("pmux: connection refused")),
+            100,
+        );
+        assert_eq!(panel.rows[0].kind, RowKind::Status(StatusTone::Failed));
+        assert!(panel
+            .rows
+            .iter()
+            .any(|row| row.label == "pmux: connection refused" && !row.kind.focusable()));
+        assert_eq!(focusable_labels(&panel), vec!["Back to update and restart"]);
+    }
+
+    /// Writes every Update and restart state, as the palette paints it, when
+    /// `UPDATE_DIALOG_FRAMES_DIR` is set: Graphite dark and light, and the
+    /// classic chrome. Without it the test only checks that each state paints.
+    #[test]
+    fn update_dialog_states_paint_in_both_themes() {
+        use crate::raster::{OverlaySurface, PaletteFrame, PaletteLayoutMode, PaletteSection};
+        let Ok(font) = FontMetrics::load(14.0) else {
+            return;
+        };
+        let dir = std::env::var_os("UPDATE_DIALOG_FRAMES_DIR").map(std::path::PathBuf::from);
+        let states = [
+            ("menu", "UPDATE AND RESTART", Page::Maintenance, 0),
+            (
+                "update-progress",
+                "UPDATE AND RESTART",
+                Page::Update("Checking for updates.".into(), vec![]),
+                0,
+            ),
+            (
+                "update-error",
+                "UPDATE AND RESTART",
+                Page::Update(
+                    "The pmux server was not set to restart later.\nThe idle restart file could not be written.".into(),
+                    vec![("Check again".into(), update_flow::Action::Start)],
+                ),
+                0,
+            ),
+            (
+                "result-up-to-date",
+                "UPDATE AND RESTART RESULT",
+                Page::Result(maintenance_report(
+                    r#"{"status":"checked","installed":"0.3.73","available":"0.3.73","update_available":false}"#,
+                )),
+                0,
+            ),
+            (
+                "result-update-available",
+                "UPDATE AND RESTART RESULT",
+                Page::Result(maintenance_report(
+                    r#"{"status":"checked","installed":"0.3.72","available":"0.3.73","update_available":true}"#,
+                )),
+                0,
+            ),
+            (
+                "result-versions",
+                "UPDATE AND RESTART RESULT",
+                Page::Result(maintenance_report(
+                    r#"{"installed":[{"component":"pmux","version":"0.3.73"},{"component":"host","version":"0.3.73"}],"daemon":{"version":"0.3.72"},"running":[{"component":"host","pid":1,"version":"0.3.73"}]}"#,
+                )),
+                0,
+            ),
+            (
+                "result-restart-deferred",
+                "UPDATE AND RESTART RESULT",
+                Page::Result(maintenance_report(
+                    r#"{"components":[{"component":"host","status":"restarted"},{"component":"daemon","response":{"status":"deferred","detail":"2 sessions are running"}},{"component":"mcp","status":"not_registered"}]}"#,
+                )),
+                0,
+            ),
+            (
+                "result-failed",
+                "UPDATE AND RESTART RESULT",
+                Page::Result(Report::failed("pmux: could not reach the release server")),
+                0,
+            ),
+        ];
+        let classic_light = crate::theme::builtins()
+            .iter()
+            .find(|theme| theme.variant == crate::theme::ThemeVariant::Light)
+            .expect("a light theme");
+        let width = 120 * font.cell_w;
+        let height = 40 * font.cell_h;
+        for (name, header, page, selected) in states {
+            let panel = update_panel(page, 96);
+            let rows = palette_rows(&panel);
+            let sections = [PaletteSection {
+                header,
+                subtitle: "",
+                rows: &rows,
+            }];
+            let frame = PaletteFrame {
+                layout_mode: PaletteLayoutMode::ContentFit,
+                query: None,
+                query_focused: false,
+                chips: None,
+                sections: &sections,
+                selected,
+                scroll: 0,
+                detail: None,
+                footer: "Enter select · Esc close · ↑↓ move",
+            };
+            let chrome = crate::mux::ChromeGeom {
+                graphite: true,
+                scale_milli: 1_000,
+            };
+            for (variant, tok) in [("dark", &graphite::DARK), ("light", &graphite::LIGHT)] {
+                let ground = 0xff00_0000
+                    | u32::from(tok.ground[0]) << 16
+                    | u32::from(tok.ground[1]) << 8
+                    | u32::from(tok.ground[2]);
+                let mut buffer = vec![ground; width * height];
+                crate::graphite_overlays::palette(
+                    &font,
+                    tok,
+                    chrome,
+                    [98, 168, 255],
+                    &frame,
+                    OverlaySurface::default(),
+                    &mut buffer,
+                    width,
+                    height,
+                    None,
+                    None,
+                )
+                .expect("state paints");
+                assert!(
+                    buffer.iter().any(|pixel| *pixel != ground),
+                    "{name} painted"
+                );
+                if let Some(dir) = &dir {
+                    write_frame(
+                        &dir.join(format!("graphite-{name}-{variant}.png")),
+                        &buffer,
+                        width,
+                        height,
+                    );
+                }
+            }
+            for (variant, theme) in [
+                ("dark", crate::theme::default_theme()),
+                ("light", classic_light),
+            ] {
+                let ground = 0xff00_0000
+                    | u32::from(theme.default_bg[0]) << 16
+                    | u32::from(theme.default_bg[1]) << 8
+                    | u32::from(theme.default_bg[2]);
+                let mut buffer = vec![ground; width * height];
+                crate::raster::rasterize_palette(
+                    &font,
+                    &frame,
+                    theme,
+                    OverlaySurface::default(),
+                    &mut buffer,
+                    width,
+                    height,
+                    [98, 168, 255],
+                )
+                .expect("classic state paints");
+                if let Some(dir) = &dir {
+                    write_frame(
+                        &dir.join(format!("classic-{name}-{variant}.png")),
+                        &buffer,
+                        width,
+                        height,
+                    );
+                }
+            }
+        }
+    }
+
+    fn write_frame(path: &std::path::Path, pixels: &[u32], width: usize, height: usize) {
+        let file = std::fs::File::create(path).expect("create frame");
+        let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("frame header");
+        let rgb: Vec<u8> = pixels
+            .iter()
+            .flat_map(|pixel| {
+                [
+                    ((pixel >> 16) & 0xff) as u8,
+                    ((pixel >> 8) & 0xff) as u8,
+                    (pixel & 0xff) as u8,
+                ]
+            })
+            .collect();
+        writer.write_image_data(&rgb).expect("frame pixels");
+    }
+
+    #[test]
+    fn settings_pages_keep_their_rows_focusable() {
+        let mut panel = update_panel(Page::Text("Saved.".into()), 100);
+        panel.maintenance = false;
+        panel.rebuild();
+        assert!(panel.rows.iter().all(|row| row.kind == RowKind::Action));
+    }
 
     #[test]
     fn maintenance_uses_plain_language_for_absent_mcp_and_update_availability() {
@@ -1749,6 +2548,8 @@ mod layout_tests {
             scroll: 0,
             columns: 100,
             chrome_layout,
+            server_running: true,
+            stop_armed: false,
         };
         panel.rebuild();
         panel
@@ -1794,14 +2595,18 @@ mod layout_tests {
         assert_eq!(graphite.rows[0].label, "Layout: Bars");
         assert_eq!(graphite.rows[1].label, "Layout: Sidebar");
         assert_eq!(graphite.rows[1].detail, "Selected");
-        assert_eq!(graphite.rows[2].label, "Enable full settings (preview)");
+        assert_eq!(graphite.rows[2].label, "Full settings");
         assert!(
             matches!(&graphite.rows[2].choice,Choice::Preference(key,value)if key=="settings_panel"&&value=="true")
         );
+        assert!(graphite
+            .rows
+            .iter()
+            .all(|row| !row.label.to_ascii_lowercase().contains("preview")));
         assert_eq!(graphite.rows[3].label, "Plug-ins");
         assert!(graphite.rows[4].label.starts_with("Rail: "));
         let classic = panel(Page::Settings, None);
-        assert_eq!(classic.rows[0].label, "Enable full settings (preview)");
+        assert_eq!(classic.rows[0].label, "Full settings");
         assert!(
             matches!(&classic.rows[0].choice,Choice::Preference(key,value)if key=="settings_panel"&&value=="true")
         );
@@ -1969,7 +2774,7 @@ mod layout_tests {
                 rows: &rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: PaletteLayoutMode::FixedSize,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -2116,7 +2921,7 @@ mod layout_tests {
                 rows: &rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: PaletteLayoutMode::FixedSize,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -2247,8 +3052,8 @@ mod layout_tests {
     }
 
     /// The panel goes through the same Graphite palette painter as the app.
-    /// Its vertical size is fixed across pages, while wider labels can widen
-    /// it; every option row is a pointer target (the hand cursor).
+    /// Settings, layout, and messages share one card; every option row is a
+    /// pointer target (the hand cursor).
     #[test]
     fn layout_panel_paints_at_the_settings_size_with_pointer_rows() {
         let Ok(font) = FontMetrics::load(14.0) else {
@@ -2275,7 +3080,7 @@ mod layout_tests {
                 rows: &rows,
             }];
             let frame = PaletteFrame {
-                layout_mode: PaletteLayoutMode::FixedHeight,
+                layout_mode: PaletteLayoutMode::FixedSize,
                 query: None,
                 query_focused: false,
                 chips: None,
@@ -2304,17 +3109,40 @@ mod layout_tests {
         };
         let layout_page = panel(Page::Layout, Some(LayoutMode::Bars));
         let settings_page = panel(Page::Settings, Some(LayoutMode::Bars));
-        let (small, _) = paint(&layout_page, theme::ThemeVariant::Dark);
-        let (large, _) = paint(&settings_page, theme::ThemeVariant::Dark);
+        let messages_page = panel(
+            Page::Messages(vec![("Queued".into(), "agent · just now".into())]),
+            None,
+        );
+        let (layout_card, _) = paint(&layout_page, theme::ThemeVariant::Dark);
+        let (settings_card, _) = paint(&settings_page, theme::ThemeVariant::Dark);
+        let (messages_card, _) = paint(&messages_page, theme::ThemeVariant::Dark);
+        let card = (
+            layout_card.panel_x,
+            layout_card.panel_y,
+            layout_card.panel_w,
+            layout_card.panel_h,
+        );
         assert_eq!(
-            (small.panel_y, small.panel_h),
-            (large.panel_y, large.panel_h),
-            "fixed-height panels keep their vertical position and height across pages"
+            (
+                settings_card.panel_x,
+                settings_card.panel_y,
+                settings_card.panel_w,
+                settings_card.panel_h
+            ),
+            card,
+            "settings must keep the layout card"
         );
-        assert!(
-            large.panel_w >= small.panel_w,
-            "the wider settings labels may expand the panel"
+        assert_eq!(
+            (
+                messages_card.panel_x,
+                messages_card.panel_y,
+                messages_card.panel_w,
+                messages_card.panel_h
+            ),
+            card,
+            "messages must keep the layout card"
         );
+        let small = layout_card;
         // Pointing at each option hits that row, and a context-menu row
         // shows the pointing hand.
         for row in 0..2 {
@@ -2383,13 +3211,16 @@ mod resize_tests {
             scroll: 0,
             columns: 80,
             chrome_layout: None,
+            server_running: true,
+            stop_armed: false,
         };
         panel.rebuild();
-        let selected = panel
+        let back = panel
             .rows
             .iter()
             .position(|row| matches!(row.choice, Choice::Maintenance))
             .expect("back action exists");
+        let selected = panel.selection_of(back).expect("back action is focusable");
         assert!(panel
             .rows
             .iter()
@@ -2398,13 +3229,49 @@ mod resize_tests {
         let (selected, confirm) = update_columns(&mut panel, 24, Some(selected), Some(selected));
 
         let selected = selected.expect("selection remains present");
-        assert!(matches!(panel.rows[selected].choice, Choice::Maintenance));
+        let row = panel.row_at(selected).expect("selection is on a row");
+        assert!(matches!(panel.rows[row].choice, Choice::Maintenance));
         assert_eq!(confirm, Some(selected));
         assert!(panel
             .rows
             .iter()
             .filter(|row| matches!(row.choice, Choice::None))
             .all(|row| space_rail::name_cells(&row.label) <= 24));
+    }
+
+    #[test]
+    fn restart_now_selects_the_full_update_row_not_its_wrapped_description() {
+        let mut panel = Panel {
+            space: "demo".into(),
+            maintenance: true,
+            owner: None,
+            details: None,
+            page: Page::Maintenance,
+            rows: vec![],
+            input: None,
+            submitted: None,
+            pending: None,
+            update_action: None,
+            scroll: 0,
+            columns: 60,
+            chrome_layout: None,
+            server_running: true,
+            stop_armed: false,
+        };
+        panel.rebuild();
+        let full = full_update_row(&panel).expect("the full update row exists");
+        let row = &panel.rows[full];
+        assert_eq!(row.label, "Update and restart all components");
+        assert!(matches!(
+            row.choice,
+            Choice::FullUpdate(update_flow::Action::Start)
+        ));
+        // At this width the description sits on the next row, in the
+        // description column, which is inert and never takes focus.
+        let next = &panel.rows[full + 1];
+        assert!(next.detail.starts_with("Review running sessions"));
+        assert!(matches!(next.choice, Choice::None));
+        assert!(!next.kind.focusable());
     }
 }
 
@@ -2523,7 +3390,7 @@ mod pt68_palette_width_tests {
             let mut palette = Palette::default();
             palette.query = "preset_single".into();
             palette.show_graphite = true;
-            let view = palette.view(&host.keymap, host.experimental_rich);
+            let view = palette.view(&host.keymap);
             let rows: Vec<_> = view.recent.iter().chain(&view.matches).collect();
             assert!(!rows.is_empty(), "palette query returns rows");
             let (selected, longest, longest_width) = rows
@@ -2534,7 +3401,6 @@ mod pt68_palette_width_tests {
                 .unwrap();
             let longest_name = longest.name.clone();
             palette.selected = selected;
-            let query = palette.query.clone();
             host.palette = Some(palette);
             host.dirty = true;
             App::paint(host).unwrap();
@@ -2556,35 +3422,22 @@ mod pt68_palette_width_tests {
                 "longest row is visible"
             );
 
-            let sections = [
-                PaletteSection {
-                    header: "RECENT",
-                    subtitle: "",
-                    rows: &view.recent,
-                },
-                PaletteSection {
-                    header: "MATCHES",
-                    subtitle: &query,
-                    rows: &view.matches,
-                },
-            ];
-            let header_width = sections
-                .iter()
-                .map(|section| cells(section.header) + cells(section.subtitle) + 2)
-                .max()
-                .unwrap();
-            let footer_width = cells("Enter run · Esc close · ↑↓/wheel move · C-←/→ filter");
-            let content_width = longest_width
-                .max(header_width)
-                .max(cells(&query) + 10)
-                .max(footer_width)
-                .max(20);
-            let screen_width = (size.width as usize / host.font.cell_w)
-                .saturating_sub(4)
-                .max(20);
-            assert!(content_width + inset_cells * 2 < screen_width);
-            let expected_width_cells = content_width + inset_cells * 2;
-            assert_eq!(panel_width_cells, expected_width_cells);
+            let cols = size.width as usize / host.font.cell_w;
+            let rows = size.height as usize / host.font.cell_h;
+            let fixed = crate::raster::palette_geom(cols, rows, host.font.cell_h);
+            let screen_width = cols.saturating_sub(4).max(20);
+            assert!(
+                panel_width_cells <= screen_width,
+                "the card stays inside the window"
+            );
+            assert_eq!(
+                panel_width_cells, fixed.width_cells,
+                "the palette keeps the window card; the longest row is {longest_width} cells"
+            );
+            assert!(
+                layout.panel_x >= host.font.cell_w,
+                "the card is inset, not flush with the window"
+            );
 
             if let Some(out) = &self.proof_out {
                 std::fs::create_dir_all(out).unwrap();
@@ -2603,7 +3456,7 @@ mod pt68_palette_width_tests {
                     "horizontal_inset_cells": inset_cells,
                     "longest_visible_row": longest_name,
                     "longest_row_content_cells": longest_width,
-                    "expected_panel_width_cells": expected_width_cells,
+                    "expected_panel_width_cells": fixed.width_cells,
                     "visible_rows": visible_rows,
                     "selected_row": selected,
                     "frame": "palette.png",

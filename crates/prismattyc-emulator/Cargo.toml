@@ -6,11 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["pty"]
+# Native PTY sessions: PtySession and the helpers that spawn, size and adopt
+# a child. Without it the parser and screen state build for wasm32. The tests
+# spawn real PTYs, so they need it.
+pty = ["dep:portable-pty"]
+
 [dependencies]
 anyhow.workspace = true
 flate2 = "1"
-libc = "0.2"
-portable-pty.workspace = true
+portable-pty = { workspace = true, optional = true }
 png = "0.17"
 prismattyc-core = { path = "../prismattyc-core" }
 prismattyc-protocol = { path = "../prismattyc-protocol" }
@@ -18,8 +24,10 @@ serde.workspace = true
 vte.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 # The same version portable-pty already uses; read-only termios flags.
 nix = { version = "0.28", features = ["term"] }
 
 [dev-dependencies]
+prismattyc-process = { path = "../prismattyc-process" }
 serde_json = "1.0.151"

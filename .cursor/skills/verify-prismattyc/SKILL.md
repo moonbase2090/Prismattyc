@@ -38,18 +38,37 @@ when changing the shared presenter or Lunatui input pin. The thin frontend has a
 manifest and lockfile, covered by Launch above. The production runtime driver
 installs and explicitly grants the packages inside its private daemon.
 
-For short-lived CLI drives, the helper below starts a fresh private `pmuxd` for each feature and waits for its Unix socket. It clears inherited mux/application variables and isolates HOME, configuration, data, state, and runtime paths. A disposable shell wrapper bypasses login startup files, so they cannot reset the isolated HOME or prompt. It owns teardown. Run the two drives serially:
+For short-lived CLI drives, the helper below starts a fresh private `pmuxd` for each feature and waits for its Unix socket. It clears inherited mux/application variables and isolates HOME, configuration, data, state, and runtime paths. A disposable shell wrapper bypasses login startup files, so they cannot reset the isolated HOME or prompt. It owns teardown. Run the drives serially:
 
 ```sh
 .cursor/skills/verify-prismattyc/scripts/verify-cli.py \
   --bins "$verify_bins" --out "$verify_evidence/sessions-mail" --feature sessions-mail
 .cursor/skills/verify-prismattyc/scripts/verify-cli.py \
   --bins "$verify_bins" --out "$verify_evidence/spaces" --feature spaces
+.cursor/skills/verify-prismattyc/scripts/verify-cli.py \
+  --bins "$verify_bins" --out "$verify_evidence/dir-list" --feature dir-list
 ```
 
 Each `--out` must be new. A successful drive prints `"status": "PASS"`. For desktop UI, use the native fixture in [desktop](features/desktop.md); it owns separate host and daemon processes. For Windows use [Windows](features/windows.md), not this Unix launch recipe.
 
+For direct local native grids, image uploads or displayed-source changes, run
+the [native terminal session drive](features/native.md):
+
+```sh
+python3 .cursor/skills/verify-prismattyc/scripts/verify-native.py \
+  --bins "$verify_bins" --out "$verify_evidence/native" --case all
+```
+
+It builds the pinned test producer and owns one isolated window session per
+case. Its fixture crates have separate lockfiles and require their own test
+and formatting commands from that feature page.
+
 ## CI and test portability
+
+Run Unix permission-failure tests as an ordinary user. Root bypasses the file
+mode restrictions those fixtures exercise. A fresh VM must also fetch enough
+history for `git merge-base HEAD origin/main` before running the workspace
+version check; fetching two unrelated shallow tips does not provide that base.
 
 Full workspace tests build real version-matched component fixtures. Install the
 Wasm standard library for the test toolchain first:
@@ -62,11 +81,66 @@ A native-only toolchain otherwise reports missing `core` from fixture builds.
 Using prebuilt production guests does not require rebuilding them for native
 package runtime proof.
 
+Host test fixtures use `CARGO_TARGET_DIR` when a build directory was created
+before Cargo and has no `CACHEDIR.TAG`. Keep that variable absolute when running
+tests through tools that prepare their own target directory.
+
+The `check` job runs `scripts/check-test-rules.py` (with its
+`scripts/check-test-rules_test.py`) against `.config/test-rules-baseline.toml`.
+A PR that adds a fixed sleep to test code, a nextest retry, or a longer nextest
+kill timeout fails there. A PR that removes sleeps runs
+`python3 scripts/check-test-rules.py --write` and commits the lowered baseline.
+See [fixed sleeps and retries](../../../docs/testing-policy.md#fixed-sleeps-and-retries).
+
 For changes to process-detection fixtures or Linux test runners, follow the
 [session and mail portability checks](features/sessions-mail.md#linux-test-portability).
 The Ubuntu 26.04 preview job in `.github/workflows/ci.yml` is advisory
 (`continue-on-error: true`); record its actual result separately from required
 CI. A green aggregate does not establish that the preview suite passed.
+
+CI install steps run their downloads (apt index and packages, `rustup target
+add`) through `scripts/fetch-with-time-limit.sh SECONDS ATTEMPTS COMMAND...`, so
+a stalled mirror fails over in minutes instead of using up the job. Use it only
+for fetching tools and packages, never around a test. `bash
+scripts/fetch-with-time-limit_test.sh` checks it.
+
+## Process launch changes
+
+For changes to child launch, replacement, or native descriptor acquisition, run:
+
+```sh
+cargo fetch --locked
+python3 scripts/check-process-boundary_test.py
+python3 scripts/check-process-boundary.py
+cargo +1.90.0 test -p prismattyc-process --locked
+```
+
+The boundary check lints all workspace targets, the patched `portable-pty`
+library, and the separately locked activity monitor. The excluded library uses
+`clippy-driver` through `cargo rustc` because cargo-clippy wraps workspace
+members. Its check enforces the launch lint independently of upstream style
+warnings. It also checks raw launch
+FFI declarations and lint suppressions. The fixture script proves that direct,
+aliased, and UFCS process launches fail while thread launches pass.
+
+The host's normal dependency closure is recorded for Darwin and Linux in
+`.config/process-runtime-audit.json`, with resolved features conservatively
+including workspace feature unification. A changed source, version, feature,
+or local package requires review of its launch paths before regenerating
+`python3 scripts/check-process-boundary.py --write-audit`. The check requires
+exactly one local `prismattyc-process` package in that closure. This records
+dependency changes; it does not prove arbitrary third-party or framework code
+uses the boundary.
+
+Run the process tests on native macOS for descriptor creation and reception
+races, close-on-exec, cleanup, and lock release during child wait. Linux proves
+the atomic descriptor path; it does not exercise the Darwin mutex. Capture
+stream and replacement tests run on all native platforms. Show each new test
+failing against an intentional break before accepting the restored pass.
+
+Use the session/mail and space drives after launch migrations. Exercise a real
+PTY with inherited descriptors and a native restart for desktop replacement
+changes. Record clean-VM results and platform gaps separately.
 
 ## Doctor
 
@@ -90,6 +164,13 @@ to exercise the actual system Bash scanner rather than its shebang choice.
 The publication workflow also
 scans generated notes, tag text, and packaged assets with its configured private
 denylist; a local generic-pattern test alone does not establish that final gate.
+Run the checker on the repository root with your private denylist loaded too
+(`scripts/check-release-text.sh --root .`); it must exit 0. A denylist term can
+also be ordinary product text, such as a documented command. When such a line is
+flagged, read it, then add the hash that `--review-hashes` prints for it to
+`.config/release-text-reviewed.txt`. A reviewed line passes the denylist only;
+generic patterns and packaged assets are always checked, and an edited line is
+checked again. Remove anything else the checker flags instead.
 
 ## Evidence
 

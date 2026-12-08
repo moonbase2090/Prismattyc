@@ -13,17 +13,16 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, Encode, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSControlStateValueOff,
-    NSControlStateValueOn, NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponseOK,
-    NSResponder, NSSavePanel, NSView,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
+    NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSResponder, NSSavePanel, NSView,
 };
 use objc2_foundation::{NSObjectProtocol, NSString};
 use winit::event_loop::EventLoopProxy;
 
 use crate::keybind::{Action, Chord, KeyMap, KeySpec};
-use crate::update_notes::prepare_update_release_notes;
+use crate::update_notes::{release_notes_url, update_notice_text};
 use crate::UserAction;
-use winit::keyboard::NamedKey;
 
 /// The Dock right-click menu items this app installs. Pure and AppKit-free
 /// so it is unit-testable without a display (Task 7).
@@ -56,7 +55,7 @@ fn standard_item(
 /// Adds the standard Window menu (Minimize, Zoom) to `main_menu`. Both items
 /// have no explicit target, so AppKit routes them to the key window through
 /// the responder chain.
-fn add_window_menu(mtm: MainThreadMarker, main_menu: &NSMenu) -> Retained<NSMenu> {
+fn add_window_menu(mtm: MainThreadMarker, main_menu: &NSMenu, keymap: &KeyMap) -> Retained<NSMenu> {
     let window_menu_item = NSMenuItem::new(mtm);
     window_menu_item.setTitle(&NSString::from_str("Window"));
     let window_menu = NSMenu::new(mtm);
@@ -64,8 +63,9 @@ fn add_window_menu(mtm: MainThreadMarker, main_menu: &NSMenu) -> Retained<NSMenu
 
     let minimize_item = NSMenuItem::new(mtm);
     minimize_item.setTitle(&NSString::from_str("Minimize"));
-    minimize_item.setKeyEquivalent(&NSString::from_str("m"));
-    minimize_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    let (key, modifiers) = menu_binding_shortcut(keymap, "minimize");
+    minimize_item.setKeyEquivalent(&NSString::from_str(&key));
+    minimize_item.setKeyEquivalentModifierMask(modifiers);
     // SAFETY: `performMiniaturize:` is a standard `NSWindow` action; leaving
     // the target unset routes it through the responder chain.
     unsafe {
@@ -221,7 +221,7 @@ const MENU_HOST_ACTIONS: &[(&str, Action)] = &[
     ("Close Tab", Action::CloseTab),
     ("New Session", Action::NewSessionTab),
     ("Open Space…", Action::OpenSpace),
-    ("Settings…", Action::OpenConfig),
+    ("Settings…", Action::FullSettings),
     ("Quit Prismattyc", Action::Quit),
 ];
 
@@ -229,46 +229,50 @@ fn key_equivalent(chord: Chord) -> Option<(String, NSEventModifierFlags)> {
     let key = match chord.key {
         KeySpec::Char(ch) => ch.to_string(),
         KeySpec::Named(named) => match named {
-            NamedKey::Enter => "\r".into(),
-            NamedKey::Tab => "\t".into(),
-            NamedKey::Space => " ".into(),
-            NamedKey::Escape => "\u{1b}".into(),
-            NamedKey::Backspace => "\u{8}".into(),
-            NamedKey::Delete => "\u{f728}".into(),
-            NamedKey::ArrowUp => "\u{f700}".into(),
-            NamedKey::ArrowDown => "\u{f701}".into(),
-            NamedKey::ArrowLeft => "\u{f702}".into(),
-            NamedKey::ArrowRight => "\u{f703}".into(),
-            NamedKey::Insert => "\u{f727}".into(),
-            NamedKey::F1 => "\u{f704}".into(),
-            NamedKey::F2 => "\u{f705}".into(),
-            NamedKey::F3 => "\u{f706}".into(),
-            NamedKey::F4 => "\u{f707}".into(),
-            NamedKey::F5 => "\u{f708}".into(),
-            NamedKey::F6 => "\u{f709}".into(),
-            NamedKey::F7 => "\u{f70a}".into(),
-            NamedKey::F8 => "\u{f70b}".into(),
-            NamedKey::F9 => "\u{f70c}".into(),
-            NamedKey::F10 => "\u{f70d}".into(),
-            NamedKey::F11 => "\u{f70e}".into(),
-            NamedKey::F12 => "\u{f70f}".into(),
-            NamedKey::F13 => "\u{f710}".into(),
-            NamedKey::F14 => "\u{f711}".into(),
-            NamedKey::F15 => "\u{f712}".into(),
-            NamedKey::F16 => "\u{f713}".into(),
-            NamedKey::F17 => "\u{f714}".into(),
-            NamedKey::F18 => "\u{f715}".into(),
-            NamedKey::F19 => "\u{f716}".into(),
-            NamedKey::F20 => "\u{f717}".into(),
-            NamedKey::F21 => "\u{f718}".into(),
-            NamedKey::F22 => "\u{f719}".into(),
-            NamedKey::F23 => "\u{f71a}".into(),
-            NamedKey::F24 => "\u{f71b}".into(),
-            NamedKey::Home => "\u{f729}".into(),
-            NamedKey::End => "\u{f72b}".into(),
-            NamedKey::PageUp => "\u{f72c}".into(),
-            NamedKey::PageDown => "\u{f72d}".into(),
-            _ => return None,
+            crate::keybind::KeyName::Enter => "\r".into(),
+            crate::keybind::KeyName::Tab => "\t".into(),
+            crate::keybind::KeyName::Space => " ".into(),
+            crate::keybind::KeyName::Escape => "\u{1b}".into(),
+            crate::keybind::KeyName::Backspace => "\u{8}".into(),
+            crate::keybind::KeyName::Delete => "\u{f728}".into(),
+            crate::keybind::KeyName::ArrowUp => "\u{f700}".into(),
+            crate::keybind::KeyName::ArrowDown => "\u{f701}".into(),
+            crate::keybind::KeyName::ArrowLeft => "\u{f702}".into(),
+            crate::keybind::KeyName::ArrowRight => "\u{f703}".into(),
+            crate::keybind::KeyName::Insert => "\u{f727}".into(),
+            crate::keybind::KeyName::Paste
+            | crate::keybind::KeyName::ContextMenu
+            | crate::keybind::KeyName::MouseLeft
+            | crate::keybind::KeyName::MouseRight
+            | crate::keybind::KeyName::MouseMiddle => return None,
+            crate::keybind::KeyName::F1 => "\u{f704}".into(),
+            crate::keybind::KeyName::F2 => "\u{f705}".into(),
+            crate::keybind::KeyName::F3 => "\u{f706}".into(),
+            crate::keybind::KeyName::F4 => "\u{f707}".into(),
+            crate::keybind::KeyName::F5 => "\u{f708}".into(),
+            crate::keybind::KeyName::F6 => "\u{f709}".into(),
+            crate::keybind::KeyName::F7 => "\u{f70a}".into(),
+            crate::keybind::KeyName::F8 => "\u{f70b}".into(),
+            crate::keybind::KeyName::F9 => "\u{f70c}".into(),
+            crate::keybind::KeyName::F10 => "\u{f70d}".into(),
+            crate::keybind::KeyName::F11 => "\u{f70e}".into(),
+            crate::keybind::KeyName::F12 => "\u{f70f}".into(),
+            crate::keybind::KeyName::F13 => "\u{f710}".into(),
+            crate::keybind::KeyName::F14 => "\u{f711}".into(),
+            crate::keybind::KeyName::F15 => "\u{f712}".into(),
+            crate::keybind::KeyName::F16 => "\u{f713}".into(),
+            crate::keybind::KeyName::F17 => "\u{f714}".into(),
+            crate::keybind::KeyName::F18 => "\u{f715}".into(),
+            crate::keybind::KeyName::F19 => "\u{f716}".into(),
+            crate::keybind::KeyName::F20 => "\u{f717}".into(),
+            crate::keybind::KeyName::F21 => "\u{f718}".into(),
+            crate::keybind::KeyName::F22 => "\u{f719}".into(),
+            crate::keybind::KeyName::F23 => "\u{f71a}".into(),
+            crate::keybind::KeyName::F24 => "\u{f71b}".into(),
+            crate::keybind::KeyName::Home => "\u{f729}".into(),
+            crate::keybind::KeyName::End => "\u{f72b}".into(),
+            crate::keybind::KeyName::PageUp => "\u{f72c}".into(),
+            crate::keybind::KeyName::PageDown => "\u{f72d}".into(),
         },
     };
     let mut modifiers = NSEventModifierFlags::empty();
@@ -291,6 +295,40 @@ fn set_action_shortcut(item: &NSMenuItem, keymap: &KeyMap, action: Action) {
     item.setKeyEquivalentModifierMask(modifiers);
 }
 
+/// Standard menu items whose shortcuts are `macos_menu` context bindings:
+/// selector, binding name.
+const MENU_ITEM_BINDINGS: &[(&str, &str)] = &[
+    ("undo:", "undo"),
+    ("redo:", "redo"),
+    ("cut:", "cut"),
+    ("hide:", "hide"),
+    ("hideOtherApplications:", "hide_others"),
+    ("performMiniaturize:", "minimize"),
+];
+
+/// The key equivalent the keymap gives a `macos_menu` binding; empty when
+/// it is unbound or has no menu form.
+fn menu_binding_shortcut(keymap: &KeyMap, name: &str) -> (String, NSEventModifierFlags) {
+    keymap
+        .contexts()
+        .chords(crate::keybind::Context::MacosMenu, name)
+        .into_iter()
+        .find_map(|binding| key_equivalent(binding.chord))
+        .unwrap_or_else(|| (String::new(), NSEventModifierFlags::empty()))
+}
+
+/// A standard item whose shortcut comes from a `macos_menu` binding.
+fn bound_standard_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Sel,
+    keymap: &KeyMap,
+    name: &str,
+) -> Retained<NSMenuItem> {
+    let (key, modifiers) = menu_binding_shortcut(keymap, name);
+    standard_item(mtm, title, action, &key, modifiers)
+}
+
 /// Refresh visible equivalents when the authoritative keymap reloads.
 pub fn refresh_shortcuts(keymap: &KeyMap) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -306,6 +344,16 @@ fn refresh_menu_shortcuts(menu: &NSMenu, keymap: &KeyMap) {
     for item in menu.itemArray() {
         if let Some(submenu) = item.submenu() {
             refresh_menu_shortcuts(&submenu, keymap);
+        }
+        if let Some(selector) = item.action() {
+            if let Some((_, name)) = MENU_ITEM_BINDINGS
+                .iter()
+                .find(|(sel_name, _)| selector.name().to_str() == Ok(*sel_name))
+            {
+                let (key, modifiers) = menu_binding_shortcut(keymap, name);
+                item.setKeyEquivalent(&NSString::from_str(&key));
+                item.setKeyEquivalentModifierMask(modifiers);
+            }
         }
         if let Some((title, action)) = item
             .tag()
@@ -389,17 +437,12 @@ fn add_edit_and_view_menus(
     edit_menu_item.setTitle(&NSString::from_str("Edit"));
     let edit_menu = NSMenu::new(mtm);
     edit_menu.setTitle(&NSString::from_str("Edit"));
-    for (title, action, key, modifiers) in [
-        ("Undo", sel!(undo:), "z", NSEventModifierFlags::Command),
-        (
-            "Redo",
-            sel!(redo:),
-            "z",
-            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-        ),
-        ("Cut", sel!(cut:), "x", NSEventModifierFlags::Command),
+    for (title, action, name) in [
+        ("Undo", sel!(undo:), "undo"),
+        ("Redo", sel!(redo:), "redo"),
+        ("Cut", sel!(cut:), "cut"),
     ] {
-        edit_menu.addItem(&standard_item(mtm, title, action, key, modifiers));
+        edit_menu.addItem(&bound_standard_item(mtm, title, action, keymap, name));
     }
     edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
     for index in 0..=3 {
@@ -539,19 +582,19 @@ pub fn install_main_menu(
     services_item.setSubmenu(Some(&services_menu));
     app_menu.addItem(&services_item);
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&standard_item(
+    app_menu.addItem(&bound_standard_item(
         mtm,
         "Hide Prismattyc",
         sel!(hide:),
-        "h",
-        NSEventModifierFlags::Command,
+        keymap,
+        "hide",
     ));
-    app_menu.addItem(&standard_item(
+    app_menu.addItem(&bound_standard_item(
         mtm,
         "Hide Others",
         sel!(hideOtherApplications:),
-        "h",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+        keymap,
+        "hide_others",
     ));
     app_menu.addItem(&standard_item(
         mtm,
@@ -585,7 +628,7 @@ pub fn install_main_menu(
     main_menu.addItem(&file_menu_item);
 
     add_edit_and_view_menus(mtm, &target, &main_menu, keymap);
-    let window_menu = add_window_menu(mtm, &main_menu);
+    let window_menu = add_window_menu(mtm, &main_menu, keymap);
 
     let help_menu = NSMenu::new(mtm);
     help_menu.setTitle(&NSString::from_str("Help"));
@@ -617,11 +660,13 @@ pub fn install_main_menu(
 }
 
 fn save_configuration(pmux: &std::path::Path, path: &std::path::Path) -> Result<String, String> {
-    let output = std::process::Command::new(pmux)
-        .args(["session-config", "save"])
-        .arg(path)
-        .output()
-        .map_err(|error| format!("Could not start the session configuration save: {error}"))?;
+    let output = prismattyc_process::spawn(
+        prismattyc_process::capture_command(pmux)
+            .args(["session-config", "save"])
+            .arg(path),
+    )
+    .and_then(std::process::Child::wait_with_output)
+    .map_err(|error| format!("Could not start the session configuration save: {error}"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
@@ -650,16 +695,19 @@ pub fn prompt_update(version: &str, release_notes: &str) -> bool {
     alert.setMessageText(&NSString::from_str(&format!(
         "Prismattyc {version} is available"
     )));
-    let notes = prepare_update_release_notes(version, release_notes);
-    let notes = if notes.is_empty() {
-        "No release notes were published.".to_string()
-    } else {
-        notes
-    };
-    alert.setInformativeText(&NSString::from_str(&notes));
+    alert.setInformativeText(&NSString::from_str(&update_notice_text(release_notes)));
     alert.addButtonWithTitle(&NSString::from_str("Review Update"));
+    alert.addButtonWithTitle(&NSString::from_str("Release Notes"));
     alert.addButtonWithTitle(&NSString::from_str("Later"));
-    alert.runModal() == NSAlertFirstButtonReturn
+    // Release Notes opens the full notes in the browser and keeps the
+    // choice open, so the update can still be reviewed afterwards.
+    loop {
+        let choice = alert.runModal();
+        if choice != NSAlertSecondButtonReturn {
+            return choice == NSAlertFirstButtonReturn;
+        }
+        let _ = crate::open_url(&release_notes_url(version));
+    }
 }
 
 pub fn confirm_rollback() -> bool {
@@ -850,6 +898,50 @@ pub fn install_dock_menu() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn standard_menu_shortcuts_come_from_macos_menu_bindings() {
+        use super::*;
+        use crate::keybind::{ChordEntry, ContextValue, KeyContexts};
+        let defaults = KeyMap::from_config_full(None, None, None, false, true).unwrap();
+        let command = NSEventModifierFlags::Command;
+        for (name, key, modifiers) in [
+            ("undo", "z", command),
+            ("redo", "z", command | NSEventModifierFlags::Shift),
+            ("cut", "x", command),
+            ("hide", "h", command),
+            ("hide_others", "h", command | NSEventModifierFlags::Option),
+            ("minimize", "m", command),
+        ] {
+            assert_eq!(
+                menu_binding_shortcut(&defaults, name),
+                (key.to_string(), modifiers),
+                "{name}"
+            );
+        }
+        let mut contexts = KeyContexts::new();
+        contexts.insert(
+            "macos_menu".into(),
+            [
+                (
+                    "minimize".to_string(),
+                    ContextValue::One(ChordEntry::Text("super+alt+m".into())),
+                ),
+                ("hide".to_string(), ContextValue::Many(vec![])),
+            ]
+            .into(),
+        );
+        let custom = KeyMap::from_config_full(None, Some(&contexts), None, false, true).unwrap();
+        assert_eq!(
+            menu_binding_shortcut(&custom, "minimize"),
+            ("m".to_string(), command | NSEventModifierFlags::Option)
+        );
+        assert_eq!(
+            menu_binding_shortcut(&custom, "hide"),
+            (String::new(), NSEventModifierFlags::empty()),
+            "an unbound item has no shortcut"
+        );
+    }
+
+    #[test]
     fn configured_chord_becomes_native_equivalent() {
         use super::*;
         let chord = Chord::parse("ctrl+alt+shift+x").unwrap();
@@ -901,5 +993,24 @@ mod tests {
     #[test]
     fn dock_menu_offers_new_window() {
         assert!(crate::macos_menu::dock_menu_titles().contains(&"New Window"));
+    }
+
+    #[test]
+    fn settings_menu_item_routes_to_full_settings_with_cmd_comma() {
+        use super::*;
+        let settings_action = MENU_HOST_ACTIONS
+            .iter()
+            .find_map(|(title, action)| (*title == "Settings…").then_some(*action));
+        assert_eq!(settings_action, Some(Action::FullSettings));
+        let mac = KeyMap::from_config_with_platform(None, false, true).unwrap();
+        let chord = mac
+            .chords(Action::FullSettings)
+            .first()
+            .copied()
+            .expect("macOS Cmd+, chord for FullSettings");
+        assert_eq!(
+            key_equivalent(chord),
+            Some((",".to_string(), NSEventModifierFlags::Command))
+        );
     }
 }

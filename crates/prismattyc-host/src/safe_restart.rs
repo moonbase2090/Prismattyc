@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 //! App-menu Restart. Shows what `pmux restart --plan` reports, then runs a
-//! plain `pmux restart`, which defers anything that would end a running
-//! session. This path never asks for `--stop-sessions`.
+//! plain `pmux restart`: running sessions move to the new pmux server, or are
+//! saved and restored when they cannot. This path never asks for
+//! `--stop-sessions`.
 use super::*;
 use serde_json::Value;
 
 /// The read-only impact preview.
 const PLAN_ARGS: [&str; 3] = ["restart", "--plan", "--json"];
-/// The restart itself. Deliberately free of `--stop-sessions`: live sessions
-/// keep their daemon and the result says the daemon was left alone.
+/// The restart itself. Deliberately free of `--stop-sessions`: running
+/// sessions are handed over or restored, never ended.
 const RESTART_ARGS: [&str; 2] = ["restart", "--json"];
 
 /// What a restart would touch, as reported by `pmux restart --plan --json`.
@@ -18,6 +19,8 @@ pub(super) struct Plan {
     hosts: usize,
     mcp_adapters: usize,
     daemon_deferred: bool,
+    /// The running sessions move to the new pmux server and keep running.
+    hands_off: bool,
 }
 
 fn parse_plan(json: &str) -> Result<Plan> {
@@ -36,6 +39,7 @@ fn parse_plan(json: &str) -> Result<Plan> {
         hosts: count("host_pids"),
         mcp_adapters: count("mcp_supervisor_pids"),
         daemon_deferred: value["daemon_deferred"] == true,
+        hands_off: value["hands_off_sessions"] == true,
     })
 }
 
@@ -49,10 +53,15 @@ pub(super) fn preview_text(plan: &Plan) -> String {
         } else {
             "sessions are"
         };
-        text.push_str(&format!(
-            "\n{} {noun} running and will keep running. The daemon is left alone.",
-            plan.sessions.len()
-        ));
+        let count = plan.sessions.len();
+        text.push_str(&if plan.daemon_deferred {
+            // An older pmux leaves the daemon alone while sessions run.
+            format!("\n{count} {noun} running and will keep running. The daemon is left alone.")
+        } else if plan.hands_off {
+            format!("\n{count} {noun} running. They move to the new pmux server and keep running. If that cannot happen, they are saved and come back with their layouts and scrollback, their programs started again.")
+        } else {
+            format!("\n{count} {noun} running. They are saved, the pmux server restarts, and they come back with their layouts and scrollback, their programs started again.")
+        });
         for name in &plan.sessions {
             text.push_str(&format!("\n  {name}"));
         }
@@ -78,6 +87,7 @@ pub(super) fn start_plan(proxy: winit::event_loop::EventLoopProxy<UserAction>) {
 }
 
 pub(super) fn start_restart(proxy: winit::event_loop::EventLoopProxy<UserAction>) {
+    update_flow::withdraw_idle_restart();
     std::thread::spawn(move || {
         let result = restart().map_err(|error| format!("{error:#}"));
         let _ = proxy.send_event(UserAction::SafeRestartFinished(result));
@@ -128,6 +138,7 @@ mod tests {
                 hosts: 1,
                 mcp_adapters: 2,
                 daemon_deferred: true,
+                hands_off: false,
             }
         );
         let text = preview_text(&plan);
@@ -135,6 +146,29 @@ mod tests {
         assert!(text.contains("\n  work\n  build\n"));
         assert!(text.contains("App windows to restart: 1. MCP adapters to restart: 2."));
         assert!(text.contains("snapshot is saved first"));
+    }
+
+    #[test]
+    fn running_sessions_are_handed_over_or_restored_not_left_behind() {
+        let handing = PLAN.replace(
+            "\"daemon_deferred\":true",
+            "\"daemon_deferred\":false,\"hands_off_sessions\":true",
+        );
+        let text = preview_text(&parse_plan(&handing).unwrap());
+        assert!(
+            text.contains(
+                "2 sessions are running. They move to the new pmux server and keep running."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("saved and come back"), "{text}");
+        assert!(!text.contains("left alone"), "{text}");
+        let restoring = PLAN.replace("\"daemon_deferred\":true", "\"daemon_deferred\":false");
+        let text = preview_text(&parse_plan(&restoring).unwrap());
+        assert!(
+            text.contains("They are saved, the pmux server restarts"),
+            "{text}"
+        );
     }
 
     #[test]

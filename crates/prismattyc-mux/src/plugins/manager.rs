@@ -11,6 +11,7 @@ use base64::Engine as _;
 use pmux_plugin_api::host::pmux::{
     activity::{manage, read},
     plugin::lifecycle,
+    theme::colors,
     tool::call,
     view::frame,
 };
@@ -27,7 +28,7 @@ use super::package::{
 };
 use super::protocol::{AdminAction, Observed, Reply, Request, Status, ToolExport};
 use super::remote::Remote;
-use super::worker::{ActiveWorker, Cancellation, PendingWorker};
+use super::worker::{ActiveWorker, Cancellation, Interruption, PendingWorker};
 use super::{Contribution, Installed, Manifest};
 use crate::ControlPlane;
 
@@ -57,6 +58,7 @@ pub(crate) struct Service {
     socket: PathBuf,
     plane: Weak<Mutex<ControlPlane>>,
     manager: OnceLock<Arc<Manager>>,
+    startup_reconciliation: OnceLock<Reply>,
     initializing: Mutex<()>,
     stopped: AtomicBool,
 }
@@ -67,18 +69,21 @@ impl Service {
             socket,
             plane: Arc::downgrade(plane),
             manager: OnceLock::new(),
+            startup_reconciliation: OnceLock::new(),
             initializing: Mutex::new(()),
             stopped: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn handle(&self, connection: &str, request: Request) -> Result<Reply> {
+        if matches!(request, Request::StartupReconciliation) {
+            return Ok(self.reconcile_startup().clone());
+        }
         self.manager()?.handle(connection, request)
     }
 
-    /// Install and enable the default plug-ins that have no saved state, on a
-    /// background thread. Failures are logged and never stop the daemon.
-    /// `PRISMATTYC_DEFAULT_PLUGINS=0` skips this.
+    /// Run startup reconciliation in the background. A restart caller can wait
+    /// for the same result through the plug-in service.
     pub(crate) fn seed_defaults(self: &Arc<Self>) {
         if std::env::var_os("PRISMATTYC_DEFAULT_PLUGINS").is_some_and(|value| value == "0") {
             return;
@@ -87,26 +92,39 @@ impl Service {
         let spawned = std::thread::Builder::new()
             .name("pmux-default-plugins".into())
             .spawn(move || {
-                let outcomes = match service.manager() {
-                    Ok(manager) => manager.seed_defaults(),
-                    Err(error) => {
-                        eprintln!("pmuxd: default plug-ins not set up: {error:#}");
-                        return;
-                    }
-                };
-                for (id, outcome) in outcomes {
-                    match outcome {
-                        Ok(true) => eprintln!("pmuxd: set up default plug-in {id}"),
-                        Ok(false) => {}
-                        Err(error) => {
-                            eprintln!("pmuxd: default plug-in {id} not enabled: {error:#}");
-                        }
-                    }
-                }
+                service.reconcile_startup();
             });
         if let Err(error) = spawned {
             eprintln!("pmuxd: default plug-ins not set up: {error}");
         }
+    }
+
+    fn reconcile_startup(&self) -> &Reply {
+        self.startup_reconciliation.get_or_init(|| {
+            let mut changed = Vec::new();
+            let mut failures = Vec::new();
+            if std::env::var_os("PRISMATTYC_DEFAULT_PLUGINS").is_none_or(|value| value != "0") {
+                match self.manager() {
+                    Ok(manager) => {
+                        for (id, outcome) in manager.seed_defaults() {
+                            match outcome {
+                                Ok(true) => changed.push(id.to_owned()),
+                                Ok(false) => {}
+                                Err(error) => failures.push(format!("{id}: {error:#}")),
+                            }
+                        }
+                    }
+                    Err(error) => failures.push(format!("{error:#}")),
+                }
+            }
+            for id in &changed {
+                eprintln!("pmuxd: set up default plug-in {id}");
+            }
+            for failure in &failures {
+                eprintln!("pmuxd: plug-in reconciliation failed: {failure}");
+            }
+            Reply::StartupReconciliation { changed, failures }
+        })
     }
 
     fn manager(&self) -> Result<&Arc<Manager>> {
@@ -243,6 +261,8 @@ struct Worker {
     rate_window: Instant,
     reads: u16,
     last_reads: BTreeMap<(String, u64), Instant>,
+    /// The key actions of the view this worker draws, if it has any.
+    keys: Option<super::keys::ViewKeys>,
 }
 
 #[derive(Clone)]
@@ -259,6 +279,35 @@ struct View {
     connection: String,
     worker: String,
     reference: lifecycle::ViewReference,
+    plugin: String,
+    generation: String,
+    endpoints: Option<Vec<super::ViewEndpoint>>,
+    recovery: ViewRecovery,
+}
+
+#[derive(Clone, Default)]
+struct ViewRecovery {
+    restarted: bool,
+    cells_only: bool,
+    notice: Option<&'static str>,
+}
+
+impl ViewRecovery {
+    fn after(&mut self, interruption: Interruption, viewport: &mut frame::Viewport) -> bool {
+        self.notice = Some(match interruption {
+            Interruption::OutOfFuel if viewport.pixels.is_some() && !self.cells_only => {
+                viewport.pixels = None;
+                self.cells_only = true;
+                "Pixel drawing exceeded the compute budget. Showing cells."
+            }
+            Interruption::Stopped if !self.restarted => {
+                self.restarted = true;
+                "The plug-in worker stopped. The view has restarted."
+            }
+            _ => return false,
+        });
+        true
+    }
 }
 
 struct Export {
@@ -275,8 +324,21 @@ struct State {
     exports: BTreeMap<(String, String), Export>,
 }
 
+/// The exclusive lock on a state directory's plug-in journal. Dropping it
+/// unlocks explicitly: closing the descriptor alone leaves the lock held while
+/// a child forked by another thread still shares the file before it execs.
+struct JournalLock(std::fs::File);
+
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        let _ = crate::platform::unlock(&self.0);
+    }
+}
+
 struct Manager {
-    _writer: std::fs::File,
+    _writer: JournalLock,
+    /// The daemon's control socket; the registered host's theme sits beside it.
+    socket: PathBuf,
     executable: PathBuf,
     journal: PathBuf,
     store: Store,
@@ -344,7 +406,7 @@ fn load_journal(path: &Path) -> Result<Journal> {
             Version::parse(&selected.version)?;
         }
         if let Desired::Enabled { grants, .. } = desired {
-            validate_grants(grants, &journal.endpoints)?;
+            validate_grants(id, grants, &journal.endpoints)?;
         }
     }
     Ok(journal)
@@ -377,6 +439,7 @@ impl Manager {
         )?;
         crate::platform::try_lock_exclusive(&writer)
             .context("another manager owns this plug-in journal")?;
+        let writer = JournalLock(writer);
         adopt_legacy_journal(socket, &path)?;
         let journal = load_journal(&path)?;
         let slots = journal
@@ -389,6 +452,7 @@ impl Manager {
         store.check_catalog(&catalog.list())?;
         Ok(Self {
             _writer: writer,
+            socket: socket.to_path_buf(),
             executable: std::env::current_exe()?.canonicalize()?,
             journal: path,
             store,
@@ -453,6 +517,34 @@ impl Manager {
                 inspection(&self.store, current, version.as_deref())
             }
             Request::Admin { retry_id, action } => self.admin(retry_id, action),
+            Request::StartupReconciliation => unreachable!("handled by the plug-in service"),
+            Request::RestartPending => {
+                let selections = {
+                    let state = self.state.lock().unwrap();
+                    DEFAULT_PLUGINS
+                        .iter()
+                        .filter_map(|id| {
+                            let selection = match state.journal.selections.get(*id)? {
+                                Desired::Disabled { .. } => super::restart::Selection::Disabled,
+                                Desired::Enabled { selected, .. } => {
+                                    super::restart::Selection::Enabled(selected.version.clone())
+                                }
+                            };
+                            Some(((*id).to_owned(), selection))
+                        })
+                        .collect()
+                };
+                Ok(match installed_bundles() {
+                    Ok(installed) => Reply::RestartPending {
+                        plugins: super::restart::pending(&installed, &selections),
+                        unchecked: None,
+                    },
+                    Err(error) => Reply::RestartPending {
+                        plugins: Vec::new(),
+                        unchecked: Some(format!("{error:#}")),
+                    },
+                })
+            }
             Request::Invoke {
                 id,
                 contribution,
@@ -540,10 +632,8 @@ impl Manager {
 
     /// Install and enable each default plug-in that has no saved state, with
     /// local activity access. A saved selection, enabled or disabled, is a
-    /// decision already made and is left alone, except that an enabled default on an older
-    /// version than the bundled one moves forward with its grants. Only packages compiled into
-    /// this binary are used, so a build without the official bundle seeds
-    /// nothing. Returns whether each plug-in was enabled or moved to a newer version now.
+    /// decision already made. Enabled defaults advance to a compatible newer
+    /// bundled version with their saved grants. Disabled defaults stay disabled.
     fn seed_defaults(&self) -> Vec<(&'static str, Result<bool>)> {
         // Held across the check and both changes, so a disable sent while the
         // daemon starts is either seen here or applied after the seed.
@@ -572,46 +662,18 @@ impl Manager {
             .selections
             .get(id)
             .cloned();
-        if let Some(saved) = saved {
-            // A saved choice is never reseeded. An enabled default that sits on an older
-            // version than this core carries moves forward, keeping its grants, so a stale
-            // installed copy cannot hide what the bundled package provides.
-            let Desired::Enabled { selected, grants } = saved else {
-                return Ok(false);
-            };
-            let Ok(entry) = bundled.get(id, None) else {
-                return Ok(false);
-            };
-            if !is_older(&selected.version, &entry.entry.version) {
-                return Ok(false);
+        let (previous, grants) = match saved {
+            Some(Desired::Disabled { .. }) => return Ok(false),
+            Some(Desired::Enabled { selected, grants }) => {
+                (Some(selected.version), grants.into_iter().collect())
             }
-            let mut grants = grants;
-            if id == "org.moonbase.activity-monitor" && !grants.contains("activity.manage:local") {
-                grants.insert("activity.manage:local".into());
-            }
-            return Ok(self.move_to_compatible(id, &selected, &grants, true));
-        }
-        let Ok(entry) = bundled.get(id, None) else {
+            None => (None, default_grants(id)),
+        };
+        let Some(entry) = bundled.newest_compatible_bundle(id, previous.as_deref())? else {
             return Ok(false);
         };
-        let version = entry.entry.version.clone();
-        let Reply::Installed { package } = self.admin_held(
-            nonce()?,
-            AdminAction::Install {
-                id: id.to_owned(),
-                version: Some(version),
-            },
-        )?
-        else {
-            bail!("install returned an unexpected reply");
-        };
-        self.admin_held(
-            nonce()?,
-            AdminAction::Enable {
-                package,
-                grants: default_grants(id),
-            },
-        )?;
+        let package = self.store.install(&self.executable, entry)?;
+        self.admin_held(nonce()?, AdminAction::Enable { package, grants })?;
         Ok(true)
     }
 
@@ -691,7 +753,11 @@ impl Manager {
             }
             AdminAction::Enable { package, grants } => {
                 let grants = grants.into_iter().collect::<BTreeSet<_>>();
-                validate_grants(&grants, &self.state.lock().unwrap().journal.endpoints)?;
+                validate_grants(
+                    &package.id,
+                    &grants,
+                    &self.state.lock().unwrap().journal.endpoints,
+                )?;
                 let next = Desired::Enabled {
                     selected: package.clone(),
                     grants: grants.clone(),
@@ -845,17 +911,31 @@ impl Manager {
 }
 
 fn validate_grants(
+    id: &str,
     grants: &BTreeSet<String>,
     endpoints: &BTreeMap<String, Endpoint>,
 ) -> Result<()> {
-    ensure!(
-        grants.iter().all(|grant| grant == "activity.read:local"
+    let known = |grant: &str| {
+        grant == "activity.read:local"
             || grant == "activity.manage:local"
             || grant
                 .strip_prefix("activity.read:")
-                .is_some_and(|label| endpoints.contains_key(label))),
-        "unknown or unconfigured plug-in permission scope"
-    );
+                .is_some_and(|label| endpoints.contains_key(label))
+    };
+    if let Some(unknown) = grants.iter().find(|grant| !known(grant)) {
+        let registered = endpoints
+            .keys()
+            .map(|label| format!("activity.read:{label}"))
+            .collect::<Vec<_>>();
+        bail!(
+            "unknown or unconfigured permission scope '{unknown}' for {id}; valid scopes: activity.read:local, activity.manage:local{}",
+            if registered.is_empty() {
+                "; named read scopes need a registered endpoint (pmux plugin endpoint add)".to_owned()
+            } else {
+                format!(", {}", registered.join(", "))
+            }
+        );
+    }
     Ok(())
 }
 
@@ -883,6 +963,12 @@ fn inspection(store: &Store, current: Status, version: Option<&str>) -> Result<R
     })
 }
 
+/// The official plug-ins the installed `pmuxd` bundles. A development build with no
+/// installed release compares against itself.
+fn installed_bundles() -> Result<super::Bundled> {
+    super::restart::bundled_by(crate::release_update::installed_binary("pmuxd").as_deref())
+}
+
 /// Verified read-only metadata. This path cannot acquire the journal writer,
 /// create storage, fetch packages, change permissions or start a worker.
 pub fn inspect_offline(socket: &Path, request: Request) -> Result<Reply> {
@@ -893,9 +979,18 @@ pub fn inspect_offline(socket: &Path, request: Request) -> Result<Reply> {
                 | Request::List
                 | Request::Inspect { .. }
                 | Request::Endpoints
+                | Request::RestartPending
         ),
         "plug-in mutations and refresh require a running daemon"
     );
+    if matches!(request, Request::RestartPending) {
+        // No daemon is running, so the next one reconciles the installed bundles as
+        // it starts: nothing waits for a restart.
+        return Ok(Reply::RestartPending {
+            plugins: Vec::new(),
+            unchecked: None,
+        });
+    }
     if matches!(request, Request::Discover { .. }) {
         let catalog = Catalog::bundled()?;
         Store::new(Store::default_root()?)?.check_catalog(&catalog.list())?;
@@ -1073,18 +1168,6 @@ struct Selection {
     grants: BTreeSet<String>,
 }
 
-/// Whether `selected` is a lower semantic version than `bundled`. Anything that does not parse
-/// is left where it is.
-fn is_older(selected: &str, bundled: &str) -> bool {
-    match (
-        semver::Version::parse(selected),
-        semver::Version::parse(bundled),
-    ) {
-        (Ok(selected), Ok(bundled)) => selected < bundled,
-        _ => false,
-    }
-}
-
 impl Manager {
     fn selection(&self, id: &str) -> Result<Selection> {
         let (installed, grants, generation, cached) = {
@@ -1123,7 +1206,7 @@ impl Manager {
             loaded
         };
         if let Err(error) = package.manifest.compatibility() {
-            if self.move_to_compatible(id, &installed, &grants, false) {
+            if self.move_to_compatible(id, &installed, &grants) {
                 return self.selection(id);
             }
             let mut state = self.state.lock().unwrap();
@@ -1147,21 +1230,12 @@ impl Manager {
 
     /// A selected package this core cannot run moves to the newest bundled version that it can,
     /// keeping the grants it had. Nothing moves when the bundle has no such version.
-    /// `held` is true when the caller already holds the administration lock.
     fn move_to_compatible(
         &self,
         id: &str,
         selected: &Installed,
         grants: &BTreeSet<String>,
-        held: bool,
     ) -> bool {
-        let admin = |retry: String, action: AdminAction| {
-            if held {
-                self.admin_held(retry, action)
-            } else {
-                self.admin(retry, action)
-            }
-        };
         let moved = (|| -> Result<bool> {
             let newest = self
                 .catalog
@@ -1183,7 +1257,7 @@ impl Manager {
                 id: id.into(),
                 version: Some(newest.clone()),
             };
-            let Reply::Installed { package } = admin(retry("install"), action)? else {
+            let Reply::Installed { package } = self.admin(retry("install"), action)? else {
                 return Ok(false);
             };
             if self.store.load(&package)?.manifest.compatibility().is_err() {
@@ -1193,7 +1267,7 @@ impl Manager {
                 package,
                 grants: grants.iter().cloned().collect(),
             };
-            admin(retry("enable"), action)?;
+            self.admin(retry("enable"), action)?;
             Ok(true)
         })();
         moved.unwrap_or(false)
@@ -1239,6 +1313,13 @@ impl Manager {
             .capabilities
             .iter()
             .any(|capability| capability.name == "pmux:activity/read" && capability.available);
+        // A view gets key actions, or the chords bound to them, only when the
+        // host offers that interface in a range the plug-in accepts.
+        let keys_available = prepared_context.capabilities.iter().any(|capability| {
+            (capability.name == super::KEYS_CAPABILITY || capability.name == "pmux:keys/bindings")
+                && capability.available
+        });
+        let requested_endpoints = requested.clone();
         let requested = requested.map(|endpoints| -> Result<BTreeMap<String, (usize, String)>> {
             ensure!(!endpoints.is_empty() && endpoints.len() <= 32, "views require 1 to 32 endpoints");
             let mut labels = BTreeSet::new();
@@ -1359,6 +1440,16 @@ impl Manager {
                     rate_window: Instant::now(),
                     reads: 0,
                     last_reads: BTreeMap::new(),
+                    keys: match &role {
+                        lifecycle::Role::View(reference) if keys_available => {
+                            super::keys::ViewKeys::new(
+                                &selection.package.manifest,
+                                reference.id,
+                                &reference.contribution,
+                            )
+                        }
+                        _ => None,
+                    },
                 },
             );
             if let Some((connection, handle)) = &view {
@@ -1371,6 +1462,10 @@ impl Manager {
                         connection: connection.clone(),
                         worker: identity.clone(),
                         reference: reference.clone(),
+                        plugin: id.clone(),
+                        generation: selection.generation.clone(),
+                        endpoints: requested_endpoints,
+                        recovery: ViewRecovery::default(),
                     },
                 );
             } else {
@@ -1431,22 +1526,24 @@ impl Manager {
                 "command arguments exceed their byte budget"
             );
         }
-        let process = {
+        let (process, keys) = {
             let state = self.state.lock().unwrap();
             let worker = admitted(&state, identity)?;
             let Phase::Running(process) = &worker.phase else {
                 bail!("plug-in worker is starting");
             };
-            process.clone()
+            (process.clone(), worker.keys.clone())
         };
         let mut provider = Provider {
             manager: self.clone(),
             worker: identity.into(),
+            view: matches!(event, lifecycle::Message::View(_)),
             epochs: BTreeSet::new(),
             remote_epochs: BTreeMap::new(),
             connection: connection.into(),
             min_interval_ms,
             read: BTreeSet::new(),
+            keys,
         };
         let response = process.invoke(event, &mut provider);
         if let Err(error) = response {
@@ -1494,12 +1591,32 @@ impl Manager {
                 json: response.json,
                 is_error: response.is_error,
             }),
-            lifecycle::Reply::Frame(frame) => {
+            lifecycle::Reply::Frame(mut frame) => {
                 let (handle, view) = state
                     .views
-                    .iter()
+                    .iter_mut()
                     .find(|(_, view)| view.worker == identity && view.reference.id == frame.id)
                     .context("view was revoked")?;
+                if let Some(notice) = view.recovery.notice.take() {
+                    frame.content = ValidatedFrame::new(frame.content, &view.reference.viewport)?
+                        .into_content();
+                    // Paint one host-owned row until the next ordinary frame.
+                    let columns = usize::from(frame.content.columns);
+                    for (cell, ch) in frame
+                        .content
+                        .cells
+                        .iter_mut()
+                        .take(columns)
+                        .zip(notice.chars().chain(std::iter::repeat(' ')))
+                    {
+                        cell.text = ch.to_string();
+                        cell.width = 1;
+                        cell.attributes.hidden = false;
+                        cell.foreground = frame::Color::Default;
+                        cell.background = frame::Color::Default;
+                    }
+                    frame.content.tiles.retain(|tile| tile.y != 0);
+                }
                 let content = ValidatedFrame::new(frame.content, &view.reference.viewport)?;
                 let bytes = postcard::to_allocvec(content.content())?;
                 ensure!(
@@ -1571,7 +1688,7 @@ impl Manager {
         self: &Arc<Self>,
         connection: &str,
         handle: &str,
-        event: frame::Event,
+        mut event: frame::Event,
     ) -> Result<Reply> {
         if matches!(event, frame::Event::Close) {
             self.close_view(connection, handle)?;
@@ -1580,19 +1697,22 @@ impl Manager {
         if let frame::Event::Resize(viewport) = &event {
             validate_viewport(viewport)?;
         }
-        let view = {
+        let mut view = {
             let mut state = self.state.lock().unwrap();
             let view = state
                 .views
                 .get_mut(handle)
                 .filter(|view| view.connection == connection)
                 .context("unknown view handle for this connection")?;
-            if let frame::Event::Resize(viewport) = &event {
+            if let frame::Event::Resize(viewport) = &mut event {
+                if view.recovery.cells_only {
+                    viewport.pixels = None;
+                }
                 view.reference.viewport = *viewport;
             }
             view.clone()
         };
-        self.invoke(
+        let result = self.invoke(
             connection,
             super::protocol::default_read_interval(),
             &view.worker,
@@ -1600,7 +1720,38 @@ impl Manager {
                 id: view.reference.id,
                 event,
             }),
-        )
+        );
+        let Err(error) = result else {
+            return result;
+        };
+        let Some(&reason) = error.downcast_ref::<Interruption>() else {
+            return Err(error);
+        };
+        if !view.recovery.after(reason, &mut view.reference.viewport) {
+            return Err(error);
+        }
+        let selection = self.selection(&view.plugin)?;
+        ensure!(
+            selection.generation == view.generation,
+            "plug-in selection changed"
+        );
+        let worker = self
+            .start(
+                selection,
+                lifecycle::Role::View(view.reference),
+                Some((connection.into(), handle.into())),
+                view.endpoints,
+            )
+            .context("could not restart the interrupted plug-in view")?;
+        let mut state = self.state.lock().unwrap();
+        let new_view = state
+            .views
+            .get_mut(handle)
+            .filter(|v| v.worker == worker)
+            .context("plug-in view was revoked while restarting")?;
+        new_view.recovery = view.recovery;
+        // The next tick redraws. Replaying a key could repeat an action that already ran.
+        Ok(Reply::Idle)
     }
 
     fn close_view(&self, connection: &str, handle: &str) -> Result<()> {
@@ -1748,17 +1899,54 @@ fn remove_worker(state: &mut State, identity: &str) -> Option<Cancellation> {
     Some(worker.cancel)
 }
 
+/// A host theme as the plug-in API carries it.
+fn view_theme(theme: crate::host_theme::ThemeColors) -> colors::Theme {
+    let rgb = |[r, g, b]: [u8; 3]| frame::Rgb { r, g, b };
+    colors::Theme {
+        dark: theme.dark,
+        foreground: rgb(theme.foreground),
+        background: rgb(theme.background),
+        ansi: theme.ansi.into_iter().map(rgb).collect(),
+    }
+}
+
 struct Provider {
     manager: Arc<Manager>,
     worker: String,
+    view: bool,
     epochs: BTreeSet<String>,
     remote_epochs: BTreeMap<u64, (Arc<Remote>, String)>,
     connection: String,
     min_interval_ms: u32,
     read: BTreeSet<u64>,
+    keys: Option<super::keys::ViewKeys>,
 }
 
 impl ActivityProvider for Provider {
+    fn theme(&mut self) -> Option<colors::Theme> {
+        crate::host_theme::read(&self.manager.socket).map(view_theme)
+    }
+
+    fn key_action(&mut self, view: u64, key: frame::Key) -> Option<String> {
+        super::keys::worker_answer(
+            self.keys.as_ref(),
+            view,
+            &crate::config::prism_config_path(),
+            &key,
+        )
+    }
+
+    fn key_bindings(
+        &mut self,
+        view: u64,
+    ) -> Option<Vec<pmux_plugin_api::host::pmux::keys::bindings::Binding>> {
+        super::keys::worker_bindings(
+            self.keys.as_ref(),
+            view,
+            &crate::config::prism_config_path(),
+        )
+    }
+
     fn remove_stopped(
         &mut self,
         endpoint: u64,
@@ -1893,20 +2081,40 @@ impl ActivityProvider for Provider {
             return Ok(page);
         }
         let plane = self.manager.plane.upgrade().ok_or(read::Error::Revoked)?;
-        let page = plane
-            .lock()
-            .map_err(|_| read::Error::Revoked)?
-            .plugin_activity_page(after, limit)?;
+        let page = local_activity_page(&plane, self.view, after, limit)?;
         self.epochs.insert(page.epoch.clone());
         Ok(page)
     }
 }
 
+fn local_activity_page(
+    plane: &Mutex<ControlPlane>,
+    view: bool,
+    after: Option<ActivityCursor>,
+    limit: u16,
+) -> Result<ActivityPage, read::Error> {
+    // A busy control plane can take longer than the worker watchdog. Views
+    // poll again on their next tick; tool queries keep their blocking semantics.
+    let plane = if view {
+        plane.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => read::Error::RateLimited,
+            std::sync::TryLockError::Poisoned(_) => read::Error::Revoked,
+        })?
+    } else {
+        plane.lock().map_err(|_| read::Error::Revoked)?
+    };
+    plane.plugin_activity_page(after, limit)
+}
+
+#[cfg(test)]
+#[path = "monitor_tests.rs"]
+mod monitor_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn socket() -> PathBuf {
+    pub(super) fn socket() -> PathBuf {
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -1972,7 +2180,7 @@ mod tests {
             version: "1.0.0".into(),
             digest: "0".repeat(64),
         };
-        assert!(!manager.move_to_compatible(&selected.id, &selected, &BTreeSet::new(), false));
+        assert!(!manager.move_to_compatible(&selected.id, &selected, &BTreeSet::new()));
         drop(manager);
         std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
     }
@@ -2130,18 +2338,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_lower_parsed_version_counts_as_older_than_the_bundled_one() {
-        assert!(is_older("1.1.0", "1.2.0"));
-        assert!(is_older("1.9.9", "2.0.0"));
-        assert!(is_older("1.2.0-rc.1", "1.2.0"));
-        assert!(!is_older("1.2.0", "1.2.0"));
-        assert!(!is_older("1.3.0", "1.2.0"));
-        assert!(!is_older("1.10.0", "1.9.0"), "compare numbers, not text");
-        assert!(!is_older("1.1", "1.2.0"));
-        assert!(!is_older("1.1.0", "latest"));
-    }
-
-    #[test]
     fn seeding_does_nothing_without_a_bundled_package() {
         // A test build has no official bundle compiled in.
         let socket = socket();
@@ -2181,6 +2377,20 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_manager_frees_the_journal_while_a_forked_child_holds_its_lock_file() {
+        // A child forked by another thread shares the lock file's open
+        // description until it execs; a duplicate descriptor stands in for it.
+        let socket = socket();
+        let first = Manager::new(&socket, &state(&socket), Weak::new()).unwrap();
+        let inherited = first._writer.0.try_clone().unwrap();
+        drop(first);
+        let second = Manager::new(&socket, &state(&socket), Weak::new());
+        drop(inherited);
+        drop(second.unwrap());
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_failed_journal_commit_changes_neither_desired_state_nor_retry_history() {
         let socket = socket();
         let manager = Manager::new(&socket, &state(&socket), Weak::new()).unwrap();
@@ -2205,6 +2415,7 @@ mod tests {
     #[test]
     fn unconfigured_scope_strings_never_grant_native_authority() {
         assert!(validate_grants(
+            "org.example.reader",
             &BTreeSet::from(["activity.read:local".into()]),
             &BTreeMap::new()
         )
@@ -2216,7 +2427,29 @@ mod tests {
             "activity.read:*",
             "activity.read:endpoint:unknown",
         ] {
-            assert!(validate_grants(&BTreeSet::from([scope.into()]), &BTreeMap::new()).is_err());
+            assert!(validate_grants(
+                "org.example.reader",
+                &BTreeSet::from([scope.into()]),
+                &BTreeMap::new()
+            )
+            .is_err());
         }
+    }
+
+    #[test]
+    fn a_refused_scope_names_the_valid_ones() {
+        let error = validate_grants(
+            "org.example.reader",
+            &BTreeSet::from(["activity.read:nowhere".into()]),
+            &BTreeMap::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("'activity.read:nowhere'"), "{error}");
+        assert!(error.contains("org.example.reader"), "{error}");
+        assert!(
+            error.contains("activity.read:local, activity.manage:local"),
+            "{error}"
+        );
     }
 }

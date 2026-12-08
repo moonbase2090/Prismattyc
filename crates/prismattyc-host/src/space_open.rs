@@ -56,6 +56,11 @@ pub struct Completion {
     pub session_name: Option<String>,
 }
 
+/// How long after a failed helper exits its stderr reader may still be
+/// finishing. The reader thread can be scheduled late under load, so the
+/// diagnostic waits for it across polls instead of blocking a poll.
+const STDERR_GRACE: Duration = Duration::from_secs(2);
+
 fn capture_stderr(child: &mut Child) -> Option<std::sync::mpsc::Receiver<String>> {
     use std::io::Read;
     let mut stderr = child.stderr.take()?;
@@ -164,11 +169,16 @@ impl Opens {
         let failed_without_write =
             !status.success() && current == active.before && active.applied.is_none();
         let error = if !status.success() {
-            let detail = active
-                .stderr
-                .as_ref()
-                .and_then(|rx| rx.recv_timeout(Duration::from_millis(20)).ok())
-                .filter(|message| !message.is_empty());
+            let detail = match active.stderr.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(message)) => Some(message),
+                Some(Err(std::sync::mpsc::TryRecvError::Empty))
+                    if exited_at.elapsed() < STDERR_GRACE =>
+                {
+                    return None;
+                }
+                _ => None,
+            }
+            .filter(|message| !message.is_empty());
             Some(detail.unwrap_or_else(|| format!("pmux exited {status}")))
         } else if active.request.mode == Mode::NewWindow || active.applied == Some(true) {
             None
@@ -213,11 +223,12 @@ mod tests {
     fn start(opens: &mut Opens, name: &str, mode: Mode, before: CacheStamp) {
         opens.enqueue(name, mode);
         let request = opens.next().unwrap();
-        let child = Command::new("/bin/sh")
-            .args(["-c", "read answer"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = prismattyc_process::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "read answer"])
+                .stdin(Stdio::piped()),
+        )
+        .unwrap();
         opens.started(request, child, before);
     }
 
@@ -240,9 +251,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let late = dir.join("late-cache");
         let _ = std::fs::remove_file(&late);
-        let mut child=Command::new("python3").args(["-u","-c",
+        let mut child=prismattyc_process::spawn(Command::new("python3").args(["-u","-c",
             "import pathlib,sys,time; print('ready',flush=True); time.sleep(0.4); pathlib.Path(sys.argv[1]).write_text('late')"])
-            .arg(&late).stdout(Stdio::piped()).spawn().unwrap();
+            .arg(&late).stdout(Stdio::piped())).unwrap();
         let pid = child.id();
         let mut ready = String::new();
         BufReader::new(child.stdout.take().unwrap())
@@ -382,14 +393,15 @@ mod tests {
         let mut opens = Opens::default();
         opens.enqueue_named("work", "taken".into());
         let request = opens.next().unwrap();
-        let child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "printf 'session name taken is already in use\\n' >&2; exit 1",
-            ])
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = prismattyc_process::spawn(
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf 'session name taken is already in use\\n' >&2; exit 1",
+                ])
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         opens.started(request, child, None);
         let deadline = Instant::now() + Duration::from_secs(3);
         let completed = loop {
@@ -416,16 +428,83 @@ mod tests {
         );
     }
 
+    /// A failed helper whose stderr reader has not delivered yet, with the
+    /// reader's sender held by the test.
+    fn failed_with_pending_stderr(opens: &mut Opens) -> std::sync::mpsc::Sender<String> {
+        start(opens, "work", Mode::Switch, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let active = opens.active.as_mut().unwrap();
+        active.stderr = Some(rx);
+        drop(active.child.stdin.take());
+        let status = active.child.wait().unwrap();
+        active.exited = Some((status, Instant::now()));
+        tx
+    }
+
+    #[test]
+    fn failed_helper_waits_for_a_late_stderr_reader() {
+        let mut opens = Opens::default();
+        let tx = failed_with_pending_stderr(&mut opens);
+        assert!(
+            opens.poll(None).is_none(),
+            "the diagnostic must wait for the reader"
+        );
+        assert!(opens.busy());
+        tx.send("session name taken is already in use".into())
+            .unwrap();
+        let completed = opens.poll(None).expect("completes once stderr arrives");
+        assert_eq!(
+            completed.error.as_deref(),
+            Some("session name taken is already in use")
+        );
+    }
+
+    #[test]
+    fn failed_helper_falls_back_to_its_status_without_stderr() {
+        let mut opens = Opens::default();
+        let tx = failed_with_pending_stderr(&mut opens);
+        drop(tx);
+        let completed = opens.poll(None).expect("a closed reader ends the wait");
+        assert!(
+            completed
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("pmux exited "),
+            "{:?}",
+            completed.error
+        );
+
+        let mut opens = Opens::default();
+        let _tx = failed_with_pending_stderr(&mut opens);
+        let active = opens.active.as_mut().unwrap();
+        let status = active.exited.unwrap().0;
+        active.exited = Some((status, Instant::now() - STDERR_GRACE));
+        let completed = opens
+            .poll(None)
+            .expect("a stalled reader ends at the grace");
+        assert!(
+            completed
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("pmux exited "),
+            "{:?}",
+            completed.error
+        );
+    }
+
     #[test]
     fn verbose_helper_cannot_block_on_stderr() {
         let mut opens = Opens::default();
         opens.enqueue("work", Mode::Switch);
         let request = opens.next().unwrap();
-        let child = Command::new("/bin/sh")
-            .args(["-c", "head -c 1048576 /dev/zero >&2; exit 1"])
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = prismattyc_process::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "head -c 1048576 /dev/zero >&2; exit 1"])
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         opens.started(request, child, None);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {

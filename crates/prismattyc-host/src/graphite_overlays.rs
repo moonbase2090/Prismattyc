@@ -7,6 +7,7 @@
 use crate::graphite::{self, Face, Rect};
 pub(crate) use crate::graphite::{LegendPaint, LegendRun};
 use crate::mux::ChromeGeom;
+use crate::palette::{PalettePreview, RowControl, RowKind, StatusTone};
 use crate::raster::{
     self, FontMetrics, OverlaySurface, PaletteFrame, PaletteLayout, PaletteLine, ThemePickerRow,
 };
@@ -44,6 +45,17 @@ fn draw_text(
         clip_x0,
         clip_x1,
     );
+}
+
+/// The rounded overlay panel, for modals that lay out their own content.
+pub(crate) fn modal_panel(
+    buffer: &mut [u32],
+    stride: usize,
+    panel: Rect,
+    tok: &graphite::Tokens,
+    surface: OverlaySurface,
+) {
+    draw_panel(buffer, stride, panel, tok, surface);
 }
 
 fn draw_panel(
@@ -145,6 +157,30 @@ fn move_palette_layout(
     if let Some(detail_y) = layout.detail_y.as_mut() {
         *detail_y = shift(*detail_y, dy);
     }
+    if let Some(sb) = layout.scrollbar.as_mut() {
+        sb.track.x = shift(sb.track.x, dx);
+        sb.track.y = shift(sb.track.y, dy);
+        sb.thumb.x = shift(sb.thumb.x, dx);
+        sb.thumb.y = shift(sb.thumb.y, dy);
+    }
+}
+
+/// Pixel width the label column wants: the longest regular row label, or the panel's
+/// fixed widest label.
+pub(crate) fn palette_label_width(frame: &PaletteFrame<'_>, chrome: ChromeGeom, px: f32) -> usize {
+    match frame.layout_mode {
+        raster::PaletteLayoutMode::FixedPanel { widest_label } => {
+            graphite::text_width(Face::Regular, px, widest_label).ceil() as usize
+        }
+        _ => frame
+            .sections
+            .iter()
+            .flat_map(|section| section.rows)
+            .filter(|row| !row.full_width)
+            .map(|row| graphite::text_width(Face::Regular, px, &row.name).ceil() as usize)
+            .max()
+            .unwrap_or(chrome.px(190.0)),
+    }
 }
 
 fn palette_row_name_width(full_width: bool, natural_width: usize, available: usize) -> usize {
@@ -153,6 +189,48 @@ fn palette_row_name_width(full_width: bool, natural_width: usize, available: usi
     } else {
         natural_width.min(available)
     }
+}
+
+fn wrap_graphite_lines(
+    face: Face,
+    font_px: f32,
+    text: &str,
+    max_px: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    if max_lines == 0 || max_px <= 0.0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() && lines.len() < max_lines {
+        if graphite::text_width(face, font_px, rest) <= max_px {
+            lines.push(rest.to_owned());
+            break;
+        }
+        if lines.len() + 1 == max_lines {
+            lines.push(graphite::ellipsize(face, font_px, rest, max_px));
+            break;
+        }
+        let mut cut = 0;
+        for (idx, ch) in rest.char_indices() {
+            if ch != ' ' {
+                continue;
+            }
+            if graphite::text_width(face, font_px, &rest[..idx]) <= max_px {
+                cut = idx;
+            } else {
+                break;
+            }
+        }
+        if cut == 0 {
+            lines.push(graphite::ellipsize(face, font_px, rest, max_px));
+            break;
+        }
+        lines.push(rest[..cut].to_owned());
+        rest = rest[cut..].trim_start();
+    }
+    lines
 }
 
 fn menu_row_label(text: &str, max_px: f32, font_px: f32) -> String {
@@ -194,6 +272,700 @@ fn menu_row_label(text: &str, max_px: f32, font_px: f32) -> String {
     format!("{head}{separator}{suffix}")
 }
 
+/// Text area of one non-focusable palette line.
+struct InfoGeom {
+    text_x: usize,
+    text_y: usize,
+    text_right: usize,
+    cell_h: usize,
+    name_w: usize,
+    px: f32,
+    small_px: f32,
+}
+
+/// A status badge (tinted pill with a dot) and its line, or a detail line:
+/// a muted label with its value, or muted explanation across the row. No
+/// selection or hover is ever drawn here.
+fn paint_info_row(
+    buffer: &mut [u32],
+    width: usize,
+    tok: &graphite::Tokens,
+    chrome: ChromeGeom,
+    row: &crate::palette::PaletteRow,
+    at: InfoGeom,
+) {
+    let pad = chrome.px(10.0);
+    let left = at.text_x.saturating_add(pad);
+    let right = at.text_right.saturating_sub(pad);
+    match row.kind {
+        RowKind::Status(tone) => {
+            let ink = match tone {
+                StatusTone::Good => tok.working,
+                StatusTone::Notice => tok.unseen,
+                StatusTone::Failed => tok.attention,
+            };
+            let dot = chrome.px(7.0).max(5);
+            let gap = chrome.px(6.0);
+            let text_w =
+                graphite::text_width(Face::SemiBold, at.small_px, &row.name).ceil() as usize;
+            let pill_h = at.cell_h.saturating_add(chrome.px(4.0));
+            let pill_w = text_w + dot + gap + pad * 2;
+            let pill = Rect::new(
+                at.text_x,
+                at.text_y
+                    .saturating_add(at.cell_h / 2)
+                    .saturating_sub(pill_h / 2),
+                pill_w,
+                pill_h,
+            );
+            let tint = raster::mix_rgb(tok.panel, ink, 52);
+            graphite::fill_round_rect(buffer, width, pill, pill_h as f32 / 2.0, tint, 255);
+            graphite::fill_round_rect(
+                buffer,
+                width,
+                Rect::new(
+                    pill.x + pad,
+                    (pill.y + pill.h / 2).saturating_sub(dot / 2),
+                    dot,
+                    dot,
+                ),
+                dot as f32 / 2.0,
+                ink,
+                255,
+            );
+            let label_x = pill.x + pad + dot + gap;
+            draw_text(
+                buffer,
+                width,
+                Rect::new(label_x, at.text_y, text_w, at.cell_h),
+                Face::SemiBold,
+                at.small_px,
+                &row.name,
+                ink,
+                label_x,
+                pill.right(),
+            );
+            let line_x = pill.right().saturating_add(chrome.px(12.0));
+            let line = graphite::ellipsize(
+                Face::Regular,
+                at.px,
+                &row.describe,
+                at.text_right.saturating_sub(line_x) as f32,
+            );
+            draw_text(
+                buffer,
+                width,
+                Rect::new(
+                    line_x,
+                    at.text_y,
+                    at.text_right.saturating_sub(line_x),
+                    at.cell_h,
+                ),
+                Face::Regular,
+                at.px,
+                &line,
+                tok.text,
+                line_x,
+                at.text_right,
+            );
+        }
+        _ if row.name.is_empty() => {
+            // Continues the description of the action above, in its column.
+            let value_x = at
+                .text_x
+                .saturating_add(at.name_w)
+                .saturating_add(chrome.px(14.0));
+            draw_text(
+                buffer,
+                width,
+                Rect::new(
+                    value_x,
+                    at.text_y,
+                    at.text_right.saturating_sub(value_x),
+                    at.cell_h,
+                ),
+                Face::Regular,
+                at.small_px,
+                &graphite::ellipsize(
+                    Face::Regular,
+                    at.small_px,
+                    &row.describe,
+                    at.text_right.saturating_sub(value_x) as f32,
+                ),
+                tok.muted,
+                value_x,
+                at.text_right,
+            );
+        }
+        _ if row.full_width || row.describe.is_empty() => {
+            draw_text(
+                buffer,
+                width,
+                Rect::new(left, at.text_y, right.saturating_sub(left), at.cell_h),
+                Face::Regular,
+                at.small_px,
+                &graphite::ellipsize(
+                    Face::Regular,
+                    at.small_px,
+                    &row.name,
+                    right.saturating_sub(left) as f32,
+                ),
+                tok.muted,
+                left,
+                right,
+            );
+        }
+        _ => {
+            let label_w = at.name_w.min(right.saturating_sub(left));
+            draw_text(
+                buffer,
+                width,
+                Rect::new(left, at.text_y, label_w, at.cell_h),
+                Face::Regular,
+                at.small_px,
+                &menu_row_label(&row.name, label_w as f32, at.small_px),
+                tok.muted,
+                left,
+                left.saturating_add(label_w),
+            );
+            let value_x = left.saturating_add(label_w).saturating_add(chrome.px(14.0));
+            draw_text(
+                buffer,
+                width,
+                Rect::new(value_x, at.text_y, right.saturating_sub(value_x), at.cell_h),
+                Face::Regular,
+                at.px,
+                &menu_row_label(&row.describe, right.saturating_sub(value_x) as f32, at.px),
+                tok.text_strong,
+                value_x,
+                right,
+            );
+        }
+    }
+}
+
+fn row_control_width(
+    control: &RowControl,
+    chrome: ChromeGeom,
+    px: f32,
+    pill_h: usize,
+    max_w: usize,
+) -> (usize, bool) {
+    match control {
+        RowControl::Toggle { .. } => {
+            let label_w = graphite::text_width(Face::SemiBold, px, "OFF").ceil() as usize;
+            let w = chrome.px(56.0).max(
+                label_w
+                    .saturating_add(pill_h)
+                    .saturating_add(chrome.px(12.0)),
+            );
+            (w, false)
+        }
+        RowControl::Segmented { options, active } => {
+            let seg_pad = chrome.px(7.0).max(5);
+            let full_w: usize = options
+                .iter()
+                .map(|option| {
+                    (graphite::text_width(Face::SemiBold, px, option).ceil() as usize)
+                        .saturating_add(seg_pad.saturating_mul(2))
+                })
+                .sum::<usize>()
+                .saturating_add(2);
+            if full_w <= max_w {
+                (full_w, false)
+            } else {
+                let active_label = active
+                    .and_then(|i| options.get(i))
+                    .map(String::as_str)
+                    .unwrap_or("default");
+                let compact_text = format!("‹ {active_label} ›");
+                let compact_w = (graphite::text_width(Face::SemiBold, px, &compact_text).ceil()
+                    as usize)
+                    .saturating_add(seg_pad.saturating_mul(2))
+                    .saturating_add(2);
+                (compact_w, true)
+            }
+        }
+        RowControl::Stepper { value } => {
+            let btn_w = chrome.px(20.0).max(16);
+            let val_w = (graphite::text_width(Face::Mono, px, value).ceil() as usize)
+                .saturating_add(chrome.px(12.0))
+                .max(chrome.px(32.0));
+            (
+                btn_w
+                    .saturating_mul(2)
+                    .saturating_add(val_w)
+                    .saturating_add(2),
+                false,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_row_control(
+    buffer: &mut [u32],
+    stride: usize,
+    rect: Rect,
+    control: &RowControl,
+    compact: bool,
+    selected: bool,
+    chrome: ChromeGeom,
+    px: f32,
+    accent: [u8; 3],
+    tok: &graphite::Tokens,
+) {
+    if rect.w < 4 || rect.h < 4 {
+        return;
+    }
+    let clip_x0 = rect.x;
+    let clip_x1 = rect.x.saturating_add(rect.w);
+    match control {
+        RowControl::Toggle { on } => {
+            let radius = rect.h as f32 / 2.0;
+            let dot_d = rect.h.saturating_sub(6).max(6);
+            let dot_y = rect.y.saturating_add(rect.h.saturating_sub(dot_d) / 2);
+            if *on {
+                let ink = raster::contrast_ink(accent);
+                graphite::fill_round_rect(buffer, stride, rect, radius, accent, 255);
+                let dot_x = rect
+                    .x
+                    .saturating_add(rect.w)
+                    .saturating_sub(dot_d.saturating_add(3));
+                graphite::fill_round_rect(
+                    buffer,
+                    stride,
+                    Rect::new(dot_x, dot_y, dot_d, dot_d),
+                    dot_d as f32 / 2.0,
+                    ink,
+                    255,
+                );
+                let label_w = graphite::text_width(Face::SemiBold, px, "ON").ceil() as usize;
+                let text_area_w = dot_x.saturating_sub(rect.x.saturating_add(2));
+                let text_x = rect
+                    .x
+                    .saturating_add(2)
+                    .saturating_add(text_area_w.saturating_sub(label_w) / 2);
+                draw_text(
+                    buffer,
+                    stride,
+                    Rect::new(text_x, rect.y, label_w.max(1), rect.h),
+                    Face::SemiBold,
+                    px,
+                    "ON",
+                    ink,
+                    clip_x0,
+                    clip_x1,
+                );
+            } else {
+                graphite::fill_round_rect(buffer, stride, rect, radius, tok.field_line, 255);
+                graphite::fill_round_rect(
+                    buffer,
+                    stride,
+                    Rect::new(
+                        rect.x + 1,
+                        rect.y + 1,
+                        rect.w.saturating_sub(2),
+                        rect.h.saturating_sub(2),
+                    ),
+                    (radius - 1.0).max(1.0),
+                    tok.field,
+                    255,
+                );
+                let dot_x = rect.x.saturating_add(3);
+                graphite::fill_round_rect(
+                    buffer,
+                    stride,
+                    Rect::new(dot_x, dot_y, dot_d, dot_d),
+                    dot_d as f32 / 2.0,
+                    tok.muted,
+                    255,
+                );
+                let label_w = graphite::text_width(Face::SemiBold, px, "OFF").ceil() as usize;
+                let text_start = dot_x.saturating_add(dot_d);
+                let text_area_w = clip_x1.saturating_sub(text_start.saturating_add(2));
+                let text_x = text_start.saturating_add(text_area_w.saturating_sub(label_w) / 2);
+                draw_text(
+                    buffer,
+                    stride,
+                    Rect::new(text_x, rect.y, label_w.max(1), rect.h),
+                    Face::SemiBold,
+                    px,
+                    "OFF",
+                    if selected { tok.text } else { tok.muted },
+                    clip_x0,
+                    clip_x1,
+                );
+            }
+        }
+        RowControl::Segmented { options, active } => {
+            graphite::fill_round_rect(buffer, stride, rect, 6.0, tok.field_line, 255);
+            graphite::fill_round_rect(
+                buffer,
+                stride,
+                Rect::new(
+                    rect.x + 1,
+                    rect.y + 1,
+                    rect.w.saturating_sub(2),
+                    rect.h.saturating_sub(2),
+                ),
+                5.0,
+                tok.field,
+                255,
+            );
+            let seg_pad = chrome.px(7.0).max(5);
+            if compact {
+                let active_label = active
+                    .and_then(|i| options.get(i))
+                    .map(String::as_str)
+                    .unwrap_or("default");
+                let text = format!("‹ {active_label} ›");
+                let text_w = graphite::text_width(Face::SemiBold, px, &text).ceil() as usize;
+                let text_x = rect.x.saturating_add(rect.w.saturating_sub(text_w) / 2);
+                draw_text(
+                    buffer,
+                    stride,
+                    Rect::new(text_x, rect.y, text_w.max(1), rect.h),
+                    Face::SemiBold,
+                    px,
+                    &text,
+                    if selected { tok.text_strong } else { tok.text },
+                    clip_x0,
+                    clip_x1,
+                );
+                return;
+            }
+            let mut seg_x = rect.x.saturating_add(1);
+            for (idx, option) in options.iter().enumerate() {
+                let label_w = graphite::text_width(Face::SemiBold, px, option).ceil() as usize;
+                let seg_w = label_w.saturating_add(seg_pad.saturating_mul(2));
+                let is_active = *active == Some(idx);
+                if idx > 0 && !is_active && *active != Some(idx - 1) {
+                    graphite::fill_round_rect(
+                        buffer,
+                        stride,
+                        Rect::new(seg_x, rect.y + 4, 1, rect.h.saturating_sub(8)),
+                        0.0,
+                        tok.hairline,
+                        255,
+                    );
+                }
+                if is_active {
+                    graphite::fill_round_rect(
+                        buffer,
+                        stride,
+                        Rect::new(
+                            seg_x.saturating_add(1),
+                            rect.y.saturating_add(2),
+                            seg_w.saturating_sub(2),
+                            rect.h.saturating_sub(4),
+                        ),
+                        4.0,
+                        accent,
+                        255,
+                    );
+                }
+                let drawn_face = if is_active {
+                    Face::SemiBold
+                } else {
+                    Face::Regular
+                };
+                let drawn_w = graphite::text_width(drawn_face, px, option).ceil() as usize;
+                let text_x = seg_x.saturating_add(seg_w.saturating_sub(drawn_w) / 2);
+                draw_text(
+                    buffer,
+                    stride,
+                    Rect::new(text_x, rect.y, drawn_w.max(1), rect.h),
+                    drawn_face,
+                    px,
+                    option,
+                    if is_active {
+                        raster::contrast_ink(accent)
+                    } else if selected {
+                        tok.text
+                    } else {
+                        tok.muted
+                    },
+                    clip_x0,
+                    clip_x1,
+                );
+                seg_x = seg_x.saturating_add(seg_w);
+            }
+        }
+        RowControl::Stepper { value } => {
+            graphite::fill_round_rect(buffer, stride, rect, 6.0, tok.field_line, 255);
+            graphite::fill_round_rect(
+                buffer,
+                stride,
+                Rect::new(
+                    rect.x + 1,
+                    rect.y + 1,
+                    rect.w.saturating_sub(2),
+                    rect.h.saturating_sub(2),
+                ),
+                5.0,
+                tok.field,
+                255,
+            );
+            let btn_w = chrome.px(20.0).max(16);
+            let left_x = rect.x.saturating_add(1);
+            let right_x = clip_x1.saturating_sub(btn_w.saturating_add(1));
+            let val_x = left_x.saturating_add(btn_w);
+            let val_w = right_x.saturating_sub(val_x);
+            graphite::fill_round_rect(
+                buffer,
+                stride,
+                Rect::new(val_x, rect.y + 3, 1, rect.h.saturating_sub(6)),
+                0.0,
+                tok.field_line,
+                255,
+            );
+            graphite::fill_round_rect(
+                buffer,
+                stride,
+                Rect::new(right_x, rect.y + 3, 1, rect.h.saturating_sub(6)),
+                0.0,
+                tok.field_line,
+                255,
+            );
+            let sym_color = if selected { tok.text } else { tok.muted };
+            let minus_w = graphite::text_width(Face::SemiBold, px, "−").ceil() as usize;
+            draw_text(
+                buffer,
+                stride,
+                Rect::new(
+                    left_x.saturating_add(btn_w.saturating_sub(minus_w) / 2),
+                    rect.y,
+                    minus_w.max(1),
+                    rect.h,
+                ),
+                Face::SemiBold,
+                px,
+                "−",
+                sym_color,
+                clip_x0,
+                clip_x1,
+            );
+            let plus_w = graphite::text_width(Face::SemiBold, px, "+").ceil() as usize;
+            draw_text(
+                buffer,
+                stride,
+                Rect::new(
+                    right_x.saturating_add(btn_w.saturating_sub(plus_w) / 2),
+                    rect.y,
+                    plus_w.max(1),
+                    rect.h,
+                ),
+                Face::SemiBold,
+                px,
+                "+",
+                sym_color,
+                clip_x0,
+                clip_x1,
+            );
+            let text_w = graphite::text_width(Face::Mono, px, value).ceil() as usize;
+            let text_x = val_x.saturating_add(val_w.saturating_sub(text_w) / 2);
+            draw_text(
+                buffer,
+                stride,
+                Rect::new(text_x, rect.y, text_w.max(1), rect.h),
+                Face::Mono,
+                px,
+                value,
+                if selected { tok.text_strong } else { tok.text },
+                val_x.saturating_add(2),
+                right_x.saturating_sub(2),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_detail_preview(
+    buffer: &mut [u32],
+    stride: usize,
+    rect: Rect,
+    preview: &PalettePreview,
+    chrome: ChromeGeom,
+    px: f32,
+    small_px: f32,
+    cell_h: usize,
+    tok: &graphite::Tokens,
+) {
+    graphite::fill_round_rect(buffer, stride, rect, 6.0, tok.field, 255);
+    graphite::fill_round_rect(
+        buffer,
+        stride,
+        Rect::new(rect.x, rect.y, rect.w, 1),
+        0.0,
+        tok.field_line,
+        255,
+    );
+    let pad_x = chrome.px(10.0);
+    let inner_x = rect.x.saturating_add(pad_x);
+    let inner_w = rect.w.saturating_sub(pad_x.saturating_mul(2));
+    let clip_right = inner_x.saturating_add(inner_w);
+    match preview {
+        PalettePreview::FontSpecimen { label, specimen } => {
+            let caption = graphite::ellipsize(Face::SemiBold, small_px, label, inner_w as f32);
+            draw_text(
+                buffer,
+                stride,
+                Rect::new(inner_x, rect.y + 3, inner_w, cell_h),
+                Face::SemiBold,
+                small_px,
+                &caption,
+                tok.muted,
+                inner_x,
+                clip_right,
+            );
+            let sample = graphite::ellipsize(Face::Mono, px, specimen, inner_w as f32);
+            draw_text(
+                buffer,
+                stride,
+                Rect::new(
+                    inner_x,
+                    rect.y + cell_h + 6,
+                    inner_w,
+                    rect.h.saturating_sub(cell_h + 8),
+                ),
+                Face::Mono,
+                px,
+                &sample,
+                tok.text_strong,
+                inner_x,
+                clip_right,
+            );
+        }
+        PalettePreview::ColorSwatches { label, swatches } => {
+            if rect.h < cell_h.saturating_mul(2).saturating_add(8) {
+                // Compact single-row strip: caption on left, live swatches on right.
+                let caption_max_w = inner_w / 3;
+                let caption =
+                    graphite::ellipsize(Face::SemiBold, small_px, label, caption_max_w as f32);
+                let caption_w =
+                    graphite::text_width(Face::SemiBold, small_px, &caption).ceil() as usize;
+                draw_text(
+                    buffer,
+                    stride,
+                    Rect::new(inner_x, rect.y, caption_w.max(1), rect.h),
+                    Face::SemiBold,
+                    small_px,
+                    &caption,
+                    tok.muted,
+                    inner_x,
+                    inner_x.saturating_add(caption_max_w),
+                );
+                if swatches.is_empty() {
+                    return;
+                }
+                let start_x = inner_x
+                    .saturating_add(caption_w)
+                    .saturating_add(chrome.px(12.0));
+                let avail_w = clip_right.saturating_sub(start_x);
+                let gap = chrome.px(4.0).max(3);
+                let count = swatches.len();
+                let swatch_w =
+                    (avail_w.saturating_sub(gap.saturating_mul(count.saturating_sub(1))) / count)
+                        .clamp(10, chrome.px(32.0).max(18));
+                let swatch_h = rect.h.saturating_sub(8).clamp(10, 18);
+                let swatch_y = rect.y.saturating_add(rect.h.saturating_sub(swatch_h) / 2);
+                let mut cursor_x = start_x;
+                for (rgb, _) in swatches {
+                    if cursor_x.saturating_add(swatch_w) > clip_right {
+                        break;
+                    }
+                    graphite::fill_round_rect(
+                        buffer,
+                        stride,
+                        Rect::new(cursor_x, swatch_y, swatch_w, swatch_h),
+                        3.0,
+                        tok.field_line,
+                        255,
+                    );
+                    if swatch_w > 2 && swatch_h > 2 {
+                        graphite::fill_round_rect(
+                            buffer,
+                            stride,
+                            Rect::new(cursor_x + 1, swatch_y + 1, swatch_w - 2, swatch_h - 2),
+                            2.0,
+                            *rgb,
+                            255,
+                        );
+                    }
+                    cursor_x = cursor_x.saturating_add(swatch_w).saturating_add(gap);
+                }
+                return;
+            }
+            let caption = graphite::ellipsize(Face::SemiBold, small_px, label, inner_w as f32);
+            draw_text(
+                buffer,
+                stride,
+                Rect::new(inner_x, rect.y + 3, inner_w, cell_h),
+                Face::SemiBold,
+                small_px,
+                &caption,
+                tok.muted,
+                inner_x,
+                clip_right,
+            );
+            if swatches.is_empty() {
+                return;
+            }
+            let gap = chrome.px(6.0).max(4);
+            let count = swatches.len();
+            let slot_w =
+                inner_w.saturating_sub(gap.saturating_mul(count.saturating_sub(1))) / count;
+            let swatch_w = slot_w.clamp(14, chrome.px(56.0).max(24));
+            let swatch_h = cell_h.saturating_sub(2).clamp(12, 22);
+            let swatch_y = rect.y.saturating_add(cell_h).saturating_add(6);
+            let label_y = swatch_y.saturating_add(swatch_h).saturating_add(2);
+            let mut cursor_x = inner_x;
+            for (rgb, name) in swatches {
+                if cursor_x.saturating_add(swatch_w) > clip_right {
+                    break;
+                }
+                graphite::fill_round_rect(
+                    buffer,
+                    stride,
+                    Rect::new(cursor_x, swatch_y, swatch_w, swatch_h),
+                    4.0,
+                    tok.field_line,
+                    255,
+                );
+                if swatch_w > 2 && swatch_h > 2 {
+                    graphite::fill_round_rect(
+                        buffer,
+                        stride,
+                        Rect::new(cursor_x + 1, swatch_y + 1, swatch_w - 2, swatch_h - 2),
+                        3.0,
+                        *rgb,
+                        255,
+                    );
+                }
+                if label_y.saturating_add(cell_h / 2) < rect.y.saturating_add(rect.h) {
+                    let tiny_px = (small_px * 0.82).max(9.0);
+                    let short = graphite::ellipsize(Face::Mono, tiny_px, name, swatch_w as f32);
+                    let lw = graphite::text_width(Face::Mono, tiny_px, &short).ceil() as usize;
+                    let lx = cursor_x.saturating_add(swatch_w.saturating_sub(lw) / 2);
+                    draw_text(
+                        buffer,
+                        stride,
+                        Rect::new(lx, label_y, lw.max(1), cell_h.min(14)),
+                        Face::Mono,
+                        tiny_px,
+                        &short,
+                        tok.muted,
+                        cursor_x,
+                        cursor_x.saturating_add(swatch_w),
+                    );
+                }
+                cursor_x = cursor_x.saturating_add(swatch_w).saturating_add(gap);
+            }
+        }
+    }
+}
+
 /// Paint the shared fixed-height palette geometry with Graphite tokens.
 ///
 /// `anchor`, when set, places the panel's top-left at that point instead of
@@ -228,14 +1000,11 @@ pub(crate) fn palette(
     let text_right = right.saturating_sub(inset);
     let px = chrome.px(13.0).max(10) as f32;
     let small_px = chrome.px(11.0).max(9) as f32;
-    let natural_name_width = frame
-        .sections
-        .iter()
-        .flat_map(|section| section.rows)
-        .filter(|row| !row.full_width)
-        .map(|row| graphite::text_width(Face::Regular, px, &row.name).ceil() as usize)
-        .max()
-        .unwrap_or(chrome.px(190.0));
+    let mut natural_name_width = palette_label_width(frame, chrome, px);
+    if matches!(frame.layout_mode, raster::PaletteLayoutMode::FixedSize) {
+        // Same stable name column the cell painter uses, in pixels.
+        natural_name_width = layout.geom.name_cells.saturating_mul(cell_w);
+    }
 
     draw_panel(
         buffer,
@@ -292,6 +1061,23 @@ pub(crate) fn palette(
         let hint = "←/→ filter";
         let hint_w = graphite::text_width(Face::Mono, small_px, hint).ceil() as usize;
         let hint_x = text_right.saturating_sub(hint_w);
+        let chip_pad = chrome.px(10.0).max(8);
+        let chip_gap = chrome.px(6.0).max(4);
+        // Keep the rows reserved by the shared layout so painting and hit testing agree.
+        for row in layout.filter_chips.chunk_by_mut(|a, b| a.y == b.y) {
+            let mut cursor_x = row[0].x;
+            for chip in row {
+                let label = labels[chip.index];
+                let label_w = graphite::text_width(Face::Regular, small_px, label).ceil() as usize;
+                chip.x = cursor_x;
+                chip.width = chip
+                    .width
+                    .min(label_w.saturating_add(chip_pad.saturating_mul(2)));
+                cursor_x = cursor_x
+                    .saturating_add(chip.width)
+                    .saturating_add(chip_gap.min(cell_w));
+            }
+        }
         for chip in &layout.filter_chips {
             let Some(label) = labels.get(chip.index) else {
                 continue;
@@ -315,16 +1101,14 @@ pub(crate) fn palette(
                     255,
                 );
             }
-            let label_x = chip.x.saturating_add(cell_w);
+            let label_w = graphite::text_width(Face::Regular, small_px, label).ceil() as usize;
+            let label_x = chip
+                .x
+                .saturating_add(chip.width.saturating_sub(label_w) / 2);
             draw_text(
                 buffer,
                 width,
-                Rect::new(
-                    label_x,
-                    chip.y,
-                    chip.width.saturating_sub(cell_w * 2),
-                    chip.height,
-                ),
+                Rect::new(label_x, chip.y, label_w.max(1), chip.height),
                 Face::Regular,
                 small_px,
                 label,
@@ -333,18 +1117,25 @@ pub(crate) fn palette(
                 chip.x.saturating_add(chip.width),
             );
         }
-        draw_text(
-            buffer,
-            width,
-            Rect::new(hint_x, row_y, hint_w, cell_h),
-            Face::Mono,
-            small_px,
-            hint,
-            tok.muted,
-            hint_x,
-            text_right,
-        );
-        row_y = row_y.saturating_add(cell_h).saturating_add(blank);
+        let chips_h = raster::palette_filter_chips_height(&layout.filter_chips, cell_h);
+        let show_hint = chips_h <= cell_h
+            && layout.filter_chips.last().is_none_or(|chip| {
+                chip.x.saturating_add(chip.width).saturating_add(chip_gap) <= hint_x
+            });
+        if show_hint {
+            draw_text(
+                buffer,
+                width,
+                Rect::new(hint_x, row_y, hint_w, cell_h),
+                Face::Mono,
+                small_px,
+                hint,
+                tok.muted,
+                hint_x,
+                text_right,
+            );
+        }
+        row_y = row_y.saturating_add(chips_h).saturating_add(blank);
     }
 
     let list_bottom = layout
@@ -434,31 +1225,91 @@ pub(crate) fn palette(
                         255,
                     );
                 }
-                let chord_label = if row.full_width
-                    || raster::palette_chord_fits(
-                        text_right.saturating_sub(text_x) / cell_w,
-                        graphite::text_width(Face::Mono, small_px, &row.chord_label).ceil()
-                            as usize
-                            / cell_w
-                            + 1,
-                        0,
-                        raster::PALETTE_MIN_NAME_CELLS,
-                        1,
-                    ) {
-                    row.chord_label.as_str()
-                } else {
-                    ""
-                };
-                let chord_px =
-                    graphite::text_width(Face::Mono, small_px, chord_label).ceil() as usize;
-                let chord_x = text_right.saturating_sub(chord_px);
                 let gap = chrome.px(14.0);
+                let max_pill_h = cell_h.saturating_add(4).min(row_rect.h).max(1);
+                let pill_h = layout
+                    .geom
+                    .row_pitch_px
+                    .saturating_sub(chrome.px(6.0))
+                    .clamp(18.min(max_pill_h), max_pill_h);
+                let control_px = (small_px * 0.92).max(10.0);
+                let max_control_w = text_right.saturating_sub(text_x).saturating_sub(
+                    natural_name_width
+                        .min(text_right.saturating_sub(text_x) / 3)
+                        .saturating_add(gap.saturating_mul(2)),
+                );
+                let (chord_label, chord_px, control_fit) =
+                    if let Some(control) = row.control.as_ref().filter(|_| !row.full_width) {
+                        let (w, compact) =
+                            row_control_width(control, chrome, control_px, pill_h, max_control_w);
+                        if w > 0 && w <= max_control_w {
+                            ("", w, Some((control, compact)))
+                        } else {
+                            ("", 0, None)
+                        }
+                    } else {
+                        let chord_label = if row.full_width
+                            || raster::palette_chord_fits(
+                                text_right.saturating_sub(text_x) / cell_w,
+                                graphite::text_width(Face::Mono, small_px, &row.chord_label).ceil()
+                                    as usize
+                                    / cell_w
+                                    + 1,
+                                0,
+                                raster::PALETTE_MIN_NAME_CELLS,
+                                1,
+                            ) {
+                            row.chord_label.as_str()
+                        } else {
+                            ""
+                        };
+                        let chord_px =
+                            graphite::text_width(Face::Mono, small_px, chord_label).ceil() as usize;
+                        (chord_label, chord_px, None)
+                    };
+                let chord_x = text_right.saturating_sub(chord_px);
                 let available_name_w = chord_x.saturating_sub(text_x.saturating_add(gap));
                 let name_w =
                     palette_row_name_width(row.full_width, natural_name_width, available_name_w);
                 let name = menu_row_label(&row.name, name_w as f32, px);
-                let description_x = text_x.saturating_add(name_w).saturating_add(gap);
+                let mut description_x = text_x.saturating_add(name_w).saturating_add(gap);
                 let description_right = chord_x.saturating_sub(gap);
+                if !row.full_width {
+                    let swatch_size = cell_h.saturating_sub(6).clamp(8, 16);
+                    let swatch_y = text_y.saturating_add(cell_h.saturating_sub(swatch_size) / 2);
+                    let swatch_gap = chrome.px(5.0).max(4);
+                    for rgb in row.swatches.into_iter().flatten() {
+                        if description_x.saturating_add(swatch_size) > description_right {
+                            break;
+                        }
+                        graphite::fill_round_rect(
+                            buffer,
+                            width,
+                            Rect::new(description_x, swatch_y, swatch_size, swatch_size),
+                            3.0,
+                            tok.field_line,
+                            255,
+                        );
+                        if swatch_size > 2 {
+                            graphite::fill_round_rect(
+                                buffer,
+                                width,
+                                Rect::new(
+                                    description_x + 1,
+                                    swatch_y + 1,
+                                    swatch_size - 2,
+                                    swatch_size - 2,
+                                ),
+                                2.0,
+                                rgb,
+                                255,
+                            );
+                        }
+                        description_x = description_x
+                            .saturating_add(swatch_size)
+                            .saturating_add(swatch_gap);
+                    }
+                }
                 let description = if row.full_width {
                     String::new()
                 } else {
@@ -496,16 +1347,85 @@ pub(crate) fn palette(
                     description_x,
                     description_right,
                 );
-                draw_text(
+                if let Some((control, compact)) = control_fit {
+                    let pill_y = row_rect
+                        .y
+                        .saturating_add(row_rect.h.saturating_sub(pill_h) / 2);
+                    paint_row_control(
+                        buffer,
+                        width,
+                        Rect::new(chord_x, pill_y, chord_px, pill_h),
+                        control,
+                        compact,
+                        selected,
+                        chrome,
+                        control_px,
+                        accent,
+                        tok,
+                    );
+                } else {
+                    draw_text(
+                        buffer,
+                        width,
+                        Rect::new(chord_x, text_y, chord_px, cell_h),
+                        Face::Mono,
+                        small_px,
+                        chord_label,
+                        tok.key_text,
+                        chord_x,
+                        text_right,
+                    );
+                }
+            }
+            PaletteLine::Info(section_index, row_index) => {
+                let row = &frame.sections[section_index].rows[row_index];
+                let line_index = layout.start + visible;
+                // A detail with no label continues the description above it
+                // and sits outside the details block.
+                let is_detail = |line: Option<&PaletteLine>| {
+                    matches!(line, Some(PaletteLine::Info(s, r))
+                        if frame.sections[*s].rows[*r].kind == RowKind::Detail
+                            && !frame.sections[*s].rows[*r].name.is_empty())
+                };
+                if is_detail(lines.get(line_index))
+                    && !is_detail(line_index.checked_sub(1).and_then(|i| lines.get(i)))
+                {
+                    // One details block behind each run of detail lines.
+                    let run = lines[line_index..]
+                        .iter()
+                        .take(layout.start + layout.shown - line_index)
+                        .take_while(|line| is_detail(Some(line)))
+                        .count();
+                    let block = Rect::new(
+                        row_rect.x,
+                        row_rect.y,
+                        row_rect.w,
+                        layout.geom.row_pitch_px.saturating_mul(run),
+                    );
+                    // The field fill reads as a well on dark panels; light
+                    // panels share the field's white, so tint the block.
+                    let fill = if tok.field == tok.panel {
+                        raster::mix_rgb(tok.panel, tok.muted, 22)
+                    } else {
+                        tok.field
+                    };
+                    graphite::fill_round_rect(buffer, width, block, 6.0, fill, 255);
+                }
+                paint_info_row(
                     buffer,
                     width,
-                    Rect::new(chord_x, text_y, chord_px, cell_h),
-                    Face::Mono,
-                    small_px,
-                    chord_label,
-                    tok.key_text,
-                    chord_x,
-                    text_right,
+                    tok,
+                    chrome,
+                    row,
+                    InfoGeom {
+                        text_x,
+                        text_y,
+                        text_right,
+                        cell_h,
+                        name_w: natural_name_width,
+                        px,
+                        small_px,
+                    },
                 );
             }
         }
@@ -532,6 +1452,24 @@ pub(crate) fn palette(
         );
         row_y = row_y.saturating_add(layout.geom.row_pitch_px);
     }
+    if let Some(sb) = layout.scrollbar {
+        graphite::fill_round_rect(
+            buffer,
+            width,
+            Rect::new(sb.thumb.x, sb.track.y, sb.thumb.width, sb.track.height),
+            sb.thumb.width as f32 / 2.0,
+            tok.hairline,
+            180,
+        );
+        graphite::fill_round_rect(
+            buffer,
+            width,
+            Rect::new(sb.thumb.x, sb.thumb.y, sb.thumb.width, sb.thumb.height),
+            sb.thumb.width as f32 / 2.0,
+            tok.muted,
+            235,
+        );
+    }
 
     let detail_y = layout
         .detail_y
@@ -544,6 +1482,40 @@ pub(crate) fn palette(
             layout.panel_w.saturating_sub(inset),
             cell_h.saturating_mul(3),
         );
+        if let Some(preview) = detail.preview.as_ref() {
+            let gap_y = chrome.px(6.0);
+            let avail_h = detail_y.saturating_sub(row_y);
+            let full_h = cell_h.saturating_mul(3).saturating_add(chrome.px(6.0));
+            let compact_h = cell_h.saturating_add(chrome.px(8.0));
+            let preview_h = if avail_h >= full_h.saturating_add(gap_y) {
+                Some(full_h)
+            } else if matches!(preview, PalettePreview::ColorSwatches { .. })
+                && avail_h >= compact_h.saturating_add(gap_y)
+            {
+                Some(compact_h)
+            } else {
+                None
+            };
+            if let Some(preview_h) = preview_h {
+                let preview_rect = Rect::new(
+                    detail_rect.x,
+                    detail_y.saturating_sub(preview_h.saturating_add(gap_y)),
+                    detail_rect.w,
+                    preview_h,
+                );
+                paint_detail_preview(
+                    buffer,
+                    width,
+                    preview_rect,
+                    preview,
+                    chrome,
+                    px,
+                    small_px,
+                    cell_h,
+                    tok,
+                );
+            }
+        }
         graphite::fill_round_rect(buffer, width, detail_rect, 6.0, tok.field, 255);
         graphite::fill_round_rect(
             buffer,
@@ -553,46 +1525,58 @@ pub(crate) fn palette(
             tok.field_line,
             255,
         );
-        let body = format!("{} — {}", detail.name, detail.text);
-        let body = graphite::ellipsize(
-            Face::Regular,
-            small_px,
-            &body,
-            detail_rect.w.saturating_sub(chrome.px(20.0)) as f32,
-        );
-        draw_text(
-            buffer,
-            width,
-            Rect::new(
-                detail_rect.x + chrome.px(10.0),
-                detail_rect.y + 2,
-                detail_rect.w,
-                cell_h,
-            ),
-            Face::Regular,
-            small_px,
-            &body,
-            tok.text,
-            detail_rect.x,
-            detail_rect.right(),
-        );
-        let meta = format!("{} · {}", detail.chords, detail.config_key);
-        draw_text(
-            buffer,
-            width,
-            Rect::new(
-                detail_rect.x + chrome.px(10.0),
-                detail_rect.y + cell_h + 2,
-                detail_rect.w,
-                cell_h,
-            ),
-            Face::Mono,
-            small_px,
-            &meta,
-            tok.muted,
-            detail_rect.x,
-            detail_rect.right(),
-        );
+        let body_max_w = detail_rect.w.saturating_sub(chrome.px(20.0)) as f32;
+        let body = if detail.text.is_empty() {
+            detail.name.clone()
+        } else {
+            format!("{} — {}", detail.name, detail.text)
+        };
+        let body_lines = wrap_graphite_lines(Face::Regular, small_px, &body, body_max_w, 2);
+        for (index, line) in body_lines.iter().enumerate() {
+            draw_text(
+                buffer,
+                width,
+                Rect::new(
+                    detail_rect.x + chrome.px(10.0),
+                    detail_rect.y + cell_h.saturating_mul(index) + 1,
+                    detail_rect.w,
+                    cell_h,
+                ),
+                Face::Regular,
+                small_px,
+                line,
+                tok.text,
+                detail_rect.x,
+                detail_rect.right(),
+            );
+        }
+        let meta = match detail.meta_line.as_deref() {
+            Some(line) => line.to_owned(),
+            None if detail.chords.is_empty() && detail.config_key.is_empty() => String::new(),
+            None if detail.chords.is_empty() => detail.config_key.clone(),
+            None if detail.config_key.is_empty() => detail.chords.clone(),
+            None => format!("{} · {}", detail.chords, detail.config_key),
+        };
+        if !meta.is_empty() {
+            let meta_line_index = if body_lines.len() >= 2 { 2 } else { 1 };
+            let meta_text = graphite::ellipsize(Face::Mono, small_px, &meta, body_max_w);
+            draw_text(
+                buffer,
+                width,
+                Rect::new(
+                    detail_rect.x + chrome.px(10.0),
+                    detail_rect.y + cell_h.saturating_mul(meta_line_index) + 1,
+                    detail_rect.w,
+                    cell_h,
+                ),
+                Face::Mono,
+                small_px,
+                &meta_text,
+                tok.muted,
+                detail_rect.x,
+                detail_rect.right(),
+            );
+        }
     }
 
     let footer_y = bottom.saturating_sub(cell_h.saturating_mul(3) / 2);
@@ -937,6 +1921,15 @@ pub(crate) fn toast(
     if rect.w == 0 || rect.h == 0 {
         return;
     }
+    crate::modal_scrim::frost_around(
+        buffer,
+        stride,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        chrome.px(6.0),
+    );
     graphite::fill_round_rect(buffer, stride, rect, 6.0, tok.tab_active, 255);
     graphite::fill_round_rect(
         buffer,
@@ -1624,7 +2617,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_fixed_height_follows_longest_name_and_filter_hits_align() {
+    fn palette_fixed_size_keeps_one_panel_and_filter_hits_align() {
         let Ok(font) = FontMetrics::load(14.0) else {
             return;
         };
@@ -1637,8 +2630,8 @@ mod tests {
         let many: Vec<_> = (0..80)
             .map(|index| {
                 PaletteRow::plain(
-                    format!("Command {index}"),
-                    "A command description".into(),
+                    format!("Command {index} {}", "w".repeat(180)),
+                    "A command description that is much longer than the column".into(),
                     "⌘K".into(),
                 )
             })
@@ -1655,7 +2648,7 @@ mod tests {
             rows: &many,
         }];
         let small_frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some("open"),
             query_focused: true,
             chips: Some((&labels, 0)),
@@ -1698,9 +2691,43 @@ mod tests {
             None,
         )
         .expect("large palette fits");
-        assert_eq!(small_layout.panel_y, many_layout.panel_y);
-        assert_eq!(small_layout.panel_h, many_layout.panel_h);
-        assert!(many_layout.panel_w > small_layout.panel_w);
+        assert_eq!(
+            (
+                small_layout.panel_x,
+                small_layout.panel_y,
+                small_layout.panel_w,
+                small_layout.panel_h
+            ),
+            (
+                many_layout.panel_x,
+                many_layout.panel_y,
+                many_layout.panel_w,
+                many_layout.panel_h
+            ),
+            "a longer command must not resize the card"
+        );
+        let grown = PaletteFrame {
+            layout_mode: PaletteLayoutMode::FixedHeight,
+            ..many_frame
+        };
+        let grown_layout = palette(
+            &font,
+            &graphite::DARK,
+            chrome,
+            [98, 168, 255],
+            &grown,
+            OverlaySurface::default(),
+            &mut buffer,
+            1280,
+            800,
+            None,
+            None,
+        )
+        .expect("content-width palette fits");
+        assert!(
+            grown_layout.panel_w > many_layout.panel_w,
+            "following the longest name still widens the old layout"
+        );
         let chip = many_layout.filter_chips[1];
         assert_eq!(
             raster::palette_pointer_hit(
@@ -1738,7 +2765,7 @@ mod tests {
             rows: &rows,
         }];
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(""),
             query_focused: true,
             chips: None,
@@ -1799,6 +2826,270 @@ mod tests {
         );
     }
 
+    #[test]
+    fn menu_cards_keep_one_inset_chrome_in_both_themes() {
+        use crate::modal_scrim::{self, Look};
+        use crate::raster::{PaletteFrame, PaletteSection};
+        let Ok(font) = FontMetrics::load(14.0) else {
+            return;
+        };
+        let chrome = graphite_chrome();
+        let cols = 140;
+        let window_rows = 48;
+        let width = cols * font.cell_w;
+        let height = window_rows * font.cell_h;
+        let shots = std::env::var_os("MENU_CHROME_SHOTS").map(std::path::PathBuf::from);
+        if let Some(dir) = &shots {
+            std::fs::create_dir_all(dir).expect("screenshot directory");
+        }
+        let light = crate::theme::builtins()
+            .iter()
+            .find(|theme| theme.variant == ThemeVariant::Light)
+            .expect("a light theme")
+            .clone();
+        let plugin = format!("org.example.{}", "plug-in-".repeat(8));
+        let surfaces = [
+            ("palette", "MATCHES", PaletteLayoutMode::FixedSize, false),
+            (
+                "plugins",
+                "SETTINGS — Plug-ins",
+                PaletteLayoutMode::FixedPanel {
+                    widest_label: crate::settings::Panel::widest_label(),
+                },
+                false,
+            ),
+            (
+                "restore",
+                "Restore workspace",
+                PaletteLayoutMode::ContentFit,
+                true,
+            ),
+            (
+                "update",
+                "UPDATE AND RESTART",
+                PaletteLayoutMode::ContentFit,
+                true,
+            ),
+            ("context", "PANE", PaletteLayoutMode::ContentFit, true),
+        ];
+        let mut fixed_rect: Option<(usize, usize, usize, usize)> = None;
+        for variant in [ThemeVariant::Dark, ThemeVariant::Light] {
+            let tok = graphite::tokens(variant);
+            let classic = if variant == ThemeVariant::Dark {
+                crate::theme::default_theme().clone()
+            } else {
+                light.clone()
+            };
+            let mut shared: Option<(usize, usize, usize, usize)> = None;
+            for (name, header, mode, content) in surfaces {
+                let rows = match name {
+                    "palette" => vec![PaletteRow::plain(
+                        "Split right".into(),
+                        "Split the focused pane".into(),
+                        "⌘\\".into(),
+                    )],
+                    "plugins" => vec![
+                        PaletteRow::plain(
+                            "Plug-ins".into(),
+                            "No network, or the catalog fetch failed".into(),
+                            String::new(),
+                        ),
+                        PaletteRow::plain(
+                            plugin.clone(),
+                            "Stale · 1.2.0 installed · Enabled".into(),
+                            String::new(),
+                        ),
+                    ],
+                    "restore" => vec![
+                        PaletteRow::plain(
+                            "Restore workspace".into(),
+                            "Reconnect saved sessions".into(),
+                            "R".into(),
+                        ),
+                        PaletteRow::plain(
+                            "Start fresh".into(),
+                            "Keep this fresh window".into(),
+                            "Esc".into(),
+                        ),
+                    ],
+                    "update" => vec![
+                        PaletteRow::plain(
+                            "Check for updates".into(),
+                            "Compare installed and available versions".into(),
+                            String::new(),
+                        ),
+                        PaletteRow::plain(
+                            "Update and restart all components".into(),
+                            "Review running sessions".into(),
+                            String::new(),
+                        ),
+                    ],
+                    _ => vec![
+                        PaletteRow::plain("Split right".into(), "Add a pane".into(), String::new()),
+                        PaletteRow::plain(
+                            "Close pane".into(),
+                            "Close the focused pane".into(),
+                            String::new(),
+                        ),
+                    ],
+                };
+                let sections = [PaletteSection {
+                    header,
+                    subtitle: "",
+                    rows: &rows,
+                }];
+                let frame = PaletteFrame {
+                    layout_mode: mode,
+                    query: (name == "palette").then_some(""),
+                    query_focused: name == "palette",
+                    chips: None,
+                    sections: &sections,
+                    selected: 0,
+                    scroll: 0,
+                    detail: None,
+                    footer: "Enter select · Esc close",
+                };
+                let mut buffer = vec![pack_argb(255, tok.ground); width * height];
+                modal_scrim::paint(&mut buffer, width, height, Look::new(variant, 1.0), 1.0);
+                let backdrop = buffer[0];
+                let layout = palette(
+                    &font,
+                    tok,
+                    chrome,
+                    [98, 168, 255],
+                    &frame,
+                    OverlaySurface::default(),
+                    &mut buffer,
+                    width,
+                    height,
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|| panic!("{name} paints"));
+                let rect = (
+                    layout.panel_x,
+                    layout.panel_y,
+                    layout.panel_w,
+                    layout.panel_h,
+                );
+                assert!(
+                    rect.0 > font.cell_w
+                        && rect.1 > font.cell_h / 2
+                        && rect.0 + rect.2 + font.cell_w < width
+                        && rect.1 + rect.3 + font.cell_h < height,
+                    "{name} {variant:?} fills the window: {rect:?} in {width}x{height}"
+                );
+                assert_eq!(
+                    buffer[rect.1 * width + rect.0],
+                    backdrop,
+                    "{name} {variant:?} corner is not the frosted backdrop"
+                );
+                let interior = buffer[(rect.1 + rect.3 / 2) * width + rect.0 + rect.2 / 2];
+                assert_ne!(interior, backdrop, "{name} {variant:?} card is invisible");
+                if content {
+                    let fixed = fixed_rect.expect("fixed card measured first");
+                    assert!(
+                        rect.3 < fixed.3,
+                        "{name} should size to its rows, not the {}px card",
+                        fixed.3
+                    );
+                } else if let Some(previous) = shared {
+                    assert_eq!(rect, previous, "{name} {variant:?} moved the card");
+                } else {
+                    shared = Some(rect);
+                    if variant == ThemeVariant::Dark {
+                        fixed_rect = Some(rect);
+                    }
+                }
+                let mut classic_buffer = vec![pack_argb(255, classic.default_bg); width * height];
+                let classic_layout = crate::raster::rasterize_palette(
+                    &font,
+                    &frame,
+                    &classic,
+                    OverlaySurface::default(),
+                    &mut classic_buffer,
+                    width,
+                    height,
+                    [98, 168, 255],
+                )
+                .expect("classic card");
+                assert_eq!(
+                    (
+                        classic_layout.panel_x,
+                        classic_layout.panel_y,
+                        classic_layout.panel_w,
+                        classic_layout.panel_h
+                    ),
+                    rect,
+                    "{name} classic card diverges"
+                );
+                if let Some(dir) = &shots {
+                    let tag = if variant == ThemeVariant::Dark {
+                        "dark"
+                    } else {
+                        "light"
+                    };
+                    write_palette_png(
+                        &dir.join(format!("after-{name}-{tag}.png")),
+                        &buffer,
+                        width,
+                        height,
+                    );
+                }
+            }
+        }
+
+        // The previous layout let the longest row widen the card.
+        if let Some(dir) = &shots {
+            for (name, label) in [("before-short", "Open"), ("before-long", plugin.as_str())] {
+                let rows = [PaletteRow::plain(
+                    label.into(),
+                    "A description beside the label".into(),
+                    "⌘K".into(),
+                )];
+                let sections = [PaletteSection {
+                    header: "MATCHES",
+                    subtitle: "",
+                    rows: &rows,
+                }];
+                let frame = PaletteFrame {
+                    layout_mode: PaletteLayoutMode::FixedHeight,
+                    query: Some(""),
+                    query_focused: true,
+                    chips: None,
+                    sections: &sections,
+                    selected: 0,
+                    scroll: 0,
+                    detail: None,
+                    footer: "Enter run · Esc close",
+                };
+                let mut buffer = vec![pack_argb(255, graphite::DARK.ground); width * height];
+                modal_scrim::paint(
+                    &mut buffer,
+                    width,
+                    height,
+                    Look::new(ThemeVariant::Dark, 1.0),
+                    1.0,
+                );
+                palette(
+                    &font,
+                    &graphite::DARK,
+                    chrome,
+                    [98, 168, 255],
+                    &frame,
+                    OverlaySurface::default(),
+                    &mut buffer,
+                    width,
+                    height,
+                    None,
+                    None,
+                )
+                .expect("before card");
+                write_palette_png(&dir.join(format!("{name}.png")), &buffer, width, height);
+            }
+        }
+    }
+
     fn issue_space_rows(count: usize) -> Vec<PaletteRow> {
         (0..count)
             .map(|index| {
@@ -1829,7 +3120,7 @@ mod tests {
             rows: &rows,
         }];
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(""),
             query_focused: true,
             chips: None,
@@ -2060,7 +3351,7 @@ mod tests {
         let height = 800;
         let chrome = graphite_chrome();
         let mut frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::FixedSize,
             query: Some(""),
             query_focused: true,
             chips: None,
@@ -2715,7 +4006,7 @@ mod tests {
             rows: &rows,
         }];
         let frame = PaletteFrame {
-            layout_mode: PaletteLayoutMode::FixedHeight,
+            layout_mode: PaletteLayoutMode::ContentFit,
             query: None,
             query_focused: false,
             chips: None,

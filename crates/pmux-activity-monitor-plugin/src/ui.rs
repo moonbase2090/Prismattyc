@@ -3,10 +3,16 @@
 //! Layout and drawing. Everything here is a pure function of the model, the UI state,
 //! the pane size and the clock, so every tier can be rendered and checked in tests.
 
+use lunatui_badge::{Badge, Kbd, Look, Marker};
+use lunatui_core::Size;
 use lunatui_core::{Attrs, Color, Rect, Style};
-use lunatui_term::{Event, KeyCode, KeyEvent, KeyKind, MouseButton, MouseEvent, MouseKind, Scroll};
+use lunatui_term::{Event, MouseButton, MouseEvent, MouseKind, Scroll};
+
+use crate::keys::Action;
+use lunatui_text::source::VecSource;
 use lunatui_theme::{Theme, Token, Variant};
-use lunatui_widgets::RenderCx;
+use lunatui_ui_tokens::Tone;
+use lunatui_widgets::{List, RenderCx, Widget};
 use pmux_plugin_api::guest::pmux::activity::manage;
 use pmux_plugin_api::monitor::GraphStyle;
 use prismattyc_core::activity::{ActivityKind, ActivityRecord};
@@ -19,6 +25,27 @@ pub const FADE_MS: u64 = 900;
 const LIST_LANE_WINDOW_MS: u64 = 5 * 60_000;
 const DETAIL_LANE_WINDOW_MS: u64 = 10 * 60_000;
 const KIND_WIDTH: usize = 16;
+
+/// How a view picks its colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Dark,
+    Light,
+    /// Follow the host's theme. `dark_background` is what the terminal
+    /// reported, for when the host shares no theme.
+    Auto {
+        dark_background: Option<bool>,
+    },
+}
+
+/// The host theme a view was given.
+#[derive(Clone, Copy, Debug)]
+pub struct HostTheme<'a> {
+    pub dark: bool,
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+    pub ansi: &'a [[u8; 3]],
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -76,6 +103,69 @@ impl Palette {
         failed: rgb(0xc2392b),
         stopped: rgb(0x8a929e),
     };
+
+    /// Colors that match the host's theme: its background and text, shades
+    /// mixed from them, its blue as the accent, and its green, yellow and red
+    /// for working, waiting and failed seats. The mix amounts follow the
+    /// Graphite tokens above.
+    pub fn from_theme(
+        dark: bool,
+        foreground: [u8; 3],
+        background: [u8; 3],
+        ansi: &[[u8; 3]; 16],
+    ) -> Self {
+        let over = |color: [u8; 3], amount: f32| {
+            let mix = |over: u8, under: u8| {
+                (f32::from(over) * amount + f32::from(under) * (1.0 - amount)).round() as u8
+            };
+            Color::Rgb(
+                mix(color[0], background[0]),
+                mix(color[1], background[1]),
+                mix(color[2], background[2]),
+            )
+        };
+        let [r, g, b] = foreground;
+        Self {
+            dark,
+            ground: background,
+            text: Color::Rgb(r, g, b),
+            strong: Color::Rgb(r, g, b),
+            muted: over(foreground, 0.72),
+            hairline: over(foreground, 0.2),
+            selection: over(ansi[4], 0.12),
+            raised: over(foreground, 0.07),
+            focus: over(ansi[4], 1.0),
+            working: over(ansi[2], 1.0),
+            waiting: over(ansi[3], 1.0),
+            failed: over(ansi[1], 1.0),
+            stopped: over(foreground, 0.5),
+        }
+    }
+
+    /// The palette a view draws with. An explicit dark or light choice wins.
+    /// Otherwise the host's theme, when it shared one with all 16 ANSI colors,
+    /// and failing that the built-in palette that suits the pane background.
+    pub fn choose(choice: Choice, theme: Option<HostTheme<'_>>) -> Self {
+        match choice {
+            Choice::Dark => Self::DARK,
+            Choice::Light => Self::LIGHT,
+            Choice::Auto { dark_background } => theme
+                .and_then(|theme| {
+                    let ansi = <&[[u8; 3]; 16]>::try_from(theme.ansi).ok()?;
+                    Some(Self::from_theme(
+                        theme.dark,
+                        theme.foreground,
+                        theme.background,
+                        ansi,
+                    ))
+                })
+                .unwrap_or(if dark_background == Some(false) {
+                    Self::LIGHT
+                } else {
+                    Self::DARK
+                }),
+        }
+    }
 
     pub fn state(&self, state: SeatState) -> Color {
         match state {
@@ -248,6 +338,20 @@ pub struct Ui {
     last_tier: Tier,
     /// First screen row and number of list rows drawn in the last frame, for clicks.
     list_lines: (u16, usize),
+    /// Details: the selected line (an index into the last frame's lines).
+    detail_cursor: usize,
+    /// Details: scroll to keep the cursor on screen after a key moved it.
+    follow_cursor: bool,
+    /// Details: every activity line is expanded unless it is in `flipped`.
+    expand_all: bool,
+    /// Details: activities whose state differs from `expand_all`.
+    flipped: std::collections::HashSet<String>,
+    /// Details, last frame: the key of each activity line (`None` for headings).
+    detail_keys: Vec<Option<String>>,
+    /// Details, last frame: first screen row, and the line index on each row.
+    detail_hits: (u16, Vec<usize>),
+    /// The chords the host's keymap binds to each action, for the hints.
+    pub keys: crate::keys::Bound,
 }
 
 impl Default for Ui {
@@ -272,6 +376,13 @@ impl Default for Ui {
             page: 10,
             last_tier: Tier::Medium,
             list_lines: (0, 0),
+            detail_cursor: 0,
+            follow_cursor: false,
+            expand_all: false,
+            flipped: std::collections::HashSet::new(),
+            detail_keys: Vec::new(),
+            detail_hits: (0, Vec::new()),
+            keys: Default::default(),
         }
     }
 }
@@ -530,14 +641,13 @@ impl Ui {
         }
     }
 
-    /// Applies one key. Returns true to quit.
-    pub fn key(&mut self, key: &KeyEvent, hosts: &mut [Host], now: u64) -> bool {
-        if key.kind == KeyKind::Release {
-            return false;
-        }
+    /// Applies one key press, as the action the keymap gave it (`None` for
+    /// an unbound key). Returns true to quit.
+    pub fn action(&mut self, action: Option<Action>, hosts: &mut [Host], now: u64) -> bool {
+        use Action as A;
         if let Some(prompt) = self.removal_prompt.take() {
-            match key.code {
-                KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+            match action {
+                Some(A::Select | A::Confirm) => {
                     match prompt {
                         RemovalPrompt::One(request) => self.cleanup_requests.push(request),
                         RemovalPrompt::All { tracked, untracked } => {
@@ -554,7 +664,7 @@ impl Ui {
                     }
                     self.notice = Some("Checking each session with pmuxd…".into());
                 }
-                KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q') => {
+                Some(A::Back | A::Deny | A::Quit) => {
                     self.notice = Some("Nothing was removed.".into());
                 }
                 _ => self.removal_prompt = Some(prompt),
@@ -562,111 +672,172 @@ impl Ui {
             return false;
         }
         if self.command_palette {
-            match key.code {
-                KeyCode::Char('1') => {
+            match action {
+                Some(A::PaletteRemove) => {
                     self.command_palette = false;
                     self.request_remove_selected(hosts);
                 }
-                KeyCode::Char('2') => {
+                Some(A::PaletteClear) => {
                     self.command_palette = false;
                     self.request_clear_stopped(hosts);
                 }
-                KeyCode::Esc | KeyCode::Char('q') => self.command_palette = false,
+                Some(A::Back | A::Quit) => self.command_palette = false,
                 _ => {}
             }
             return false;
         }
         self.notice = None;
-        let ctrl = key.modifiers.is_control();
-        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        if action == Some(A::Interrupt) {
             return true;
         }
         if self.help {
-            // Any key closes the help, and q still quits.
+            // Any key closes the help, and quit still quits.
             self.help = false;
-            return key.code == KeyCode::Char('q');
+            return action == Some(A::Quit);
         }
+        let Some(action) = action else {
+            return false;
+        };
         let rows = rows(hosts, self, now);
         self.current(&rows);
         let page = self.page.max(1) as isize;
-        if self.screen == Screen::List && key.code == KeyCode::Char('x') {
-            self.request_remove_selected(hosts);
-            return false;
-        }
-        if self.screen == Screen::List && key.code == KeyCode::Char('R') {
-            self.rescan = true;
-            self.notice = Some("Rescanning the live panes…".into());
-            return false;
-        }
-        if self.screen == Screen::List && key.code == KeyCode::Char('X') {
-            self.request_clear_stopped(hosts);
-            return false;
-        }
-        if self.screen == Screen::List && key.code == KeyCode::Char(':') {
-            self.command_palette = true;
-            return false;
-        }
-        match (self.screen, key.code) {
-            (_, KeyCode::Char('q')) => return true,
-            (_, KeyCode::Char('?')) => self.help = true,
-            (_, KeyCode::Char('p')) => self.pixels = !self.pixels,
-            (_, KeyCode::Char('i')) => self.hashes = !self.hashes,
-            (Screen::List, KeyCode::Up | KeyCode::Char('k')) => self.step(&rows, -1),
-            (Screen::List, KeyCode::Down | KeyCode::Char('j')) => self.step(&rows, 1),
-            (Screen::List, KeyCode::PageUp) => self.step(&rows, -page),
-            (Screen::List, KeyCode::PageDown) => self.step(&rows, page),
-            (Screen::List, KeyCode::Home | KeyCode::Char('g')) => self.step(&rows, isize::MIN / 2),
-            (Screen::List, KeyCode::End | KeyCode::Char('G')) => self.step(&rows, isize::MAX / 2),
-            (Screen::List, KeyCode::Tab) if key.modifiers.is_shift() => {
-                self.jump_host(&rows, false, hosts.len());
+        if self.screen == Screen::List {
+            match action {
+                A::Remove => {
+                    self.request_remove_selected(hosts);
+                    return false;
+                }
+                A::Rescan => {
+                    self.rescan = true;
+                    self.notice = Some("Rescanning the live panes…".into());
+                    return false;
+                }
+                A::ClearStopped => {
+                    self.request_clear_stopped(hosts);
+                    return false;
+                }
+                A::Palette => {
+                    self.command_palette = true;
+                    return false;
+                }
+                _ => {}
             }
-            (Screen::List, KeyCode::Tab) => self.jump_host(&rows, true, hosts.len()),
-            (Screen::List, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l')) => {
+        }
+        match (self.screen, action) {
+            (_, A::Quit) => return true,
+            (_, A::Help) => self.help = true,
+            (_, A::Pixels) => self.pixels = !self.pixels,
+            (_, A::Ids) => self.hashes = !self.hashes,
+            (Screen::List, A::Up) => self.step(&rows, -1),
+            (Screen::List, A::Down) => self.step(&rows, 1),
+            (Screen::List, A::PageUp) => self.step(&rows, -page),
+            (Screen::List, A::PageDown) => self.step(&rows, page),
+            (Screen::List, A::First) => self.step(&rows, isize::MIN / 2),
+            (Screen::List, A::Last) => self.step(&rows, isize::MAX / 2),
+            (Screen::List, A::PreviousHost) => self.jump_host(&rows, false, hosts.len()),
+            (Screen::List, A::NextHost) => self.jump_host(&rows, true, hosts.len()),
+            (Screen::List, A::Select | A::Open) => {
                 if self.selected.is_some() {
                     self.screen = Screen::Timeline;
                     self.timeline_offset = 0;
                 }
             }
-            (Screen::List, KeyCode::Char('d')) => {
+            (Screen::List, A::Details) => {
                 if self.selected.is_some() {
-                    self.screen = Screen::Details;
-                    self.timeline_offset = 0;
+                    self.open_details();
                 }
             }
-            (Screen::List, KeyCode::Char('f')) => self.filter = self.filter.next(),
-            (Screen::List, KeyCode::Char('s')) => self.sort = self.sort.next(),
-            (
-                Screen::Timeline | Screen::Details,
-                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace,
-            ) => {
-                self.screen = Screen::List;
-            }
-            (Screen::Timeline | Screen::Details, KeyCode::Up | KeyCode::Char('k')) => {
+            (Screen::List, A::Filter) => self.filter = self.filter.next(),
+            (Screen::List, A::Sort) => self.sort = self.sort.next(),
+            (Screen::Timeline | Screen::Details, A::Back) => self.screen = Screen::List,
+            (Screen::Details, A::Up) => self.move_cursor(-1),
+            (Screen::Details, A::Down) => self.move_cursor(1),
+            (Screen::Details, A::PageUp) => self.move_cursor(-page),
+            (Screen::Details, A::PageDown) => self.move_cursor(page),
+            (Screen::Details, A::First) => self.move_cursor(isize::MIN / 2),
+            (Screen::Details, A::Last) => self.move_cursor(isize::MAX / 2),
+            (Screen::Details, A::Select | A::ToggleLine) => self.toggle_line(self.detail_cursor),
+            (Screen::Details, A::ToggleAll) => self.toggle_all(),
+            (Screen::Timeline, A::Up) => {
                 self.timeline_offset = self.timeline_offset.saturating_sub(1);
             }
-            (Screen::Timeline | Screen::Details, KeyCode::Down | KeyCode::Char('j')) => {
-                self.timeline_offset += 1
-            }
-            (Screen::Timeline | Screen::Details, KeyCode::PageUp) => {
+            (Screen::Timeline, A::Down) => self.timeline_offset += 1,
+            (Screen::Timeline, A::PageUp) => {
                 self.timeline_offset = self.timeline_offset.saturating_sub(page as usize);
             }
-            (Screen::Timeline | Screen::Details, KeyCode::PageDown) => {
-                self.timeline_offset += page as usize
-            }
-            (Screen::Timeline | Screen::Details, KeyCode::Home | KeyCode::Char('g')) => {
-                self.timeline_offset = 0
-            }
-            (Screen::Timeline | Screen::Details, KeyCode::End | KeyCode::Char('G')) => {
-                self.timeline_offset = usize::MAX / 2
-            }
+            (Screen::Timeline, A::PageDown) => self.timeline_offset += page as usize,
+            (Screen::Timeline, A::First) => self.timeline_offset = 0,
+            (Screen::Timeline, A::Last) => self.timeline_offset = usize::MAX / 2,
             _ => {}
         }
         false
     }
 
+    fn open_details(&mut self) {
+        self.screen = Screen::Details;
+        self.timeline_offset = 0;
+        self.detail_cursor = 0;
+        self.follow_cursor = false;
+    }
+
+    /// Moves the details cursor to the nearest activity line in that direction.
+    fn move_cursor(&mut self, by: isize) {
+        if self.detail_keys.is_empty() {
+            return;
+        }
+        let last = self.detail_keys.len() - 1;
+        let target = (self.detail_cursor as isize)
+            .saturating_add(by)
+            .clamp(0, last as isize) as usize;
+        // Headings are not selectable: take the nearest activity in the
+        // direction of travel, else the nearest one the other way.
+        let pick = |step: isize| {
+            let mut at = target as isize;
+            while at >= 0 && at <= last as isize {
+                if self.detail_keys[at as usize].is_some() {
+                    return Some(at as usize);
+                }
+                at += step;
+            }
+            None
+        };
+        let step: isize = if by < 0 { -1 } else { 1 };
+        if let Some(found) = pick(step).or_else(|| pick(-step)) {
+            self.detail_cursor = found;
+            self.follow_cursor = true;
+        }
+    }
+
+    fn is_expanded(&self, key: &str) -> bool {
+        self.expand_all != self.flipped.contains(key)
+    }
+
+    /// Expands or collapses one activity line in place.
+    fn toggle_line(&mut self, line: usize) {
+        let Some(Some(key)) = self.detail_keys.get(line) else {
+            return;
+        };
+        if !self.flipped.remove(key) {
+            self.flipped.insert(key.clone());
+        }
+        self.follow_cursor = true;
+    }
+
+    /// One key for every line: expand them all, or collapse them all.
+    fn toggle_all(&mut self) {
+        let all_open = self
+            .detail_keys
+            .iter()
+            .flatten()
+            .all(|key| self.is_expanded(key));
+        self.expand_all = !all_open;
+        self.flipped.clear();
+        self.follow_cursor = true;
+    }
+
     pub fn event(&mut self, event: &Event, hosts: &mut [Host], now: u64) -> bool {
         match event {
-            Event::Key(key) => self.key(key, hosts, now),
+            // Keys arrive as actions, through `Ui::action`.
             Event::Mouse(mouse) => {
                 self.mouse(mouse, hosts, now);
                 false
@@ -699,8 +870,7 @@ impl Ui {
                 if let Some(Row::Seat(host, id)) = rows.get(self.list_offset + line) {
                     let target = (*host, id.clone());
                     if self.selected.as_ref() == Some(&target) {
-                        self.screen = Screen::Details;
-                        self.timeline_offset = 0;
+                        self.open_details();
                     } else {
                         self.selected = Some(target);
                     }
@@ -708,6 +878,18 @@ impl Ui {
             }
             (Screen::List, MouseKind::Scroll(Scroll::Up)) => self.step(&rows, -1),
             (Screen::List, MouseKind::Scroll(Scroll::Down)) => self.step(&rows, 1),
+            (Screen::Details, MouseKind::Down(MouseButton::Left)) => {
+                let (top, rows_shown) = &self.detail_hits;
+                let line = mouse
+                    .row
+                    .checked_sub(*top)
+                    .and_then(|row| rows_shown.get(usize::from(row)))
+                    .copied();
+                if let Some(line) = line {
+                    self.detail_cursor = line;
+                    self.toggle_line(line);
+                }
+            }
             (Screen::Timeline | Screen::Details, MouseKind::Scroll(Scroll::Up)) => {
                 self.timeline_offset = self.timeline_offset.saturating_sub(3);
             }
@@ -741,6 +923,8 @@ struct Painter<'a, 'b> {
     palette: &'a Palette,
     pixels: bool,
     graph_style: GraphStyle,
+    /// Graphite type size as a share of the cell height.
+    size: f32,
 }
 
 fn fg(color: Color) -> Style {
@@ -768,6 +952,165 @@ fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// In Graphite mode, redraws `text` over `area` in proportional type. Cell mode keeps the cells.
+fn graphite_text(
+    cx: &mut RenderCx<'_>,
+    area: Rect,
+    text: &str,
+    style: Style,
+    size: f32,
+    right: bool,
+) {
+    use lunatui_widgets::graphite::Face;
+    let face = if style.attrs.bold() {
+        Face::SemiBold
+    } else {
+        Face::Regular
+    };
+    cx.replace_with_pixels(area, |px| {
+        let height = f32::from(px.cell_size().height_px());
+        let size = height * size;
+        let room = px.width() as f32;
+        // The UI font has no diamond, square or heavy cross: draw those as shapes.
+        if let Some(shape) = text.chars().next().filter(|_| text.chars().count() == 1) {
+            let (x, y, half) = (
+                px.cell_size().width_px() as f32 / 2.0,
+                height / 2.0,
+                size * 0.32,
+            );
+            match shape {
+                '◆' => {
+                    px.polygon(
+                        &[(x, y - half), (x + half, y), (x, y + half), (x - half, y)],
+                        style.fg,
+                    );
+                    return;
+                }
+                '■' => {
+                    let edge = (half * 1.4).round() as usize;
+                    let rect = lunatui_widgets::graphite::Rect {
+                        x: (x - half * 0.7) as usize,
+                        y: (y - half * 0.7) as usize,
+                        w: edge,
+                        h: edge,
+                    };
+                    px.fill_rect(rect, edge as f32 * 0.18, style.fg);
+                    return;
+                }
+                '✕' => {
+                    let arm = half * 0.7;
+                    let width = (size * 0.12).max(1.0);
+                    px.line((x - arm, y - arm), (x + arm, y + arm), width, style.fg);
+                    px.line((x - arm, y + arm), (x + arm, y - arm), width, style.fg);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let shown = px.fit(face, size, text, room).into_owned();
+        let left = if right {
+            room - px.measure(face, size, &shown)
+        } else {
+            0.0
+        };
+        let baseline = px.line_metrics(face, size).map_or(height * 0.7, |line| {
+            (height + line.ascent - line.descent) / 2.0
+        });
+        px.text(face, size, (left, baseline), &shown, style.fg);
+    });
+}
+
+/// A one-pixel rule through the middle of `area`, in Graphite mode.
+fn graphite_rule(cx: &mut RenderCx<'_>, area: Rect, style: Style, vertical: bool) {
+    use lunatui_widgets::graphite::Rect as PixelRect;
+    cx.replace_with_pixels(area, |px| {
+        let width = px.width() as usize;
+        let height = px.height() as usize;
+        let rect = if vertical {
+            PixelRect {
+                x: width / 2,
+                y: 0,
+                w: 1,
+                h: height,
+            }
+        } else {
+            PixelRect {
+                x: 0,
+                y: height / 2,
+                w: width,
+                h: 1,
+            }
+        };
+        px.fill_rect_with_opacity(rect, 0.0, style.fg, 0.8);
+    });
+}
+
+fn state_tone(state: SeatState) -> Tone {
+    match state {
+        SeatState::Working => Tone::Success,
+        SeatState::Waiting | SeatState::Stuck => Tone::Warning,
+        SeatState::Failed => Tone::Danger,
+        _ => Tone::Neutral,
+    }
+}
+
+fn state_marker(state: SeatState) -> Option<Marker> {
+    match state {
+        SeatState::Working => Some(Marker::Dot),
+        SeatState::Waiting => Some(Marker::Diamond),
+        SeatState::Idle => Some(Marker::Ring),
+        SeatState::Stuck => Some(Marker::Bang),
+        SeatState::Failed => Some(Marker::Cross),
+        SeatState::Stopped => Some(Marker::Square),
+        SeatState::Unknown | SeatState::NoAgent => None,
+    }
+}
+
+fn badge(text: &str, state: Option<SeatState>) -> Badge<'_> {
+    let mut badge = Badge::new(text).look(Look::Subtle);
+    if let Some(state) = state {
+        badge = badge.tone(state_tone(state));
+        if let Some(marker) = state_marker(state) {
+            badge = badge.marker(marker);
+        }
+    }
+    badge
+}
+
+fn badge_width(badge: &Badge<'_>) -> u16 {
+    badge.measure(Size::new(u16::MAX, 1)).width
+}
+
+/// A subtle chip at `x`; returns the column after it, or `x` when the whole
+/// chip does not fit before `limit`. A chip is never cut short.
+fn chip(
+    cx: &mut RenderCx<'_>,
+    x: u16,
+    y: u16,
+    limit: u16,
+    text: &str,
+    state: Option<SeatState>,
+) -> u16 {
+    let badge = badge(text, state);
+    let width = badge_width(&badge);
+    if width == 0 || x.saturating_add(width) > limit {
+        return x;
+    }
+    badge.render(Rect::new(x, y, width, 1), cx);
+    x + width
+}
+
+/// The chip in a seat row's flag column: a state that needs a word, or stale.
+fn flag_chip(seat: &Seat, stale: bool) -> Option<(&'static str, Option<SeatState>)> {
+    match seat.state {
+        SeatState::Idle | SeatState::Stuck | SeatState::Stopped | SeatState::NoAgent => {
+            Some((seat.state.word(), Some(seat.state)))
+        }
+        _ if stale => Some(("stale", None)),
+        _ => None,
+    }
+}
+
 impl Painter<'_, '_> {
     fn lane_width(&self, columns: u16) -> usize {
         usize::from(columns)
@@ -787,7 +1130,16 @@ impl Painter<'_, '_> {
             return x;
         }
         self.cx.put_str(x, y, &shown, style);
-        x + shown.chars().count() as u16
+        let len = shown.chars().count() as u16;
+        let area = Rect::new(x, y, len, 1);
+        if shown.chars().all(|c| c == '│') {
+            graphite_rule(self.cx, area, style, true);
+        } else if shown.chars().all(|c| c == '─') {
+            graphite_rule(self.cx, area, style, false);
+        } else {
+            graphite_text(self.cx, area, &shown, style, self.size, false);
+        }
+        x + len
     }
 
     /// Writes `text` right-aligned so it ends at `right` (exclusive).
@@ -798,6 +1150,14 @@ impl Painter<'_, '_> {
             return;
         }
         self.cx.put_str(right - len, y, &shown, style);
+        graphite_text(
+            self.cx,
+            Rect::new(right - len, y, len, 1),
+            &shown,
+            style,
+            self.size,
+            true,
+        );
     }
 
     fn fill(&mut self, area: Rect, style: Style) {
@@ -806,15 +1166,8 @@ impl Painter<'_, '_> {
         }
     }
 
-    fn lane(
-        &mut self,
-        area: Rect,
-        history: &std::collections::VecDeque<ActivityRecord>,
-        now: u64,
-        window: u64,
-        bg: Color,
-    ) {
-        let bins = model::lane(history, now, window, self.lane_width(area.width));
+    fn lane(&mut self, area: Rect, seat: &Seat, now: u64, window: u64, bg: Color) {
+        let bins = model::seat_lane(seat, now, window, self.lane_width(area.width));
         self.lane_bins(area, &bins, bg, None);
     }
 
@@ -877,6 +1230,7 @@ pub fn render(
         palette,
         pixels,
         graph_style: ui.graph_style,
+        size: 0.5,
     };
     if tier == Tier::Tiny {
         draw_counts(
@@ -942,14 +1296,42 @@ pub fn render(
         draw_footer(&mut paint, area, ui, hosts, pixels_available);
     }
     if ui.help {
-        draw_help(&mut paint, area);
+        draw_help(&mut paint, area, &ui.keys);
     }
     if ui.command_palette {
-        draw_command_palette(&mut paint, area);
+        draw_command_palette(&mut paint, area, &ui.keys);
     }
     if let Some(prompt) = &ui.removal_prompt {
-        draw_removal_prompt(&mut paint, area, prompt);
+        draw_removal_prompt(&mut paint, area, prompt, &ui.keys);
     }
+}
+
+/// The header's state totals, in order. No agent shows only when a row has
+/// none, so a healthy fleet's header is unchanged.
+fn totals(hosts: &[Host]) -> impl Iterator<Item = (SeatState, usize)> {
+    SeatState::ALL
+        .into_iter()
+        .zip(counts(hosts))
+        .filter(|(state, count)| *state != SeatState::NoAgent || *count > 0)
+}
+
+/// A worded total as a chip: tinted with its state's marker when nonzero.
+fn total_chip(state: SeatState, count: usize) -> (String, Option<SeatState>) {
+    (
+        format!("{count} {}", state.word()),
+        (count > 0).then_some(state),
+    )
+}
+
+/// Columns the worded chips take, with one cell between them and the alarm mark.
+fn worded_width(hosts: &[Host]) -> u16 {
+    totals(hosts)
+        .map(|(state, count)| {
+            let (text, state) = total_chip(state, count);
+            badge_width(&badge(&text, state)) + 1
+        })
+        .sum::<u16>()
+        + 1
 }
 
 fn draw_counts(
@@ -960,25 +1342,23 @@ fn draw_counts(
     hosts: &[Host],
     words: bool,
 ) -> u16 {
-    let totals = counts(hosts);
     let mut x = x;
-    for (state, count) in SeatState::ALL.iter().zip(totals) {
-        // Shown only when a row has no agent, so a healthy fleet's header is unchanged.
-        if *state == SeatState::NoAgent && count == 0 {
+    for (state, count) in totals(hosts) {
+        if words {
+            let (text, tint) = total_chip(state, count);
+            let next = chip(paint.cx, x, y, limit, &text, tint);
+            if next == x {
+                break;
+            }
+            x = next + 1;
             continue;
         }
-        let color = paint.palette.state(*state);
-        let text = if words {
-            format!("{} {count} {}  ", state.glyph(), state.word())
-        } else {
-            format!("{}{count} ", state.glyph())
-        };
         let style = if count == 0 {
             fg(paint.palette.muted)
         } else {
-            fg(color)
+            fg(paint.palette.state(state))
         };
-        x = paint.text(x, y, limit, &text, style);
+        x = paint.text(x, y, limit, &format!("{}{count} ", state.glyph()), style);
     }
     if hosts.iter().any(|host| !host.connected()) {
         x = paint.text(x, y, limit, "!", bold(fg(paint.palette.waiting)));
@@ -991,6 +1371,7 @@ fn draw_header(paint: &mut Painter<'_, '_>, area: Rect, hosts: &[Host], ui: &Ui,
     let y = area.y;
     let mut x = area.x + 1;
     if tier != Tier::Small {
+        paint.size = 0.6;
         x = paint.text(
             x,
             y,
@@ -998,6 +1379,7 @@ fn draw_header(paint: &mut Painter<'_, '_>, area: Rect, hosts: &[Host], ui: &Ui,
             "Activity monitor",
             bold(fg(paint.palette.strong)),
         );
+        paint.size = 0.5;
         x += 3;
     }
     let mut notes = Vec::new();
@@ -1011,7 +1393,7 @@ fn draw_header(paint: &mut Painter<'_, '_>, area: Rect, hosts: &[Host], ui: &Ui,
     let note_width = note.chars().count() as u16;
     let reserve = if note.is_empty() { 0 } else { note_width + 3 };
     // Spell out the states when they fit next to any filter or sort note.
-    let worded = 4 * 14 + 2;
+    let worded = worded_width(hosts);
     let words = matches!(tier, Tier::Medium | Tier::Wide) && x + worded + reserve <= limit;
     let end = draw_counts(paint, x, y, limit.saturating_sub(reserve), hosts, words);
     if !note.is_empty() && end + 2 + note_width < limit {
@@ -1071,23 +1453,41 @@ fn draw_list(
     let overflow = rows.len() > ui.list_offset + height;
     let shown = if overflow { height - 1 } else { height };
     ui.list_lines = (area.y, shown);
-    let longest = hosts
-        .iter()
-        .flat_map(|host| host.seats.keys())
-        .map(|id| id.as_str().len())
-        .max()
-        .unwrap_or(8);
+    let widths = Widths {
+        name: hosts
+            .iter()
+            .flat_map(|host| host.seats.keys())
+            .map(|id| id.as_str().len())
+            .max()
+            .unwrap_or(8),
+        source: hosts
+            .iter()
+            .filter(|host| !host.seats.is_empty())
+            .map(|host| model::source_label(host).chars().count())
+            .max()
+            .unwrap_or(0),
+        flag: hosts
+            .iter()
+            .flat_map(|host| {
+                host.seats.values().filter_map(move |seat| {
+                    flag_chip(seat, model::is_stale(host, seat, clock.wall_ms))
+                })
+            })
+            .map(|(text, state)| badge_width(&badge(text, state)))
+            .max()
+            .unwrap_or(0),
+    };
     for (line, row) in rows.iter().skip(ui.list_offset).take(shown).enumerate() {
         let y = area.y + line as u16;
         match row {
-            Row::Host(index) => draw_host_row(paint, area, y, &hosts[*index], clock, tier, longest),
+            Row::Host(index) => draw_host_row(paint, area, y, &hosts[*index], clock, tier, widths),
             Row::Note(index) => draw_note(paint, area, y, &hosts[*index], ui.filter),
             Row::Seat(index, id) => {
                 let host = &hosts[*index];
                 if let Some(seat) = host.seats.get(id) {
                     let selected = ui.selected.as_ref() == Some(&(*index, id.clone()));
                     draw_seat_row(
-                        paint, area, y, host, id, seat, selected, ui.motion, clock, tier, longest,
+                        paint, area, y, host, id, seat, selected, ui.motion, clock, tier, widths,
                     );
                 }
             }
@@ -1106,21 +1506,38 @@ fn draw_list(
     }
 }
 
+/// Text widths that line columns up across every host's rows.
+#[derive(Clone, Copy)]
+struct Widths {
+    /// Longest seat name.
+    name: usize,
+    /// Longest source label.
+    source: usize,
+    /// Widest flag chip, or 0 when no row shows one.
+    flag: u16,
+}
+
 struct Columns {
     name: u16,
+    /// Where the seat's facts come from, in the layouts with room for it.
+    source: Option<u16>,
     kind: Option<u16>,
     age: u16,
     flag: Option<u16>,
     lane: Option<(u16, u16)>,
 }
 
-fn columns(area: Rect, tier: Tier, longest: usize) -> Columns {
+/// Source labels longer than this are cut so the event column keeps its place.
+const SOURCE_WIDTH: u16 = 12;
+
+fn columns(area: Rect, tier: Tier, widths: Widths) -> Columns {
     let left = area.x + 3;
     let right = area.x + area.width;
-    let name_width = (longest as u16).clamp(8, 24);
+    let name_width = (widths.name as u16).clamp(8, 24);
     match tier {
         Tier::Tiny | Tier::Small => Columns {
             name: left,
+            source: None,
             kind: None,
             age: right.saturating_sub(1),
             flag: None,
@@ -1131,6 +1548,7 @@ fn columns(area: Rect, tier: Tier, longest: usize) -> Columns {
             let kind = left + name_width + 2;
             Columns {
                 name: left,
+                source: None,
                 kind: Some(kind),
                 age: (kind + KIND_WIDTH as u16 + 5).min(right.saturating_sub(1)),
                 flag: None,
@@ -1138,13 +1556,21 @@ fn columns(area: Rect, tier: Tier, longest: usize) -> Columns {
             }
         }
         Tier::Medium | Tier::Wide => {
-            let kind = left + name_width + 2;
+            let source = left + name_width + 2;
+            let source_width = (widths.source as u16).min(SOURCE_WIDTH);
+            let kind = if source_width == 0 {
+                source
+            } else {
+                source + source_width + 2
+            };
             let age = kind + KIND_WIDTH as u16 + 5;
             let flag = age + 2;
-            let lane_x = flag + 6;
-            let lane = (right > lane_x + 8).then(|| (lane_x, right - lane_x - 1));
+            // The flag column fits its widest chip; plain words took five cells.
+            let lane_x = flag + widths.flag.max(5) + 1;
+            let lane = (right > lane_x + 6).then(|| (lane_x, right - lane_x - 1));
             Columns {
                 name: left,
+                source: (source_width > 0).then_some(source),
                 kind: Some(kind),
                 age,
                 flag: Some(flag),
@@ -1161,7 +1587,7 @@ fn draw_host_row(
     host: &Host,
     clock: Clock,
     tier: Tier,
-    longest: usize,
+    widths: Widths,
 ) {
     let palette = *paint.palette;
     let limit = area.x + area.width;
@@ -1229,7 +1655,7 @@ fn draw_host_row(
         x = paint.text(x + 2, y, limit, "catching up", fg(palette.muted));
     }
     // A lane of the host's combined activity, aligned with the seat lanes.
-    if let Some((lane_x, lane_w)) = columns(area, tier, longest).lane {
+    if let Some((lane_x, lane_w)) = columns(area, tier, widths).lane {
         if x + 2 <= lane_x && !host.seats.is_empty() {
             let width = paint.lane_width(lane_w);
             let mut total = vec![
@@ -1374,7 +1800,7 @@ fn draw_seat_row(
     motion: bool,
     clock: Clock,
     tier: Tier,
-    longest: usize,
+    widths: Widths,
 ) {
     let palette = *paint.palette;
     let limit = area.x + area.width;
@@ -1394,18 +1820,8 @@ fn draw_seat_row(
     };
     let base = Style::new().bg(bg);
     paint.fill(Rect::new(area.x, y, area.width, 1), base);
-    if selected {
-        paint.text(area.x, y, limit, "▌", base.fg(palette.focus));
-    }
     let state_color = palette.state(seat.state);
-    paint.text(
-        area.x + 1,
-        y,
-        limit,
-        &seat.state.glyph().to_string(),
-        base.fg(state_color),
-    );
-    let cols = columns(area, tier, longest);
+    let cols = columns(area, tier, widths);
     let name_color = if matches!(seat.state, SeatState::Stopped | SeatState::NoAgent) {
         palette.muted
     } else {
@@ -1417,16 +1833,53 @@ fn draw_seat_row(
         base.fg(name_color)
     };
     let name_limit = cols
-        .kind
-        .map_or(cols.age.saturating_sub(5), |kind| kind - 1);
-    paint.text(cols.name, y, name_limit, id.as_str(), name_style);
-    let latest = seat.latest();
+        .source
+        .or(cols.kind)
+        .map_or(cols.age.saturating_sub(5), |next| next - 1);
+    // The row's band, focus bar, state icon and name: one List row.
+    let band_end = cols
+        .lane
+        .map_or(limit, |(lane_x, _)| lane_x.saturating_sub(1));
+    let name = truncate(
+        id.as_str(),
+        usize::from(name_limit.saturating_sub(cols.name)),
+    );
+    List::new(VecSource::from_rows(vec![vec![name]]))
+        .style(name_style)
+        .highlight_style(
+            Style::new()
+                .bg(palette.selection)
+                .fg(palette.strong)
+                .with_attrs(Attrs::new().set_bold(true)),
+        )
+        .highlight_symbol("▌", Style::new().fg(palette.focus))
+        .icons(vec![(
+            seat.state.glyph().to_string(),
+            Style::new().fg(state_color),
+        )])
+        .selected(selected.then_some(0))
+        .render(Rect::new(area.x, y, band_end - area.x, 1), paint.cx);
+    if let (Some(source), Some(kind)) = (cols.source, cols.kind) {
+        paint.text(
+            source,
+            y,
+            kind - 1,
+            model::source_label(host),
+            base.fg(palette.muted),
+        );
+    }
     if let Some(kind) = cols.kind {
+        // The report the state comes from, never the daemon's snapshot or its
+        // runtime events: the column cannot contradict the row's mark.
+        let text = seat.last_report().map_or_else(
+            || "no events".to_owned(),
+            |record| model::label(&record.event.kind),
+        );
         paint.text(
             kind,
             y,
             kind + KIND_WIDTH as u16,
-            &model::label(&latest.event.kind),
+            &text,
             base.fg(palette.muted),
         );
     }
@@ -1437,27 +1890,13 @@ fn draw_seat_row(
         base.fg(palette.muted)
     };
     paint.right(cols.age + 1, y, 4, &age, age_style);
-    if let Some(flag) = cols.flag {
-        match seat.state {
-            SeatState::Idle | SeatState::Stuck | SeatState::Stopped | SeatState::NoAgent => {
-                paint.text(
-                    flag,
-                    y,
-                    flag + 5,
-                    seat.state.word(),
-                    base.fg(palette.state(seat.state)),
-                );
-            }
-            _ if stale => {
-                paint.text(flag, y, flag + 5, "stale", base.fg(palette.waiting));
-            }
-            _ => {}
-        }
+    if let (Some(flag), Some((text, state))) = (cols.flag, flag_chip(seat, stale)) {
+        chip(paint.cx, flag, y, flag + widths.flag, text, state);
     }
     if let Some((lane_x, lane_w)) = cols.lane {
         paint.lane(
             Rect::new(lane_x, y, lane_w, 1),
-            &seat.history,
+            seat,
             clock.wall_ms,
             LIST_LANE_WINDOW_MS,
             bg,
@@ -1478,6 +1917,7 @@ fn kind_glyph(kind: ActivityKind) -> (char, SeatState) {
         SessionStarted => ('○', SeatState::Waiting),
         MailSent => ('»', SeatState::Unknown),
         MailReceived => ('«', SeatState::Unknown),
+        RoomMessage => ('«', SeatState::Unknown),
     }
 }
 
@@ -1507,7 +1947,9 @@ fn draw_timeline(
     if full {
         x = paint.text(x, y, limit, "← ", fg(palette.muted));
     }
+    paint.size = 0.6;
     x = paint.text(x, y, limit, id.as_str(), bold(fg(palette.strong)));
+    paint.size = 0.5;
     x = paint.text(
         x + 1,
         y,
@@ -1516,25 +1958,13 @@ fn draw_timeline(
         fg(palette.muted),
     );
     let state = format!(
-        "{} {} for {}",
-        seat.state.glyph(),
+        "{} for {}",
         seat.state.word(),
         model::short_age(clock.wall_ms.saturating_sub(seat.state_since_ms))
     );
-    x = paint.text(x + 3, y, limit, &state, fg(palette.state(seat.state)));
-    if matches!(
-        seat.state,
-        SeatState::Idle | SeatState::Stuck | SeatState::Stopped | SeatState::NoAgent
-    ) {
-        paint.text(
-            x + 2,
-            y,
-            limit,
-            seat.state.word(),
-            fg(palette.state(seat.state)),
-        );
-    } else if model::is_stale(host, seat, clock.wall_ms) {
-        paint.text(x + 2, y, limit, "stale", fg(palette.waiting));
+    x = chip(paint.cx, x + 3, y, limit, &state, Some(seat.state));
+    if model::is_stale(host, seat, clock.wall_ms) {
+        chip(paint.cx, x + 1, y, limit, "stale", None);
     }
     y += 1;
     let left = area.x + u16::from(full);
@@ -1573,14 +2003,15 @@ fn draw_timeline(
     let lane_width = limit.saturating_sub(left + 1);
     if area.height >= 8 && y + 1 < bottom && lane_width >= 12 {
         y += u16::from(area.height >= 12);
+        let lane_rows = if area.height >= 16 { 3 } else { 1 };
         paint.lane(
-            Rect::new(left, y, lane_width, 1),
-            &seat.history,
+            Rect::new(left, y, lane_width, lane_rows),
+            seat,
             clock.wall_ms,
             DETAIL_LANE_WINDOW_MS,
             Color::Default,
         );
-        y += 1;
+        y += lane_rows;
         let axis = fg(palette.muted);
         paint.text(left, y, limit, "-10m", axis);
         paint.text(left + lane_width / 2 - 1, y, limit, "-5m", axis);
@@ -1786,12 +2217,11 @@ fn draw_details(
         fg(palette.muted),
     );
     let state = format!(
-        "{} {} for {}",
-        seat.state.glyph(),
+        "{} for {}",
         seat.state.word(),
         model::short_age(clock.wall_ms.saturating_sub(seat.state_since_ms))
     );
-    paint.text(x + 3, y, limit, &state, fg(palette.state(seat.state)));
+    chip(paint.cx, x + 3, y, limit, &state, Some(seat.state));
     y += 1;
 
     let groups = model::task_groups(seat);
@@ -1859,35 +2289,99 @@ fn draw_details(
                 .map(|activity| (None, Some(activity))),
         );
     }
+    ui.detail_keys = lines
+        .iter()
+        .map(|(_, activity)| activity.map(model::Activity::key))
+        .collect();
+    ui.detail_cursor = ui.detail_cursor.min(lines.len().saturating_sub(1));
+    if ui
+        .detail_keys
+        .get(ui.detail_cursor)
+        .is_some_and(Option::is_none)
+    {
+        // The cursor sat on a line that is now a heading: take the next activity.
+        if let Some(next) = ui.detail_keys.iter().position(Option::is_some) {
+            ui.detail_cursor = next;
+        }
+    }
     let height = usize::from(bottom - y);
     ui.page = height.saturating_sub(1).max(1);
-    ui.timeline_offset = ui.timeline_offset.min(lines.len().saturating_sub(height));
     let width = usize::from(limit.saturating_sub(area.x));
     let show_tool = width >= 48;
-    for (line, (group, activity)) in lines
+    // Rows each line takes: one, plus wrapped text for an expanded activity.
+    let rows_of: Vec<usize> = lines
         .iter()
-        .skip(ui.timeline_offset)
-        .take(height)
-        .enumerate()
-    {
-        let row_y = y + line as u16;
+        .map(|(_, activity)| match activity {
+            Some(activity) if ui.is_expanded(&activity.key()) => {
+                activity_text(activity, ui, area.x + 2, limit, show_tool)
+                    .len()
+                    .max(1)
+            }
+            _ => 1,
+        })
+        .collect();
+    ui.timeline_offset = ui.timeline_offset.min(lines.len().saturating_sub(1));
+    if ui.follow_cursor {
+        ui.follow_cursor = false;
+        let cursor = ui.detail_cursor;
+        let first_activity = ui.detail_keys.iter().position(Option::is_some);
+        if cursor < ui.timeline_offset {
+            ui.timeline_offset = cursor;
+        }
+        // On the first activity, show the heading above it too.
+        if first_activity == Some(cursor) {
+            ui.timeline_offset = 0;
+        }
+        // Scroll down until the whole cursor line fits.
+        while ui.timeline_offset < cursor
+            && rows_of[ui.timeline_offset..=cursor].iter().sum::<usize>() > height
+        {
+            ui.timeline_offset += 1;
+        }
+    }
+    let mut hits = Vec::new();
+    let mut row_y = y;
+    for (index, (group, activity)) in lines.iter().enumerate().skip(ui.timeline_offset) {
+        if row_y >= bottom {
+            break;
+        }
         if let Some(group) = group {
             draw_task_heading(paint, area.x, row_y, limit, group, clock);
+            hits.push(index);
+            row_y += 1;
             continue;
         }
         if let Some(activity) = activity {
+            let selected = index == ui.detail_cursor;
+            let used = if ui.is_expanded(&activity.key()) {
+                rows_of[index]
+            } else {
+                1
+            };
+            let shown = used.min(usize::from(bottom - row_y));
+            if selected {
+                paint.fill(
+                    Rect::new(area.x, row_y, limit - area.x, shown as u16),
+                    Style::new().bg(palette.selection),
+                );
+            }
             draw_activity(
                 paint,
                 area.x + 2,
                 row_y,
+                bottom,
                 limit,
                 activity,
                 ui,
                 clock,
                 show_tool,
+                used > 1 || ui.is_expanded(&activity.key()),
             );
+            hits.extend(std::iter::repeat_n(index, shown));
+            row_y += shown as u16;
         }
     }
+    ui.detail_hits = (y, hits);
 }
 
 fn draw_task_heading(
@@ -1921,46 +2415,32 @@ fn draw_task_heading(
     paint.text(x + 2, y, limit, &summary, fg(palette.muted));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_activity(
-    paint: &mut Painter<'_, '_>,
-    left: u16,
-    y: u16,
-    limit: u16,
+/// Where an activity line puts its parts, shared by drawing and by sizing an
+/// expanded line, so the timing column stays at the same place either way.
+struct ActivityLayout {
+    /// Left edge of the action/tool/target area.
+    target_x: u16,
+    tail: String,
+    tail_x: u16,
+    /// Room for the target on the first row, beside the timing column.
+    target_width: usize,
+    /// Room for each following row of an expanded target.
+    rest_width: usize,
+}
+
+fn activity_layout(
     activity: &model::Activity<'_>,
     ui: &Ui,
-    clock: Clock,
+    left: u16,
+    limit: u16,
     show_tool: bool,
-) {
+) -> ActivityLayout {
     use model::Outcome;
-    let palette = *paint.palette;
-    let age = model::short_age(clock.wall_ms.saturating_sub(activity.at_ms));
-    paint.right(left + 4, y, 4, &age, fg(palette.muted));
-    let mut x = left + 5;
-    let (glyph, color) = match activity.outcome {
-        Outcome::Succeeded => ('✓', palette.state(SeatState::Working)),
-        Outcome::Failed => ('✗', palette.failed),
-        Outcome::Running => ('…', palette.state(SeatState::Working)),
-        Outcome::NoResult => ('?', palette.muted),
-        Outcome::Note(_) => ('·', palette.muted),
-    };
-    paint.text(x, y, limit, &glyph.to_string(), fg(color));
-    x += 2;
-    let Some(action) = activity.action else {
-        if let Outcome::Note(text) = activity.outcome {
-            paint.text(x, y, limit, text, fg(palette.muted));
-        }
-        return;
-    };
-    paint.text(x, y, limit, action.word(), fg(palette.text));
+    let mut x = left + 5 + 2;
     x += 8;
     if show_tool {
-        if let Some(tool) = activity.tool {
-            paint.text(x, y, limit, &truncate(tool, 10), fg(palette.muted));
-        }
         x += 11;
     }
-    // The result sits at the right edge so durations line up.
     let result = match activity.outcome {
         Outcome::Running => "running".to_owned(),
         Outcome::NoResult => "no result".to_owned(),
@@ -1994,22 +2474,146 @@ fn draw_activity(
     };
     let tail_width = tail.chars().count() as u16;
     let tail_x = limit.saturating_sub(tail_width + 1).max(x);
-    let target_width = usize::from(tail_x.saturating_sub(x + 1));
-    if let Some(target) = activity.target {
-        paint.text(
-            x,
-            y,
-            limit,
-            &truncate(target, target_width),
-            fg(palette.text),
-        );
+    ActivityLayout {
+        target_x: x,
+        tail,
+        tail_x,
+        target_width: usize::from(tail_x.saturating_sub(x + 1)),
+        rest_width: usize::from(limit.saturating_sub(x + 1)),
     }
+}
+
+/// The target text of an expanded activity, wrapped to the rows it will use.
+/// The text is the same redacted string the collapsed line shortens.
+fn activity_text(
+    activity: &model::Activity<'_>,
+    ui: &Ui,
+    left: u16,
+    limit: u16,
+    show_tool: bool,
+) -> Vec<String> {
+    let layout = activity_layout(activity, ui, left, limit, show_tool);
+    wrap_rows(
+        activity.target.unwrap_or_default(),
+        layout.target_width,
+        layout.rest_width,
+    )
+}
+
+/// How many leading characters of `chars` fit in `budget` terminal cells. A
+/// character wider than the budget still goes alone, so wrapping always advances.
+fn chars_within(chars: &[char], budget: usize) -> usize {
+    let mut used = 0;
+    for (index, character) in chars.iter().enumerate() {
+        used += prismattyc_core::char_display_width(*character);
+        if used > budget {
+            return index.max(1);
+        }
+    }
+    chars.len()
+}
+
+/// Breaks `text` into rows: the first `first` cells wide, the rest `rest`,
+/// preferring to break after a space. Never loses a character, and no row is
+/// wider in terminal cells than its budget (one wide character excepted when
+/// the budget is a single cell).
+fn wrap_rows(text: &str, first: usize, rest: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut chars: Vec<char> = text.chars().collect();
+    let mut width = first;
+    if width == 0 {
+        // No room beside the timing column: the text starts on the next row.
+        rows.push(String::new());
+        width = rest;
+    }
+    let mut width_now = width.max(1);
+    while !chars.is_empty() {
+        let fit = chars_within(&chars, width_now);
+        if fit == chars.len() {
+            rows.push(chars.drain(..).collect());
+            break;
+        }
+        let mut cut = fit;
+        if let Some(space) = chars[..fit].iter().rposition(|c| *c == ' ') {
+            if space + 1 > fit / 2 {
+                cut = space + 1;
+            }
+        }
+        rows.push(chars.drain(..cut).collect());
+        width_now = rest.max(1);
+    }
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_activity(
+    paint: &mut Painter<'_, '_>,
+    left: u16,
+    y: u16,
+    bottom: u16,
+    limit: u16,
+    activity: &model::Activity<'_>,
+    ui: &Ui,
+    clock: Clock,
+    show_tool: bool,
+    expanded: bool,
+) {
+    use model::Outcome;
+    let palette = *paint.palette;
+    let age = model::short_age(clock.wall_ms.saturating_sub(activity.at_ms));
+    paint.right(left + 4, y, 4, &age, fg(palette.muted));
+    let mut x = left + 5;
+    let (glyph, color) = match activity.outcome {
+        Outcome::Succeeded => ('✓', palette.state(SeatState::Working)),
+        Outcome::Failed => ('✗', palette.failed),
+        Outcome::Running => ('…', palette.state(SeatState::Working)),
+        Outcome::NoResult => ('?', palette.muted),
+        Outcome::Note(_) => ('·', palette.muted),
+    };
+    paint.text(x, y, limit, &glyph.to_string(), fg(color));
+    x += 2;
+    let Some(action) = activity.action else {
+        if let Outcome::Note(text) = activity.outcome {
+            paint.text(x, y, limit, text, fg(palette.muted));
+        }
+        return;
+    };
+    paint.text(x, y, limit, action.word(), fg(palette.text));
+    x += 8;
+    if show_tool {
+        if let Some(tool) = activity.tool {
+            paint.text(x, y, limit, &truncate(tool, 10), fg(palette.muted));
+        }
+    }
+    // The result sits at the right edge so durations line up.
+    let layout = activity_layout(activity, ui, left, limit, show_tool);
     let tail_color = if activity.outcome == Outcome::Failed {
         palette.failed
     } else {
         palette.muted
     };
-    paint.text(tail_x, y, limit, &tail, fg(tail_color));
+    if expanded {
+        let rows = activity_text(activity, ui, left, limit, show_tool);
+        for (index, row) in rows.iter().enumerate() {
+            let row_y = y + index as u16;
+            if row_y >= bottom {
+                break;
+            }
+            paint.text(layout.target_x, row_y, limit, row, fg(palette.text));
+        }
+    } else if let Some(target) = activity.target {
+        paint.text(
+            layout.target_x,
+            y,
+            limit,
+            &truncate(target, layout.target_width),
+            fg(palette.text),
+        );
+    }
+    paint.text(layout.tail_x, y, limit, &layout.tail, fg(tail_color));
 }
 
 impl Palette {
@@ -2021,6 +2625,22 @@ impl Palette {
             rgb(0x8a929e)
         }
     }
+}
+
+/// The keycaps for a footer hint: the arrow pair is two keys, and so is
+/// each chord of a pair the user rebound.
+fn keycaps(key: &str) -> Vec<&str> {
+    if key == "↑↓" {
+        vec!["↑", "↓"]
+    } else {
+        key.split(' ').collect()
+    }
+}
+
+fn keycap_width(key: &str) -> u16 {
+    Kbd::new(&keycaps(key))
+        .measure(Size::new(u16::MAX, 1))
+        .width
 }
 
 fn draw_footer(
@@ -2037,45 +2657,57 @@ fn draw_footer(
         paint.text(area.x + 1, y, limit, notice, fg(paint.palette.focus));
         return;
     }
-    let hints: &[(&str, &str)] = match ui.screen {
-        _ if idle => &[("q", "quit")],
+    use crate::keys::Action as A;
+    type Hint = (&'static str, &'static str, &'static [A]);
+    let hints: &[Hint] = match ui.screen {
+        _ if idle => &[("q", "quit", &[A::Quit])],
         Screen::List => &[
-            ("x", "remove"),
-            ("X", "clear"),
-            (":", "commands"),
-            ("↑↓", "move"),
-            ("⏎", "timeline"),
-            ("d", "details"),
-            ("q", "quit"),
-            ("⇥", "host"),
-            ("f", "filter"),
-            ("?", "keys"),
-            ("R", "rescan"),
-            ("s", "sort"),
-            ("p", "pixels"),
-            ("i", "IDs"),
+            ("x", "remove", &[A::Remove]),
+            ("X", "clear", &[A::ClearStopped]),
+            (":", "commands", &[A::Palette]),
+            ("↑↓", "move", &[A::Up, A::Down]),
+            ("⏎", "timeline", &[A::Select]),
+            ("d", "details", &[A::Details]),
+            ("q", "quit", &[A::Quit]),
+            ("⇥", "host", &[A::NextHost]),
+            ("f", "filter", &[A::Filter]),
+            ("?", "keys", &[A::Help]),
+            ("R", "rescan", &[A::Rescan]),
+            ("s", "sort", &[A::Sort]),
+            ("p", "pixels", &[A::Pixels]),
+            ("i", "IDs", &[A::Ids]),
         ],
         Screen::Timeline => &[
-            ("↑↓", "scroll"),
-            ("esc", "back"),
-            ("i", "IDs"),
-            ("q", "quit"),
-            ("?", "keys"),
+            ("↑↓", "scroll", &[A::Up, A::Down]),
+            ("esc", "back", &[A::Back]),
+            ("i", "IDs", &[A::Ids]),
+            ("q", "quit", &[A::Quit]),
+            ("?", "keys", &[A::Help]),
         ],
         Screen::Details => &[
-            ("↑↓", "scroll"),
-            ("esc", "back"),
-            ("i", "IDs"),
-            ("q", "quit"),
-            ("?", "keys"),
+            ("↑↓", "select", &[A::Up, A::Down]),
+            ("⏎", "expand", &[A::Select]),
+            ("e", "all", &[A::ToggleAll]),
+            ("esc", "back", &[A::Back]),
+            ("i", "IDs", &[A::Ids]),
+            ("q", "quit", &[A::Quit]),
+            ("?", "keys", &[A::Help]),
         ],
     };
+    // A rebound action shows the user's chords; an unbound one has no hint.
+    let keys: Vec<Option<String>> = hints
+        .iter()
+        .map(|(builtin, _, actions)| ui.keys.label(builtin, actions, true, " "))
+        .collect();
     // Keep the most important hints that fit, then show them in a stable order.
     let mut budget = usize::from(area.width.saturating_sub(2));
     let mut keep = Vec::new();
-    for (index, (key, label)) in hints.iter().enumerate() {
-        let cost = key.chars().count() + label.len() + 3;
-        if *key == "p" && !pixels_available {
+    for (index, ((_, label, actions), key)) in hints.iter().zip(&keys).enumerate() {
+        let Some(key) = key else {
+            continue;
+        };
+        let cost = usize::from(keycap_width(key)) + label.chars().count() + 3;
+        if actions.contains(&A::Pixels) && !pixels_available {
             continue;
         }
         if cost > budget {
@@ -2088,37 +2720,117 @@ fn draw_footer(
         _ if idle => &[0],
         Screen::List => &[0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12, 8, 5],
         Screen::Timeline => &[0, 1, 2, 3, 4],
-        Screen::Details => &[0, 1, 2, 3],
+        Screen::Details => &[0, 1, 2, 3, 4, 5],
     };
     let mut x = area.x + 1;
     for index in order.iter().filter(|index| keep.contains(index)) {
-        let (key, label) = hints[*index];
-        x = paint.text(x, y, limit, key, fg(paint.palette.text));
-        x = paint.text(x + 1, y, limit, label, fg(paint.palette.muted));
+        let (_, label, _) = hints[*index];
+        let key = keys[*index].as_deref().unwrap_or_default();
+        let keys = keycaps(key);
+        let kbd = Kbd::new(&keys);
+        let width = keycap_width(key);
+        if x + width + 1 + label.chars().count() as u16 > limit {
+            break;
+        }
+        kbd.render(Rect::new(x, y, width, 1), paint.cx);
+        x = paint.text(x + width + 1, y, limit, label, fg(paint.palette.muted));
         x += 2;
     }
 }
 
-fn draw_help(paint: &mut Painter<'_, '_>, area: Rect) {
-    let lines = [
-        ("↑ ↓  j k", "move, or scroll the timeline or details"),
-        ("PgUp PgDn", "move by a page"),
-        ("g G", "first or last"),
-        ("Tab", "next host (Shift-Tab: previous)"),
-        ("Enter → l", "open the timeline"),
-        ("d", "open selected seat details"),
-        ("x / X / R", "remove / clear / rescan; no-agent rows hide"),
-        (":", "open monitor commands"),
-        ("i", "show or hide run and operation ids"),
-        ("Esc ← h", "back to the list"),
-        ("f", "filter: all, needs attention, working"),
-        ("s", "sort: name, most recent, state"),
-        ("p", "pixel lanes on or off, where supported"),
-        ("mouse", "click selects, again opens; wheel moves"),
-        ("q", "quit"),
+fn draw_help(paint: &mut Painter<'_, '_>, area: Rect, bound: &crate::keys::Bound) {
+    use crate::keys::Action as A;
+    // Keys, what they do, the actions behind them, and the description once
+    // the user rebinds them, when the built-in one names a key.
+    type Line = (
+        &'static str,
+        &'static str,
+        &'static [A],
+        Option<&'static str>,
+    );
+    let help: [Line; 15] = [
+        (
+            "↑ ↓  j k",
+            "move, or scroll the timeline or details",
+            &[A::Up, A::Down],
+            None,
+        ),
+        (
+            "PgUp PgDn",
+            "move by a page",
+            &[A::PageUp, A::PageDown],
+            None,
+        ),
+        ("g G", "first or last", &[A::First, A::Last], None),
+        (
+            "Tab",
+            "next host (Shift-Tab: previous)",
+            &[A::NextHost, A::PreviousHost],
+            Some("next or previous host"),
+        ),
+        (
+            "Enter → l",
+            "open the timeline",
+            &[A::Select, A::Open],
+            None,
+        ),
+        (
+            "d",
+            "open details (Enter, e expand lines)",
+            &[A::Details],
+            Some("open details"),
+        ),
+        (
+            "x / X / R",
+            "remove / clear / rescan; no-agent rows hide",
+            &[A::Remove, A::ClearStopped, A::Rescan],
+            None,
+        ),
+        (":", "open monitor commands", &[A::Palette], None),
+        ("i", "show or hide run and operation ids", &[A::Ids], None),
+        ("Esc ← h", "back to the list", &[A::Back], None),
+        (
+            "f",
+            "filter: all, needs attention, working",
+            &[A::Filter],
+            None,
+        ),
+        ("s", "sort: name, most recent, state", &[A::Sort], None),
+        (
+            "p",
+            "pixel lanes on or off, where supported",
+            &[A::Pixels],
+            None,
+        ),
+        (
+            "mouse",
+            "click selects, again opens; wheel moves",
+            &[],
+            None,
+        ),
+        ("q", "quit", &[A::Quit], None),
     ];
+    let lines: Vec<(String, &str)> = help
+        .iter()
+        .map(|(keys, action, actions, rebound)| {
+            let separator = if actions.len() == 3 { " / " } else { " " };
+            match bound.label(keys, actions, false, separator) {
+                Some(shown) if shown == *keys => (shown, *action),
+                Some(shown) => (shown, rebound.unwrap_or(action)),
+                None => ("none".to_owned(), rebound.unwrap_or(action)),
+            }
+        })
+        .collect();
     let palette = *paint.palette;
-    let width = 58.min(area.width.saturating_sub(2));
+    // The key column fits the longest keys and a space, so rebound chords
+    // are not cut; the built-in keys take 11 columns.
+    let column = lines
+        .iter()
+        .map(|(key, _)| key.chars().count() as u16 + 1)
+        .max()
+        .unwrap_or(0)
+        .clamp(11, 24);
+    let width = (47 + column).min(area.width.saturating_sub(2));
     let height = (lines.len() as u16 + 4).min(area.height.saturating_sub(1));
     if width < 20 || height < 5 {
         return;
@@ -2156,16 +2868,31 @@ fn draw_help(paint: &mut Painter<'_, '_>, area: Rect) {
     );
     for (index, (key, action)) in lines.iter().enumerate().take(usize::from(height - 4)) {
         let row = y + 3 + index as u16;
-        paint.text(x + 2, row, x + 13, key, surface.fg(palette.text));
-        paint.text(x + 14, row, limit - 1, action, surface.fg(palette.muted));
+        paint.text(x + 2, row, x + 2 + column, key, surface.fg(palette.text));
+        paint.text(
+            x + 3 + column,
+            row,
+            limit - 1,
+            action,
+            surface.fg(palette.muted),
+        );
     }
 }
 
-fn draw_command_palette(paint: &mut Painter<'_, '_>, area: Rect) {
+fn draw_command_palette(paint: &mut Painter<'_, '_>, area: Rect, bound: &crate::keys::Bound) {
+    use crate::keys::Action as A;
     let lines = [
-        ("1", "Remove selected stopped session"),
-        ("2", "Clear all stopped sessions"),
-    ];
+        ("1", "Remove selected stopped session", A::PaletteRemove),
+        ("2", "Clear all stopped sessions", A::PaletteClear),
+    ]
+    .map(|(key, action, name)| {
+        (
+            bound
+                .label(key, &[name], true, " ")
+                .unwrap_or_else(|| "-".to_owned()),
+            action,
+        )
+    });
     let palette = *paint.palette;
     let width = 48.min(area.width.saturating_sub(2));
     let height = 7.min(area.height.saturating_sub(1));
@@ -2210,13 +2937,39 @@ fn draw_command_palette(paint: &mut Painter<'_, '_>, area: Rect) {
     }
 }
 
-fn draw_removal_prompt(paint: &mut Painter<'_, '_>, area: Rect, prompt: &RemovalPrompt) {
+fn draw_removal_prompt(
+    paint: &mut Painter<'_, '_>,
+    area: Rect,
+    prompt: &RemovalPrompt,
+    bound: &crate::keys::Bound,
+) {
+    use crate::keys::Action as A;
+    // Enter / y confirm, Esc / n cancel, as the user binds them. Quit also
+    // cancels a prompt, so it stands in when back and deny are unbound.
+    let side = |builtin: &str, actions: &[A], word: &str| {
+        bound
+            .label(builtin, actions, true, " / ")
+            .map(|keys| format!("{keys} {word}"))
+    };
+    let answers = [
+        side("Enter / y", &[A::Select, A::Confirm], "confirm"),
+        side("Esc / n", &[A::Back, A::Deny], "cancel").or_else(|| side("q", &[A::Quit], "cancel")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    let answer = if answers.is_empty() {
+        "No key answers this prompt: rebind confirm or deny".to_owned()
+    } else {
+        answers.join("    ")
+    };
     let detail = match prompt {
         RemovalPrompt::One(_) => "Remove the down row and clean up its dead pmux session?",
         RemovalPrompt::All { tracked, untracked } => {
             return draw_prompt_box(
                 paint,
                 area,
+                &answer,
                 "Clear stopped sessions",
                 &format!(
                     "Clean up {} tracked session(s); hide {} old row(s). Live sessions are refused.",
@@ -2226,10 +2979,16 @@ fn draw_removal_prompt(paint: &mut Painter<'_, '_>, area: Rect, prompt: &Removal
             );
         }
     };
-    draw_prompt_box(paint, area, "Remove stopped session", detail);
+    draw_prompt_box(paint, area, &answer, "Remove stopped session", detail);
 }
 
-fn draw_prompt_box(paint: &mut Painter<'_, '_>, area: Rect, title: &str, detail: &str) {
+fn draw_prompt_box(
+    paint: &mut Painter<'_, '_>,
+    area: Rect,
+    answer: &str,
+    title: &str,
+    detail: &str,
+) {
     let width = 68.min(area.width.saturating_sub(2));
     if width < 24 {
         return;
@@ -2282,7 +3041,7 @@ fn draw_prompt_box(paint: &mut Painter<'_, '_>, area: Rect, title: &str, detail:
         x + 2,
         y + height - 2,
         limit,
-        "Enter / y confirm    Esc / n cancel",
+        answer,
         surface.fg(paint.palette.muted),
     );
 }
@@ -2294,11 +3053,21 @@ pub(crate) mod tests_support {
     use crate::model::tests::{page_in, record_run};
     use anyhow::Result;
     use lunatui_core::{ClusterTable, Grid};
+    use lunatui_term::{KeyCode, KeyEvent};
 
     pub const NOW: u64 = 1_000_000;
 
     pub fn press(monitor: &mut Monitor, code: KeyCode) -> bool {
-        monitor.event(&Event::Key(KeyEvent::press(code)))
+        send(monitor, KeyEvent::press(code))
+    }
+
+    /// Sends a key the way the host does: the default keymap names its
+    /// action, and a release never reaches the monitor.
+    pub fn send(monitor: &mut Monitor, key: KeyEvent) -> bool {
+        match crate::keys::tests_support::action(&key) {
+            Some(action) => monitor.key(action),
+            None => false,
+        }
     }
 
     /// Two hosts: mac with three seats in different states, windows disconnected with one.
@@ -2379,6 +3148,7 @@ mod tests {
     use crate::app::Monitor;
     use crate::model::tests::{page_in, record_run};
     use anyhow::Result;
+    use lunatui_term::{KeyCode, KeyEvent, KeyKind};
 
     /// Reviewed frames: each was checked against the design note before being pinned here.
     const FRAMES: &[(u16, u16, &str, &str)] = &[
@@ -2387,20 +3157,20 @@ mod tests {
             14,
             "",
             r#"
- Activity monitor   ● 2 working  ◆ 1 waiting  ○ 0 idle  ! 0 stuck  ✕ 1 failed  ■ 0 down  !
- mac  connected  3 seats  2 need you                         ▂         ▂    ▂     ▂    ▂   ▂     ▂▂
-▌✕ builder    test_failed         2m stale                   ▃▁▁▁▁▁▁▁▁▁▃▁▁▁▁▃▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
- ◆ reviewer   turn_finished      41s stale                                        ▃▁▁▁▁▁▁▁▁▃▁▁▁▁▁▁▁
- ● worker-a   command_started     4s                                                   ▃▁▁▁▁▁▁▁▁▁▃▃
- windows  retrying for 12s  1 seat  cached
- ● win-agent  tool_started       19s stale                                                     ▃▁▁▁
+ Activity monitor    ● 2 working   ◆ 1 waiting   0 idle   0 stuck   × 1 failed   0 down  !
+ mac  connected  3 seats  2 need you                                 ▂      ▂    ▂   ▂    ▂ ▂    ▂▂
+▌✕ builder    mac      test_failed         2m                        ▃▁▁▁▁▁▁▃▁▁▁▁▃▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+ ◆ reviewer   mac      turn_finished      41s                                        ▃▁▁▁▁▁▁▃▁▁▁▁▁▁
+ ● worker-a   mac      command_started     4s                                             ▃▁▁▁▁▁▁▃▃
+ windows  retrying for 12s  1 seat  cached                                                      ▂
+ ● win-agent  windows  tool_started       19s  stale                                            ▃▁▁
 
 
 
 
 
 
- x remove  X clear  : commands  ↑↓ move  ⏎ timeline  q quit  ⇥ host  ? keys  f filter  d details"#,
+  x  remove   X  clear   :  commands   ↑   ↓  move   ⏎  timeline   q  quit   ⇥  host   d  details"#,
         ),
         (
             60,
@@ -2418,7 +3188,7 @@ mod tests {
 
 
 
- x remove  X clear  : commands  ↑↓ move  ⏎ timeline"#,
+  x  remove   X  clear   :  commands   ↑   ↓  move"#,
         ),
         (
             30,
@@ -2432,20 +3202,22 @@ mod tests {
  ● worker-a                 4s
  windows  retrying for 12s
  ● win-agent               19s
- x remove  X clear"#,
+  x  remove   X  clear"#,
         ),
         (
             120,
             20,
             "j",
             r#"
- Activity monitor   ● 2 working  ◆ 1 waiting  ○ 0 idle  ! 0 stuck  ✕ 1 failed  ■ 0 down  !
- mac  connected  3 seats  2 need you             ▂  ▂▂ ▂ ▂▂ ▂ │ reviewer on mac   ◆ waiting for 41s  stale
- ✕ builder    test_failed         2m stale       ▃▁▁▃▃▁▁▁▁▁▁▁ │ 2 events  1 task  0 failures  last 41s ago
-▌◆ reviewer   turn_finished      41s stale             ▃▁▁▃▁▁ │
- ● worker-a   command_started     4s                     ▃▁▁▅ │                                              ▃▁▁▁▁▃▁▁▁
- windows  retrying for 12s  1 seat  cached                    │ -10m                      -5m                      now
- ● win-agent  tool_started       19s stale                 ▃▁ │
+ Activity monitor    ● 2 working   ◆ 1 waiting   0 idle   0 stuck   × 1 failed   0 down  !
+ mac  connected  3 seats  2 need you                    ▂▂▂▂▂ │ reviewer on mac    ◆ waiting for 41s
+ ✕ builder    mac      test_failed         2m           ▃▃▃▁▁ │ 2 events  1 task  0 failures  last 41s ago
+▌◆ reviewer   mac      turn_finished      41s             ▃▁▃ │
+ ● worker-a   mac      command_started     4s              ▃▅ │
+ windows  retrying for 12s  1 seat  cached                  ▂ │                                              ▁    ▁
+ ● win-agent  windows  tool_started       19s  stale        ▃ │                                              █▃▃▃▃█▃▃▃
+                                                              │ -10m                      -5m                      now
+                                                              │
                                                               │   41s +49s   ◆ turn_finished    hooks
                                                               │    1m        ● turn_started     hooks
                                                               │
@@ -2456,17 +3228,15 @@ mod tests {
                                                               │
                                                               │
                                                               │
-                                                              │
-                                                              │
- x remove  X clear  : commands  ↑↓ move  ⏎ timeline  q quit  ⇥ host  ? keys  R rescan  s sort  f filter  d details"#,
+  x  remove   X  clear   :  commands   ↑   ↓  move   ⏎  timeline   q  quit   ⇥  host   f  filter   d  details"#,
         ),
         (
             90,
             16,
             "jl",
             r#"
- Activity monitor   ● 2 working  ◆ 1 waiting  ○ 0 idle  ! 0 stuck  ✕ 1 failed  ■ 0 down  !
- ← reviewer on mac   ◆ waiting for 41s  stale
+ Activity monitor    ● 2 working   ◆ 1 waiting   0 idle   0 stuck   × 1 failed   0 down  !
+ ← reviewer on mac    ◆ waiting for 41s
  2 events  1 task  0 failures  last 41s ago
 
                                                                            ▃▁▁▁▁▁▁▃▁▁▁▁▁▁
@@ -2480,7 +3250,7 @@ mod tests {
 
 
 
- ↑↓ scroll  esc back  i IDs  q quit  ? keys"#,
+  ↑   ↓  scroll   esc  back   i  IDs   q  quit   ?  keys"#,
         ),
         (
             70,
@@ -2495,7 +3265,7 @@ mod tests {
  windo│ g G         first or last                              │
  ● win│ Tab         next host (Shift-Tab: previous)            │
       │ Enter → l   open the timeline                          │
-      │ d           open selected seat details                 │
+      │ d           open details (Enter, e expand lines)       │
       │ x / X / R   remove / clear / rescan; no-agent rows hide│
       │ :           open monitor commands                      │
       │ i           show or hide run and operation ids         │
@@ -2506,7 +3276,7 @@ mod tests {
       │ mouse       click selects, again opens; wheel moves    │
       │ q           quit                                       │
       ╰────────────────────────────────────────────────────────╯
- x remove  X clear  : commands  ↑↓ move  ⏎ timeline  d details"#,
+  x  remove   X  clear   :  commands   ↑   ↓  move   ⏎  timeline"#,
         ),
         (
             44,
@@ -2514,7 +3284,7 @@ mod tests {
             "l",
             r#"
  Activity monitor   ●2 ◆1 ○0 !0 ✕1 ■0 !
- ← builder on mac   ✕ failed for 2m  stale
+ ← builder on mac    × failed for 2m
  3 events  1 task  1 failure  last 2m ago
                              ▃▁▁▃▁▃▁▁▁▁▁▁▁▁
  -10m                -5m                now
@@ -2522,7 +3292,7 @@ mod tests {
     2m +30s   ✕ test_failed
     2m +50s   ▸ test_started
     3m        ● turn_started
- ↑↓ scroll  esc back  i IDs  q quit"#,
+  ↑   ↓  scroll   esc  back   i  IDs"#,
         ),
     ];
 
@@ -2568,7 +3338,8 @@ mod tests {
                 seat: seat.clone(),
                 session_id: 42,
                 state,
-                last_output_at_ms: None,
+                // Fresh output: a live agent seat with no events is working.
+                last_output_at_ms: Some(1_000),
                 harness: None,
                 model: None,
                 quota: None,
@@ -2578,6 +3349,51 @@ mod tests {
         monitor.hosts[0].apply(page, 0);
         monitor.ui.selected = Some((0, seat));
         monitor
+    }
+
+    #[test]
+    fn flags_and_footer_keys_are_lunatui_chips_and_keycaps_in_cells() -> Result<()> {
+        let mut monitor = fleet()?;
+        let (text, grid, _) = draw(&mut monitor, 100, 14);
+        let lines: Vec<&str> = text.lines().collect();
+        let style = |x: u16, y: u16| grid.get(x, y).unwrap().style();
+        // The stale flag is a subtle badge: bold, on its own surface, padded both sides.
+        let y = lines.iter().position(|l| l.contains("win-agent")).unwrap() as u16;
+        let x = column_of(lines[usize::from(y)], "stale");
+        assert!(style(x, y).attrs.bold());
+        assert_ne!(
+            style(x, y).bg,
+            style(x - 3, y).bg,
+            "the chip has its own surface"
+        );
+        assert_eq!(style(x - 1, y).bg, style(x, y).bg);
+        assert_eq!(style(x + 5, y).bg, style(x, y).bg);
+        // Footer keys sit on raised keycaps; their labels do not.
+        let footer = 13;
+        let q = column_of(lines[usize::from(footer)], "q  quit");
+        let cap = style(q, footer).bg;
+        assert_eq!(style(q - 1, footer).bg, cap);
+        assert_eq!(style(q + 1, footer).bg, cap);
+        assert_ne!(style(q + 3, footer).bg, cap, "the label is not on the cap");
+        Ok(())
+    }
+
+    #[test]
+    fn the_flag_column_fits_its_widest_chip_and_the_lane_follows_it() {
+        use prismattyc_core::activity::ActivitySessionState;
+
+        let mut monitor = session_monitor(ActivitySessionState::Idle);
+        let (text, ..) = draw(&mut monitor, 100, 8);
+        let row = line_of(&text, "stopped-seat");
+        // The widest chip in the column is shown whole, never cut short.
+        assert!(row.contains(" no agent "), "{row}");
+        let chip_end = column_of(row, " no agent ") + 10;
+        let lane = row
+            .char_indices()
+            .find(|(_, c)| *c == '⣀')
+            .map(|(byte, _)| row[..byte].chars().count() as u16)
+            .unwrap_or_else(|| panic!("no lane: {row}"));
+        assert!(lane > chip_end, "the lane starts after the chip: {row}");
     }
 
     #[test]
@@ -2669,6 +3485,42 @@ mod tests {
             rows(&monitor.hosts, &monitor.ui, 0).as_slice(),
             [Row::Host(0), Row::Seat(0, _)]
         ));
+    }
+
+    #[test]
+    fn the_removal_prompt_and_picker_keep_their_keys_and_ignore_the_rest() {
+        let ctrl_c = || {
+            KeyEvent::press(KeyCode::Char('c')).modifiers(lunatui_term::Modifiers::new().control())
+        };
+        // Every cancel key closes the prompt without removing anything; quit
+        // and Ctrl+C do not quit while it is open.
+        for cancel in [
+            KeyCode::Char('n'),
+            KeyCode::Char('N'),
+            KeyCode::Char('q'),
+            KeyCode::Esc,
+        ] {
+            let mut monitor = stopped_monitor();
+            press_char(&mut monitor, 'x');
+            assert!(!send(&mut monitor, ctrl_c()), "Ctrl+C waits for an answer");
+            assert!(monitor.ui.removal_prompt.is_some());
+            assert!(!press(&mut monitor, cancel), "{cancel:?} does not quit");
+            assert!(monitor.ui.removal_prompt.is_none(), "{cancel:?} cancels");
+            assert!(monitor.ui.take_cleanup_requests().is_empty());
+        }
+        // A shifted Y from a terminal that reports no Shift still confirms.
+        let mut monitor = stopped_monitor();
+        press_char(&mut monitor, 'x');
+        press_char(&mut monitor, 'Y');
+        assert_eq!(monitor.ui.take_cleanup_requests().len(), 1);
+        // The picker ignores Ctrl+C and closes on Esc.
+        let mut monitor = stopped_monitor();
+        press_char(&mut monitor, ':');
+        assert!(!send(&mut monitor, ctrl_c()));
+        assert!(monitor.ui.command_palette);
+        press(&mut monitor, KeyCode::Esc);
+        assert!(!monitor.ui.command_palette);
+        assert!(monitor.ui.removal_prompt.is_none());
     }
 
     #[test]
@@ -2882,11 +3734,12 @@ mod tests {
         let mut monitor = fleet()?;
         monitor.frame(80, 24, 0);
         let release = KeyEvent::press(KeyCode::Char('j')).kind(KeyKind::Release);
-        monitor.event(&Event::Key(release));
+        send(&mut monitor, release);
         assert_eq!(selected(&monitor), Some((0, "builder".into())));
-        monitor.event(&Event::Key(
+        send(
+            &mut monitor,
             KeyEvent::press(KeyCode::Char('q')).kind(KeyKind::Release),
-        ));
+        );
         press(&mut monitor, KeyCode::Char('?'));
         assert!(monitor.ui.help);
         assert!(
@@ -2919,9 +3772,9 @@ mod tests {
             "Tab skips the empty host"
         );
         let back = KeyEvent::press(KeyCode::Tab).modifiers(lunatui_term::Modifiers::new().shift());
-        monitor.event(&Event::Key(back.clone()));
+        send(&mut monitor, back.clone());
         assert_eq!(selected(&monitor), Some((0, "one".into())));
-        monitor.event(&Event::Key(back));
+        send(&mut monitor, back);
         assert_eq!(
             selected(&monitor),
             Some((2, "two".into())),
@@ -2966,6 +3819,128 @@ mod tests {
             .unwrap() as u16;
         assert!(!grid.get(x, other).unwrap().style().attrs.bold());
         Ok(())
+    }
+
+    /// A light theme whose colors appear in no built-in palette.
+    fn paper() -> Palette {
+        let mut ansi = [[0x80, 0x80, 0x80]; 16];
+        ansi[1] = [0xa0, 0x10, 0x20];
+        ansi[2] = [0x10, 0x70, 0x30];
+        ansi[3] = [0x90, 0x60, 0x00];
+        ansi[4] = [0x20, 0x40, 0xb0];
+        Palette::from_theme(false, [0x00, 0x00, 0x00], [0xff, 0xfe, 0xf0], &ansi)
+    }
+
+    #[test]
+    fn a_view_follows_the_host_theme_unless_dark_or_light_was_chosen() {
+        let mut ansi = [[0x80, 0x80, 0x80]; 16];
+        ansi[2] = [0x10, 0x70, 0x30];
+        let theme = HostTheme {
+            dark: false,
+            foreground: [0, 0, 0],
+            background: [0xff, 0xfe, 0xf0],
+            ansi: &ansi,
+        };
+        let auto = Choice::Auto {
+            dark_background: Some(true),
+        };
+        let followed = Palette::choose(auto, Some(theme));
+        assert_eq!(followed.ground, [0xff, 0xfe, 0xf0]);
+        assert_eq!(followed.working, Color::Rgb(0x10, 0x70, 0x30));
+        assert_eq!(Palette::choose(Choice::Dark, Some(theme)), Palette::DARK);
+        assert_eq!(Palette::choose(Choice::Light, Some(theme)), Palette::LIGHT);
+        assert_eq!(Palette::choose(auto, None), Palette::DARK);
+        let light_pane = Choice::Auto {
+            dark_background: Some(false),
+        };
+        assert_eq!(Palette::choose(light_pane, None), Palette::LIGHT);
+        let short = HostTheme {
+            ansi: &ansi[..8],
+            ..theme
+        };
+        assert_eq!(Palette::choose(auto, Some(short)), Palette::DARK);
+    }
+
+    #[test]
+    fn a_theme_palette_takes_the_themes_ground_text_accent_and_state_colors() {
+        let palette = paper();
+        assert!(!palette.dark);
+        assert_eq!(palette.ground, [0xff, 0xfe, 0xf0]);
+        assert_eq!(palette.text, Color::Rgb(0, 0, 0));
+        assert_eq!(
+            palette.state(SeatState::Working),
+            Color::Rgb(0x10, 0x70, 0x30)
+        );
+        assert_eq!(
+            palette.state(SeatState::Waiting),
+            Color::Rgb(0x90, 0x60, 0x00)
+        );
+        assert_eq!(
+            palette.state(SeatState::Failed),
+            Color::Rgb(0xa0, 0x10, 0x20)
+        );
+        assert_eq!(
+            palette.state(SeatState::Stuck),
+            Color::Rgb(0xa0, 0x10, 0x20)
+        );
+        assert_eq!(palette.focus, Color::Rgb(0x20, 0x40, 0xb0));
+        // Dim text is 72% of the way from the background to the text.
+        assert_eq!(palette.state(SeatState::Idle), Color::Rgb(71, 71, 67));
+        assert_eq!(palette.state(SeatState::Stopped), Color::Rgb(128, 127, 120));
+    }
+
+    #[test]
+    fn a_monitor_drawn_with_the_theme_uses_only_the_themes_colors() -> Result<()> {
+        let mut monitor = fleet()?;
+        monitor.palette = paper();
+        let (_, grid, _) = draw(&mut monitor, 100, 24);
+        let theme = paper();
+        let allowed = [
+            Color::Default,
+            Color::Rgb(0xff, 0xfe, 0xf0),
+            theme.text,
+            theme.strong,
+            theme.muted,
+            theme.hairline,
+            theme.selection,
+            theme.raised,
+            theme.focus,
+            theme.working,
+            theme.waiting,
+            theme.failed,
+            theme.stopped,
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for y in 0..grid.height() {
+            for x in 0..grid.width() {
+                let style = grid.get(x, y).unwrap().style();
+                for color in [style.fg, style.bg] {
+                    assert!(
+                        allowed.contains(&color) || is_theme_fade(&theme, color),
+                        "{color:?} at {x},{y} is not a theme color"
+                    );
+                    seen.insert(format!("{color:?}"));
+                }
+            }
+        }
+        assert!(seen.contains(&format!("{:?}", theme.working)));
+        assert!(seen.contains(&format!("{:?}", theme.text)));
+        Ok(())
+    }
+
+    /// A state color faded toward the theme's background.
+    fn is_theme_fade(theme: &Palette, color: Color) -> bool {
+        (0..=100).any(|step| {
+            [
+                theme.working,
+                theme.waiting,
+                theme.failed,
+                theme.stopped,
+                theme.muted,
+            ]
+            .into_iter()
+            .any(|state| blend(theme, state, step as f32 / 100.0) == color)
+        })
     }
 
     #[test]
@@ -3017,7 +3992,7 @@ mod tests {
         assert!(text.contains("older than the feed"));
         assert!(text.contains("mac  no activity feed"));
         let footer = text.lines().last().unwrap_or_default().trim();
-        assert_eq!(footer, "q quit", "nothing to move through yet");
+        assert_eq!(footer, "q  quit", "nothing to move through yet");
         assert!(!text.contains("Can't reach"));
         Ok(())
     }
@@ -3085,7 +4060,7 @@ mod tests {
         assert!(
             lines[0].contains("● 2 working")
                 && lines[0].contains("◆ 1 waiting")
-                && lines[0].contains("✕ 1 failed")
+                && lines[0].contains("× 1 failed")
         );
         let mac = lines
             .iter()
@@ -3104,7 +4079,7 @@ mod tests {
         assert!(lines[mac].contains("3 seats") && lines[mac].contains("2 need you"));
         assert!(lines[windows].contains("cached"));
         // The first seat is selected, and its timeline is beside the list.
-        assert!(lines[1].contains("builder on mac") && lines[1].contains("✕ failed for 2m"));
+        assert!(lines[1].contains("builder on mac") && lines[1].contains("× failed for 2m"));
         let timeline_row = text
             .lines()
             .filter(|line| line.contains("test_failed"))
@@ -3158,6 +4133,10 @@ mod tests {
                 exit_code,
                 operation_id: Some(format!("op-{}", record.sequence)),
                 model: None,
+                message_id: None,
+                room_id: None,
+                sender_id: None,
+                count: None,
             });
         }
         press(&mut monitor, KeyCode::End);
@@ -3230,13 +4209,83 @@ mod tests {
     }
 
     #[test]
+    fn long_sources_and_names_are_cut_before_the_event_column() -> Result<()> {
+        let mut monitor = Monitor::new(vec!["build-farm-west-2".into()], Palette::DARK, 0);
+        monitor.now_ms = NOW;
+        monitor.hosts[0].apply(
+            page_in(
+                "e1",
+                vec![crate::model::tests::record_at(
+                    "seat-with-a-name-longer-than-its-column",
+                    1,
+                    "command_started",
+                    NOW - 4_000,
+                )?],
+                None,
+            )?,
+            0,
+        );
+        let (text, ..) = draw(&mut monitor, 100, 8);
+        // The name stops at its 24-cell column and the source at 12, each with an
+        // ellipsis, so the event kind keeps its place.
+        let row = line_of(&text, "seat-with");
+        assert!(
+            row.contains("● seat-with-a-name-longer-… build-farm-w… command_started"),
+            "{row}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_seat_without_events_shows_its_state_and_no_snapshot_guess() -> Result<()> {
+        use prismattyc_core::activity::{ActivitySession, ActivitySessionState, ActivitySessions};
+
+        // pmuxd calls the pane stuck, and no hook ever reported a turn: the seat
+        // is idle. The event column must echo neither the snapshot's "working"
+        // nor pmux's own runtime "working" event.
+        let mut monitor = Monitor::new(vec!["mac".into()], Palette::DARK, 0);
+        monitor.now_ms = NOW;
+        let mut runtime =
+            crate::model::tests::record_at("quiet-agent", 1, "working", NOW - 13 * 60_000)?;
+        runtime.event.source = prismattyc_core::activity::ActivitySource::Runtime;
+        let mut page = page_in("e1", vec![runtime], None)?;
+        page.sessions = Some(ActivitySessions {
+            observed_at_ms: NOW,
+            seats: vec![ActivitySession {
+                seat: AgentId::new("quiet-agent")?,
+                session_id: 7,
+                state: ActivitySessionState::Stuck,
+                last_output_at_ms: Some(NOW - 12 * 60_000),
+                harness: None,
+                model: None,
+                quota: None,
+                project: None,
+            }],
+        });
+        monitor.hosts[0].apply(page, 0);
+        let (text, ..) = draw(&mut monitor, 100, 8);
+        let row = line_of(&text, "quiet-agent");
+        assert!(row.contains("○ quiet-agent"), "{row}");
+        assert!(row.contains("no events"), "{row}");
+        assert!(row.contains("12m  ○ idle"), "{row}");
+        assert!(!row.contains("working"), "{row}");
+        Ok(())
+    }
+
+    #[test]
     fn stale_ages_are_amber_and_fresh_ages_are_muted() -> Result<()> {
         let mut monitor = fleet()?;
         let (text, grid, _) = draw(&mut monitor, 80, 24);
+        // win-agent's host is retrying, so its row is stale.
+        let row = line_of(&text, "win-agent");
+        let y = text.lines().position(|line| line == row).unwrap() as u16;
+        let x = column_of(row, "19s");
+        assert_eq!(grid.get(x, y).unwrap().style().fg, Palette::DARK.waiting);
+        // reviewer waits quietly on a connected host: quiet, not stale.
         let row = line_of(&text, "reviewer");
         let y = text.lines().position(|line| line == row).unwrap() as u16;
         let x = column_of(row, "41s");
-        assert_eq!(grid.get(x, y).unwrap().style().fg, Palette::DARK.waiting);
+        assert_eq!(grid.get(x, y).unwrap().style().fg, Palette::DARK.muted);
         let row = line_of(&text, "worker-a");
         let y = text.lines().position(|line| line == row).unwrap() as u16;
         let x = column_of(row, "4s ");
@@ -3393,9 +4442,14 @@ mod tests {
         assert!(top.contains("seat-a"), "{top}");
         assert!(top.lines().all(|line| line.chars().count() <= 40), "{top}");
         assert_eq!(monitor.ui.timeline_offset, 0);
-        press(&mut monitor, KeyCode::Down);
+        // Down moves the selected line; once it passes the last visible row the
+        // list scrolls to keep it on screen.
+        for _ in 0..5 {
+            press(&mut monitor, KeyCode::Down);
+            draw(&mut monitor, 40, 9);
+        }
         let (scrolled, ..) = draw(&mut monitor, 40, 9);
-        assert_eq!(monitor.ui.timeline_offset, 1, "{scrolled}");
+        assert!(monitor.ui.timeline_offset >= 1, "{scrolled}");
         assert_ne!(top, scrolled, "scrolling must change the visible rows");
         assert!(
             top.contains("task-b") && !scrolled.contains("task-b  1"),
@@ -3403,8 +4457,10 @@ mod tests {
         );
         press_char(&mut monitor, 'g');
         let (back, ..) = draw(&mut monitor, 40, 9);
-        assert_eq!(monitor.ui.timeline_offset, 0);
-        assert_eq!(back, top);
+        // One row is free here, so the first activity itself stays on screen.
+        assert_eq!(monitor.ui.detail_cursor, 1, "{back}");
+        assert_eq!(monitor.ui.timeline_offset, 1, "{back}");
+        assert!(back.contains("tool"), "{back}");
         Ok(())
     }
 
@@ -3625,6 +4681,357 @@ mod tests {
         monitor.ui.help = true;
         let key =
             KeyEvent::press(KeyCode::Char('c')).modifiers(lunatui_term::Modifiers::new().control());
-        assert!(monitor.event(&Event::Key(key)));
+        assert!(send(&mut monitor, key));
+    }
+
+    #[test]
+    fn space_expands_a_details_line_like_enter() {
+        let mut monitor = long_command_seat().unwrap();
+        draw(&mut monitor, 60, 24);
+        let line = monitor.ui.detail_cursor;
+        let before = monitor.ui.flipped.clone();
+        press_char(&mut monitor, ' ');
+        assert_ne!(monitor.ui.flipped, before, "space toggles the line");
+        press(&mut monitor, KeyCode::Enter);
+        assert_eq!(monitor.ui.flipped, before, "enter toggles it back");
+        assert_eq!(monitor.ui.detail_cursor, line);
+    }
+
+    const LONG_COMMAND: &str = "run-checks --suite activity-monitor-plugin --reporter verbose --token [redacted] --out build/results/activity-monitor-plugin.json";
+
+    /// One seat with a command that is far wider than the pane, then a short one.
+    fn long_command_seat() -> Result<Monitor> {
+        use crate::model::tests::record_detail;
+        use serde_json::json;
+        let mut monitor = Monitor::new(vec!["mac".into()], Palette::DARK, 0);
+        monitor.now_ms = NOW;
+        let at = |seq, kind, ms, detail| {
+            record_detail("long-seat", seq, kind, NOW - ms, "run-ffffffff1", detail)
+        };
+        monitor.hosts[0].apply(
+            page_in(
+                "e1",
+                vec![
+                    at(
+                        1,
+                        "command_started",
+                        40_000,
+                        json!({"tool": "tool-run", "command": LONG_COMMAND, "task": "task-z", "operation_id": "op-long"}),
+                    )?,
+                    at(
+                        2,
+                        "command_failed",
+                        10_000,
+                        json!({"exit_code": 2, "duration_ms": 30_000, "operation_id": "op-long"}),
+                    )?,
+                    at(
+                        3,
+                        "command_started",
+                        6_000,
+                        json!({"tool": "tool-run", "command": "ls", "operation_id": "op-short"}),
+                    )?,
+                    at(
+                        4,
+                        "command_finished",
+                        5_000,
+                        json!({"duration_ms": 1_000, "operation_id": "op-short"}),
+                    )?,
+                ],
+                None,
+            )?,
+            0,
+        );
+        open_details(&mut monitor, "long-seat");
+        Ok(monitor)
+    }
+
+    /// The frame with all whitespace removed, to look for text that wrapped.
+    fn compact(text: &str) -> String {
+        // The timing column shares the first row with the start of the text.
+        text.replace("30s  exit 2", "").split_whitespace().collect()
+    }
+
+    /// The text of the rows below `heading`, with the leading columns removed.
+    fn rows_after(text: &str, heading: &str) -> Vec<String> {
+        text.lines()
+            .skip_while(|line| !line.contains(heading))
+            .skip(1)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn enter_expands_the_selected_line_in_place_and_again_collapses_it() -> Result<()> {
+        let mut monitor = long_command_seat()?;
+        let (collapsed, ..) = draw(&mut monitor, 60, 24);
+        assert!(!collapsed.contains("out build/results"), "{collapsed}");
+        assert!(
+            collapsed.contains('…'),
+            "the long command is cut: {collapsed}"
+        );
+        // The newest activity (the short `ls`) is selected first.
+        press(&mut monitor, KeyCode::Enter);
+        let (short_open, ..) = draw(&mut monitor, 60, 24);
+        assert_eq!(
+            rows_after(&short_open, "task-z").len(),
+            rows_after(&collapsed, "task-z").len()
+        );
+        // Down selects the long command; Enter wraps all of it onto more rows.
+        press(&mut monitor, KeyCode::Down);
+        press(&mut monitor, KeyCode::Enter);
+        let (open, ..) = draw(&mut monitor, 60, 24);
+        assert!(
+            compact(&open).contains(&compact(LONG_COMMAND)),
+            "the whole command is on screen:\n{open}"
+        );
+        assert!(open.contains("[redacted]"), "{open}");
+        assert!(!open.contains('…'), "nothing is cut when expanded:\n{open}");
+        press(&mut monitor, KeyCode::Enter);
+        let (closed, ..) = draw(&mut monitor, 60, 24);
+        assert_eq!(closed, collapsed, "collapsing restores the lines");
+        Ok(())
+    }
+
+    #[test]
+    fn an_expanded_line_keeps_its_timing_column_where_it_was() -> Result<()> {
+        let mut monitor = long_command_seat()?;
+        draw(&mut monitor, 60, 24);
+        press(&mut monitor, KeyCode::Down);
+        let (collapsed, ..) = draw(&mut monitor, 60, 24);
+        let duration = |text: &str| {
+            let line = line_of(text, "exit 2");
+            (column_of(line, "30s"), column_of(line, "exit 2"))
+        };
+        let before = duration(&collapsed);
+        press(&mut monitor, KeyCode::Enter);
+        let (open, ..) = draw(&mut monitor, 60, 24);
+        assert_eq!(duration(&open), before, "{open}");
+        assert!(
+            line_of(&open, "exit 2").contains("run-checks"),
+            "the timing stays on the first row of the line:\n{open}"
+        );
+        // Every wrapped row stays left of the timing column and inside the pane.
+        for line in open.lines() {
+            assert!(line.chars().count() <= 60, "{line}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn e_expands_every_line_and_collapses_them_all_again() -> Result<()> {
+        let mut monitor = long_command_seat()?;
+        let (collapsed, ..) = draw(&mut monitor, 60, 24);
+        press_char(&mut monitor, 'e');
+        let (all, ..) = draw(&mut monitor, 60, 24);
+        assert!(compact(&all).contains(&compact(LONG_COMMAND)), "{all}");
+        assert!(!all.contains('…'), "{all}");
+        // One line collapsed by hand is expanded again by e, then all close.
+        press(&mut monitor, KeyCode::Enter);
+        press_char(&mut monitor, 'e');
+        let (again, ..) = draw(&mut monitor, 60, 24);
+        assert_eq!(again, all);
+        press_char(&mut monitor, 'e');
+        let (none, ..) = draw(&mut monitor, 60, 24);
+        assert_eq!(none, collapsed);
+        Ok(())
+    }
+
+    #[test]
+    fn a_click_selects_and_toggles_the_line_under_it() -> Result<()> {
+        let mut monitor = long_command_seat()?;
+        let (text, ..) = draw(&mut monitor, 60, 24);
+        let row = text
+            .lines()
+            .position(|line| line.contains("exit 2"))
+            .expect("the long command row") as u16;
+        click(&mut monitor, MouseKind::Down(MouseButton::Left), row);
+        let (open, ..) = draw(&mut monitor, 60, 24);
+        assert!(compact(&open).contains(&compact(LONG_COMMAND)), "{open}");
+        // The same row now holds the first part of the same line; a click closes it.
+        click(&mut monitor, MouseKind::Down(MouseButton::Left), row);
+        let (closed, ..) = draw(&mut monitor, 60, 24);
+        assert_eq!(closed, text);
+        // A click on a heading does nothing.
+        let heading = text
+            .lines()
+            .position(|line| line.contains("task-z"))
+            .unwrap() as u16;
+        click(&mut monitor, MouseKind::Down(MouseButton::Left), heading);
+        let (same, ..) = draw(&mut monitor, 60, 24);
+        assert_eq!(same, text);
+        Ok(())
+    }
+
+    #[test]
+    fn the_expanded_text_is_exactly_the_text_the_collapsed_line_cuts() {
+        // The monitor shows the command it was given (pmux already redacted
+        // it); wrapping neither adds nor drops a character of it.
+        for width in [1, 7, 12, 40] {
+            let rows = wrap_rows(LONG_COMMAND, width, width + 3);
+            assert_eq!(rows.concat(), LONG_COMMAND, "width {width}");
+            assert!(rows[0].chars().count() <= width.max(1));
+            assert!(rows[1..].iter().all(|row| row.chars().count() <= width + 3));
+        }
+        // No room beside the timing column: the text starts on the next row.
+        let rows = wrap_rows("abc def", 0, 4);
+        assert_eq!(rows[0], "");
+        assert_eq!(rows[1..].concat(), "abc def");
+    }
+
+    #[test]
+    fn wide_characters_wrap_by_terminal_cells_not_by_character_count() {
+        use prismattyc_core::line_display_width;
+        // Each CJK character is two cells wide: four cells hold two of them.
+        let rows = wrap_rows("資料/output.txt", 4, 4);
+        assert_eq!(rows.concat(), "資料/output.txt");
+        assert_eq!(rows[0], "資料");
+        for (width, text) in [
+            (4, "資料/output.txt"),
+            (5, "日本語のファイル名.log"),
+            (3, "a資b料c"),
+        ] {
+            let rows = wrap_rows(text, width, width);
+            assert_eq!(rows.concat(), text, "width {width}");
+            assert!(
+                rows.iter().all(|row| line_display_width(row) <= width),
+                "width {width}: {rows:?}"
+            );
+        }
+        // A single wide character in a one-cell budget still advances.
+        assert_eq!(wrap_rows("資料", 1, 1), vec!["資", "料"]);
+    }
+
+    #[test]
+    fn the_selected_line_scrolls_into_view_when_expanded_lines_fill_the_pane() -> Result<()> {
+        let mut monitor = long_command_seat()?;
+        press_char(&mut monitor, 'e');
+        press(&mut monitor, KeyCode::Down);
+        let (text, ..) = draw(&mut monitor, 40, 12);
+        assert!(text.contains("exit 2"), "{text}");
+        press(&mut monitor, KeyCode::Up);
+        let (text, ..) = draw(&mut monitor, 40, 12);
+        assert!(text.contains(" ls"), "{text}");
+        Ok(())
+    }
+
+    /// The bindings the host reports: the manifest defaults with `changes`
+    /// rebound.
+    fn rebound(changes: &[(&str, &[&str])]) -> crate::keys::Bound {
+        crate::keys::Bound::new(
+            crate::keys::tests_support::defaults("main")
+                .into_iter()
+                .map(
+                    |(action, defaults)| match changes.iter().find(|(name, _)| *name == action) {
+                        Some((_, chords)) => (
+                            action,
+                            chords.iter().map(|chord| chord.to_string()).collect(),
+                            true,
+                        ),
+                        None => (action, defaults, false),
+                    },
+                ),
+        )
+    }
+
+    #[test]
+    fn a_host_reporting_the_default_keys_draws_the_built_in_hints() -> Result<()> {
+        let mut monitor = fleet()?;
+        monitor.ui.help = true;
+        let (built_in, ..) = draw(&mut monitor, 160, 30);
+        monitor.ui.keys = rebound(&[]);
+        let (reported, ..) = draw(&mut monitor, 160, 30);
+        assert_eq!(reported, built_in);
+        Ok(())
+    }
+
+    #[test]
+    fn rebinding_quit_to_z_shows_z_in_the_footer_and_the_keys_panel() -> Result<()> {
+        let mut monitor = fleet()?;
+        monitor.ui.keys = rebound(&[("quit", &["z"]), ("up", &["ctrl+p"])]);
+        let (text, ..) = draw(&mut monitor, 160, 30);
+        let footer = text.lines().last().unwrap_or_default();
+        assert!(
+            footer.contains("z  quit") && !footer.contains("q  quit"),
+            "{footer}"
+        );
+        assert!(footer.contains("ctrl+p   ↓  move"), "{footer}");
+        monitor.ui.help = true;
+        let (text, ..) = draw(&mut monitor, 160, 30);
+        let quit = text
+            .lines()
+            .find(|line| line.contains("│ z ") && line.contains(" quit "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            column_of(quit, "│ z") + 14,
+            column_of(quit, "quit"),
+            "{quit}"
+        );
+        let moves = text
+            .lines()
+            .find(|line| line.contains("move, or scroll"))
+            .unwrap();
+        assert!(moves.contains("ctrl+p ↓ j"), "{moves}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unbound_action_loses_its_footer_hint_and_reads_none_in_the_panel() -> Result<()> {
+        let mut monitor = fleet()?;
+        monitor.ui.keys = rebound(&[("help", &[]), ("next_host", &["ctrl+n"])]);
+        let (text, ..) = draw(&mut monitor, 160, 30);
+        let footer = text.lines().last().unwrap_or_default();
+        assert!(!footer.contains("keys"), "{footer}");
+        monitor.ui.help = true;
+        let (text, ..) = draw(&mut monitor, 160, 30);
+        assert!(text.contains("ctrl+n shift+⇥"), "{text}");
+        assert!(
+            text.contains("next or previous host") && !text.contains("Shift-Tab: previous"),
+            "a rebound line drops the description that names the old key"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_removal_prompt_names_the_keys_that_answer_it() -> Result<()> {
+        let mut monitor = stopped_monitor();
+        press_char(&mut monitor, 'x');
+        let (text, ..) = draw(&mut monitor, 120, 30);
+        assert!(
+            text.contains("Enter / y confirm    Esc / n cancel"),
+            "{text}"
+        );
+        monitor.ui.keys = rebound(&[("confirm", &["o"]), ("deny", &[])]);
+        let (text, ..) = draw(&mut monitor, 120, 30);
+        assert!(text.contains("⏎ / o confirm    esc cancel"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_prompt_with_its_answers_unbound_still_says_what_answers() -> Result<()> {
+        let mut monitor = stopped_monitor();
+        press_char(&mut monitor, 'x');
+        let unbound: &[(&str, &[&str])] = &[
+            ("select", &[]),
+            ("confirm", &[]),
+            ("back", &[]),
+            ("deny", &[]),
+        ];
+        monitor.ui.keys = rebound(unbound);
+        let (text, ..) = draw(&mut monitor, 120, 30);
+        assert!(
+            text.contains("q cancel"),
+            "quit still cancels a prompt: {text}"
+        );
+        assert!(!press_char(&mut monitor, 'q'), "and q does not quit");
+        assert!(monitor.ui.removal_prompt.is_none(), "q closed the prompt");
+
+        press_char(&mut monitor, 'x');
+        monitor.ui.keys = rebound(&[unbound, &[("quit", &[])]].concat());
+        let (text, ..) = draw(&mut monitor, 120, 30);
+        assert!(
+            text.contains("No key answers this prompt: rebind confirm or deny"),
+            "{text}"
+        );
+        Ok(())
     }
 }

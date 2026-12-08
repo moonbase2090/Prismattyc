@@ -23,7 +23,32 @@ pub struct Manifest {
     pub assets: Vec<String>,
     pub notices: Vec<String>,
     pub contributions: Vec<Contribution>,
+    /// Key actions a view or command offers (manifest version 2). The host
+    /// binds their default chords in the keymap context
+    /// `plugin.<id>.<contribution>`, where the user can rebind them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<KeyContribution>,
 }
+
+/// One key action a plug-in contribution offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyContribution {
+    /// The view or command the action belongs to.
+    pub contribution: String,
+    /// The action's name within that contribution.
+    pub action: String,
+    /// What the action does, shown wherever keys are listed.
+    pub description: String,
+    /// Default chords, in the keymap's chord syntax.
+    #[serde(default)]
+    pub default: Vec<String>,
+}
+
+/// The highest manifest version this core reads.
+pub const MANIFEST_VERSION: u16 = 2;
+/// The keymap capability a manifest with key actions requires.
+pub const KEYS_CAPABILITY: &str = "pmux:keys/actions";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -60,9 +85,78 @@ impl Manifest {
         Ok(manifest)
     }
 
+    fn validate_keys(&self) -> Result<()> {
+        if self.keys.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            self.manifest_version >= 2,
+            "key actions need manifest version 2"
+        );
+        ensure!(
+            self.keys.len() <= 128,
+            "plug-in key actions exceed their limit"
+        );
+        ensure!(
+            self.requires.contains_key(KEYS_CAPABILITY)
+                || self.optional.contains_key(KEYS_CAPABILITY),
+            "key actions require their capability"
+        );
+        let mut seen = BTreeSet::new();
+        for key in &self.keys {
+            ensure!(
+                self.contributions
+                    .iter()
+                    .any(|c| c.id() == key.contribution),
+                "key action names a contribution the plug-in does not have"
+            );
+            ensure!(
+                valid_id(&key.action, 64) && seen.insert((&key.contribution, &key.action)),
+                "invalid or duplicate key action"
+            );
+            ensure!(
+                !key.description.is_empty()
+                    && key.description.len() <= 200
+                    && !key.description.chars().any(char::is_control),
+                "invalid key action description"
+            );
+            ensure!(
+                key.default.len() <= 8,
+                "key action has too many default chords"
+            );
+            for chord in &key.default {
+                let parsed = prismattyc_keys::Chord::parse_any(chord)
+                    .map_err(|e| anyhow::anyhow!("invalid default chord {chord:?}: {e}"))?;
+                ensure!(
+                    !parsed.is_mouse(),
+                    "key action default {chord:?} is a mouse button"
+                );
+            }
+        }
+        // Each view's defaults must bind as the keymap would: two actions one
+        // key press could match would leave the view with no actions.
+        let contributions: BTreeSet<&str> = self
+            .keys
+            .iter()
+            .map(|key| key.contribution.as_str())
+            .collect();
+        for contribution in contributions {
+            let actions: Vec<(String, Vec<String>)> = self
+                .keys
+                .iter()
+                .filter(|key| key.contribution == contribution)
+                .map(|key| (key.action.clone(), key.default.clone()))
+                .collect();
+            let context = prismattyc_keys::plugin_context(&self.id, contribution);
+            prismattyc_keys::plugin_bindings(None, &context, &actions)
+                .map_err(|e| anyhow::anyhow!("key action defaults clash: {e}"))?;
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.manifest_version == 1,
+            (1..=MANIFEST_VERSION).contains(&self.manifest_version),
             "unsupported plug-in manifest version"
         );
         validate_plugin_id(&self.id)?;
@@ -162,7 +256,21 @@ impl Manifest {
                 );
             }
         }
+        self.validate_keys()?;
         Ok(())
+    }
+
+    /// The local permissions its required capabilities need: what to
+    /// pre-select when nothing has been granted yet.
+    pub fn required_grants(&self) -> Vec<String> {
+        [
+            ("pmux:activity/read", "activity.read:local"),
+            ("pmux:activity/manage", "activity.manage:local"),
+        ]
+        .into_iter()
+        .filter(|(capability, _)| self.requires.contains_key(*capability))
+        .map(|(_, grant)| grant.to_owned())
+        .collect()
     }
 
     pub fn compatibility(&self) -> Result<()> {
@@ -266,6 +374,120 @@ kind = "view"
 id = "main"
 title = "Example"
 "#
+    }
+
+    /// A version 2 manifest whose view offers two key actions.
+    fn with_keys() -> String {
+        source()
+            .replace("manifest_version = 1", "manifest_version = 2")
+            .replace(
+                "\"pmux:view/frame\" = \"^2\"",
+                "\"pmux:view/frame\" = \"^2\"\n\"pmux:keys/actions\" = \"^1\"",
+            )
+            + r#"
+[[keys]]
+contribution = "main"
+action = "refresh"
+description = "Reload the list"
+default = ["r", "f5"]
+[[keys]]
+contribution = "main"
+action = "remove"
+description = "Remove the selected session"
+"#
+    }
+
+    #[test]
+    fn version_two_manifests_declare_key_actions_and_version_one_still_loads() {
+        let manifest = Manifest::parse(with_keys().as_bytes()).unwrap();
+        assert_eq!(manifest.keys.len(), 2);
+        assert_eq!(manifest.keys[0].default, ["r", "f5"]);
+        assert!(
+            manifest.keys[1].default.is_empty(),
+            "no default chord is fine"
+        );
+        // A version 1 manifest loads as before, and serializes without keys.
+        let old = Manifest::parse(source().as_bytes()).unwrap();
+        assert!(old.keys.is_empty());
+        assert!(!toml::to_string(&old).unwrap().contains("keys"));
+
+        let refused = |text: String| Manifest::parse(text.as_bytes()).unwrap_err().to_string();
+        let keys = with_keys();
+        // Key actions need version 2 and their capability.
+        assert!(
+            refused(keys.replace("manifest_version = 2", "manifest_version = 1"))
+                .contains("version 2")
+        );
+        assert!(refused(keys.replace("\"pmux:keys/actions\" = \"^1\"", "")).contains("capability"));
+        assert!(
+            refused(keys.replace("manifest_version = 2", "manifest_version = 3"))
+                .contains("unsupported")
+        );
+        // Each names a real contribution, once, with a valid name, text and chords.
+        assert!(
+            refused(keys.replacen("contribution = \"main\"", "contribution = \"other\"", 1))
+                .contains("contribution")
+        );
+        assert!(
+            refused(keys.replace("action = \"remove\"", "action = \"refresh\""))
+                .contains("duplicate")
+        );
+        assert!(
+            refused(keys.replace("action = \"refresh\"", "action = \"Refresh!\""))
+                .contains("key action")
+        );
+        assert!(
+            refused(keys.replace("description = \"Reload the list\"", "description = \"\""))
+                .contains("description")
+        );
+        assert!(refused(keys.replace("[\"r\", \"f5\"]", "[\"ctrl+nowhere\"]")).contains("chord"));
+        assert!(refused(keys.replace("[\"r\", \"f5\"]", "[\"ctrl+click\"]")).contains("mouse"));
+        assert!(
+            refused(keys.replace("default = [\"r\", \"f5\"]", "default = [\"r\"]\nextra = 1"))
+                .contains("unknown field")
+        );
+    }
+
+    #[test]
+    fn key_actions_whose_defaults_collide_are_refused_at_validation() {
+        // Two actions of one view on the same default key would leave the
+        // view with no actions at run time, so the manifest is refused.
+        let colliding = with_keys().replace(
+            "description = \"Remove the selected session\"",
+            "description = \"Remove the selected session\"\ndefault = [\"r\"]",
+        );
+        let error = Manifest::parse(colliding.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("same key"), "{error}");
+        // Without the collision the manifest loads.
+        let other_view = colliding.replace("default = [\"r\", \"f5\"]", "default = [\"f5\"]");
+        assert!(Manifest::parse(other_view.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn required_capabilities_name_the_permissions_to_preselect() {
+        let mut manifest = Manifest::parse(source().as_bytes()).unwrap();
+        assert!(
+            manifest.required_grants().is_empty(),
+            "a view needs no activity permission"
+        );
+        manifest
+            .requires
+            .insert("pmux:activity/read".into(), "^1".into());
+        manifest
+            .requires
+            .insert("pmux:activity/manage".into(), "^1".into());
+        assert_eq!(
+            manifest.required_grants(),
+            vec!["activity.read:local", "activity.manage:local"]
+        );
+        // An optional capability is offered, not pre-selected.
+        manifest.requires.remove("pmux:activity/manage");
+        manifest
+            .optional
+            .insert("pmux:activity/manage".into(), "^1".into());
+        assert_eq!(manifest.required_grants(), vec!["activity.read:local"]);
     }
 
     #[test]

@@ -47,10 +47,12 @@ pub(super) struct Prompt {
 }
 
 fn suggested(space: &str) -> String {
-    let output = pmux_command()
-        .args(["session", "suggest", "--space", space])
-        .stdin(std::process::Stdio::null())
-        .output();
+    let output = prismattyc_process::spawn(
+        pmux_capture_command()
+            .args(["session", "suggest", "--space", space])
+            .stdin(std::process::Stdio::null()),
+    )
+    .and_then(std::process::Child::wait_with_output);
     if let Ok(output) = output {
         if output.status.success() {
             let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -222,10 +224,12 @@ pub(super) fn rename_space(host: &mut HostState, name: String) {
 }
 
 fn run(args: &[&str]) -> Result<String> {
-    let output = pmux_command()
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()?;
+    let output = prismattyc_process::spawn(
+        pmux_capture_command()
+            .args(args)
+            .stdin(std::process::Stdio::null()),
+    )
+    .and_then(std::process::Child::wait_with_output)?;
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -237,7 +241,19 @@ fn spawn_standalone(
     axis: Option<prismattyc_mux::Axis>,
     name: &str,
 ) -> Result<()> {
-    run(&["new", "--no-attach", name])?;
+    spawn_standalone_in(host, axis, name, None)
+}
+
+fn spawn_standalone_in(
+    host: &mut HostState,
+    axis: Option<prismattyc_mux::Axis>,
+    name: &str,
+    cwd: Option<&std::path::Path>,
+) -> Result<()> {
+    match cwd.and_then(std::path::Path::to_str) {
+        Some(cwd) => run(&["new", "--no-attach", "--cwd", cwd, name])?,
+        None => run(&["new", "--no-attach", name])?,
+    };
     let snapshot =
         attach_log::live_snapshot().context("session created; daemon snapshot unavailable")?;
     let session = snapshot
@@ -299,26 +315,40 @@ fn apply(host: &mut HostState, target: &Target, name: &str) -> Result<()> {
     }
     match target {
         Target::Pane { axis } => {
-            if host.space_rail.current.is_some() {
-                spawn_owned_space_pane(host, *axis, Some(name))?;
+            // A split docks an overlay first. Drop the saved slot even when
+            // the spawn fails afterwards, or a later open floats another pane.
+            let prior_slot = axis
+                .is_some()
+                .then(|| host.mux.floated_window_slot())
+                .flatten();
+            let spawned = if host.space_rail.current.is_some() {
+                spawn_owned_space_pane(host, *axis, Some(name))
             } else {
-                spawn_standalone(host, *axis, name)?;
-            }
+                spawn_standalone(host, *axis, name)
+            };
+            super::persist_docked_float(host, prior_slot);
+            spawned?;
         }
         Target::Layout { count, quadrants } => {
-            let axis = Some(prismattyc_mux::Axis::Horizontal);
-            if host.space_rail.current.is_some() {
-                spawn_owned_space_pane(host, axis, Some(name))?;
-            } else {
-                spawn_standalone(host, axis, name)?;
-            }
-            if host.mux.active_pane_count() >= *count {
-                if *quadrants {
-                    host.mux.ensure_even_quadrants("/bin/sh", &[])?;
+            let prior_slot = host.mux.floated_window_slot();
+            let tiled = (|| -> Result<()> {
+                let axis = Some(prismattyc_mux::Axis::Horizontal);
+                if host.space_rail.current.is_some() {
+                    spawn_owned_space_pane(host, axis, Some(name))?;
                 } else {
-                    host.mux.ensure_even_columns("/bin/sh", &[], *count)?;
+                    spawn_standalone(host, axis, name)?;
                 }
-            }
+                if host.mux.active_pane_count() >= *count {
+                    if *quadrants {
+                        host.mux.ensure_even_quadrants("/bin/sh", &[])?;
+                    } else {
+                        host.mux.ensure_even_columns("/bin/sh", &[], *count)?;
+                    }
+                }
+                Ok(())
+            })();
+            super::persist_docked_float(host, prior_slot);
+            tiled?;
         }
         Target::Add { space } => {
             run(&["space", "add", space, "--name", name])?;
@@ -386,6 +416,56 @@ fn apply(host: &mut HostState, target: &Target, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Open a terminal in `cwd` as a new tab (`axis` is `None`) or a split, the
+/// way a new pane opens but without asking for a name. Without a running
+/// pmux server, or with blank session naming, it is a blank terminal;
+/// otherwise a named session in the current Space, or on its own.
+pub(super) fn create_in(
+    host: &mut HostState,
+    axis: Option<prismattyc_mux::Axis>,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    let blank = host.server != super::server_state::ServerState::Running
+        || config::load(&config::config_path())
+            .unwrap_or_default()
+            .session_naming
+            .map(crate::config::SessionNaming::as_str)
+            == Some("blank");
+    let prior_slot = axis
+        .is_some()
+        .then(|| host.mux.floated_window_slot())
+        .flatten();
+    let spawned = (|| -> Result<()> {
+        if blank {
+            let command = prismattyc_mux::platform::default_shell_command();
+            let pane = if let Some(axis) = axis {
+                host.mux
+                    .split_focused_in(&command[0], &command[1..], axis, 0.5, Some(cwd))?
+            } else {
+                host.mux.new_tab_in(&command[0], &command[1..], Some(cwd))?;
+                let title = cwd
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Terminal");
+                host.mux.rename_window(host.mux.active_window(), title)?;
+                host.mux.focused_id()
+            };
+            host.mux.retain_local_terminal(pane);
+            return Ok(());
+        }
+        let name = suggested(host.space_rail.current.as_deref().unwrap_or("session"));
+        if host.space_rail.current.is_some() {
+            spawn_owned_space_pane_in(host, axis, Some(&name), Some(cwd))
+        } else {
+            spawn_standalone_in(host, axis, &name, Some(cwd))
+        }
+    })();
+    super::persist_docked_float(host, prior_slot);
+    spawned?;
+    finish_arrangement(host);
+    Ok(())
+}
+
 fn finish_arrangement(host: &mut HostState) {
     mark_layout_dirty(host);
     App::refit_geom(host, host.window.inner_size(), Some("new terminal"));
@@ -401,27 +481,36 @@ fn apply_blank(host: &mut HostState, target: &Target) -> Result<()> {
         Target::Layout { .. } => Some(prismattyc_mux::Axis::Horizontal),
         _ => bail!("blank terminals are available for new panes and tabs"),
     };
+    let prior_slot = axis
+        .is_some()
+        .then(|| host.mux.floated_window_slot())
+        .flatten();
     let command = prismattyc_mux::platform::default_shell_command();
     let shell = command[0].clone();
     let args = command[1..].to_vec();
-    let pane = if let Some(axis) = axis {
-        host.mux.split_focused(&shell, &args, axis, 0.5)?
-    } else {
-        host.mux.new_tab(&shell, &args)?;
-        host.mux
-            .rename_window(host.mux.active_window(), "Terminal")?;
-        host.mux.focused_id()
-    };
-    host.mux.retain_local_terminal(pane);
-    if let Target::Layout { count, quadrants } = target {
-        if host.mux.active_pane_count() >= *count {
-            if *quadrants {
-                host.mux.ensure_even_quadrants(&shell, &args)?;
-            } else {
-                host.mux.ensure_even_columns(&shell, &args, *count)?;
+    let spawned = (|| -> Result<()> {
+        let pane = if let Some(axis) = axis {
+            host.mux.split_focused(&shell, &args, axis, 0.5)?
+        } else {
+            host.mux.new_tab(&shell, &args)?;
+            host.mux
+                .rename_window(host.mux.active_window(), "Terminal")?;
+            host.mux.focused_id()
+        };
+        host.mux.retain_local_terminal(pane);
+        if let Target::Layout { count, quadrants } = target {
+            if host.mux.active_pane_count() >= *count {
+                if *quadrants {
+                    host.mux.ensure_even_quadrants(&shell, &args)?;
+                } else {
+                    host.mux.ensure_even_columns(&shell, &args, *count)?;
+                }
             }
         }
-    }
+        Ok(())
+    })();
+    super::persist_docked_float(host, prior_slot);
+    spawned?;
     finish_arrangement(host);
     Ok(())
 }
@@ -492,53 +581,77 @@ fn finish_choice(host: &mut HostState, accept: bool, blank: bool) {
     host.window.request_redraw();
 }
 
+/// Handle a key under the default keymap (Linux window tests).
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn dispatch_key(host: &mut HostState, key: &Key, repeat: bool) {
-    if repeat && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
+    use crate::keybind::{default_overlay_action, Context};
+    let overlay = default_overlay_action(Context::Prompt, key, host.modifiers)
+        .or_else(|| default_overlay_action(Context::Text, key, host.modifiers));
+    dispatch_resolved(host, key, overlay, repeat);
+}
+
+/// Handle a key in the session name prompt. `overlay` is the prompt or
+/// text-field context's action for it; other keys edit the name. A held
+/// submit or cancel key does nothing.
+pub(super) fn dispatch_resolved(
+    host: &mut HostState,
+    key: &Key,
+    overlay: Option<&str>,
+    repeat: bool,
+) {
+    if repeat && matches!(overlay, Some("submit" | "cancel")) {
         return;
     }
-    if matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("v"))
-        && (host.modifiers.control_key() || host.modifiers.super_key())
-    {
-        if host.clipboard.is_none() {
-            host.clipboard = arboard::Clipboard::new().ok();
-        }
-        if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
-            let prompt = host.session_prompt.as_mut().unwrap();
-            for ch in text.trim().chars() {
-                apply_rename_stroke(
-                    &mut prompt.buffer,
-                    &mut prompt.selected,
-                    RenameStroke::Insert(ch),
-                );
+    match overlay {
+        Some("paste") => {
+            if host.clipboard.is_none() {
+                host.clipboard = crate::clipboard_open::open().ok();
             }
-            prompt.error = None;
+            if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                let prompt = host.session_prompt.as_mut().unwrap();
+                for ch in text.trim().chars() {
+                    apply_rename_stroke(
+                        &mut prompt.buffer,
+                        &mut prompt.selected,
+                        RenameStroke::Insert(ch),
+                    );
+                }
+                prompt.error = None;
+            }
         }
-        host.dirty = true;
-        host.window.request_redraw();
-        return;
-    }
-    match key {
-        Key::Named(NamedKey::Enter) => {
+        Some("submit") => {
             let index = host.session_prompt.as_ref().map_or(0, |p| p.button);
             activate(host, index);
         }
-        Key::Named(NamedKey::Tab | NamedKey::ArrowUp | NamedKey::ArrowDown) => {
+        Some(step @ ("next_button" | "prev_button")) => {
             if let Some(prompt) = host.session_prompt.as_mut() {
                 let count = button_count(prompt);
-                let backwards = matches!(key, Key::Named(NamedKey::ArrowUp))
-                    || (matches!(key, Key::Named(NamedKey::Tab)) && host.modifiers.shift_key());
-                prompt.button = (prompt.button + if backwards { count - 1 } else { 1 }) % count;
+                let back = step == "prev_button";
+                prompt.button = (prompt.button + if back { count - 1 } else { 1 }) % count;
             }
         }
-        Key::Named(NamedKey::Escape) => finish(host, false),
+        Some("cancel") => finish(host, false),
+        Some("select_all") => {
+            if let Some(prompt) = host.session_prompt.as_mut() {
+                prompt.selected = true;
+                prompt.error = None;
+            }
+        }
+        Some("delete_back") => {
+            if let Some(prompt) = host.session_prompt.as_mut() {
+                apply_rename_stroke(
+                    &mut prompt.buffer,
+                    &mut prompt.selected,
+                    RenameStroke::Backspace,
+                );
+                prompt.error = None;
+            }
+        }
         _ => {
             if let Some(prompt) = host.session_prompt.as_mut() {
+                let command = host.modifiers.control_key() || host.modifiers.super_key();
                 if let Key::Character(text) = key {
-                    if (host.modifiers.control_key() || host.modifiers.super_key())
-                        && text.eq_ignore_ascii_case("a")
-                    {
-                        prompt.selected = true;
-                    } else if !host.modifiers.control_key() && !host.modifiers.super_key() {
+                    if !command {
                         for ch in text.chars() {
                             apply_rename_stroke(
                                 &mut prompt.buffer,
@@ -674,7 +787,7 @@ pub(super) fn paint(host: &mut HostState, buffer: &mut [u32], width: usize, heig
         rows: &rows,
     }];
     let frame = PaletteFrame {
-        layout_mode: PaletteLayoutMode::FixedHeight,
+        layout_mode: PaletteLayoutMode::ContentFit,
         query: Some(&prompt.buffer),
         query_focused: true,
         chips: None,

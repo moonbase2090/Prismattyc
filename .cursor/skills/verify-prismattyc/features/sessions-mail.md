@@ -21,9 +21,44 @@ Preconditions: build and set the variables in the skill's Launch section; use a 
 - It sends body `literal-mail-proof`, claims exactly that letter, commits its returned ID, and requires the next claim to contain no letters.
 - Inspect `commands.jsonl`, `pane.txt`, and `result.json`. The final snapshot must preserve the session ID and child PID. Cleanup must preserve those evidence files.
 
+## Directory listings (`pmux dir list`)
+
+The go-to-directory picker lists folders through `pmux dir list`, locally and over SSH. Run the helper with `--feature dir-list`:
+
+- It sends `cd PROJECT` to the verifier pane, then requires `pmux dir list --pane ID` to list exactly `docs` and `src` there: the shell's own directory, before it reports one.
+- It makes the shell report `file://elsewhere.example/srv` (OSC 7) and requires the `foreign_host` error, not a listing.
+- It makes the shell report its local directory as `.../src/..` and requires the stdin request `{"version":1,"pane":ID,"hidden":true}` to list `.git`, `docs` and `src`.
+- An unknown pane must reply `not_found`. Inspect `dir-list.json` and `commands.jsonl`.
+
+On Windows there is no helper: build, then run `pmux dir list --path` and `--pane` against a private `pmuxd`, as in [Windows](windows.md).
+
 ## Gotchas
 
 Pane IDs differ from session IDs. Never send to a guessed ID or use `--force` against another client. The helper is noninteractive and does not prove attach keyboard routing; use the existing PTY integration tests in `crates/prismattyc-mux/tests/interactive_attach.rs` when that path changes. Mail in this fixture stays inside its private daemon.
+
+For mail-watch lifecycle changes, run `cargo +1.90.0 test -p prismattyc-mux
+--test mail_cli --locked -- --test-threads=1` on native Linux and macOS.
+The daemon-exit case observes the real watcher's socket before stopping its
+owned daemon. Linux reads `/proc`; macOS reads the process FD list with
+`proc_pidinfo` and does not require a `/proc` mount.
+
+For interactive attach across a live server update on macOS or Linux, run
+`python3 tests/native/login-restore-e2e.py --bins "$verify_bins" --case live-update-attach`.
+It drives a real terminal, updates the private daemon, observes a fresh paint,
+and sends input through the original attach process to the surviving shell.
+The replacement case is `cargo test -p prismattyc-mux --test interactive_attach
+attach_stops_instead_of_driving_a_replacement_daemon`: a different daemon at the
+same socket must end the attach with `attach server was replaced`, and the keys
+typed into that attach must not reach it.
+
+The app's panes are different: after the server restarts (Save and stop then
+Start, or a crash its supervisor recovers from), each pane's reader and writer
+both reconnect to the server at the same socket, and a Space pane's writer is
+scoped to its Space again before it sends a key. To prove typing still reaches
+a restored session, run under Xvfb on Linux
+`python3 tests/native/server-restart-keys-e2e.py --bins "$verify_bins" --out DIR`
+and again with `--crash`. Both require PASS for "typing reaches the restored
+session after the restart" and for the new-tab key acting after the restart.
 
 ## Linux test portability
 

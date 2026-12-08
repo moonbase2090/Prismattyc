@@ -1,8 +1,8 @@
 //! Thin local attach client for the Phase 2B control protocol.
 //!
 //! Non-TTY (or `--json`) prints the bounded `ReadPane` projection as JSON so
-//! scripts stay working. `--styled-json` exposes the bounded styled and
-//! rich projection for proof/debug tooling. TTY stdin and stdout enter an interactive raw-mode
+//! scripts stay working. `--styled-json` exposes the bounded styled
+//! projection for proof/debug tooling. TTY stdin and stdout enter an interactive raw-mode
 //! client that paints the pane, forwards keys via `WritePane`, and detaches
 //! on `C-\ d` without killing the server-owned child. PageUp / `C-\ [`
 //! enter local copy mode over server-side scrollback. `C-\ a` cycles
@@ -16,8 +16,7 @@
 //! full-width row does not wrap. Erase-line runs *before* glyphs so
 //! it cannot wipe the last column. MailAttention `depth > 0` paints
 //! the envelope as one Nerd Font letter cell (U+F0E0) after the
-//! guest grid; it does not mutate server cells. With `--experimental-rich`,
-//! C-S-G grants `input.rich_focus` on a requested overlay.
+//! guest grid; it does not mutate server cells.
 
 use std::{
     io::{self, BufRead, BufReader, Write},
@@ -42,15 +41,13 @@ use prismattyc_core::{
 };
 use prismattyc_mux::{
     attach_pty_fallback, attach_tabs, classify_control_request_id, default_socket_path,
-    diagnose_runtime_dir_miss_from_env, expand_empty_bracketed_paste, host_ack_path_from_socket,
-    list_spaces, load_space, next_stale_skip, prism_config_path, probe_socket_liveness,
-    route_seat_to_host, should_host_route_seat, space_sessions_in_tab_order, spaces_dir,
-    wait_host_ack, ArrangementWire, ColorWire, ControlError, ControlErrorCode, ControlIdMatch,
-    ControlRequest, ControlResponse, ControlResponseBody, ControlResponseData, Event, OverlayKind,
-    OverlayRun, PaneContent, PaneOverlay, PaneStyled, RichInputKind, RichPointerPhase, Snapshot,
-    SocketLiveness, SpawnSpec, StyleRun, WorkspaceInverseRun, WorkspaceStyleRun, PROTOCOL_VERSION,
+    diagnose_runtime_dir_miss_from_env, expand_empty_bracketed_paste, list_spaces, load_space,
+    next_stale_skip, prism_config_path, probe_socket_liveness, route_seat_to_host,
+    should_host_route_seat, space_sessions_in_tab_order, spaces_dir, ArrangementWire, ColorWire,
+    ControlError, ControlErrorCode, ControlIdMatch, ControlRequest, ControlResponse,
+    ControlResponseBody, ControlResponseData, Event, OverlayKind, PaneContent, PaneOverlay,
+    PaneStyled, Snapshot, SocketLiveness, SpawnSpec, StyleRun, PROTOCOL_VERSION,
 };
-use prismattyc_protocol::encode_focus_key;
 #[cfg(unix)]
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
@@ -77,7 +74,7 @@ const LEASE_IDLE: Duration = Duration::from_millis(750);
 /// an app overlay). Same linger as the host chord strip. Chip fill is the
 /// host focus-border color (`PRISMATTYC_FOCUS_BORDER` / `focus_border`).
 const ATTACH_TOAST_LINGER: Duration = Duration::from_millis(3000);
-/// How often attach re-reads space file mtimes (PT-205). Not every poll.
+/// How often attach re-reads space file mtimes. Not every poll.
 const SPACE_STAMP_INTERVAL: Duration = Duration::from_secs(1);
 /// Socket read/write budget for one attach control request.
 /// Hang-prevention for the TTY poll loop, not an operation SLA.
@@ -223,13 +220,11 @@ stays live when history is empty so the child still sees it. Esc/q or
 wheeling back to the tail returns to live;
 plain drag selects while attach is idle. Hold Shift when the
 child has application mouse and this attach holds the lease. MailAttention lights a
-one-cell Nerd envelope (U+F0E0) at the upper-left. With the server
-`--experimental-rich` flag, C-S-G grants input.rich_focus on a requested
-overlay; Esc or C-S-G revokes. Flag-off leaves C-S-G for the child.
+one-cell Nerd envelope (U+F0E0) at the upper-left.
 --json, or a
 non-TTY stdin, prints the JSON ReadPane dump used by. --watch keeps
 polling that projection (JSON) or stays attached (TTY). --styled-json selects
-the richer ReadPaneStyled dump for local proof/debug tooling without changing
+the styled ReadPaneStyled dump for local proof/debug tooling without changing
 the stable --json shape.
 --read-only never acquires the controller lease. Keys are dropped. Scroll
 and copy still work. The attach chrome shows [ro].
@@ -326,15 +321,20 @@ impl Client {
 
     fn read_response(&mut self) -> Result<ControlResponse> {
         let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            bail!("server closed the attach connection");
+        self.reader.read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "server closed the attach connection",
+            )
+            .into());
         }
         Ok(serde_json::from_str(&line)?)
     }
 
     /// Read until `request_id` arrives. Skip lower ids (orphaned replies
     /// after a timed-out `request`). Fail on a higher id. Bound the skips
-    /// so a silent stream cannot spin (PT-286).
+    /// so a silent stream cannot spin.
     fn read_matching(&mut self, request_id: u64) -> Result<ControlResponse> {
         let mut skipped = 0u32;
         loop {
@@ -359,10 +359,18 @@ impl Client {
     }
 
     fn request(&mut self, make: impl FnOnce(u64) -> ControlRequest) -> Result<ControlResponseData> {
-        let request_id = self.send(make)?;
-        let response = self.read_matching(request_id)?;
+        let response = self
+            .send(make)
+            .and_then(|id| self.read_matching(id))
+            .map_err(mark_disconnect)?;
         match response.body {
             ControlResponseBody::Ok { response } => Ok(response),
+            ControlResponseBody::Error { error }
+                if error.code == ControlErrorCode::InvalidRequest
+                    && error.message == "daemon is shutting down" =>
+            {
+                Err(anyhow::Error::new(error).context(AttachDisconnected))
+            }
             ControlResponseBody::Error { error } => Err(anyhow::Error::new(error)),
         }
     }
@@ -371,7 +379,7 @@ impl Client {
 #[cfg(test)]
 static REQUEST_ERRS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Log line for a failed attach control request (PT-288).
+/// Log line for a failed attach control request.
 /// `session` is `-` when snapshot has not named the session yet (startup
 /// SwitchSession before `pane_session_name` runs).
 fn request_err_line(
@@ -387,7 +395,7 @@ fn request_err_line(
 }
 
 /// Keep the `Ok` payload. Log `Err` and return `None` so callers do not
-/// treat a timed-out request as success (PT-288).
+/// treat a timed-out request as success.
 fn keep_request_ok<T>(
     op: &str,
     pane_id: u64,
@@ -452,6 +460,14 @@ fn resize_needs_send(last_sent: Option<LocalWinsize>, size: LocalWinsize) -> boo
     last_sent != Some(size)
 }
 
+/// A client that only watches a pane another client drives (`lease_held`)
+/// must not change the pane's size. The status line takes a row, so its grid
+/// is shorter than the pane the lease holder sees. Fit is the same rule:
+/// only the client holding the lease sends a size.
+fn may_send_resize(lease_held_by_other: bool, _fit: bool) -> bool {
+    !lease_held_by_other
+}
+
 const SUBSCRIBE_TIMEOUT_MS: u32 = 2_000;
 const SUBSCRIBE_READ_TIMEOUT: Duration = Duration::from_millis(7_000);
 static READ_FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -477,7 +493,7 @@ fn snapshot_request(request_id: u64) -> ControlRequest {
     }
 }
 
-/// PT-286 box probe: orphan two Snapshot replies, then request one more.
+/// Stale-reply probe: orphan two Snapshot replies, then request one more.
 /// Drain must skip the stale ids so this request succeeds. Two behind
 /// matches the live failure (read 225525 while awaiting 225527).
 fn run_drain_probe(client: &mut Client) -> Result<()> {
@@ -840,7 +856,7 @@ fn pane_guest_status(snapshot: &Snapshot, pane_id: u64) -> Option<String> {
             .find(|pane| pane.id == pane_id)
             .and_then(|pane| {
                 // The chrome slot shows the guest status; a pane title
-                // (PT-128) fills it when no status is set.
+                // fills it when no status is set.
                 pane.status
                     .clone()
                     .or_else(|| Some(pane.title.clone()).filter(|title| !title.is_empty()))
@@ -918,7 +934,7 @@ fn space_lists_session(dir: &Path, name: &str, session: &str) -> bool {
         .any(|listed| listed == session)
 }
 
-/// Disk-backed space name for attach chrome (PT-205).
+/// Disk-backed space name for attach chrome.
 ///
 /// `hint` (`--space` / `$PMUX_SPACE`) wins only when that file exists and
 /// lists `session`. Otherwise the first `spaces/*.json` that lists it
@@ -960,7 +976,7 @@ fn spaces_dir_stamp(dir: &Path) -> Option<SystemTime> {
 }
 
 /// Nested under `prismattyc-host` (`PRISMATTYC_HOST=1`). The rail and tab
-/// title already name the space and session (PT-208).
+/// title already name the space and session.
 fn under_host() -> bool {
     matches!(
         std::env::var("PRISMATTYC_HOST").as_deref(),
@@ -969,8 +985,8 @@ fn under_host() -> bool {
 }
 
 /// Identity overlay is space-attach chrome. A plain attach has no row.
-/// A hinted attach whose file is gone may show `session X` (PT-205).
-/// Under the host, the overlay is omitted (PT-208).
+/// A hinted attach whose file is gone may show `session X`.
+/// Under the host, the overlay is omitted.
 fn space_attach_identity(
     hinted: bool,
     under_host: bool,
@@ -1220,17 +1236,87 @@ fn try_host_route_after_resolve(cli: &Cli, snapshot: &Snapshot, pane_id: u64) ->
         return Ok(false);
     };
     let name = pane_session_name(snapshot, pane_id).unwrap_or("session");
+    // The app shows a Space's cache only when the Space owns every session
+    // in it, so the session joins the app's current Space first.
+    let cache_space = attach_tabs::load(&attach_tabs::layout_path_from_socket(&cli.socket))
+        .and_then(|file| file.space);
+    let owner = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.id == session_id)
+        .and_then(|session| session.space_id.clone());
+    let saved: Vec<_> = list_spaces(&spaces_dir())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| {
+            load_space(&spaces_dir(), &entry.name)
+                .ok()
+                .map(|space| (entry.name, space))
+        })
+        .collect();
+    match prismattyc_mux::seat_ownership(
+        cache_space.as_deref(),
+        name,
+        owner.as_deref(),
+        |space| {
+            saved
+                .iter()
+                .find(|(saved_name, _)| saved_name == space)
+                .and_then(|(_, saved)| saved.id.clone())
+        },
+        |owner| {
+            saved
+                .iter()
+                .find(|(_, saved)| saved.id.as_deref() == Some(owner))
+                .map(|(saved_name, _)| saved_name.clone())
+        },
+    ) {
+        prismattyc_mux::SeatOwnership::Unbound | prismattyc_mux::SeatOwnership::Owned => {}
+        prismattyc_mux::SeatOwnership::Adopt { space } => {
+            if let Err(error) = join_space(&cli.socket, &space, name) {
+                eprintln!("pmux-attach: {name} could not join the Space {space}: {error:#}; attaching here instead");
+                return Ok(false);
+            }
+        }
+        prismattyc_mux::SeatOwnership::Refuse(reason) => {
+            eprintln!("pmux-attach: {reason}; attaching here instead");
+            return Ok(false);
+        }
+    }
     if !route_seat_to_host(&cli.socket, &session_id.to_string(), name)? {
         return Ok(false);
     }
-    let ack = host_ack_path_from_socket(&cli.socket);
-    let cache = attach_tabs::layout_path_from_socket(&cli.socket);
-    let since = std::fs::metadata(&cache)
-        .and_then(|meta| meta.modified())
-        .unwrap_or_else(|_| SystemTime::now());
-    let _ = wait_host_ack(&ack, since, Duration::from_secs(2));
-    eprintln!("attached {name} in the host as a log replica");
+    // Without the app's acknowledgement nothing proves the session opened:
+    // fail, so a script or shell sees a nonzero exit instead of success.
+    prismattyc_mux::confirm_seat_route(&cli.socket, name, Duration::from_secs(2))?;
+    eprintln!("opened {name} in the app");
     Ok(true)
+}
+
+/// `pmux space add SPACE --session NAME`, through the pmux beside this binary.
+fn join_space(socket: &Path, space: &str, session: &str) -> Result<()> {
+    let pmux = std::env::var_os("PMUX")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|me| prismattyc_mux::executable::sibling(&me, &["pmux"]))
+        })
+        .context("pmux not found beside pmux-attach")?;
+    let output = prismattyc_process::spawn(
+        prismattyc_mux::platform::hidden_capture_command(pmux)
+            .arg("--socket")
+            .arg(socket)
+            .args(["space", "add", space, "--session", session])
+            .stdin(std::process::Stdio::null()),
+    )
+    .and_then(std::process::Child::wait_with_output)
+    .context("run pmux space add")?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
 }
 
 fn control_code(err: &anyhow::Error) -> Option<ControlErrorCode> {
@@ -1316,7 +1402,7 @@ fn write_pane(client: &mut Client, client_id: u64, pane_id: u64, data: String) -
     }
 }
 
-/// Interactive attach must survive `WritePane`/`RichInput` `NotController`.
+/// Interactive attach must survive a `WritePane` `NotController`.
 /// A `pmux send --force` takeover is the usual cause. Drop the stale
 /// controller flag, paint a chip, and keep the TTY session up.
 fn absorb_not_controller(
@@ -1504,49 +1590,22 @@ struct PaintFrame {
     max_view_scroll: Option<u32>,
     child_mouse_tracking: Option<bool>,
     child_mouse_sgr: Option<bool>,
-    overlays: Vec<PaneOverlay>,
-    experimental_rich: bool,
-    rich_focus_id: Option<u32>,
-    structured_focus: bool,
-    workspace_rows: u32,
-    semantic_clipboard: Option<String>,
-    semantic_clipboard_seq: Option<u64>,
 }
 
 impl PaintFrame {
     fn from_styled(styled: PaneStyled) -> Self {
-        let guest_runs = if styled.runs.len() == styled.content.lines.len() {
+        let runs = if styled.runs.len() == styled.content.lines.len() {
             styled.runs
         } else {
             plain_runs(&styled.content.lines)
         };
-        let workspace_rows = u32::try_from(styled.workspace.len()).unwrap_or(u32::MAX);
-        let mut runs = selected_workspace_runs(
-            &styled.workspace,
-            &styled.workspace_inverse,
-            &styled.workspace_styles,
-        );
-        runs.extend(guest_runs);
-        let mut content = styled.content;
-        let mut lines = styled.workspace;
-        lines.append(&mut content.lines);
-        content.lines = lines;
-        content.rows = content.rows.saturating_add(workspace_rows);
-        content.cursor_row = content.cursor_row.saturating_add(workspace_rows);
         Self {
-            content,
+            content: styled.content,
             view_offset: styled.view_offset,
             max_view_scroll: styled.max_view_scroll,
             child_mouse_tracking: styled.child_mouse_tracking,
             child_mouse_sgr: styled.child_mouse_sgr,
-            overlays: styled.overlays,
-            experimental_rich: styled.experimental_rich,
-            rich_focus_id: styled.rich_focus_id,
-            structured_focus: styled.structured_focus,
-            workspace_rows,
             runs,
-            semantic_clipboard: styled.semantic_clipboard,
-            semantic_clipboard_seq: styled.semantic_clipboard_seq,
         }
     }
 
@@ -1559,13 +1618,6 @@ impl PaintFrame {
             max_view_scroll: None,
             child_mouse_tracking: None,
             child_mouse_sgr: None,
-            overlays: Vec::new(),
-            experimental_rich: false,
-            rich_focus_id: None,
-            structured_focus: false,
-            workspace_rows: 0,
-            semantic_clipboard: None,
-            semantic_clipboard_seq: None,
         }
     }
 }
@@ -1638,71 +1690,6 @@ fn clip_style_runs(runs: &[StyleRun], origin_col: u32, term_cols: u32) -> Vec<St
     out
 }
 
-/// Viewport overlays stay in visible-terminal coordinates.
-/// CellRect overlays follow pane panning. Drop a CellRect that sits fully
-/// left of the origin; trim one that straddles the left edge.
-fn clip_overlay_into_viewport(
-    mut overlay: PaneOverlay,
-    origin_row: u32,
-    origin_col: u32,
-    view_rows: u32,
-    view_cols: u32,
-) -> Option<PaneOverlay> {
-    match overlay.kind {
-        OverlayKind::Viewport => Some(overlay),
-        OverlayKind::CellRect => {
-            overlay.row -= i32::try_from(origin_row).unwrap_or(i32::MAX);
-            let view_rows_i = i32::try_from(view_rows).unwrap_or(i32::MAX);
-            if overlay.row >= view_rows_i {
-                return None;
-            }
-            if overlay.row.saturating_add(i32::from(overlay.rows)) <= 0 {
-                return None;
-            }
-            let start = u32::from(overlay.col);
-            let end = start.saturating_add(u32::from(overlay.cols));
-            if end <= origin_col || start >= origin_col.saturating_add(view_cols) {
-                return None;
-            }
-            if start < origin_col {
-                skip_overlay_cols(&mut overlay, origin_col - start);
-                overlay.col = 0;
-            } else {
-                overlay.col = u16::try_from(start - origin_col).unwrap_or(u16::MAX);
-            }
-            if overlay.cols == 0 {
-                return None;
-            }
-            Some(overlay)
-        }
-    }
-}
-
-fn skip_overlay_cols(overlay: &mut PaneOverlay, skip: u32) {
-    let skip_u = u16::try_from(skip).unwrap_or(u16::MAX);
-    overlay.cols = overlay.cols.saturating_sub(skip_u);
-    let skip_n = skip as usize;
-    if !overlay.text.is_empty() {
-        overlay.text = overlay.text.chars().skip(skip_n).collect();
-    }
-    if overlay.runs.is_empty() {
-        return;
-    }
-    let mut remaining = skip_n;
-    let mut kept = Vec::new();
-    for run in overlay.runs.drain(..) {
-        let n = run.text.chars().count();
-        if remaining >= n {
-            remaining -= n;
-            continue;
-        }
-        let text: String = run.text.chars().skip(remaining).collect();
-        remaining = 0;
-        kept.push(OverlayRun { text, ..run });
-    }
-    overlay.runs = kept;
-}
-
 /// Clip a pane frame to a terminal. Scroll so the cursor cell stays visible.
 /// Cursor is rewritten to the on-screen cell and never past the last row/col.
 fn clip_frame_to_terminal(mut frame: PaintFrame, term_cols: u32, term_rows: u32) -> PaintFrame {
@@ -1735,13 +1722,6 @@ fn clip_frame_to_terminal(mut frame: PaintFrame, term_cols: u32, term_rows: u32)
     } else {
         frame.runs.clear();
     }
-    frame.overlays = frame
-        .overlays
-        .into_iter()
-        .filter_map(|overlay| {
-            clip_overlay_into_viewport(overlay, origin_row, origin_col, view_rows, view_cols)
-        })
-        .collect();
     while frame.content.lines.len() < view_rows as usize {
         frame.content.lines.push(String::new());
         frame.runs.push(vec![StyleRun::plain(String::new())]);
@@ -1758,11 +1738,6 @@ fn clip_frame_to_terminal(mut frame: PaintFrame, term_cols: u32, term_rows: u32)
         .cursor_col
         .saturating_sub(origin_col)
         .min(view_cols.saturating_sub(1));
-    if origin_row < frame.workspace_rows {
-        frame.workspace_rows = frame.workspace_rows.saturating_sub(origin_row);
-    } else {
-        frame.workspace_rows = 0;
-    }
     frame
 }
 
@@ -1780,67 +1755,6 @@ fn plain_runs(lines: &[String]) -> Vec<Vec<StyleRun>> {
     lines
         .iter()
         .map(|line| vec![StyleRun::plain(line.clone())])
-        .collect()
-}
-
-fn selected_workspace_runs(
-    lines: &[String],
-    inverse: &[WorkspaceInverseRun],
-    styles: &[WorkspaceStyleRun],
-) -> Vec<Vec<StyleRun>> {
-    lines
-        .iter()
-        .enumerate()
-        .map(|(row, line)| {
-            let mut runs = Vec::new();
-            let mut current = String::new();
-            let mut current_inverse = false;
-            let mut current_fg = ColorWire::Default;
-            for_each_display_scalar(line, |col, ch, width| {
-                let col = u32::try_from(col).unwrap_or(u32::MAX);
-                let inverse = if width == 0 {
-                    current_inverse
-                } else {
-                    inverse.iter().any(|run| {
-                        run.row == row as u32
-                            && col >= run.col
-                            && col < run.col.saturating_add(run.cols)
-                    })
-                };
-                let fg = if width == 0 {
-                    current_fg
-                } else {
-                    styles
-                        .iter()
-                        .find(|run| {
-                            run.row == row as u32
-                                && col >= run.col
-                                && col < run.col.saturating_add(run.cols)
-                        })
-                        .map(|run| run.fg)
-                        .unwrap_or_default()
-                };
-                if !current.is_empty() && (inverse != current_inverse || fg != current_fg) {
-                    let mut style = StyleRun::plain(std::mem::take(&mut current));
-                    style.inverse = current_inverse;
-                    style.fg = current_fg;
-                    runs.push(style);
-                }
-                current_inverse = inverse;
-                current_fg = fg;
-                current.push(ch);
-            });
-            if !current.is_empty() {
-                let mut style = StyleRun::plain(current);
-                style.inverse = current_inverse;
-                style.fg = current_fg;
-                runs.push(style);
-            }
-            if runs.is_empty() {
-                runs.push(StyleRun::plain(String::new()));
-            }
-            runs
-        })
         .collect()
 }
 
@@ -2047,7 +1961,7 @@ fn copy_search_rank(scroll: &ScrollState) -> Option<(usize, usize)> {
     Some((i.map(|i| i.saturating_add(1)).unwrap_or(0), n))
 }
 
-fn append_copy_search(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState) {
+fn append_copy_search(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState, origin: u32) {
     if !scroll.copy_mode || scroll.search.needle().is_empty() {
         return;
     }
@@ -2076,9 +1990,19 @@ fn append_copy_search(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollStat
             }
             let text = cells.get(col as usize).map(String::as_str).unwrap_or(" ");
             if inverse {
-                let _ = write!(out, "\x1b[{};{}H\x1b[7m", view.row + 1, col + 1);
+                let _ = write!(
+                    out,
+                    "\x1b[{};{}H\x1b[7m",
+                    view.row.saturating_add(origin.max(1)),
+                    col + 1
+                );
             } else {
-                let _ = write!(out, "\x1b[{};{}H\x1b[4m", view.row + 1, col + 1);
+                let _ = write!(
+                    out,
+                    "\x1b[{};{}H\x1b[4m",
+                    view.row.saturating_add(origin.max(1)),
+                    col + 1
+                );
             }
             out.extend_from_slice(text.as_bytes());
             out.extend_from_slice(b"\x1b[0m");
@@ -2086,7 +2010,7 @@ fn append_copy_search(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollStat
     }
 }
 
-fn append_copy_selection(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState) {
+fn append_copy_selection(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState, origin: u32) {
     if !scroll.copy_mode || !scroll.copy_selecting || scroll.copy_anchor.is_none() {
         return;
     }
@@ -2105,21 +2029,34 @@ fn append_copy_selection(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollS
                 continue;
             }
             let text = cells.get(col as usize).map(String::as_str).unwrap_or(" ");
-            let _ = write!(out, "\x1b[{};{}H\x1b[7m", row + 1, col + 1);
+            let _ = write!(
+                out,
+                "\x1b[{};{}H\x1b[7m",
+                row.saturating_add(origin.max(1)),
+                col + 1
+            );
             out.extend_from_slice(text.as_bytes());
             out.extend_from_slice(b"\x1b[0m");
         }
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn paint_bytes(prev: Option<&PaintFrame>, next: &PaintFrame, clipboard: Option<&str>) -> Vec<u8> {
+    paint_placed(prev, next, clipboard, 1)
+}
+
+/// `origin` is the 1-based terminal row of content row 0. It is 1 when no
+/// status line is reserved, and 2 when the status line owns terminal row 1.
+fn paint_placed(
+    prev: Option<&PaintFrame>,
+    next: &PaintFrame,
+    clipboard: Option<&str>,
+    origin: u32,
+) -> Vec<u8> {
+    let origin = origin.max(1);
     let mut out = Vec::new();
     if let Some(text) = clipboard {
-        if let Some(osc) = prismattyc_core::encode_osc52_clipboard(text) {
-            out.extend_from_slice(&osc);
-        }
-    }
-    if let Some(text) = next.semantic_clipboard.as_deref() {
         if let Some(osc) = prismattyc_core::encode_osc52_clipboard(text) {
             out.extend_from_slice(&osc);
         }
@@ -2132,7 +2069,11 @@ fn paint_bytes(prev: Option<&PaintFrame>, next: &PaintFrame, clipboard: Option<&
             // terminal. Restored with the alt screen on detach.
             // EL first: after writing `cols` cells the cursor sits on
             // the last column, so a trailing EL would erase it.
-            out.extend_from_slice(b"\x1b[?1049h\x1b[?7l\x1b[H");
+            if origin == 1 {
+                out.extend_from_slice(b"\x1b[?1049h\x1b[?7l\x1b[H");
+            } else {
+                let _ = write!(out, "\x1b[?1049h\x1b[?7l\x1b[{origin};1H");
+            }
             for (index, runs) in next.runs.iter().enumerate() {
                 out.extend_from_slice(b"\x1b[K");
                 write_runs(&mut out, runs);
@@ -2143,18 +2084,61 @@ fn paint_bytes(prev: Option<&PaintFrame>, next: &PaintFrame, clipboard: Option<&
         }
         Some(rows) => {
             for index in rows {
-                let _ = write!(out, "\x1b[{};1H", index + 1);
+                let _ = write!(out, "\x1b[{};1H", index as u32 + origin);
                 out.extend_from_slice(b"\x1b[K");
                 write_runs(&mut out, &next.runs[index]);
             }
         }
     }
-    append_caret(&mut out, next);
+    append_caret(&mut out, next, origin);
     out
 }
 
 fn truncate_cols(text: &str, max_cols: usize) -> String {
     text.chars().take(max_cols).collect()
+}
+
+/// Rows above the terminal grid for the space/session line, a pane status,
+/// or the live chips. The PTY is this many rows shorter, and grid row 0 is
+/// drawn on the next terminal row. A viewport hint does not change the size:
+/// it only appears while the pane and the grid already disagree.
+fn status_line_rows(chrome: AttachChrome<'_>) -> u32 {
+    let drawn = chrome.identity.is_some_and(|text| !text.is_empty())
+        || chrome.pane_status.is_some_and(|text| !text.is_empty())
+        || !chrome.chips().is_empty();
+    u32::from(drawn)
+}
+
+/// Terminal size with the status line removed. The result is the PTY size
+/// and the visible grid. A one-row terminal cannot give a row away.
+fn content_grid(term: LocalWinsize, status_rows: u32) -> LocalWinsize {
+    let reserve = status_rows.min(term.rows.saturating_sub(1));
+    LocalWinsize {
+        rows: term.rows - reserve,
+        ..term
+    }
+}
+
+/// 1-based terminal row where content row 0 is drawn.
+fn content_origin(status_rows: u32) -> u32 {
+    1 + status_rows
+}
+
+fn attach_status_rows(
+    identity: Option<&str>,
+    pane_status: Option<&str>,
+    sync_input: bool,
+    lease_held: bool,
+    read_only: bool,
+) -> u32 {
+    status_line_rows(AttachChrome {
+        sync_input,
+        lease_held,
+        read_only,
+        pane_status,
+        identity,
+        ..Default::default()
+    })
 }
 
 fn fit_status_line(prefix: &str, status: Option<&str>, cols: usize) -> String {
@@ -2181,7 +2165,7 @@ struct AttachChrome<'a> {
     /// MailAttention letter occupies row 1 col 1; identity starts after it.
     mail_letter: bool,
     /// Nested under `prismattyc-host`. Scroll chrome matches the host
-    /// inverse chip and right-edge bar (PT-306 fallback).
+    /// inverse chip and right-edge bar (fallback).
     host_nested: bool,
 }
 
@@ -2219,7 +2203,7 @@ fn append_live_chrome(out: &mut Vec<u8>, cols: u32, chrome: AttachChrome<'_>) {
         let _ = write!(out, "\x1b[1;1H\x1b[0m{shown}");
     } else if let Some(identity) = chrome.identity.filter(|text| !text.is_empty()) {
         // Row 1 col 1 is the MailAttention letter. Write a space at col 2
-        // so the glyph does not touch the identity text (PT-209).
+        // so the glyph does not touch the identity text.
         let (start_col, gap) = if chrome.mail_letter {
             (MAIL_CELL_COLS as u32 + 1, " ")
         } else {
@@ -2272,11 +2256,11 @@ fn append_live_chrome(out: &mut Vec<u8>, cols: u32, chrome: AttachChrome<'_>) {
     }
 }
 
-fn append_caret(out: &mut Vec<u8>, next: &PaintFrame) {
+fn append_caret(out: &mut Vec<u8>, next: &PaintFrame, origin: u32) {
     let _ = write!(
         out,
         "\x1b[{};{}H",
-        next.content.cursor_row.saturating_add(1),
+        next.content.cursor_row.saturating_add(origin.max(1)),
         next.content.cursor_col.saturating_add(1)
     );
     if let Some(shape) = next.content.cursor_shape {
@@ -2287,7 +2271,7 @@ fn append_caret(out: &mut Vec<u8>, next: &PaintFrame) {
     }
 }
 
-fn append_copy_cursor(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState) {
+fn append_copy_cursor(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollState, origin: u32) {
     if !scroll.copy_mode {
         return;
     }
@@ -2298,7 +2282,12 @@ fn append_copy_cursor(out: &mut Vec<u8>, frame: &PaintFrame, scroll: &ScrollStat
         .copy_cursor
         .col
         .min(frame.content.cols.saturating_sub(1));
-    let _ = write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
+    let _ = write!(
+        out,
+        "\x1b[{};{}H\x1b[?25h",
+        row.saturating_add(origin.max(1)),
+        col + 1
+    );
 }
 
 /// Mail letter. Amber is allowed (needs-you). Attach has no
@@ -2395,7 +2384,7 @@ fn mail_letter_overlay_bytes() -> Vec<u8> {
     out
 }
 
-/// OSC 2 title the host reads per pane (PT-148): the guest status or pane
+/// OSC 2 title the host reads per pane: the guest status or pane
 /// title when one is set, else the `pmux: NAME` base; a mail suffix while
 /// letters wait. The host drops the base form and keeps the label.
 fn mail_title_osc(session_name: Option<&str>, label: Option<&str>, depth: u32) -> Vec<u8> {
@@ -2411,7 +2400,7 @@ fn mail_title_osc(session_name: Option<&str>, label: Option<&str>, depth: u32) -
     }
 }
 
-fn append_mail_overlay(out: &mut Vec<u8>, next: &PaintFrame, mail_depth: u32) {
+fn append_mail_overlay(out: &mut Vec<u8>, next: &PaintFrame, mail_depth: u32, origin: u32) {
     if mail_depth == 0
         || next.content.cols < MAIL_CELL_COLS as u32
         || next.content.rows < MAIL_CELL_ROWS as u32
@@ -2419,7 +2408,7 @@ fn append_mail_overlay(out: &mut Vec<u8>, next: &PaintFrame, mail_depth: u32) {
         return;
     }
     out.extend_from_slice(&mail_letter_overlay_bytes());
-    append_caret(out, next);
+    append_caret(out, next, origin);
 }
 
 /// Host-owned attach toast. Paints on alt too: app viewport overlays do not.
@@ -2428,6 +2417,7 @@ fn append_attach_toast(
     next: &PaintFrame,
     toast: Option<&PaneOverlay>,
     terminal_cols: u32,
+    origin: u32,
 ) {
     let Some(overlay) = toast else {
         return;
@@ -2445,8 +2435,8 @@ fn append_attach_toast(
             cell_i = cell_i.saturating_add(usize::from(overlay.cols));
             continue;
         }
-        let row = absolute as u32;
-        if row >= next.content.rows {
+        let row = (absolute as u32).saturating_add(origin.saturating_sub(1));
+        if row.saturating_sub(origin.saturating_sub(1)) >= next.content.rows {
             break;
         }
         for col_offset in 0..overlay.cols {
@@ -2467,154 +2457,13 @@ fn append_attach_toast(
             out.extend_from_slice(b"\x1b[0m");
         }
     }
-    append_caret(out, next);
-}
-
-fn overlay_cells(overlay: &PaneOverlay) -> Vec<(char, OverlayRun)> {
-    if overlay.runs.is_empty() {
-        return overlay
-            .text
-            .chars()
-            .map(|ch| {
-                (
-                    ch,
-                    OverlayRun {
-                        text: String::new(),
-                        fg: None,
-                        bg: None,
-                        bold: false,
-                        italic: false,
-                        underline: false,
-                        inverse: true,
-                    },
-                )
-            })
-            .collect();
-    }
-    let mut out = Vec::new();
-    for run in &overlay.runs {
-        for ch in run.text.chars() {
-            out.push((ch, run.clone()));
-        }
-    }
-    out
-}
-
-fn write_overlay_style(out: &mut Vec<u8>, style: &OverlayRun) {
-    out.extend_from_slice(b"\x1b[0m");
-    if style.bold {
-        out.extend_from_slice(b"\x1b[1m");
-    }
-    if style.italic {
-        out.extend_from_slice(b"\x1b[3m");
-    }
-    if style.underline {
-        out.extend_from_slice(b"\x1b[4m");
-    }
-    if style.inverse {
-        out.extend_from_slice(b"\x1b[7m");
-    }
-    if let Some(n) = style.fg {
-        let _ = write!(out, "\x1b[38;5;{n}m");
-    }
-    if let Some(n) = style.bg {
-        let _ = write!(out, "\x1b[48;5;{n}m");
-    }
-}
-
-fn paint_one_overlay(
-    out: &mut Vec<u8>,
-    overlay: &PaneOverlay,
-    cols: u32,
-    rows: u32,
-    row_offset: u32,
-) {
-    if overlay.rows == 0 || overlay.cols == 0 || cols == 0 || rows == 0 {
-        return;
-    }
-    let cells = overlay_cells(overlay);
-    let mut cell_i = 0usize;
-    if overlay.row < 0 {
-        let skipped = overlay.row.unsigned_abs() as usize;
-        cell_i = skipped.saturating_mul(usize::from(overlay.cols));
-    }
-    for overlay_row in 0..overlay.rows {
-        let absolute = overlay.row.saturating_add(i32::from(overlay_row));
-        if absolute < 0 {
-            continue;
-        }
-        let row = (absolute as u32).saturating_add(row_offset);
-        if row >= rows {
-            break;
-        }
-        for col_offset in 0..overlay.cols {
-            let (ch, style) = cells.get(cell_i).cloned().unwrap_or((
-                ' ',
-                OverlayRun {
-                    text: String::new(),
-                    fg: None,
-                    bg: None,
-                    bold: false,
-                    italic: false,
-                    underline: false,
-                    inverse: true,
-                },
-            ));
-            cell_i = cell_i.saturating_add(1);
-            let col = u32::from(overlay.col).saturating_add(u32::from(col_offset));
-            if col >= cols {
-                continue;
-            }
-            let _ = write!(
-                out,
-                "\x1b[{};{}H",
-                row.saturating_add(1),
-                col.saturating_add(1)
-            );
-            write_overlay_style(out, &style);
-            let mut utf8 = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
-            out.extend_from_slice(b"\x1b[0m");
-        }
-    }
-}
-
-/// z1 `cell_rect` then z2 `viewport`. Clip to the attach grid.
-/// Skip `cell_rect` while panning history. Skip all overlays on alt.
-fn append_rich_overlays(out: &mut Vec<u8>, next: &PaintFrame) {
-    if next.overlays.is_empty() || next.content.alt_active {
-        return;
-    }
-    let scrolled = next.view_offset.unwrap_or(0) > 0;
-    let mut ordered: Vec<&PaneOverlay> = next
-        .overlays
-        .iter()
-        .filter(|overlay| !(scrolled && overlay.kind == OverlayKind::CellRect))
-        .collect();
-    ordered.sort_by_key(|overlay| match overlay.kind {
-        OverlayKind::CellRect => 0,
-        OverlayKind::Viewport => 1,
-    });
-    if ordered.is_empty() {
-        return;
-    }
-    out.extend_from_slice(b"\x1b[?25l");
-    for overlay in ordered {
-        paint_one_overlay(
-            out,
-            overlay,
-            next.content.cols,
-            next.content.rows,
-            next.workspace_rows,
-        );
-    }
-    append_caret(out, next);
+    append_caret(out, next, origin);
 }
 
 /// Nested copy-mode chip text.
 ///
 /// An empty live query omits `0/0`. A typed query with no matches
-/// shows `0/0`. Unit tests cover both match guards (PT-306).
+/// shows `0/0`. Unit tests cover both match guards.
 fn scroll_copy_suffix(scroll: &ScrollState) -> String {
     if !scroll.copy_mode {
         return String::new();
@@ -2652,7 +2501,7 @@ fn host_nested_scroll_chip(offset: u32, max: u32, suffix: &str) -> String {
 /// `offset == 0` is the live tail (thumb at the bottom).
 ///
 /// `||`→`&&` and `/`→`*` mutants are follow-up coverage
-/// (PT-306 mux scrollbar/seat-route), not the log-replica core.
+/// (mux scrollbar and seat route), not the log-replica core.
 #[mutants::skip]
 fn host_nested_scrollbar_thumb(rows: usize, offset: u32, max: u32) -> (usize, usize) {
     let rows = rows.max(1);
@@ -2669,12 +2518,13 @@ fn host_nested_scrollbar_thumb(rows: usize, offset: u32, max: u32) -> (usize, us
 /// Nested fallback scrollbar + inverse chip.
 ///
 /// Thumb-row comparisons (`>=`→`<`, `<`→`<=`) are follow-up coverage
-/// (PT-306 mux scrollbar/seat-route), not the log-replica core.
+/// (mux scrollbar and seat route), not the log-replica core.
 #[allow(clippy::too_many_arguments)]
 #[mutants::skip]
 fn append_host_nested_scroll_chrome(
     bytes: &mut Vec<u8>,
     rows: u32,
+    origin: u32,
     cols: usize,
     offset: u32,
     max: u32,
@@ -2683,6 +2533,7 @@ fn append_host_nested_scroll_chrome(
     chip_suffix: &str,
 ) {
     let rows_usize = rows as usize;
+    let shift = origin.saturating_sub(1) as usize;
     let (thumb_start, thumb_len) = host_nested_scrollbar_thumb(rows_usize, offset, max);
     let bar_col = cols.max(1);
     bytes.extend_from_slice(b"\x1b[?25l");
@@ -2692,7 +2543,8 @@ fn append_host_nested_scroll_chrome(
         } else {
             '│'
         };
-        let _ = write!(bytes, "\x1b[{row};{bar_col}H\x1b[0m{glyph}");
+        let term_row = row + shift;
+        let _ = write!(bytes, "\x1b[{term_row};{bar_col}H\x1b[0m{glyph}");
     }
     let mut chip = format!(
         "{}{}",
@@ -2707,9 +2559,10 @@ fn append_host_nested_scroll_chrome(
     let chip_cols = line.chars().count().min(cols.saturating_sub(1)).max(1);
     let chip_col = cols.saturating_sub(chip_cols);
     let chip_col = chip_col.max(1);
+    let chip_row = rows_usize + shift;
     let _ = write!(
         bytes,
-        "\x1b[{rows};{chip_col}H\x1b[7m{line}\x1b[27m\x1b[?25l"
+        "\x1b[{chip_row};{chip_col}H\x1b[7m{line}\x1b[27m\x1b[?25l"
     );
 }
 
@@ -2725,26 +2578,28 @@ fn compose_paint_with_terminal_cols(
     terminal_cols: u32,
     chrome: AttachChrome<'_>,
 ) -> Vec<u8> {
-    let mut bytes = paint_bytes(prev, next, scroll.pending_clipboard.as_deref());
+    let origin = content_origin(status_line_rows(chrome));
+    let mut bytes = paint_placed(prev, next, scroll.pending_clipboard.as_deref(), origin);
     if scroll.copy_mode {
         bytes.extend_from_slice(b"\x1b[?25l");
     }
-    append_copy_search(&mut bytes, next, scroll);
-    append_copy_selection(&mut bytes, next, scroll);
-    append_rich_overlays(&mut bytes, next);
-    append_mail_overlay(&mut bytes, next, mail_depth);
-    append_attach_toast(&mut bytes, next, toast, terminal_cols);
+    append_copy_search(&mut bytes, next, scroll, origin);
+    append_copy_selection(&mut bytes, next, scroll, origin);
+    append_mail_overlay(&mut bytes, next, mail_depth, origin);
+    append_attach_toast(&mut bytes, next, toast, terminal_cols, origin);
     let chip = chrome.chip_suffix();
     let status = chrome.pane_status.filter(|text| !text.is_empty());
     let cols = next.content.cols as usize;
     if scroll.active {
         if let Some(max) = scroll.max {
-            let row = next.content.rows.max(1);
+            let content_rows = next.content.rows.max(1);
+            let row = content_rows.saturating_add(origin.saturating_sub(1));
             let suffix = scroll_copy_suffix(scroll);
             if chrome.host_nested {
                 append_host_nested_scroll_chrome(
                     &mut bytes,
-                    row,
+                    content_rows,
+                    origin,
                     cols,
                     scroll.offset,
                     max,
@@ -2763,12 +2618,12 @@ fn compose_paint_with_terminal_cols(
         || chrome.viewport_hint.is_some()
         || chrome.identity.is_some()
     {
-        // Corner overlay. Do not CSI-K the last guest row; restore the caret
-        // the same way mail-letter paint does.
+        // The status line owns terminal row 1. Content was drawn under it.
+        // Do not CSI-K a guest row; restore the caret on the grid.
         append_live_chrome(&mut bytes, next.content.cols, chrome);
-        append_caret(&mut bytes, next);
+        append_caret(&mut bytes, next, origin);
     }
-    append_copy_cursor(&mut bytes, next, scroll);
+    append_copy_cursor(&mut bytes, next, scroll, origin);
     // Re-emit on first paint, on a mail change, and while a label is set
     // (a status or title can change without a mail event; the OSC is a few
     // bytes on a local PTY).
@@ -2822,9 +2677,19 @@ fn paint(
     let hint_owned;
     let clipped;
     let toast_rebuilt;
+    let reserve = status_line_rows(chrome);
     let (chrome, toast) = if let Some((cols, rows)) = term {
-        hint_owned = viewport_hint(next.content.cols, next.content.rows, cols, rows);
-        clipped = clip_frame_to_terminal(next.clone(), cols, rows);
+        let grid = content_grid(
+            LocalWinsize {
+                cols,
+                rows,
+                cell_width_px: 0,
+                cell_height_px: 0,
+            },
+            reserve,
+        );
+        hint_owned = viewport_hint(next.content.cols, next.content.rows, grid.cols, grid.rows);
+        clipped = clip_frame_to_terminal(next.clone(), grid.cols, grid.rows);
         toast_rebuilt = toast.map(|overlay| attach_toast_overlay(&overlay.text, cols));
         (
             AttachChrome {
@@ -2936,7 +2801,7 @@ fn drain_events(
                     } = &envelope.event
                     {
                         // Status-or-title lives in one slot; a fresh
-                        // snapshot resolves which one shows (PT-128).
+                        // snapshot resolves which one shows.
                         if *changed_pane == pane_id {
                             title_changed = true;
                         }
@@ -2987,6 +2852,7 @@ fn drain_events(
                 )?;
                 break;
             }
+            Err(err) if err.is::<AttachDisconnected>() => return Err(err),
             Ok(_) | Err(_) => break,
         }
     }
@@ -3164,6 +3030,9 @@ struct ScrollState {
     max: Option<u32>,
     rows: u32,
     cols: u32,
+    /// Rows reserved above the grid for the status line. The PTY uses
+    /// `rows`, which is already the visible grid.
+    status_rows: u32,
     /// `None` until the first `ReadPaneStyled` that reports the field.
     child_mouse: Option<bool>,
     child_sgr: bool,
@@ -3701,8 +3570,8 @@ fn forward_child_mouse(scroll: &ScrollState, controller: bool, shift: bool) -> b
 /// pane child enabled application mouse. An idle observer (#143) must stay
 /// on 7700 so prismattyc-host can drag-select. Wheel-only (7700) leaves buttons
 /// with the host. Full mouse turns 7700 off so the host does not see both.
-fn outer_mouse_full(controller: bool, child_mouse: Option<bool>, structured_focus: bool) -> bool {
-    controller && (child_mouse == Some(true) || structured_focus)
+fn outer_mouse_full(controller: bool, child_mouse: Option<bool>) -> bool {
+    controller && child_mouse == Some(true)
 }
 
 fn outer_mouse_seq(child_full: bool) -> &'static [u8] {
@@ -3825,8 +3694,6 @@ fn loop_input_ctx<'a>(
     pending_utf8: &'a mut Vec<u8>,
     scroll: &'a mut ScrollState,
     previous: Option<&PaintFrame>,
-    rich_focus_id: &'a mut Option<u32>,
-    structured_focus: &'a mut bool,
     read_only: bool,
     held_notice: &'a mut Option<String>,
     session_switch: &'a mut Option<SessionSwitch>,
@@ -3844,10 +3711,6 @@ fn loop_input_ctx<'a>(
         pending_keys,
         pending_utf8,
         scroll,
-        experimental_rich: previous.is_some_and(|frame| frame.experimental_rich),
-        rich_focus_id,
-        structured_focus,
-        workspace_rows: previous.map_or(0, |frame| frame.workspace_rows),
         child_pid: previous.and_then(|frame| frame.content.child_pid),
         read_only,
         held_notice,
@@ -3864,14 +3727,11 @@ fn maybe_idle_release_lease(
     controller: &mut bool,
     got_input: bool,
     pending_utf8: &[u8],
-    rich_focus_id: &mut Option<u32>,
-    structured_focus: &mut bool,
     last_typed: &mut Option<Instant>,
 ) {
     if !*controller
         || got_input
         || !pending_utf8.is_empty()
-        || rich_focus_id.is_some()
         || !last_typed.is_some_and(|t| t.elapsed() >= LEASE_IDLE)
     {
         return;
@@ -3893,8 +3753,6 @@ fn maybe_idle_release_lease(
     }
     *controller = false;
     *last_typed = None;
-    *rich_focus_id = None;
-    *structured_focus = false;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3908,13 +3766,20 @@ fn apply_local_winsize(
     last_sent: &mut Option<LocalWinsize>,
     previous: &mut Option<PaintFrame>,
     scroll: &mut ScrollState,
+    lease_held: bool,
 ) {
-    let size = local_winsize();
-    apply_observed_winsize(last_size, previous, scroll, size);
-    let Some(size) = size else {
+    let observed = local_winsize();
+    apply_observed_winsize(last_size, previous, scroll, observed);
+    let Some(observed) = observed else {
         return;
     };
-    if !resize_needs_send(*last_sent, size) {
+    let grid = content_grid(observed, scroll.status_rows);
+    if scroll.rows != grid.rows || scroll.cols != grid.cols {
+        *previous = None;
+    }
+    scroll.rows = grid.rows;
+    scroll.cols = grid.cols;
+    if !may_send_resize(lease_held, false) || !resize_needs_send(*last_sent, grid) {
         return;
     }
     if keep_request_ok(
@@ -3922,12 +3787,12 @@ fn apply_local_winsize(
         pane_id,
         session,
         client.request(|request_id| {
-            resize_request(request_id, window_id, size, client_id, false, false)
+            resize_request(request_id, window_id, grid, client_id, false, false)
         }),
     )
     .is_some()
     {
-        *last_sent = Some(size);
+        *last_sent = Some(grid);
     }
 }
 
@@ -4012,15 +3877,6 @@ fn refresh_space_identity(
     );
 }
 
-fn idle_revoke_rich_focus(ctx: &mut InputCtx<'_>) -> Result<()> {
-    ctx.ensure_controller()?;
-    if !*ctx.controller {
-        return Ok(());
-    }
-    *ctx.last_typed = Some(Instant::now());
-    apply_rich_focus_toggle(ctx, true)
-}
-
 fn idle_forward_escape(ctx: &mut InputCtx<'_>) -> Result<()> {
     ctx.ensure_controller()?;
     if !*ctx.controller {
@@ -4046,8 +3902,6 @@ fn handle_idle_escape(
     pending_utf8: &mut Vec<u8>,
     scroll: &mut ScrollState,
     previous: &mut Option<PaintFrame>,
-    rich_focus_id: &mut Option<u32>,
-    structured_focus: &mut bool,
     sync_input: &mut bool,
     controller: &mut bool,
     lease_held: &mut bool,
@@ -4078,25 +3932,20 @@ fn handle_idle_escape(
         pending_utf8,
         scroll,
         previous.as_ref(),
-        rich_focus_id,
-        structured_focus,
         read_only,
         held_notice,
         session_switch,
     );
-    if ctx.rich_focus_id.is_some() {
-        idle_revoke_rich_focus(&mut ctx)
-    } else {
-        idle_forward_escape(&mut ctx)
-    }
+    idle_forward_escape(&mut ctx)
 }
 
 fn run_interactive(
     client: &mut Client,
     client_id: u64,
-    mut pane_id: u64,
+    pane_id: &mut u64,
     mut window_id: u64,
     opts: InteractiveOpts,
+    on_first_paint: impl FnOnce(),
 ) -> Result<(AttachEnd, Option<String>, u64)> {
     // Do not grab the lease on attach. InjectMail must AcquireLease
     // on an idle unfocused pane; a sticky attach lease made every live
@@ -4144,7 +3993,7 @@ fn run_interactive(
     let mut log_wake = if poll_fallback {
         None
     } else {
-        match LogPaintWake::start(opts.socket.clone(), pane_id) {
+        match LogPaintWake::start(opts.socket.clone(), *pane_id) {
             Ok(wake) => Some(wake),
             Err(error) => {
                 eprintln!(
@@ -4156,7 +4005,7 @@ fn run_interactive(
     };
     let mut toast_until = Instant::now() + ATTACH_TOAST_LINGER;
     let mut toast_was_live = true;
-    let raw = RawTerminal::enter()?;
+
     // Disable wrap before the first paint so a full-width first frame cannot
     // trip the outer terminal.
     {
@@ -4177,39 +4026,50 @@ fn run_interactive(
     let mut pending_utf8 = Vec::new();
     let mut held_notice = None;
     let mut last_outer_full: Option<bool> = None;
+    let initial_status_rows = attach_status_rows(
+        identity.as_deref(),
+        pane_status.as_deref(),
+        sync_input,
+        lease_held,
+        read_only,
+    );
     let mut scroll = ScrollState {
-        rows: last_size.map(|size| size.rows).unwrap_or(24),
+        rows: last_size
+            .map(|size| content_grid(size, initial_status_rows).rows)
+            .unwrap_or(24),
+        cols: last_size.map(|size| size.cols).unwrap_or(80),
+        status_rows: initial_status_rows,
         ..ScrollState::default()
     };
     let mut previous = {
-        let frame = read_frame(client, client_id, pane_id, None)?;
+        let frame = read_frame(client, client_id, *pane_id, None)?;
         if !frame.content.child_alive {
-            drop(raw);
-            return Ok((AttachEnd::ChildExited, session_name, pane_id));
+            return Ok((AttachEnd::ChildExited, session_name, *pane_id));
         }
         scroll.apply_frame_flags(&frame);
-        if let Some(size) = last_size {
+        if let Some(size) = last_size.filter(|_| may_send_resize(lease_held, opts.fit)) {
+            let grid = content_grid(size, scroll.status_rows);
             if keep_request_ok(
                 "Resize",
-                pane_id,
+                *pane_id,
                 session_name.as_deref(),
                 client.request(|request_id| {
-                    resize_request(request_id, window_id, size, client_id, opts.fit, false)
+                    resize_request(request_id, window_id, grid, client_id, opts.fit, false)
                 }),
             )
             .is_some()
             {
-                last_sent = Some(size);
+                last_sent = Some(grid);
             }
         }
         sync_outer_mouse(
-            outer_mouse_full(controller, scroll.child_mouse, frame.structured_focus),
+            outer_mouse_full(controller, scroll.child_mouse),
             &mut last_outer_full,
         );
         scroll.anchor_to(frame.max_view_scroll);
         let _ = drain_events(
             client,
-            pane_id,
+            *pane_id,
             window_id,
             client_id,
             &mut event_seq,
@@ -4246,13 +4106,9 @@ fn run_interactive(
             },
             last_size.map(|size| (size.cols, size.rows)),
         )?;
-        ack_painted_semantic_copy(client, client_id, pane_id, frame.semantic_clipboard_seq);
         Some(frame)
     };
-    let mut rich_focus_id = previous.as_ref().and_then(|frame| frame.rich_focus_id);
-    let mut structured_focus = previous
-        .as_ref()
-        .is_some_and(|frame| frame.structured_focus);
+    on_first_paint();
     let mut prev_mail = Some(mail_depth);
     // --write then interactive starts already holding the lease. Seed the
     // idle timer so InjectMail is not blocked until the first key.
@@ -4265,7 +4121,7 @@ fn run_interactive(
     let native_input = windows_terminal::Input::new()?;
     let mut host_focus = prismattyc_mux::attach_focus::Reporter::new(&opts.socket);
     let end = loop {
-        if host_focus.update(pane_id) {
+        if host_focus.update(*pane_id) {
             break AttachEnd::Detached;
         }
         #[cfg(unix)]
@@ -4318,7 +4174,7 @@ fn run_interactive(
                         &mut loop_input_ctx(
                             client,
                             client_id,
-                            pane_id,
+                            *pane_id,
                             window_id,
                             session_name.as_deref(),
                             &mut sync_input,
@@ -4329,8 +4185,6 @@ fn run_interactive(
                             &mut pending_utf8,
                             &mut scroll,
                             previous.as_ref(),
-                            &mut rich_focus_id,
-                            &mut structured_focus,
                             read_only,
                             &mut held_notice,
                             &mut session_switch,
@@ -4354,7 +4208,7 @@ fn run_interactive(
                             match retarget_interactive(
                                 client,
                                 client_id,
-                                &mut pane_id,
+                                pane_id,
                                 &mut window_id,
                                 &mut session_name,
                                 &mut controller,
@@ -4383,7 +4237,7 @@ fn run_interactive(
                                     previous = None;
                                     if !poll_fallback {
                                         log_wake =
-                                            LogPaintWake::start(opts.socket.clone(), pane_id).ok();
+                                            LogPaintWake::start(opts.socket.clone(), *pane_id).ok();
                                     }
                                 }
                                 Err(error) => {
@@ -4397,7 +4251,7 @@ fn run_interactive(
                                     &mut loop_input_ctx(
                                         client,
                                         client_id,
-                                        pane_id,
+                                        *pane_id,
                                         window_id,
                                         session_name.as_deref(),
                                         &mut sync_input,
@@ -4408,8 +4262,6 @@ fn run_interactive(
                                         &mut pending_utf8,
                                         &mut scroll,
                                         previous.as_ref(),
-                                        &mut rich_focus_id,
-                                        &mut structured_focus,
                                         read_only,
                                         &mut held_notice,
                                         &mut session_switch,
@@ -4429,21 +4281,22 @@ fn run_interactive(
                     }
                     // Local scroll/copy state changes are host-owned and must
                     // repaint even when the server revision is unchanged.
-                    if !was_controller && controller {
+                    if !was_controller && controller && may_send_resize(lease_held, false) {
                         if let Some(size) = last_size {
+                            let grid = content_grid(size, scroll.status_rows);
                             if keep_request_ok(
                                 "Resize",
-                                pane_id,
+                                *pane_id,
                                 session_name.as_deref(),
                                 client.request(|request_id| {
                                     resize_request(
-                                        request_id, window_id, size, client_id, false, false,
+                                        request_id, window_id, grid, client_id, false, false,
                                     )
                                 }),
                             )
                             .is_some()
                             {
-                                last_sent = Some(size);
+                                last_sent = Some(grid);
                             }
                         }
                     }
@@ -4465,7 +4318,7 @@ fn run_interactive(
         handle_idle_escape(
             client,
             client_id,
-            pane_id,
+            *pane_id,
             window_id,
             session_name.as_deref(),
             got_input,
@@ -4473,8 +4326,6 @@ fn run_interactive(
             &mut pending_utf8,
             &mut scroll,
             &mut previous,
-            &mut rich_focus_id,
-            &mut structured_focus,
             &mut sync_input,
             &mut controller,
             &mut lease_held,
@@ -4487,31 +4338,17 @@ fn run_interactive(
         maybe_idle_release_lease(
             client,
             client_id,
-            pane_id,
+            *pane_id,
             session_name.as_deref(),
             &mut controller,
             got_input,
             &pending_utf8,
-            &mut rich_focus_id,
-            &mut structured_focus,
             &mut last_typed,
-        );
-
-        apply_local_winsize(
-            client,
-            client_id,
-            pane_id,
-            window_id,
-            session_name.as_deref(),
-            &mut last_size,
-            &mut last_sent,
-            &mut previous,
-            &mut scroll,
         );
 
         let event_changed = drain_events(
             client,
-            pane_id,
+            *pane_id,
             window_id,
             client_id,
             &mut event_seq,
@@ -4543,6 +4380,25 @@ fn run_interactive(
             &mut identity,
             &mut previous,
         );
+        scroll.status_rows = attach_status_rows(
+            identity.as_deref(),
+            pane_status.as_deref(),
+            sync_input,
+            lease_held,
+            read_only,
+        );
+        apply_local_winsize(
+            client,
+            client_id,
+            *pane_id,
+            window_id,
+            session_name.as_deref(),
+            &mut last_size,
+            &mut last_sent,
+            &mut previous,
+            &mut scroll,
+            lease_held,
+        );
 
         let poll_all = poll_fallback || log_wake.is_none();
         let need_frame = poll_all || previous.is_none() || woke || event_changed;
@@ -4555,7 +4411,7 @@ fn run_interactive(
         } else {
             None
         };
-        let frame = read_frame(client, client_id, pane_id, request_offset)?;
+        let frame = read_frame(client, client_id, *pane_id, request_offset)?;
         if !frame.content.child_alive {
             cycle_names.retain(|name| Some(name.as_str()) != session_name.as_deref());
             if let Some(target) =
@@ -4569,7 +4425,7 @@ fn run_interactive(
                 let _ = retarget_interactive(
                     client,
                     client_id,
-                    &mut pane_id,
+                    pane_id,
                     &mut window_id,
                     &mut session_name,
                     &mut controller,
@@ -4593,7 +4449,7 @@ fn run_interactive(
                 );
                 previous = None;
                 if !poll_fallback {
-                    log_wake = LogPaintWake::start(opts.socket.clone(), pane_id).ok();
+                    log_wake = LogPaintWake::start(opts.socket.clone(), *pane_id).ok();
                 }
                 continue;
             }
@@ -4601,7 +4457,7 @@ fn run_interactive(
         }
         scroll.apply_frame_flags(&frame);
         sync_outer_mouse(
-            outer_mouse_full(controller, scroll.child_mouse, frame.structured_focus),
+            outer_mouse_full(controller, scroll.child_mouse),
             &mut last_outer_full,
         );
         let prior_offset = scroll.offset;
@@ -4610,7 +4466,7 @@ fn run_interactive(
         let offset_changed = prior_offset != scroll.offset || prior_active != scroll.active;
         // Re-read if anchoring moved the window so we paint the stable view.
         let mut frame = if offset_changed && scroll.active {
-            let frame = read_frame(client, client_id, pane_id, Some(scroll.offset))?;
+            let frame = read_frame(client, client_id, *pane_id, Some(scroll.offset))?;
             scroll.apply_frame_flags(&frame);
             frame
         } else {
@@ -4621,7 +4477,7 @@ fn run_interactive(
             scroll.pending_clipboard = Some(text);
             scroll.leave();
             previous = None;
-            frame = read_frame(client, client_id, pane_id, None)?;
+            frame = read_frame(client, client_id, *pane_id, None)?;
             scroll.apply_frame_flags(&frame);
         }
         if event_changed
@@ -4631,7 +4487,7 @@ fn run_interactive(
                     || offset_changed
             })
         {
-            if host_focus.update(pane_id) {
+            if host_focus.update(*pane_id) {
                 break AttachEnd::Detached;
             }
             let toast = toast_live.then(|| {
@@ -4663,33 +4519,27 @@ fn run_interactive(
                 last_size.map(|size| (size.cols, size.rows)),
             )?;
             scroll.clear_pending_clipboard();
-            ack_painted_semantic_copy(client, client_id, pane_id, frame.semantic_clipboard_seq);
             previous = Some(frame);
             prev_mail = Some(mail_depth);
-            rich_focus_id = previous.as_ref().and_then(|frame| frame.rich_focus_id);
-            structured_focus = previous
-                .as_ref()
-                .is_some_and(|frame| frame.structured_focus);
         }
     };
 
     if controller {
         let _ = keep_request_ok(
             "ReleaseLease",
-            pane_id,
+            *pane_id,
             session_name.as_deref(),
             client.request(|request_id| ControlRequest::ReleaseLease {
                 version: PROTOCOL_VERSION,
                 request_id,
                 client_id,
-                pane_id,
+                pane_id: *pane_id,
             }),
         );
     }
     drop(log_wake);
-    drop(raw);
     flush_read_frame_count();
-    Ok((end, session_name, pane_id))
+    Ok((end, session_name, *pane_id))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4713,7 +4563,7 @@ enum AttachKey {
     PrevSession,
     JumpSession(u8),
     EnterScroll,
-    /// C-\ a: cycle named arrangements (PT-132).
+    /// C-\ a: cycle named arrangements.
     Arrange,
     Nav {
         kind: NavKey,
@@ -4737,17 +4587,9 @@ enum AttachKey {
         x: u32,
         y: u32,
         primary: bool,
-        phase: RichPointerPhase,
     },
     /// Incomplete or junk mouse prefix — drop.
     MouseOther,
-    /// Ctrl+Shift+G (xterm 27;6;103~ / kitty 103;6u). Stolen only when rich is on.
-    RichFocusToggle {
-        bytes: Vec<u8>,
-    },
-    SemanticCopy {
-        bytes: Vec<u8>,
-    },
     Forward(Vec<u8>),
 }
 
@@ -4877,11 +4719,7 @@ fn drain_keys(pending: &mut Vec<u8>) -> Vec<AttachKey> {
                         {
                             let end = i + 3 + rel;
                             let seq = pending[i..=end].to_vec();
-                            if is_rich_focus_toggle_seq(&seq) {
-                                out.push(AttachKey::RichFocusToggle { bytes: seq });
-                            } else if is_semantic_copy_seq(&seq) {
-                                out.push(AttachKey::SemanticCopy { bytes: seq });
-                            } else if let Some((kind, modifiers)) = parse_csi_nav(&seq) {
+                            if let Some((kind, modifiers)) = parse_csi_nav(&seq) {
                                 out.push(AttachKey::Nav {
                                     kind,
                                     bytes: seq,
@@ -4947,13 +4785,6 @@ fn drain_keys(pending: &mut Vec<u8>) -> Vec<AttachKey> {
                                     x,
                                     y,
                                     primary: matches!(button & !28, 0 | 32),
-                                    phase: if !press {
-                                        RichPointerPhase::Release
-                                    } else if button & 32 != 0 {
-                                        RichPointerPhase::Move
-                                    } else {
-                                        RichPointerPhase::Press
-                                    },
                                 },
                             });
                             i = end + 1;
@@ -5041,63 +4872,6 @@ fn parse_csi_nav(seq: &[u8]) -> Option<(NavKey, u8)> {
     Some((kind, modifiers))
 }
 
-fn is_semantic_copy_seq(bytes: &[u8]) -> bool {
-    matches!(
-        bytes,
-        b"\x1b[27;6;99~" | b"\x1b[27;6;67~" | b"\x1b[99;6u" | b"\x1b[67;6u"
-    )
-}
-
-fn ack_painted_semantic_copy(client: &mut Client, client_id: u64, pane_id: u64, seq: Option<u64>) {
-    let Some(seq) = seq else {
-        return;
-    };
-    let _ = keep_request_ok(
-        "CopySemantic",
-        pane_id,
-        None,
-        client.request(|request_id| ControlRequest::CopySemantic {
-            version: PROTOCOL_VERSION,
-            request_id,
-            client_id,
-            pane_id,
-            seq: Some(seq),
-        }),
-    );
-}
-
-fn apply_semantic_copy(ctx: &mut InputCtx<'_>) -> Result<()> {
-    match ctx
-        .client
-        .request(|request_id| ControlRequest::CopySemantic {
-            version: PROTOCOL_VERSION,
-            request_id,
-            client_id: ctx.client_id,
-            pane_id: ctx.pane_id,
-            seq: None,
-        }) {
-        Ok(ControlResponseData::SemanticCopy {
-            text: Some(text), ..
-        }) => {
-            if let Some(osc) = prismattyc_core::encode_osc52_clipboard(&text) {
-                let mut out = io::stdout().lock();
-                out.write_all(&osc)?;
-                out.flush()?;
-            }
-            Ok(())
-        }
-        Ok(_) => Ok(()),
-        Err(error) => Err(error).context("copy semantic text"),
-    }
-}
-
-fn is_rich_focus_toggle_seq(bytes: &[u8]) -> bool {
-    matches!(
-        bytes,
-        b"\x1b[27;6;103~" | b"\x1b[27;6;71~" | b"\x1b[103;6u" | b"\x1b[71;6u"
-    )
-}
-
 struct InputCtx<'a> {
     client: &'a mut Client,
     client_id: u64,
@@ -5111,99 +4885,10 @@ struct InputCtx<'a> {
     pending_keys: &'a mut Vec<u8>,
     pending_utf8: &'a mut Vec<u8>,
     scroll: &'a mut ScrollState,
-    experimental_rich: bool,
-    rich_focus_id: &'a mut Option<u32>,
-    structured_focus: &'a mut bool,
-    workspace_rows: u32,
     child_pid: Option<u32>,
     read_only: bool,
     held_notice: &'a mut Option<String>,
     session_switch: &'a mut Option<SessionSwitch>,
-}
-
-fn nav_focus_token(kind: NavKey) -> Option<&'static str> {
-    match kind {
-        NavKey::Up => Some("Up"),
-        NavKey::Down => Some("Down"),
-        NavKey::Left => Some("Left"),
-        NavKey::Right => Some("Right"),
-        NavKey::PageUp => Some("PageUp"),
-        NavKey::PageDown => Some("PageDown"),
-        NavKey::Home => Some("Home"),
-        NavKey::End => Some("End"),
-    }
-}
-
-fn vt_focus_token(data: &[u8]) -> Option<String> {
-    match data {
-        [b'\r'] | [b'\n'] => Some("Enter".into()),
-        [b'\t'] => Some("Tab".into()),
-        [0x7f] | [0x08] => Some("Backspace".into()),
-        [b] if (0x20..=0x7e).contains(b) => Some(char::from(*b).to_string()),
-        _ => None,
-    }
-}
-
-fn apply_rich_focus_toggle(ctx: &mut InputCtx<'_>, revoke: bool) -> Result<()> {
-    match ctx
-        .client
-        .request(|request_id| ControlRequest::RichFocusToggle {
-            version: PROTOCOL_VERSION,
-            request_id,
-            client_id: ctx.client_id,
-            pane_id: ctx.pane_id,
-            revoke,
-        }) {
-        Ok(ControlResponseData::RichFocus {
-            granted,
-            region_id,
-            structured,
-            ..
-        }) => {
-            *ctx.rich_focus_id = if granted { region_id } else { None };
-            *ctx.structured_focus = granted && structured;
-            Ok(())
-        }
-        Ok(_) => Ok(()),
-        Err(error) if control_code(&error) == Some(ControlErrorCode::Backpressure) => {
-            thread::sleep(Duration::from_millis(10));
-            apply_rich_focus_toggle(ctx, revoke)
-        }
-        Err(error)
-            if absorb_not_controller(
-                &error,
-                ctx.controller,
-                ctx.lease_held,
-                ctx.pending_utf8,
-                ctx.held_notice,
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn write_focus_key(ctx: &mut InputCtx<'_>, token: &str, modifiers: u8) -> Result<()> {
-    if *ctx.structured_focus {
-        return send_rich_input(
-            ctx,
-            RichInputKind::Key {
-                key: token.to_string(),
-                modifiers,
-            },
-        );
-    }
-    let Some(id) = *ctx.rich_focus_id else {
-        return Ok(());
-    };
-    let Ok(bytes) = encode_focus_key(id, token) else {
-        return Ok(());
-    };
-    let Ok(data) = String::from_utf8(bytes) else {
-        return Ok(());
-    };
-    write_as_controller(ctx, data)
 }
 
 fn write_as_controller(ctx: &mut InputCtx<'_>, data: String) -> Result<()> {
@@ -5217,7 +4902,7 @@ fn write_as_controller(ctx: &mut InputCtx<'_>, data: String) -> Result<()> {
                 // A `pmux send --force` took and released the lease while
                 // this attach was blocked in poll: the local flag is stale
                 // and the write went lease-free into the forced partial
-                // line (PT-140). Re-acquire and retry once so the
+                // line. Re-acquire and retry once so the
                 // overlapping key is not dropped.
                 retried = true;
                 *ctx.controller = false;
@@ -5251,34 +4936,6 @@ fn write_as_controller(ctx: &mut InputCtx<'_>, data: String) -> Result<()> {
             }
             Err(error) => return Err(error),
         }
-    }
-}
-
-fn send_rich_input(ctx: &mut InputCtx<'_>, input: RichInputKind) -> Result<()> {
-    match ctx.client.request(|request_id| ControlRequest::RichInput {
-        version: PROTOCOL_VERSION,
-        request_id,
-        client_id: ctx.client_id,
-        pane_id: ctx.pane_id,
-        input,
-    }) {
-        Ok(ControlResponseData::RichInput { .. }) | Ok(_) => Ok(()),
-        Err(error) if control_code(&error) == Some(ControlErrorCode::Backpressure) => {
-            thread::sleep(Duration::from_millis(10));
-            Err(error)
-        }
-        Err(error)
-            if absorb_not_controller(
-                &error,
-                ctx.controller,
-                ctx.lease_held,
-                ctx.pending_utf8,
-                ctx.held_notice,
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -5337,8 +4994,6 @@ fn attach_key_bytes(key: AttachKey) -> Vec<u8> {
         AttachKey::Nav { bytes, .. }
         | AttachKey::LeaveScroll { bytes }
         | AttachKey::MouseReport { bytes, .. }
-        | AttachKey::RichFocusToggle { bytes }
-        | AttachKey::SemanticCopy { bytes }
         | AttachKey::Forward(bytes) => bytes,
         AttachKey::Wheel { .. } | AttachKey::MouseOther => Vec::new(),
     }
@@ -5350,12 +5005,8 @@ struct InputView {
     copy_mode: bool,
     scroll_active: bool,
     search_prompt: bool,
-    experimental_rich: bool,
-    structured_focus: bool,
     history_available: bool,
     scroll_supported: bool,
-    rich_focus: bool,
-    workspace_rows: u32,
     controller: bool,
     child_mouse: Option<bool>,
     alt_active: bool,
@@ -5369,12 +5020,8 @@ impl InputView {
             copy_mode: ctx.scroll.copy_mode,
             scroll_active: ctx.scroll.active,
             search_prompt: ctx.scroll.search.prompt.is_some(),
-            experimental_rich: ctx.experimental_rich,
-            structured_focus: *ctx.structured_focus,
             history_available: attach_history_available(ctx.scroll),
             scroll_supported: ctx.scroll.supported,
-            rich_focus: ctx.rich_focus_id.is_some(),
-            workspace_rows: ctx.workspace_rows,
             controller: *ctx.controller,
             child_mouse: ctx.scroll.child_mouse,
             alt_active: ctx.scroll.alt_active,
@@ -5393,23 +5040,12 @@ enum InputRoute {
     Arrange,
     Skip,
     ToggleSync,
-    SemanticCopy,
-    RichFocusToggle,
     Write(Vec<u8>),
     EnterScroll,
     StayLive,
     CopyNav(NavKey),
     ScrollNav(NavKey),
     PageUpEnter,
-    FocusNav {
-        token: &'static str,
-        modifiers: u8,
-    },
-    RichScroll {
-        up: bool,
-        x: u32,
-        y: u32,
-    },
     Wheel {
         up: bool,
         x: u32,
@@ -5417,17 +5053,11 @@ enum InputRoute {
         shift: bool,
         acquire: bool,
     },
-    RichPointer {
-        x: u32,
-        y: u32,
-        phase: RichPointerPhase,
-    },
     ForwardMouse(Vec<u8>),
     Ignore,
     CancelSearch,
     FeedSearch(Vec<u8>),
     LeaveScroll,
-    RichFocusEsc,
     SearchCommit,
     SearchBackspace,
     CopySearchStart(CopySearchDir),
@@ -5436,7 +5066,6 @@ enum InputRoute {
     },
     CopyToggleSelect,
     CopyYank,
-    FocusVt(String),
 }
 
 fn route_attach_key(key: &AttachKey, view: &InputView) -> InputRoute {
@@ -5460,43 +5089,13 @@ fn route_attach_key(key: &AttachKey, view: &InputView) -> InputRoute {
                 InputRoute::ToggleSync
             }
         }
-        AttachKey::SemanticCopy { .. } => {
-            if view.experimental_rich && !view.scroll_active {
-                InputRoute::SemanticCopy
-            } else {
-                InputRoute::Skip
-            }
-        }
-        AttachKey::RichFocusToggle { bytes } => route_rich_focus(view, bytes),
         AttachKey::EnterScroll => route_enter_scroll(view),
-        AttachKey::Nav {
-            kind,
-            bytes,
-            modifiers,
-        } => route_nav(view, *kind, bytes, *modifiers),
+        AttachKey::Nav { kind, bytes, .. } => route_nav(view, *kind, bytes),
         AttachKey::Wheel { up, x, y, shift } => route_wheel(view, *up, *x, *y, *shift),
-        AttachKey::MouseReport {
-            x,
-            y,
-            shift,
-            primary,
-            phase,
-            bytes,
-            ..
-        } => route_mouse(view, *x, *y, *shift, *primary, *phase, bytes),
+        AttachKey::MouseReport { shift, bytes, .. } => route_mouse(view, *shift, bytes),
         AttachKey::MouseOther => InputRoute::Ignore,
         AttachKey::LeaveScroll { bytes } => route_leave_scroll(view, bytes),
         AttachKey::Forward(data) => route_forward(view, data),
-    }
-}
-
-fn route_rich_focus(view: &InputView, bytes: &[u8]) -> InputRoute {
-    if view.experimental_rich && !view.scroll_active {
-        InputRoute::RichFocusToggle
-    } else if !view.scroll_active {
-        InputRoute::Write(bytes.to_vec())
-    } else {
-        InputRoute::Skip
     }
 }
 
@@ -5512,7 +5111,7 @@ fn route_enter_scroll(view: &InputView) -> InputRoute {
     }
 }
 
-fn route_nav(view: &InputView, kind: NavKey, bytes: &[u8], modifiers: u8) -> InputRoute {
+fn route_nav(view: &InputView, kind: NavKey, bytes: &[u8]) -> InputRoute {
     if view.search_prompt {
         InputRoute::Skip
     } else if view.copy_mode {
@@ -5521,26 +5120,12 @@ fn route_nav(view: &InputView, kind: NavKey, bytes: &[u8], modifiers: u8) -> Inp
         InputRoute::ScrollNav(kind)
     } else if kind == NavKey::PageUp && view.history_available {
         InputRoute::PageUpEnter
-    } else if view.rich_focus {
-        match nav_focus_token(kind) {
-            Some(token) => InputRoute::FocusNav { token, modifiers },
-            None => InputRoute::Skip,
-        }
     } else {
         InputRoute::Write(bytes.to_vec())
     }
 }
 
 fn route_wheel(view: &InputView, up: bool, x: u32, y: u32, shift: bool) -> InputRoute {
-    if view.structured_focus
-        && !shift
-        && !view.scroll_active
-        && y > 0
-        && y <= view.workspace_rows
-        && x > 0
-    {
-        return InputRoute::RichScroll { up, x, y };
-    }
     InputRoute::Wheel {
         up,
         x,
@@ -5561,25 +5146,8 @@ fn wheel_wants_child_view(view: &InputView, shift: bool) -> bool {
     }
 }
 
-fn route_mouse(
-    view: &InputView,
-    x: u32,
-    y: u32,
-    shift: bool,
-    primary: bool,
-    phase: RichPointerPhase,
-    bytes: &[u8],
-) -> InputRoute {
-    if view.structured_focus
-        && !shift
-        && primary
-        && !view.scroll_active
-        && y > 0
-        && y <= view.workspace_rows
-        && x > 0
-    {
-        InputRoute::RichPointer { x, y, phase }
-    } else if view.controller && !view.scroll_active && !shift && view.child_mouse == Some(true) {
+fn route_mouse(view: &InputView, shift: bool, bytes: &[u8]) -> InputRoute {
+    if view.controller && !view.scroll_active && !shift && view.child_mouse == Some(true) {
         InputRoute::ForwardMouse(bytes.to_vec())
     } else {
         InputRoute::Ignore
@@ -5595,8 +5163,6 @@ fn route_leave_scroll(view: &InputView, bytes: &[u8]) -> InputRoute {
         }
     } else if view.scroll_active {
         InputRoute::LeaveScroll
-    } else if view.rich_focus && bytes == [0x1b] {
-        InputRoute::RichFocusEsc
     } else {
         InputRoute::Write(bytes.to_vec())
     }
@@ -5618,11 +5184,6 @@ fn route_forward(view: &InputView, data: &[u8]) -> InputRoute {
             [b' ', ..] | [b'v' | b'V'] => InputRoute::CopyToggleSelect,
             [b'y' | b'Y'] | [b'\r'] | [b'\n'] => InputRoute::CopyYank,
             _ => InputRoute::Skip,
-        }
-    } else if !view.scroll_active && view.rich_focus {
-        match vt_focus_token(data) {
-            Some(token) => InputRoute::FocusVt(token),
-            None => InputRoute::Skip,
         }
     } else if !view.scroll_active {
         InputRoute::Write(data.to_vec())
@@ -5653,18 +5214,6 @@ fn queue_utf8(ctx: &mut InputCtx<'_>, want_write: &mut bool, bytes: &[u8]) {
     ctx.pending_utf8.extend_from_slice(bytes);
 }
 
-fn with_lease(
-    ctx: &mut InputCtx<'_>,
-    body: impl FnOnce(&mut InputCtx<'_>) -> Result<()>,
-) -> Result<()> {
-    ctx.ensure_controller()?;
-    if !*ctx.controller {
-        return Ok(());
-    }
-    *ctx.last_typed = Some(Instant::now());
-    body(ctx)
-}
-
 fn apply_session_route(
     ctx: &mut InputCtx<'_>,
     route: &InputRoute,
@@ -5689,15 +5238,19 @@ fn apply_session_route(
 }
 
 fn apply_fit(ctx: &mut InputCtx<'_>) {
+    if !may_send_resize(*ctx.lease_held, false) {
+        return;
+    }
     let Some(size) = local_winsize() else {
         return;
     };
+    let grid = content_grid(size, ctx.scroll.status_rows);
     let _ = keep_request_ok(
         "Resize",
         ctx.pane_id,
         ctx.session,
         ctx.client.request(|request_id| {
-            resize_request(request_id, ctx.window_id, size, ctx.client_id, true, false)
+            resize_request(request_id, ctx.window_id, grid, ctx.client_id, true, false)
         }),
     );
 }
@@ -5732,20 +5285,6 @@ fn apply_toggle_sync(ctx: &mut InputCtx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn apply_rich_chrome(ctx: &mut InputCtx<'_>, route: InputRoute) -> Result<()> {
-    match route {
-        InputRoute::SemanticCopy => {
-            ctx.ensure_controller()?;
-            if *ctx.controller {
-                apply_semantic_copy(ctx)?;
-            }
-            Ok(())
-        }
-        InputRoute::RichFocusToggle => with_lease(ctx, |ctx| apply_rich_focus_toggle(ctx, false)),
-        _ => Ok(()),
-    }
-}
-
 fn apply_chrome_fit(ctx: &mut InputCtx<'_>) {
     apply_fit(ctx);
 }
@@ -5755,7 +5294,6 @@ fn apply_chrome_route(ctx: &mut InputCtx<'_>, route: InputRoute) -> Result<Input
         InputRoute::Fit => apply_chrome_fit(ctx),
         InputRoute::Arrange => apply_arrange(ctx),
         InputRoute::ToggleSync => apply_toggle_sync(ctx)?,
-        InputRoute::SemanticCopy | InputRoute::RichFocusToggle => apply_rich_chrome(ctx, route)?,
         _ => {}
     }
     Ok(InputLoop::Continue)
@@ -5805,9 +5343,6 @@ fn apply_copy_keys(ctx: &mut InputCtx<'_>, route: InputRoute) {
 
 fn apply_copy_edit_route(ctx: &mut InputCtx<'_>, route: InputRoute) -> Result<InputLoop> {
     match route {
-        InputRoute::RichFocusEsc => {
-            with_lease(ctx, |ctx| apply_rich_focus_toggle(ctx, true))?;
-        }
         InputRoute::CopySearchStart(_)
         | InputRoute::CopySearchStep { .. }
         | InputRoute::CopyToggleSelect
@@ -5826,37 +5361,6 @@ fn apply_scroll_copy_route(ctx: &mut InputCtx<'_>, route: InputRoute) -> Result<
         | InputRoute::LeaveScroll => Ok(apply_scroll_nav_route(ctx, route)),
         other => apply_copy_edit_route(ctx, other),
     }
-}
-
-fn send_rich_scroll(ctx: &mut InputCtx<'_>, up: bool, x: u32, y: u32) -> Result<()> {
-    send_rich_input(
-        ctx,
-        RichInputKind::Scroll {
-            row: u16::try_from(y - 1).unwrap_or(u16::MAX),
-            col: u16::try_from(x - 1).unwrap_or(u16::MAX),
-            delta: if up {
-                -(WHEEL_LINES as i16)
-            } else {
-                WHEEL_LINES as i16
-            },
-        },
-    )
-}
-
-fn send_rich_pointer(
-    ctx: &mut InputCtx<'_>,
-    x: u32,
-    y: u32,
-    phase: RichPointerPhase,
-) -> Result<()> {
-    send_rich_input(
-        ctx,
-        RichInputKind::Pointer {
-            phase,
-            row: u16::try_from(y - 1).unwrap_or(u16::MAX),
-            col: u16::try_from(x - 1).unwrap_or(u16::MAX),
-        },
-    )
 }
 
 fn apply_wheel_route(
@@ -5892,22 +5396,6 @@ fn apply_wheel_route(
     Ok(())
 }
 
-fn apply_rich_key_route(ctx: &mut InputCtx<'_>, route: InputRoute) -> Result<()> {
-    match route {
-        InputRoute::FocusNav { token, modifiers } => {
-            with_lease(ctx, |ctx| write_focus_key(ctx, token, modifiers))
-        }
-        InputRoute::FocusVt(token) => with_lease(ctx, |ctx| write_focus_key(ctx, &token, 0)),
-        InputRoute::RichScroll { up, x, y } => {
-            with_lease(ctx, |ctx| send_rich_scroll(ctx, up, x, y))
-        }
-        InputRoute::RichPointer { x, y, phase } => {
-            with_lease(ctx, |ctx| send_rich_pointer(ctx, x, y, phase))
-        }
-        _ => Ok(()),
-    }
-}
-
 fn apply_write_pointer_route(
     ctx: &mut InputCtx<'_>,
     route: InputRoute,
@@ -5924,7 +5412,7 @@ fn apply_write_pointer_route(
         InputRoute::ForwardMouse(bytes) | InputRoute::Write(bytes) => {
             queue_utf8(ctx, want_write, &bytes);
         }
-        other => apply_rich_key_route(ctx, other)?,
+        _ => {}
     }
     Ok(InputLoop::Continue)
 }
@@ -5944,8 +5432,6 @@ fn apply_input_route(
         | InputRoute::Arrange
         | InputRoute::Skip
         | InputRoute::ToggleSync
-        | InputRoute::SemanticCopy
-        | InputRoute::RichFocusToggle
         | InputRoute::Ignore
         | InputRoute::StayLive => apply_chrome_route(ctx, route),
         InputRoute::EnterScroll
@@ -5955,7 +5441,6 @@ fn apply_input_route(
         | InputRoute::CancelSearch
         | InputRoute::FeedSearch(_)
         | InputRoute::LeaveScroll
-        | InputRoute::RichFocusEsc
         | InputRoute::SearchCommit
         | InputRoute::SearchBackspace
         | InputRoute::CopySearchStart(_)
@@ -6008,7 +5493,7 @@ fn handle_input(ctx: &mut InputCtx<'_>, bytes: &[u8]) -> Result<bool> {
 }
 
 // --json / --styled-json --watch stay on a 50 ms ReadPane poll. Event-driven
-// SubscribePane paint is the TTY attach path only (PT-113).
+// SubscribePane paint is the TTY attach path only.
 fn dump_json(client: &mut Client, client_id: u64, pane_id: u64, watch: bool) -> Result<()> {
     let mut previous_revision = None;
     loop {
@@ -6049,6 +5534,213 @@ fn dump_styled_json(client: &mut Client, client_id: u64, pane_id: u64, watch: bo
         thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+#[derive(Debug)]
+struct AttachDisconnected;
+
+impl std::fmt::Display for AttachDisconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("attach control connection lost")
+    }
+}
+
+// A live update execs in place. Compare the connected socket peers before
+// registering: a replacement daemon at this path can reuse numeric pane IDs.
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    rustix::net::sockopt::socket_peercred(stream)
+        .ok()
+        .map(|cred| cred.pid.as_raw_nonzero().get())
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of_val(&pid) as libc::socklen_t;
+    // SAFETY: the socket is live and both output pointers refer to sized locals.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    (result == 0 && pid > 0).then_some(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_pid(_: &UnixStream) -> Option<i32> {
+    None
+}
+
+fn reconnect_once(socket: &PathBuf, pid: i32, pane_id: u64) -> Result<(Client, u64, Snapshot)> {
+    let mut client = Client::connect(socket)?;
+    if peer_pid(&client.writer) != Some(pid) {
+        bail!("attach server was replaced");
+    }
+    let id = client.register()?;
+    let snapshot = take_snapshot(&mut client)?;
+    let session_id =
+        pane_session_id(&snapshot, pane_id).context("attached pane no longer exists")?;
+    client.request(|request_id| ControlRequest::SwitchSession {
+        version: PROTOCOL_VERSION,
+        request_id,
+        client_id: id,
+        session_id,
+    })?;
+    Ok((client, id, snapshot))
+}
+
+/// Whether a request failed because the control connection itself dropped:
+/// the socket closed mid-frame, or a write found the peer gone. The writer
+/// reports these as `io::Error`; the reader can wrap them in a JSON error.
+/// Every other failure is a real error and must propagate as it is.
+fn transport_disconnect(err: &anyhow::Error) -> bool {
+    let kind = err
+        .downcast_ref::<io::Error>()
+        .map(io::Error::kind)
+        .or_else(|| {
+            err.downcast_ref::<serde_json::Error>()
+                .and_then(serde_json::Error::io_error_kind)
+        });
+    matches!(
+        kind,
+        Some(
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+        )
+    )
+}
+
+/// Tag a lost connection as [`AttachDisconnected`] so the attach can try to
+/// recover; leave any other error untouched.
+fn mark_disconnect(err: anyhow::Error) -> anyhow::Error {
+    if transport_disconnect(&err) {
+        err.context(AttachDisconnected)
+    } else {
+        err
+    }
+}
+
+/// How long a lost attach keeps trying the original server. The window
+/// starts when the disconnect is seen, not when the attach started, so a
+/// live update that takes a moment to come back is still caught.
+const RECONNECT_WINDOW: Duration = Duration::from_secs(5);
+const RECONNECT_RETRY: Duration = Duration::from_millis(50);
+
+fn reconnect_attach(socket: &PathBuf, pid: i32, pane_id: u64) -> Result<(Client, u64, Snapshot)> {
+    retry_reconnect(Instant::now() + RECONNECT_WINDOW, || {
+        reconnect_once(socket, pid, pane_id)
+    })
+    .with_context(|| format!("reattach to pane {pane_id}"))
+}
+
+/// Retry `attempt` while it fails with a pending error (server not back
+/// yet) and `deadline` has not passed. Any other error, including a
+/// replaced server, ends the retry at once.
+fn retry_reconnect<T>(deadline: Instant, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        match attempt() {
+            Err(err) if Instant::now() < deadline && reconnect_pending(&err) => {
+                thread::sleep(RECONNECT_RETRY);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// When a lost attach may reconnect. One recovery is allowed at the start.
+/// Using it disarms recovery until the recovered attach paints a frame:
+/// registering alone is not proof the connection works. After a paint, a
+/// later disconnect may recover again, so a server process that keeps
+/// painting and dropping is followed each time; every attempt still needs
+/// the same server process (peer PID) and the same pane, and gives up after
+/// [`RECONNECT_WINDOW`].
+#[derive(Debug)]
+struct Recovery {
+    armed: bool,
+}
+
+impl Recovery {
+    fn new() -> Self {
+        Self { armed: true }
+    }
+
+    /// The current connection painted a frame.
+    fn painted(&mut self) {
+        self.armed = true;
+    }
+
+    /// Spend the recovery if it is armed.
+    fn take(&mut self) -> bool {
+        std::mem::replace(&mut self.armed, false)
+    }
+}
+
+fn reconnect_pending(err: &anyhow::Error) -> bool {
+    err.is::<AttachDisconnected>()
+        || err.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+            )
+        })
+}
+
+fn attach_interactive(
+    mut client: Client,
+    mut client_id: u64,
+    mut snapshot: Snapshot,
+    mut pane_id: u64,
+    cli: &Cli,
+    mut wrote: bool,
+) -> Result<(AttachEnd, Option<String>, u64)> {
+    let pid = peer_pid(&client.writer);
+    let _raw = RawTerminal::enter()?;
+    let mut recovery = Recovery::new();
+    loop {
+        let window_id = pane_window(&snapshot, pane_id)
+            .context("selected pane has no window in the snapshot")?;
+        let options = InteractiveOpts {
+            socket: cli.socket.clone(),
+            already_controller: wrote,
+            mail_depth: pane_mail_depth(&snapshot, pane_id),
+            attention: pane_attention(&snapshot, pane_id),
+            sync_input: pane_sync_input(&snapshot, pane_id).unwrap_or(false),
+            pane_status: pane_guest_status(&snapshot, pane_id),
+            event_seq: snapshot.sequence,
+            session_name: pane_session_name(&snapshot, pane_id).map(str::to_string),
+            space_name: cli.space.clone(),
+            read_only: cli.read_only,
+            lease_held: pane_controller_id(&snapshot, pane_id).is_some_and(|id| id != client_id),
+            fit: cli.fit,
+        };
+
+        match run_interactive(
+            &mut client,
+            client_id,
+            &mut pane_id,
+            window_id,
+            options,
+            || recovery.painted(),
+        ) {
+            Err(err) if err.is::<AttachDisconnected>() && recovery.take() => {
+                let Some(pid) = pid else { return Err(err) };
+                (client, client_id, snapshot) = reconnect_attach(&cli.socket, pid, pane_id)?;
+                wrote = false;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -6153,30 +5845,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if interactive {
-        let window_id = pane_window(&snapshot, pane_id)
-            .context("selected pane has no window in the snapshot")?;
-        let session_name = pane_session_name(&snapshot, pane_id).map(str::to_string);
-        match run_interactive(
-            &mut client,
-            client_id,
-            pane_id,
-            window_id,
-            InteractiveOpts {
-                socket: cli.socket.clone(),
-                already_controller: wrote,
-                mail_depth: pane_mail_depth(&snapshot, pane_id),
-                attention: pane_attention(&snapshot, pane_id),
-                sync_input: pane_sync_input(&snapshot, pane_id).unwrap_or(false),
-                pane_status: pane_guest_status(&snapshot, pane_id),
-                event_seq: snapshot.sequence,
-                session_name: session_name.clone(),
-                space_name: cli.space.clone(),
-                read_only: cli.read_only,
-                lease_held: pane_controller_id(&snapshot, pane_id)
-                    .is_some_and(|id| id != client_id),
-                fit: cli.fit,
-            },
-        )? {
+        match attach_interactive(client, client_id, snapshot, pane_id, &cli, wrote)? {
             (AttachEnd::Detached, name, pane) => match name.as_deref() {
                 Some(name) => {
                     eprintln!("[detached] session {name}; pane {pane} still running")
@@ -6203,24 +5872,24 @@ mod tests {
         append_attach_toast, apply_arrange, apply_attention_event, apply_chrome_route,
         apply_controller_owner, apply_copy_keys, apply_fit, apply_idle_lone_escape,
         apply_local_winsize, apply_lone_escape, apply_mail_event, apply_observed_winsize,
-        apply_resolved_space, apply_rich_chrome, apply_rich_key_route, apply_scroll_nav_route,
-        apply_search_prompt_route, apply_session_route, apply_wheel_route, attach_identity_line,
-        attach_is_dump_or_write, attach_toast_overlay, attach_toast_text, attach_wants_interactive,
-        attention_osc_bytes, cell_px_from_window, clip_frame_to_terminal, compose_paint,
+        apply_resolved_space, apply_scroll_nav_route, apply_search_prompt_route,
+        apply_session_route, apply_wheel_route, attach_identity_line, attach_is_dump_or_write,
+        attach_toast_overlay, attach_toast_text, attach_wants_interactive, attention_osc_bytes,
+        cell_px_from_window, clip_frame_to_terminal, compose_paint, content_grid, content_origin,
         copy_cell_selected, copy_search_rank, copy_selection_text, dirty_line_indices, drain_keys,
         flush_pending_write, handle_idle_escape, handle_input, host_nested_scrollbar_thumb,
-        host_route_session_after_resolve, idle_forward_escape, idle_revoke_rich_focus,
-        keep_request_ok, mail_letter_cells, mail_letter_overlay_bytes, maybe_idle_release_lease,
-        normalize_winsize, paint_bytes, pane_session_id, parse_focus_border_rgb,
-        refresh_space_identity, request_err_line, resize_needs_send, resolve_space_label,
-        route_attach_key, route_leave_scroll, run_drain_probe, scroll_copy_suffix,
-        send_rich_pointer, send_rich_scroll, should_host_route_cli, space_attach_identity,
-        space_stamp_due, spaces_dir_stamp, target_session_name, try_host_route_after_resolve,
-        viewport_hint, wheel_wants_child_view, with_lease, AttachChrome, AttachKey, Cli, Client,
-        CopyPoint, CopySearch, CopySearchDir, InjectedWinsize, InputCtx, InputLoop, InputRoute,
-        InputView, LocalWinsize, LogPaintWake, NavKey, PaintFrame, ScrollState, SessionSwitch,
-        DEFAULT_TOAST_FOCUS_RGB, DETACH_PREFIX, LEASE_IDLE, MAIL_CELL_COLS, MAIL_LETTER_RGB,
-        REQUEST_ERRS, SPACE_STAMP_INTERVAL, WHEEL_LINES,
+        host_route_session_after_resolve, idle_forward_escape, keep_request_ok, mail_letter_cells,
+        mail_letter_overlay_bytes, may_send_resize, maybe_idle_release_lease, normalize_winsize,
+        paint_bytes, pane_session_id, parse_focus_border_rgb, refresh_space_identity,
+        request_err_line, resize_needs_send, resolve_space_label, route_attach_key,
+        route_leave_scroll, run_drain_probe, scroll_copy_suffix, should_host_route_cli,
+        space_attach_identity, space_stamp_due, spaces_dir_stamp, status_line_rows,
+        target_session_name, try_host_route_after_resolve, viewport_hint, wheel_wants_child_view,
+        AttachChrome, AttachKey, Cli, Client, CopyPoint, CopySearch, CopySearchDir,
+        InjectedWinsize, InputCtx, InputLoop, InputRoute, InputView, LocalWinsize, LogPaintWake,
+        NavKey, PaintFrame, ScrollState, SessionSwitch, DEFAULT_TOAST_FOCUS_RGB, DETACH_PREFIX,
+        LEASE_IDLE, MAIL_CELL_COLS, MAIL_LETTER_RGB, REQUEST_ERRS, SPACE_STAMP_INTERVAL,
+        WHEEL_LINES,
     };
     use prismattyc_mux::should_host_route_seat;
     use std::{
@@ -6404,6 +6073,7 @@ mod tests {
                         mail_inject: None,
                         ledger: empty_ledger(),
                         size_owner: None,
+                        resume: None,
                     }],
                     sync_input: false,
                 }],
@@ -6545,6 +6215,11 @@ mod tests {
                 !try_host_route_after_resolve(&interactive, &snapshot, 1).unwrap(),
                 "unknown pane"
             );
+            // A live host that never acknowledges: the route is an error,
+            // not a success, so the command exits nonzero.
+            let error = try_host_route_after_resolve(&interactive, &snapshot, 42)
+                .expect_err("a missing acknowledgement must fail");
+            assert!(error.to_string().contains("did not confirm"), "{error:#}");
             prismattyc_mux::unregister_host_pid(
                 &prismattyc_mux::host_pid_path_from_socket(&socket),
                 live,
@@ -6560,8 +6235,7 @@ mod tests {
     use prismattyc_mux::{
         spaces_dir, ArrangementWire, ColorWire, ControlError, ControlErrorCode, ControlRequest,
         ControlResponse, ControlResponseBody, ControlResponseData, CursorShapeWire, Event,
-        OverlayKind, PaneContent, PaneOverlay, PaneStyled, RichPointerPhase, StyleRun,
-        WorkspaceInverseRun, WorkspaceStyleRun, PROTOCOL_VERSION,
+        OverlayKind, PaneContent, StyleRun, PROTOCOL_VERSION,
     };
 
     #[test]
@@ -6693,81 +6367,6 @@ mod tests {
         let out = String::from_utf8(paint_bytes(None, &clipped, None)).unwrap();
         assert!(out.contains("\x1b[31m"), "{out:?}");
         assert!(out.contains("\x1b[32m"), "{out:?}");
-    }
-
-    #[test]
-    fn clip_keeps_viewport_overlay_in_viewport_coords() {
-        let mut frame = pane_grid(83, 57, 56, 0);
-        frame.overlays.push(PaneOverlay {
-            id: 1,
-            kind: OverlayKind::Viewport,
-            row: 1,
-            col: 0,
-            rows: 1,
-            cols: 4,
-            text: "hud".into(),
-            runs: Vec::new(),
-        });
-        let clipped = clip_frame_to_terminal(frame, 120, 40);
-        assert_eq!(clipped.overlays[0].kind, OverlayKind::Viewport);
-        assert_eq!(clipped.overlays[0].row, 1);
-        assert_eq!(clipped.overlays[0].col, 0);
-    }
-
-    #[test]
-    fn clip_translates_cell_rect_overlay_into_viewport() {
-        let mut frame = pane_grid(83, 57, 56, 0);
-        frame.overlays.push(PaneOverlay {
-            id: 1,
-            kind: OverlayKind::CellRect,
-            row: 50,
-            col: 10,
-            rows: 1,
-            cols: 4,
-            text: "stat".into(),
-            runs: Vec::new(),
-        });
-        let clipped = clip_frame_to_terminal(frame, 120, 40);
-        assert_eq!(clipped.overlays[0].kind, OverlayKind::CellRect);
-        assert_eq!(clipped.overlays[0].row, 33);
-        assert_eq!(clipped.overlays[0].col, 10);
-    }
-
-    #[test]
-    fn clip_drops_cell_rect_left_of_origin() {
-        let mut frame = pane_grid(83, 57, 56, 82);
-        frame.overlays.push(PaneOverlay {
-            id: 1,
-            kind: OverlayKind::CellRect,
-            row: 50,
-            col: 0,
-            rows: 1,
-            cols: 4,
-            text: "gone".into(),
-            runs: Vec::new(),
-        });
-        let clipped = clip_frame_to_terminal(frame, 60, 20);
-        assert!(clipped.overlays.is_empty());
-    }
-
-    #[test]
-    fn clip_trims_cell_rect_that_straddles_origin() {
-        let mut frame = pane_grid(83, 57, 56, 82);
-        frame.overlays.push(PaneOverlay {
-            id: 1,
-            kind: OverlayKind::CellRect,
-            row: 50,
-            col: 20,
-            rows: 1,
-            cols: 10,
-            text: "0123456789".into(),
-            runs: Vec::new(),
-        });
-        let clipped = clip_frame_to_terminal(frame, 60, 20);
-        assert_eq!(clipped.overlays.len(), 1);
-        assert_eq!(clipped.overlays[0].col, 0);
-        assert_eq!(clipped.overlays[0].cols, 7);
-        assert_eq!(clipped.overlays[0].text, "3456789");
     }
 
     fn frame(revision: u64, lines: &[&str]) -> PaintFrame {
@@ -7193,8 +6792,6 @@ mod tests {
             cols: 12,
             ..Default::default()
         };
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7211,10 +6808,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -7256,8 +6849,6 @@ mod tests {
             cols: 12,
             ..Default::default()
         };
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7274,10 +6865,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -7405,8 +6992,6 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7423,10 +7008,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -7524,8 +7105,6 @@ mod tests {
             cols: 12,
             ..Default::default()
         };
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7542,10 +7121,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -7574,8 +7149,6 @@ mod tests {
         let mut pending_keys = Vec::new();
         let mut pending_utf8 = Vec::new();
         let mut scroll = ScrollState::default();
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7592,10 +7165,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -7622,8 +7191,6 @@ mod tests {
         let mut pending_keys = Vec::new();
         let mut pending_utf8 = Vec::new();
         let mut scroll = ScrollState::default();
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7640,10 +7207,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -7674,8 +7237,6 @@ mod tests {
             max: Some(0),
             ..Default::default()
         };
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7692,10 +7253,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -7727,8 +7284,6 @@ mod tests {
             max: Some(4),
             ..Default::default()
         };
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7745,10 +7300,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -7774,8 +7325,6 @@ mod tests {
         let mut pending_keys = Vec::new();
         let mut pending_utf8 = Vec::new();
         let mut scroll = ScrollState::default();
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7792,10 +7341,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: true,
             held_notice: &mut held_notice,
@@ -7831,8 +7376,6 @@ mod tests {
         let mut pending_keys = Vec::new();
         let mut pending_utf8 = Vec::new();
         let mut scroll = ScrollState::default();
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7849,10 +7392,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: true,
             held_notice: &mut held_notice,
@@ -7948,8 +7487,6 @@ mod tests {
         let mut pending_keys = Vec::new();
         let mut pending_utf8 = Vec::new();
         let mut scroll = ScrollState::default();
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -7966,10 +7503,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -7997,12 +7530,8 @@ mod tests {
             copy_mode: false,
             scroll_active: false,
             search_prompt: false,
-            experimental_rich: false,
-            structured_focus: false,
             history_available: false,
             scroll_supported: false,
-            rich_focus: false,
-            workspace_rows: 0,
             controller: true,
             child_mouse: None,
             alt_active: false,
@@ -8079,44 +7608,6 @@ mod tests {
                 InputRoute::Skip,
             ),
             (
-                "semantic-rich",
-                AttachKey::SemanticCopy {
-                    bytes: b"copy".to_vec(),
-                },
-                InputView {
-                    experimental_rich: true,
-                    ..live_view()
-                },
-                InputRoute::SemanticCopy,
-            ),
-            (
-                "semantic-plain",
-                AttachKey::SemanticCopy {
-                    bytes: b"copy".to_vec(),
-                },
-                live_view(),
-                InputRoute::Skip,
-            ),
-            (
-                "rich-toggle",
-                AttachKey::RichFocusToggle {
-                    bytes: b"g".to_vec(),
-                },
-                InputView {
-                    experimental_rich: true,
-                    ..live_view()
-                },
-                InputRoute::RichFocusToggle,
-            ),
-            (
-                "rich-toggle-write",
-                AttachKey::RichFocusToggle {
-                    bytes: b"g".to_vec(),
-                },
-                live_view(),
-                InputRoute::Write(b"g".to_vec()),
-            ),
-            (
                 "enter-history",
                 AttachKey::EnterScroll,
                 InputView {
@@ -8188,18 +7679,6 @@ mod tests {
                 InputRoute::Write(b"\x1b[A".to_vec()),
             ),
             (
-                "nav-focus",
-                nav(NavKey::Left),
-                InputView {
-                    rich_focus: true,
-                    ..live_view()
-                },
-                InputRoute::FocusNav {
-                    token: "Left",
-                    modifiers: 0,
-                },
-            ),
-            (
                 "nav-write",
                 nav(NavKey::Right),
                 live_view(),
@@ -8239,15 +7718,6 @@ mod tests {
                     ..live_view()
                 },
                 InputRoute::LeaveScroll,
-            ),
-            (
-                "leave-rich-esc",
-                AttachKey::LeaveScroll { bytes: vec![0x1b] },
-                InputView {
-                    rich_focus: true,
-                    ..live_view()
-                },
-                InputRoute::RichFocusEsc,
             ),
             (
                 "leave-write",
@@ -8338,15 +7808,6 @@ mod tests {
                 InputRoute::CopyYank,
             ),
             (
-                "fwd-focus-vt",
-                AttachKey::Forward(b"a".to_vec()),
-                InputView {
-                    rich_focus: true,
-                    ..live_view()
-                },
-                InputRoute::FocusVt("a".into()),
-            ),
-            (
                 "fwd-write",
                 AttachKey::Forward(b"x".to_vec()),
                 live_view(),
@@ -8389,94 +7850,12 @@ mod tests {
             x,
             y,
             primary,
-            phase: RichPointerPhase::Press,
-        }
-    }
-
-    fn rich_view() -> InputView {
-        InputView {
-            structured_focus: true,
-            workspace_rows: 10,
-            ..live_view()
         }
     }
 
     #[test]
     fn route_wheel_and_mouse_table() {
         let cases: &[(&str, AttachKey, InputView, InputRoute)] = &[
-            (
-                "wheel-rich",
-                wheel_at(2, 3, false),
-                rich_view(),
-                InputRoute::RichScroll {
-                    up: true,
-                    x: 2,
-                    y: 3,
-                },
-            ),
-            (
-                "wheel-rich-shift",
-                wheel_at(2, 3, true),
-                rich_view(),
-                InputRoute::Wheel {
-                    up: true,
-                    x: 2,
-                    y: 3,
-                    shift: true,
-                    acquire: false,
-                },
-            ),
-            (
-                "wheel-rich-scroll",
-                wheel_at(2, 3, false),
-                InputView {
-                    scroll_active: true,
-                    ..rich_view()
-                },
-                InputRoute::Wheel {
-                    up: true,
-                    x: 2,
-                    y: 3,
-                    shift: false,
-                    acquire: false,
-                },
-            ),
-            (
-                "wheel-rich-y0",
-                wheel_at(2, 0, false),
-                rich_view(),
-                InputRoute::Wheel {
-                    up: true,
-                    x: 2,
-                    y: 0,
-                    shift: false,
-                    acquire: false,
-                },
-            ),
-            (
-                "wheel-rich-y-past",
-                wheel_at(2, 11, false),
-                rich_view(),
-                InputRoute::Wheel {
-                    up: true,
-                    x: 2,
-                    y: 11,
-                    shift: false,
-                    acquire: false,
-                },
-            ),
-            (
-                "wheel-rich-x0",
-                wheel_at(0, 3, false),
-                rich_view(),
-                InputRoute::Wheel {
-                    up: true,
-                    x: 0,
-                    y: 3,
-                    shift: false,
-                    acquire: false,
-                },
-            ),
             (
                 "wheel-child-acquire",
                 wheel_at(2, 3, false),
@@ -8554,42 +7933,12 @@ mod tests {
                 },
             ),
             (
-                "mouse-rich",
-                mouse_at(2, 3, false, true),
-                rich_view(),
-                InputRoute::RichPointer {
-                    x: 2,
-                    y: 3,
-                    phase: RichPointerPhase::Press,
-                },
-            ),
-            (
-                "mouse-rich-y0",
-                mouse_at(2, 0, false, true),
-                InputView {
-                    controller: true,
-                    child_mouse: Some(true),
-                    ..rich_view()
-                },
-                InputRoute::ForwardMouse(b"\x1b[<0;2;3M".to_vec()),
-            ),
-            (
-                "mouse-rich-x0",
-                mouse_at(0, 3, false, true),
-                InputView {
-                    controller: true,
-                    child_mouse: Some(true),
-                    ..rich_view()
-                },
-                InputRoute::ForwardMouse(b"\x1b[<0;2;3M".to_vec()),
-            ),
-            (
-                "mouse-rich-shift",
+                "mouse-shift",
                 mouse_at(2, 3, true, true),
                 InputView {
                     controller: true,
                     child_mouse: Some(true),
-                    ..rich_view()
+                    ..live_view()
                 },
                 InputRoute::Ignore,
             ),
@@ -8599,7 +7948,7 @@ mod tests {
                 InputView {
                     controller: true,
                     child_mouse: Some(true),
-                    ..rich_view()
+                    ..live_view()
                 },
                 InputRoute::ForwardMouse(b"\x1b[<0;2;3M".to_vec()),
             ),
@@ -8649,8 +7998,6 @@ mod tests {
             max: Some(4),
             ..Default::default()
         };
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -8667,10 +8014,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -8699,8 +8042,6 @@ mod tests {
         let mut pending_keys = Vec::new();
         let mut pending_utf8 = Vec::new();
         let mut scroll = ScrollState::default();
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -8717,10 +8058,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -8772,8 +8109,6 @@ mod tests {
         let mut pending_keys = Vec::new();
         let mut pending_utf8 = Vec::new();
         let mut scroll = ScrollState::default();
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut held_notice = None;
         let mut session_switch = None;
@@ -8790,10 +8125,6 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: false,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: false,
             held_notice: &mut held_notice,
@@ -8822,8 +8153,6 @@ mod tests {
             .checked_sub(LEASE_IDLE + Duration::from_millis(20))
             .unwrap_or_else(Instant::now);
         let mut last_typed = Some(old);
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut controller = false;
         maybe_idle_release_lease(
             &mut client,
@@ -8833,8 +8162,6 @@ mod tests {
             &mut controller,
             false,
             &[],
-            &mut rich_focus_id,
-            &mut structured_focus,
             &mut last_typed,
         );
         assert_peer_got_no_request(&mut peer);
@@ -8848,8 +8175,6 @@ mod tests {
             &mut controller,
             true,
             &[],
-            &mut rich_focus_id,
-            &mut structured_focus,
             &mut last_typed,
         );
         assert_peer_got_no_request(&mut peer);
@@ -8862,27 +8187,9 @@ mod tests {
             &mut controller,
             false,
             b"x",
-            &mut rich_focus_id,
-            &mut structured_focus,
             &mut last_typed,
         );
         assert_peer_got_no_request(&mut peer);
-
-        rich_focus_id = Some(7);
-        maybe_idle_release_lease(
-            &mut client,
-            1,
-            1,
-            Some("s"),
-            &mut controller,
-            false,
-            &[],
-            &mut rich_focus_id,
-            &mut structured_focus,
-            &mut last_typed,
-        );
-        assert_peer_got_no_request(&mut peer);
-        rich_focus_id = None;
 
         last_typed = Some(Instant::now());
         maybe_idle_release_lease(
@@ -8893,8 +8200,6 @@ mod tests {
             &mut controller,
             false,
             &[],
-            &mut rich_focus_id,
-            &mut structured_focus,
             &mut last_typed,
         );
         assert_peer_got_no_request(&mut peer);
@@ -8910,14 +8215,10 @@ mod tests {
             &mut controller,
             false,
             &[],
-            &mut rich_focus_id,
-            &mut structured_focus,
             &mut last_typed,
         );
         assert!(!controller);
         assert!(last_typed.is_none());
-        assert!(rich_focus_id.is_none());
-        assert!(!structured_focus);
     }
 
     #[test]
@@ -8927,8 +8228,6 @@ mod tests {
             .checked_sub(LEASE_IDLE + Duration::from_millis(20))
             .unwrap_or_else(Instant::now);
         let mut last_typed = Some(old);
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut controller = true;
         maybe_idle_release_lease(
             &mut client,
@@ -8938,8 +8237,6 @@ mod tests {
             &mut controller,
             false,
             &[],
-            &mut rich_focus_id,
-            &mut structured_focus,
             &mut last_typed,
         );
         assert!(
@@ -8950,8 +8247,6 @@ mod tests {
             last_typed.is_some(),
             "idle stamp stays until ReleaseLease Ok"
         );
-        assert!(rich_focus_id.is_none());
-        assert!(!structured_focus);
     }
 
     #[test]
@@ -9251,8 +8546,6 @@ mod tests {
         };
         scroll.start_copy_search(CopySearchDir::Forward);
         let mut previous = Some(frame(1, &["hello"]));
-        let mut rich_focus_id = None;
-        let mut structured_focus = false;
         let mut sync_input = false;
         let mut controller = false;
         let mut lease_held = false;
@@ -9270,8 +8563,6 @@ mod tests {
             &mut pending_utf8,
             &mut scroll,
             &mut previous,
-            &mut rich_focus_id,
-            &mut structured_focus,
             &mut sync_input,
             &mut controller,
             &mut lease_held,
@@ -9289,13 +8580,11 @@ mod tests {
     }
 
     #[test]
-    fn idle_forward_and_revoke_are_noops_when_read_only() {
+    fn idle_forward_is_a_noop_when_read_only() {
         let (mut client, mut peer) = dummy_client();
         let mut pending_keys = Vec::new();
         let mut pending_utf8 = Vec::new();
         let mut scroll = ScrollState::default();
-        let mut rich_focus_id = Some(3);
-        let mut structured_focus = true;
         let mut sync_input = false;
         let mut controller = false;
         let mut lease_held = false;
@@ -9315,20 +8604,14 @@ mod tests {
             pending_keys: &mut pending_keys,
             pending_utf8: &mut pending_utf8,
             scroll: &mut scroll,
-            experimental_rich: true,
-            rich_focus_id: &mut rich_focus_id,
-            structured_focus: &mut structured_focus,
-            workspace_rows: 0,
             child_pid: None,
             read_only: true,
             held_notice: &mut held_notice,
             session_switch: &mut session_switch,
         };
-        idle_revoke_rich_focus(&mut ctx).unwrap();
         idle_forward_escape(&mut ctx).unwrap();
         assert!(last_typed.is_none());
         assert!(pending_utf8.is_empty());
-        assert_eq!(rich_focus_id, Some(3));
         assert_peer_got_no_request(&mut peer);
     }
 
@@ -9342,13 +8625,9 @@ mod tests {
         pending_keys: Vec<u8>,
         pending_utf8: Vec<u8>,
         scroll: ScrollState,
-        rich_focus_id: Option<u32>,
-        structured_focus: bool,
         held_notice: Option<String>,
         session_switch: Option<SessionSwitch>,
         read_only: bool,
-        workspace_rows: u32,
-        experimental_rich: bool,
     }
 
     impl AttachBits {
@@ -9372,13 +8651,9 @@ mod tests {
                 pending_keys: Vec::new(),
                 pending_utf8: Vec::new(),
                 scroll: ScrollState::default(),
-                rich_focus_id: None,
-                structured_focus: false,
                 held_notice: None,
                 session_switch: None,
                 read_only: false,
-                workspace_rows: 24,
-                experimental_rich: true,
             }
         }
 
@@ -9396,10 +8671,6 @@ mod tests {
                 pending_keys: &mut self.pending_keys,
                 pending_utf8: &mut self.pending_utf8,
                 scroll: &mut self.scroll,
-                experimental_rich: self.experimental_rich,
-                rich_focus_id: &mut self.rich_focus_id,
-                structured_focus: &mut self.structured_focus,
-                workspace_rows: self.workspace_rows,
                 child_pid: None,
                 read_only: self.read_only,
                 held_notice: &mut self.held_notice,
@@ -9469,50 +8740,17 @@ mod tests {
     }
 
     #[test]
-    fn idle_revoke_and_forward_run_when_controller() {
+    fn idle_forward_runs_when_controller() {
         let mut bits = AttachBits::new();
         bits.controller = true;
-        let rx = reply_ok_and_capture(bits.peer.try_clone().unwrap(), 2);
-        idle_revoke_rich_focus(&mut bits.ctx()).unwrap();
-        assert!(
-            bits.last_typed.is_some(),
-            "idle_revoke must stamp last_typed"
-        );
-        bits.last_typed = None;
+        let rx = reply_ok_and_capture(bits.peer.try_clone().unwrap(), 1);
         idle_forward_escape(&mut bits.ctx()).unwrap();
         assert!(
             bits.last_typed.is_some(),
             "idle_forward must stamp last_typed"
         );
         let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let second = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(first["type"], "rich_focus_toggle");
-        assert_eq!(second["type"], "write_pane");
-    }
-
-    #[test]
-    fn with_lease_runs_body_only_when_controller() {
-        let mut bits = AttachBits::new();
-        bits.read_only = true;
-        bits.controller = false;
-        let mut ran = false;
-        with_lease(&mut bits.ctx(), |_| {
-            ran = true;
-            Ok(())
-        })
-        .unwrap();
-        assert!(!ran, "not-controller must skip the body");
-        assert!(bits.last_typed.is_none());
-
-        bits.read_only = false;
-        bits.controller = true;
-        with_lease(&mut bits.ctx(), |_| {
-            ran = true;
-            Ok(())
-        })
-        .unwrap();
-        assert!(ran, "controller must run the body");
-        assert!(bits.last_typed.is_some());
+        assert_eq!(first["type"], "write_pane");
     }
 
     #[test]
@@ -9580,19 +8818,6 @@ mod tests {
         assert_eq!(req["fit"], true);
         assert_eq!(req["cols"], 80);
         assert_eq!(req["rows"], 24);
-    }
-
-    #[test]
-    fn apply_chrome_and_rich_chrome_send_requests() {
-        let mut bits = AttachBits::new();
-        bits.controller = true;
-        let rx = reply_ok_and_capture(bits.peer.try_clone().unwrap(), 2);
-        apply_chrome_route(&mut bits.ctx(), InputRoute::SemanticCopy).unwrap();
-        apply_rich_chrome(&mut bits.ctx(), InputRoute::RichFocusToggle).unwrap();
-        let copy = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let focus = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(copy["type"], "copy_semantic");
-        assert_eq!(focus["type"], "rich_focus_toggle");
     }
 
     #[test]
@@ -9669,25 +8894,7 @@ mod tests {
     }
 
     #[test]
-    fn send_rich_scroll_and_pointer_subtract_origin() {
-        let mut bits = AttachBits::new();
-        bits.controller = true;
-        let rx = reply_ok_and_capture(bits.peer.try_clone().unwrap(), 2);
-        send_rich_scroll(&mut bits.ctx(), true, 4, 6).unwrap();
-        send_rich_pointer(&mut bits.ctx(), 4, 6, RichPointerPhase::Press).unwrap();
-        let scroll = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let pointer = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(scroll["type"], "rich_input");
-        assert_eq!(scroll["input"]["row"], 5);
-        assert_eq!(scroll["input"]["col"], 3);
-        assert_eq!(scroll["input"]["delta"], -(WHEEL_LINES as i16));
-        assert_eq!(pointer["type"], "rich_input");
-        assert_eq!(pointer["input"]["row"], 5);
-        assert_eq!(pointer["input"]["col"], 3);
-    }
-
-    #[test]
-    fn apply_wheel_and_rich_key_routes_execute() {
+    fn apply_wheel_route_host_scrolls() {
         let mut bits = AttachBits::new();
         bits.controller = true;
         bits.scroll.supported = true;
@@ -9701,60 +8908,6 @@ mod tests {
             WHEEL_LINES.min(10),
             "apply_wheel_route must host-scroll"
         );
-
-        let rx = reply_ok_and_capture(bits.peer.try_clone().unwrap(), 3);
-        apply_rich_key_route(
-            &mut bits.ctx(),
-            InputRoute::RichScroll {
-                up: true,
-                x: 2,
-                y: 3,
-            },
-        )
-        .unwrap();
-        apply_rich_key_route(
-            &mut bits.ctx(),
-            InputRoute::RichPointer {
-                x: 2,
-                y: 3,
-                phase: RichPointerPhase::Release,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap()["type"],
-            "rich_input"
-        );
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap()["type"],
-            "rich_input"
-        );
-        bits.structured_focus = true;
-        apply_rich_key_route(&mut bits.ctx(), InputRoute::FocusVt("Enter".into())).unwrap();
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap()["type"],
-            "rich_input"
-        );
-    }
-
-    #[test]
-    fn apply_rich_key_route_focus_nav_writes_rich_input() {
-        let mut bits = AttachBits::new();
-        bits.controller = true;
-        bits.structured_focus = true;
-        let rx = reply_ok_and_capture(bits.peer.try_clone().unwrap(), 1);
-        apply_rich_key_route(
-            &mut bits.ctx(),
-            InputRoute::FocusNav {
-                token: "Left",
-                modifiers: 0,
-            },
-        )
-        .unwrap();
-        let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(request["type"], "rich_input");
-        assert_eq!(request["input"]["kind"], "key");
-        assert_eq!(request["input"]["key"], "Left");
     }
 
     #[test]
@@ -9826,6 +8979,34 @@ mod tests {
     }
 
     #[test]
+    fn a_client_watching_a_pane_another_client_drives_does_not_send_a_size() {
+        assert!(!may_send_resize(true, false), "a watcher must not resize");
+        assert!(
+            !may_send_resize(true, true),
+            "a watcher must not resize to fit either"
+        );
+        assert!(
+            may_send_resize(false, false),
+            "the lease holder or an idle pane resizes"
+        );
+        assert!(may_send_resize(false, true));
+    }
+
+    #[test]
+    fn apply_fit_does_not_send_when_another_client_holds_the_lease() {
+        let mut bits = AttachBits::new();
+        bits.lease_held = true;
+        let _inject = InjectedWinsize::set(Some(LocalWinsize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        }));
+        apply_fit(&mut bits.ctx());
+        assert_peer_got_no_request(&mut bits.peer);
+    }
+
+    #[test]
     fn apply_local_winsize_clears_previous_when_ioctl_differs() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let mut client = Client {
@@ -9852,99 +9033,13 @@ mod tests {
             &mut last_sent,
             &mut previous,
             &mut scroll,
+            false,
         );
         assert!(
             previous.is_none(),
             "12x4 is not a live ioctl size; a no-op apply_local_winsize misses this"
         );
         assert_peer_got_no_request(&mut peer);
-    }
-
-    #[test]
-    fn styled_workspace_paints_above_guest_and_offsets_cursor() {
-        let styled = PaneStyled {
-            content: PaneContent {
-                pane_id: 1,
-                revision: 1,
-                cols: 8,
-                rows: 2,
-                cursor_row: 1,
-                cursor_col: 2,
-                cursor_visible: true,
-                alt_active: false,
-                child_alive: true,
-                child_pid: None,
-                lines: vec!["guest-a ".into(), "guest-b ".into()],
-                cursor_shape: None,
-            },
-            runs: vec![
-                vec![StyleRun::plain("guest-a ")],
-                vec![StyleRun::plain("guest-b ")],
-            ],
-            workspace: vec!["Runbook ".into(), "> check ".into()],
-            view_offset: Some(0),
-            max_view_scroll: Some(0),
-            child_mouse_tracking: Some(false),
-            child_mouse_sgr: Some(false),
-            overlays: Vec::new(),
-            experimental_rich: true,
-            rich_focus_id: None,
-            structured_focus: false,
-            semantic_clipboard: None,
-            semantic_clipboard_seq: None,
-            workspace_inverse: vec![WorkspaceInverseRun {
-                row: 1,
-                col: 0,
-                cols: 8,
-            }],
-            workspace_styles: vec![WorkspaceStyleRun {
-                row: 0,
-                col: 0,
-                cols: 7,
-                fg: ColorWire::Ansi { n: 2 },
-            }],
-        };
-        let frame = PaintFrame::from_styled(styled);
-        assert_eq!(frame.workspace_rows, 2);
-        assert_eq!(frame.content.rows, 4);
-        assert_eq!(frame.content.cursor_row, 3);
-        assert_eq!(frame.content.lines[0], "Runbook ");
-        assert_eq!(frame.content.lines[2], "guest-a ");
-        assert!(!frame.runs[0][0].inverse);
-        assert_eq!(frame.runs[0][0].fg, ColorWire::Ansi { n: 2 });
-        assert!(
-            frame.runs[1][0].inverse,
-            "selected workspace row is inverse"
-        );
-        let paint = String::from_utf8(paint_bytes(None, &frame, None)).unwrap();
-        assert!(paint.find("Runbook").unwrap() < paint.find("guest-a").unwrap());
-    }
-
-    #[test]
-    fn inverse_runs_use_cell_columns_for_wide_and_combining() {
-        let line = "> 警告 e\u{301} path".to_string();
-        let runs = super::selected_workspace_runs(
-            &[line],
-            &[WorkspaceInverseRun {
-                row: 0,
-                col: 2,
-                cols: 4,
-            }],
-            &[],
-        );
-        let inverse: String = runs[0]
-            .iter()
-            .filter(|run| run.inverse)
-            .map(|run| run.text.as_str())
-            .collect();
-        let plain: String = runs[0]
-            .iter()
-            .filter(|run| !run.inverse)
-            .map(|run| run.text.as_str())
-            .collect();
-        assert_eq!(inverse, "警告");
-        assert!(plain.contains("e\u{301}"), "{plain:?}");
-        assert!(!inverse.contains('e'), "{inverse:?}");
     }
 
     #[test]
@@ -10085,13 +9180,6 @@ mod tests {
             max_view_scroll: Some(0),
             child_mouse_tracking: None,
             child_mouse_sgr: None,
-            overlays: Vec::new(),
-            experimental_rich: false,
-            rich_focus_id: None,
-            structured_focus: false,
-            workspace_rows: 0,
-            semantic_clipboard: None,
-            semantic_clipboard_seq: None,
         }
     }
 
@@ -10127,12 +9215,11 @@ mod tests {
 
     #[test]
     fn outer_mouse_full_requires_controller_and_child_tracking() {
-        assert!(!super::outer_mouse_full(false, Some(true), false));
-        assert!(!super::outer_mouse_full(true, Some(false), false));
-        assert!(!super::outer_mouse_full(true, None, false));
-        assert!(!super::outer_mouse_full(false, None, true));
-        assert!(super::outer_mouse_full(true, Some(true), false));
-        assert!(super::outer_mouse_full(true, Some(false), true));
+        assert!(!super::outer_mouse_full(false, Some(true)));
+        assert!(!super::outer_mouse_full(true, Some(false)));
+        assert!(!super::outer_mouse_full(true, None));
+        assert!(!super::outer_mouse_full(false, None));
+        assert!(super::outer_mouse_full(true, Some(true)));
     }
 
     #[test]
@@ -10312,7 +9399,7 @@ mod tests {
 
     fn space_fixture_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "pt-205-space-{}-{}",
+            "attach-space-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -10379,9 +9466,16 @@ mod tests {
         write_named_space(&dir, "beta", "grok-pc");
         let path = dir.join("beta.json");
         let file = std::fs::File::open(&path).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
-            .unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1);
+        file.set_modified(old).unwrap();
         drop(file);
+        // The stamp is the newer of the directory and its json files. Rewind
+        // the directory too, or a create that landed in the same tick hides
+        // the rewrite.
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         let before = spaces_dir_stamp(&dir).unwrap();
         write_named_space(&dir, "beta", "other");
         let after = spaces_dir_stamp(&dir).unwrap();
@@ -10407,6 +9501,116 @@ mod tests {
         );
         let both = String::from_utf8(super::mail_title_osc(None, Some("build"), 1)).unwrap();
         assert_eq!(both, "\x1b]2;build — 1 mail\x07");
+    }
+
+    #[test]
+    fn status_line_sits_above_the_grid_and_the_pty_matches_it() {
+        let term = LocalWinsize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        };
+        let label = "space default · session welcome (1/3)";
+        let chrome = AttachChrome {
+            identity: Some(label),
+            ..Default::default()
+        };
+        assert_eq!(status_line_rows(chrome), 1);
+        let grid = content_grid(term, status_line_rows(chrome));
+        assert_eq!(
+            (grid.cols, grid.rows),
+            (80, 23),
+            "the PTY size is the visible grid, one row shorter than the terminal"
+        );
+        assert_eq!(content_grid(term, 0).rows, term.rows);
+        assert_eq!(
+            content_origin(0),
+            1,
+            "a terminal with no status line draws row 0 on terminal row 1"
+        );
+        assert_eq!(content_origin(1), 2);
+
+        let mut lines = vec!["first-row-prompt".to_string()];
+        lines.resize(grid.rows as usize, String::new());
+        let next = PaintFrame::from_plain(PaneContent {
+            pane_id: 1,
+            revision: 1,
+            cols: grid.cols,
+            rows: grid.rows,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            alt_active: false,
+            child_alive: true,
+            child_pid: None,
+            lines,
+            cursor_shape: None,
+        });
+        let out = String::from_utf8(compose_paint(
+            None,
+            &next,
+            &ScrollState::default(),
+            0,
+            None,
+            Some("welcome"),
+            None,
+            chrome,
+        ))
+        .unwrap();
+        assert!(
+            out.contains(label),
+            "the status line is still drawn: {out:?}"
+        );
+        let placed = out
+            .find("\u{1b}[2;1H")
+            .expect("content is addressed to terminal row 2");
+        assert!(
+            out[placed..].contains("first-row-prompt"),
+            "the terminal's first row starts under the status line: {out:?}"
+        );
+        let status = out
+            .find("\u{1b}[1;1H\u{1b}[0mspace default · session welcome (1/3)")
+            .expect("the status line is drawn on terminal row 1");
+        let after_status = &out[status..];
+        let back_to_grid = after_status
+            .find("\u{1b}[2;1H")
+            .expect("the cursor returns to the grid");
+        assert!(
+            !after_status[..back_to_grid].contains("first-row-prompt"),
+            "the status line must not own the first terminal row: {out:?}"
+        );
+        let cursor_at = out.rfind("\x1b[?25h").expect("cursor is shown");
+        let before = &out[..cursor_at];
+        let cup = before.rfind("\x1b[").expect("cursor address");
+        assert!(
+            before[cup..].starts_with("\x1b[2;1H"),
+            "the cursor sits on the grid, not on the status line: {}",
+            &before[cup..]
+        );
+
+        // A plain attach has no status row, so the grid keeps the terminal.
+        let plain = AttachChrome::default();
+        assert_eq!(status_line_rows(plain), 0);
+        let plain_out = String::from_utf8(compose_paint(
+            None,
+            &frame(1, &["first-row-prompt"]),
+            &ScrollState::default(),
+            0,
+            None,
+            None,
+            None,
+            plain,
+        ))
+        .unwrap();
+        assert!(
+            plain_out.contains("\u{1b}[H") && plain_out.contains("first-row-prompt"),
+            "without a status line, row 0 stays on terminal row 1: {plain_out:?}"
+        );
+        assert!(
+            !plain_out.contains("\u{1b}[2;1H"),
+            "without a status line the grid is not shifted: {plain_out:?}"
+        );
     }
 
     #[test]
@@ -10499,12 +9703,6 @@ mod tests {
     fn drain_keys_plain_y_is_not_reserved() {
         assert_eq!(drain(b"y").0, vec![AttachKey::Forward(vec![b'y'])]);
         assert_eq!(drain(b"Y").0, vec![AttachKey::Forward(vec![b'Y'])]);
-        assert_eq!(
-            drain(b"\x1b[27;6;99~").0,
-            vec![AttachKey::SemanticCopy {
-                bytes: b"\x1b[27;6;99~".to_vec()
-            }]
-        );
     }
 
     #[test]
@@ -10528,24 +9726,24 @@ mod tests {
     }
 
     #[test]
-    fn drain_keys_recognizes_ctrl_shift_g() {
-        assert_eq!(
-            drain(b"\x1b[27;6;103~").0,
-            vec![AttachKey::RichFocusToggle {
-                bytes: b"\x1b[27;6;103~".to_vec(),
-            }]
-        );
-        assert_eq!(
-            drain(b"\x1b[27;6;71~").0,
-            vec![AttachKey::RichFocusToggle {
-                bytes: b"\x1b[27;6;71~".to_vec(),
-            }]
-        );
-        assert_eq!(
-            drain(b"\x07").0,
-            vec![AttachKey::Forward(vec![0x07])],
-            "Ctrl-G without Shift must not steal"
-        );
+    fn drain_keys_forwards_ctrl_shift_g_and_c_to_the_child() {
+        // These chords used to belong to rich mode. Attach now treats them
+        // like any other key and the live pane writes them to the child.
+        for chord in [
+            &b"\x1b[27;6;103~"[..],
+            b"\x1b[27;6;71~",
+            b"\x1b[103;6u",
+            b"\x1b[27;6;99~",
+            b"\x1b[99;6u",
+        ] {
+            let keys = drain(chord).0;
+            assert_eq!(keys, vec![AttachKey::Forward(chord.to_vec())], "{chord:?}");
+            assert_eq!(
+                route_attach_key(&keys[0], &live_view()),
+                InputRoute::Write(chord.to_vec()),
+                "{chord:?}"
+            );
+        }
     }
 
     #[test]
@@ -10596,7 +9794,6 @@ mod tests {
                 x: 3,
                 y: 4,
                 primary: true,
-                phase: RichPointerPhase::Press,
             }]
         );
         assert_eq!(
@@ -10607,7 +9804,6 @@ mod tests {
                 x: 3,
                 y: 4,
                 primary: true,
-                phase: RichPointerPhase::Release,
             }]
         );
         assert_eq!(
@@ -10618,7 +9814,6 @@ mod tests {
                 x: 3,
                 y: 4,
                 primary: true,
-                phase: RichPointerPhase::Press,
             }]
         );
         assert_eq!(
@@ -10629,7 +9824,6 @@ mod tests {
                 x: 3,
                 y: 4,
                 primary: false,
-                phase: RichPointerPhase::Release,
             }]
         );
         // Two reports in one read.
@@ -10976,7 +10170,10 @@ mod tests {
         ))
         .unwrap();
         assert!(out.contains("build ok 20 chars..."), "{out:?}");
-        let last_row_clear = format!("\x1b[{};1H\x1b[K", next.content.rows);
+        let last_row_clear = format!(
+            "\x1b[{};1H\x1b[K",
+            next.content.rows + content_origin(1) - 1
+        );
         assert!(
             !out.contains(&last_row_clear),
             "must not CSI-K the guest last row: {out:?}"
@@ -11113,7 +10310,10 @@ mod tests {
         ))
         .unwrap();
         assert!(out.contains("[held]"), "{out:?}");
-        let last_row_clear = format!("\x1b[{};1H\x1b[K", next.content.rows);
+        let last_row_clear = format!(
+            "\x1b[{};1H\x1b[K",
+            next.content.rows + content_origin(1) - 1
+        );
         assert!(
             !out.contains(&last_row_clear),
             "must not CSI-K the guest last row: {out:?}"
@@ -11150,7 +10350,10 @@ mod tests {
         ))
         .unwrap();
         assert!(out.contains("[sync]"), "{out:?}");
-        let last_row_clear = format!("\x1b[{};1H\x1b[K", next.content.rows);
+        let last_row_clear = format!(
+            "\x1b[{};1H\x1b[K",
+            next.content.rows + content_origin(1) - 1
+        );
         assert!(
             !out.contains(&last_row_clear),
             "must not CSI-K the guest last row: {out:?}"
@@ -11363,19 +10566,6 @@ mod tests {
         );
         assert_eq!(attention_osc_bytes("bad\nmessage"), None);
     }
-    fn overlay_at(kind: OverlayKind, row: i32, col: u16, text: &str) -> PaneOverlay {
-        PaneOverlay {
-            id: 1,
-            kind,
-            row,
-            col,
-            rows: 1,
-            cols: text.chars().count() as u16,
-            text: text.into(),
-            runs: Vec::new(),
-        }
-    }
-
     #[test]
     fn attach_toast_text_names_the_session() {
         assert_eq!(
@@ -11419,14 +10609,14 @@ mod tests {
 
         let wide = attach_toast_overlay(&text, 100);
         let mut wide_bytes = Vec::new();
-        append_attach_toast(&mut wide_bytes, &frame, Some(&wide), 100);
+        append_attach_toast(&mut wide_bytes, &frame, Some(&wide), 100, 1);
         let wide_output = String::from_utf8_lossy(&wide_bytes);
         assert!(wide_output.contains("\x1b[1;69H"), "{wide_output:?}");
         assert!(wide_output.contains("\x1b[1;100H"), "{wide_output:?}");
 
         let narrow = attach_toast_overlay(&text, 20);
         let mut narrow_bytes = Vec::new();
-        append_attach_toast(&mut narrow_bytes, &frame, Some(&narrow), 20);
+        append_attach_toast(&mut narrow_bytes, &frame, Some(&narrow), 20, 1);
         let narrow_output = String::from_utf8_lossy(&narrow_bytes);
         assert!(narrow_output.contains("\x1b[1;1H"), "{narrow_output:?}");
         assert!(!narrow_output.contains("\x1b[1;21H"), "{narrow_output:?}");
@@ -11437,7 +10627,6 @@ mod tests {
         let mut next = frame(1, &["hello", "world"]);
         next.content.alt_active = true;
         next.content.cols = 40;
-        next.overlays = vec![overlay_at(OverlayKind::Viewport, 1, 0, "APP")];
         let toast = attach_toast_overlay(&attach_toast_text(Some("work")), 40);
         let scroll = ScrollState::default();
         let bytes = compose_paint(
@@ -11451,7 +10640,6 @@ mod tests {
             AttachChrome::default(),
         );
         let out = String::from_utf8_lossy(&bytes);
-        assert!(!out.contains("APP"), "app HUD must stay off alt: {out:?}");
         assert!(out.contains("pmux: work"), "{out:?}");
         assert!(
             out.contains("48;2;98;168;255"),
@@ -11474,183 +10662,6 @@ mod tests {
             row.contains("session work is attached"),
             "toast missing from alt row: {row:?}"
         );
-    }
-
-    #[test]
-    fn flag_off_empty_overlays_keep_paint_bytes_identical() {
-        let next = frame(1, &["hello", "world"]);
-        assert!(next.overlays.is_empty());
-        let scroll = ScrollState::default();
-        let composed = compose_paint(
-            None,
-            &next,
-            &scroll,
-            0,
-            None,
-            None,
-            None,
-            AttachChrome::default(),
-        );
-        let guest = paint_bytes(None, &next, None);
-        assert!(
-            String::from_utf8_lossy(&composed).contains("hello"),
-            "{composed:?}"
-        );
-        assert_eq!(&composed[..guest.len()], guest.as_slice());
-    }
-
-    #[test]
-    fn cell_rect_overlay_paints_clipped_text() {
-        let mut next = styled_full_width_frame(8, 3, '.');
-        next.overlays = vec![overlay_at(OverlayKind::CellRect, 0, 2, "STAT")];
-        let scroll = ScrollState::default();
-        let mut emu = Emulator::new(8, 3, 0);
-        emu.feed(&compose_paint(
-            None,
-            &next,
-            &scroll,
-            0,
-            None,
-            None,
-            None,
-            AttachChrome::default(),
-        ));
-        let row = emu.screen().row(0).unwrap();
-        assert_eq!(row[2].character, 'S');
-        assert_eq!(row[3].character, 'T');
-        assert_eq!(row[4].character, 'A');
-        assert_eq!(row[5].character, 'T');
-        assert_eq!(row[0].character, '.');
-        assert_eq!(row[7].character, '.');
-    }
-
-    #[test]
-    fn viewport_paints_above_cell_rect() {
-        let mut next = styled_full_width_frame(8, 2, '.');
-        next.overlays = vec![
-            overlay_at(OverlayKind::CellRect, 0, 0, "AAAA"),
-            overlay_at(OverlayKind::Viewport, 0, 0, "HUD"),
-        ];
-        let scroll = ScrollState::default();
-        let mut emu = Emulator::new(8, 2, 0);
-        emu.feed(&compose_paint(
-            None,
-            &next,
-            &scroll,
-            0,
-            None,
-            None,
-            None,
-            AttachChrome::default(),
-        ));
-        let row = emu.screen().row(0).unwrap();
-        assert_eq!(row[0].character, 'H');
-        assert_eq!(row[1].character, 'U');
-        assert_eq!(row[2].character, 'D');
-        assert_eq!(row[3].character, 'A');
-    }
-
-    #[test]
-    fn history_pan_hides_cell_rect_keeps_viewport() {
-        let mut next = styled_full_width_frame(8, 2, '.');
-        next.view_offset = Some(3);
-        next.overlays = vec![
-            overlay_at(OverlayKind::CellRect, 0, 0, "STAT"),
-            overlay_at(OverlayKind::Viewport, 0, 4, "HUD"),
-        ];
-        let scroll = ScrollState::default();
-        let mut emu = Emulator::new(8, 2, 0);
-        emu.feed(&compose_paint(
-            None,
-            &next,
-            &scroll,
-            0,
-            None,
-            None,
-            None,
-            AttachChrome::default(),
-        ));
-        let row = emu.screen().row(0).unwrap();
-        assert_eq!(row[0].character, '.');
-        assert_eq!(row[4].character, 'H');
-        assert_eq!(row[5].character, 'U');
-        assert_eq!(row[6].character, 'D');
-    }
-
-    #[test]
-    fn alt_screen_skips_rich_overlays() {
-        let mut next = styled_full_width_frame(8, 2, '.');
-        next.content.alt_active = true;
-        next.overlays = vec![overlay_at(OverlayKind::CellRect, 0, 0, "STAT")];
-        let scroll = ScrollState::default();
-        let mut emu = Emulator::new(8, 2, 0);
-        emu.feed(&compose_paint(
-            None,
-            &next,
-            &scroll,
-            0,
-            None,
-            None,
-            None,
-            AttachChrome::default(),
-        ));
-        assert_eq!(emu.screen().row(0).unwrap()[0].character, '.');
-    }
-
-    #[test]
-    fn overlay_clips_past_attach_cols() {
-        let mut next = styled_full_width_frame(4, 1, '.');
-        next.overlays = vec![overlay_at(OverlayKind::CellRect, 0, 2, "STAT")];
-        let scroll = ScrollState::default();
-        let mut emu = Emulator::new(4, 1, 0);
-        emu.feed(&compose_paint(
-            None,
-            &next,
-            &scroll,
-            0,
-            None,
-            None,
-            None,
-            AttachChrome::default(),
-        ));
-        let row = emu.screen().row(0).unwrap();
-        assert_eq!(row[2].character, 'S');
-        assert_eq!(row[3].character, 'T');
-        assert_eq!(row.len(), 4);
-    }
-
-    #[test]
-    fn incremental_dirty_row_reapplies_rich_overlay() {
-        let mut prev = styled_full_width_frame(8, 2, '.');
-        prev.overlays = vec![overlay_at(OverlayKind::CellRect, 0, 0, "STAT")];
-        let mut next = styled_full_width_frame(8, 2, 'Z');
-        next.overlays = prev.overlays.clone();
-        let scroll = ScrollState::default();
-        let mut emu = Emulator::new(8, 2, 0);
-        emu.feed(&compose_paint(
-            None,
-            &prev,
-            &scroll,
-            0,
-            None,
-            None,
-            None,
-            AttachChrome::default(),
-        ));
-        emu.feed(&compose_paint(
-            Some(&prev),
-            &next,
-            &scroll,
-            0,
-            Some(0),
-            None,
-            None,
-            AttachChrome::default(),
-        ));
-        let row = emu.screen().row(0).unwrap();
-        assert_eq!(row[0].character, 'S');
-        assert_eq!(row[3].character, 'T');
-        assert_eq!(row[4].character, 'Z');
     }
 
     #[test]
@@ -11751,5 +10762,130 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("subscriber on a missing socket must exit so the TTY loop can fall back");
+    }
+
+    #[test]
+    fn transport_disconnect_recognizes_lost_connections_only() {
+        use super::transport_disconnect;
+        use std::io;
+        let lost = [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ];
+        for kind in lost {
+            let direct = anyhow::Error::new(io::Error::new(kind, "gone"));
+            assert!(transport_disconnect(&direct), "io {kind:?}");
+            let wrapped = anyhow::Error::new(serde_json::Error::io(io::Error::new(kind, "gone")));
+            assert!(transport_disconnect(&wrapped), "json-wrapped {kind:?}");
+        }
+        let unrelated = [
+            anyhow::Error::new(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            anyhow::Error::new(io::Error::new(io::ErrorKind::ConnectionRefused, "refused")),
+            anyhow::Error::new(serde_json::from_str::<u8>("not json").unwrap_err()),
+            anyhow::anyhow!("pane 7 has no window"),
+        ];
+        for err in &unrelated {
+            assert!(!transport_disconnect(err), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn mark_disconnect_tags_lost_connections_and_passes_others_through() {
+        use super::{mark_disconnect, AttachDisconnected};
+        use std::io;
+        let lost = mark_disconnect(anyhow::Error::new(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "write failed",
+        )));
+        assert!(lost.is::<AttachDisconnected>());
+        assert!(
+            lost.downcast_ref::<io::Error>().is_some(),
+            "keeps the cause"
+        );
+
+        let other = mark_disconnect(anyhow::anyhow!("selected pane has no window"));
+        assert!(!other.is::<AttachDisconnected>());
+        assert_eq!(other.to_string(), "selected pane has no window");
+        let denied = mark_disconnect(anyhow::Error::new(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied",
+        )));
+        assert!(!denied.is::<AttachDisconnected>());
+        assert_eq!(
+            denied.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn retry_reconnect_waits_for_the_server_until_the_window_closes() {
+        use super::{retry_reconnect, AttachDisconnected, RECONNECT_WINDOW};
+        use std::io;
+        use std::time::{Duration, Instant};
+        assert_eq!(RECONNECT_WINDOW, Duration::from_secs(5));
+        let refused = || anyhow::Error::new(io::Error::from(io::ErrorKind::ConnectionRefused));
+
+        // Not back yet, then back: the retry returns the recovered value.
+        let mut attempts = 0;
+        let value = retry_reconnect(Instant::now() + RECONNECT_WINDOW, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(refused())
+            } else {
+                Ok(attempts)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 3);
+
+        // A dropped registration also counts as not back yet.
+        let mut attempts = 0;
+        retry_reconnect(Instant::now() + RECONNECT_WINDOW, || {
+            attempts += 1;
+            if attempts < 2 {
+                Err(anyhow::anyhow!("eof").context(AttachDisconnected))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+
+        // A replaced server ends the retry at once.
+        let mut attempts = 0;
+        let err = retry_reconnect::<()>(Instant::now() + RECONNECT_WINDOW, || {
+            attempts += 1;
+            Err(anyhow::anyhow!("attach server was replaced"))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(err.to_string(), "attach server was replaced");
+
+        // A server that never comes back fails once the deadline passes.
+        let deadline = Instant::now();
+        let mut attempts = 0;
+        let err = retry_reconnect::<()>(deadline, || {
+            attempts += 1;
+            Err(refused())
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1, "a passed deadline stops after one try");
+        assert!(err.downcast_ref::<io::Error>().is_some());
+    }
+
+    #[test]
+    fn recovery_rearms_only_after_the_recovered_attach_paints() {
+        use super::Recovery;
+        let mut recovery = Recovery::new();
+        assert!(recovery.take(), "the first disconnect may recover");
+        assert!(!recovery.take(), "no second recovery before a paint");
+        recovery.painted();
+        assert!(recovery.take(), "a paint re-arms recovery");
+        recovery.painted();
+        recovery.painted();
+        assert!(recovery.take());
+        assert!(!recovery.take(), "paints do not stack");
     }
 }

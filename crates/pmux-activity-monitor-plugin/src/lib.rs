@@ -7,5 +7,6 @@ mod capture;
 mod graph;
 #[cfg(target_arch = "wasm32")]
 mod guest;
+pub mod keys;
 pub mod model;
 pub mod ui;

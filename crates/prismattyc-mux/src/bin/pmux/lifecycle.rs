@@ -878,7 +878,7 @@ fn forget_reported_update(paths: &Paths) {
 /// most the report grace, then says the sessions are still coming back.
 fn previous_release_answers(paths: &Paths) {
     let until = Instant::now() + prismattyc_mux::update_record::REPORT_GRACE;
-    while prismattyc_mux::standby::answering_version(&paths.socket).is_none() {
+    while answering_server_version(paths).is_none() {
         if Instant::now() >= until {
             eprintln!(
                 "pmux: the previous release is still taking the sessions back; it serves them once it has"

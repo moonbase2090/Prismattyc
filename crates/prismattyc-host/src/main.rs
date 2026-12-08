@@ -1339,6 +1339,8 @@ struct HostState {
     dir_picker: Option<dir_picker::DirPicker>,
     /// Last painted palette / space-picker list geometry.
     palette_layout: Option<PaletteLayout>,
+    /// Active pointer drag on a palette / Full Settings scrollbar thumb `(origin_y, origin_scroll)`.
+    palette_thumb_drag: Option<(f64, usize)>,
     /// RECENT section source, most recent first.
     palette_recent: Vec<keybind::Action>,
     /// `$XDG_DATA_HOME/prismattyc/palette-recent.json`, when resolvable.
@@ -4932,6 +4934,7 @@ impl App {
                 palette: None,
                 dir_picker: None,
                 palette_layout: None,
+                palette_thumb_drag: None,
                 palette_recent: palette_recent_path
                     .as_deref()
                     .map(palette::load_recent)
@@ -9234,6 +9237,7 @@ fn rasterize_frame(
                 },
                 config_key: format!("session {}", entry.session),
                 meta_line: None,
+                preview: None,
             });
         let detail = attach_detail.or_else(|| {
             host.terminal_targets
@@ -9249,6 +9253,7 @@ fn rasterize_frame(
                     chords: String::new(),
                     config_key: String::new(),
                     meta_line: None,
+                    preview: None,
                 })
         });
         let frame = PaletteFrame {
@@ -13469,6 +13474,102 @@ fn paint_palette_overlay_with_hover(
             hovered_filter,
         )
     }
+}
+
+fn apply_palette_scrollbar_scroll(host: &mut HostState, next_scroll: usize, shown: usize) -> bool {
+    let last_visible = next_scroll.saturating_add(shown.saturating_sub(1));
+    if let Some(panel) = host.settings.as_mut() {
+        let mut changed = panel.scroll != next_scroll;
+        panel.scroll = next_scroll;
+        let sel = panel.selected();
+        if sel < next_scroll || sel > last_visible {
+            panel.select(next_scroll);
+            changed = true;
+        }
+        if let Some(menu) = host.context_menu.as_mut() {
+            menu.selected = panel.selected();
+        }
+        return changed;
+    }
+    if let Some(palette) = host.palette.as_mut() {
+        let mut changed = palette.scroll != next_scroll;
+        palette.scroll = next_scroll;
+        if palette.selected < next_scroll || palette.selected > last_visible {
+            palette.selected = next_scroll;
+            changed = true;
+        }
+        return changed;
+    }
+    if let Some(picker) = host.space_picker.as_mut() {
+        let mut changed = picker.scroll != next_scroll;
+        picker.scroll = next_scroll;
+        if picker.selected < next_scroll || picker.selected > last_visible {
+            picker.selected = next_scroll;
+            changed = true;
+        }
+        return changed;
+    }
+    if let Some(picker) = host.dir_picker.as_mut() {
+        let mut changed = picker.scroll != next_scroll;
+        picker.scroll = next_scroll;
+        if picker.selected < next_scroll || picker.selected > last_visible {
+            picker.selected = next_scroll;
+            changed = true;
+        }
+        return changed;
+    }
+    if let Some(panel) = host.space_panel.as_mut() {
+        let changed = panel.scroll != next_scroll;
+        panel.scroll = next_scroll;
+        return changed;
+    }
+    false
+}
+
+fn start_palette_scrollbar_drag(host: &mut HostState, x: usize, y: usize) -> bool {
+    let Some(sb) = host
+        .palette_layout
+        .as_ref()
+        .and_then(|layout| layout.scrollbar)
+    else {
+        return false;
+    };
+    if !sb.track.contains(x, y) {
+        return false;
+    }
+    let origin_scroll = if sb.thumb.contains(x, y) {
+        sb.start
+    } else {
+        let jumped = sb.scroll_from_track_y(y);
+        apply_palette_scrollbar_scroll(host, jumped, sb.shown);
+        jumped
+    };
+    host.palette_thumb_drag = Some((y as f64, origin_scroll));
+    host.dirty = true;
+    host.window.request_redraw();
+    true
+}
+
+fn drag_palette_scrollbar_thumb(host: &mut HostState) -> bool {
+    let Some((origin_y, origin_scroll)) = host.palette_thumb_drag else {
+        return false;
+    };
+    let Some((_, y)) = host.pointer_px else {
+        return true;
+    };
+    let Some(sb) = host
+        .palette_layout
+        .as_ref()
+        .and_then(|layout| layout.scrollbar)
+    else {
+        return true;
+    };
+    let next = sb.scroll_from_drag(origin_y, y, origin_scroll);
+    if apply_palette_scrollbar_scroll(host, next, sb.shown) {
+        host.dirty = true;
+        host.window.request_redraw();
+    }
+    true
 }
 
 fn apply_palette_pointer(host: &mut HostState) {

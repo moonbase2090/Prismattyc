@@ -7,7 +7,7 @@
 use crate::graphite::{self, Face, Rect};
 pub(crate) use crate::graphite::{LegendPaint, LegendRun};
 use crate::mux::ChromeGeom;
-use crate::palette::{RowControl, RowKind, StatusTone};
+use crate::palette::{PalettePreview, RowControl, RowKind, StatusTone};
 use crate::raster::{
     self, FontMetrics, OverlaySurface, PaletteFrame, PaletteLayout, PaletteLine, ThemePickerRow,
 };
@@ -156,6 +156,12 @@ fn move_palette_layout(
     }
     if let Some(detail_y) = layout.detail_y.as_mut() {
         *detail_y = shift(*detail_y, dy);
+    }
+    if let Some(sb) = layout.scrollbar.as_mut() {
+        sb.track.x = shift(sb.track.x, dx);
+        sb.track.y = shift(sb.track.y, dy);
+        sb.thumb.x = shift(sb.thumb.x, dx);
+        sb.thumb.y = shift(sb.thumb.y, dy);
     }
 }
 
@@ -774,6 +780,192 @@ fn paint_row_control(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_detail_preview(
+    buffer: &mut [u32],
+    stride: usize,
+    rect: Rect,
+    preview: &PalettePreview,
+    chrome: ChromeGeom,
+    px: f32,
+    small_px: f32,
+    cell_h: usize,
+    tok: &graphite::Tokens,
+) {
+    graphite::fill_round_rect(buffer, stride, rect, 6.0, tok.field, 255);
+    graphite::fill_round_rect(
+        buffer,
+        stride,
+        Rect::new(rect.x, rect.y, rect.w, 1),
+        0.0,
+        tok.field_line,
+        255,
+    );
+    let pad_x = chrome.px(10.0);
+    let inner_x = rect.x.saturating_add(pad_x);
+    let inner_w = rect.w.saturating_sub(pad_x.saturating_mul(2));
+    let clip_right = inner_x.saturating_add(inner_w);
+    match preview {
+        PalettePreview::FontSpecimen { label, specimen } => {
+            let caption = graphite::ellipsize(Face::SemiBold, small_px, label, inner_w as f32);
+            draw_text(
+                buffer,
+                stride,
+                Rect::new(inner_x, rect.y + 3, inner_w, cell_h),
+                Face::SemiBold,
+                small_px,
+                &caption,
+                tok.muted,
+                inner_x,
+                clip_right,
+            );
+            let sample = graphite::ellipsize(Face::Mono, px, specimen, inner_w as f32);
+            draw_text(
+                buffer,
+                stride,
+                Rect::new(
+                    inner_x,
+                    rect.y + cell_h + 6,
+                    inner_w,
+                    rect.h.saturating_sub(cell_h + 8),
+                ),
+                Face::Mono,
+                px,
+                &sample,
+                tok.text_strong,
+                inner_x,
+                clip_right,
+            );
+        }
+        PalettePreview::ColorSwatches { label, swatches } => {
+            if rect.h < cell_h.saturating_mul(2).saturating_add(8) {
+                // Compact single-row strip: caption on left, live swatches on right.
+                let caption_max_w = inner_w / 3;
+                let caption =
+                    graphite::ellipsize(Face::SemiBold, small_px, label, caption_max_w as f32);
+                let caption_w =
+                    graphite::text_width(Face::SemiBold, small_px, &caption).ceil() as usize;
+                draw_text(
+                    buffer,
+                    stride,
+                    Rect::new(inner_x, rect.y, caption_w.max(1), rect.h),
+                    Face::SemiBold,
+                    small_px,
+                    &caption,
+                    tok.muted,
+                    inner_x,
+                    inner_x.saturating_add(caption_max_w),
+                );
+                if swatches.is_empty() {
+                    return;
+                }
+                let start_x = inner_x
+                    .saturating_add(caption_w)
+                    .saturating_add(chrome.px(12.0));
+                let avail_w = clip_right.saturating_sub(start_x);
+                let gap = chrome.px(4.0).max(3);
+                let count = swatches.len();
+                let swatch_w =
+                    (avail_w.saturating_sub(gap.saturating_mul(count.saturating_sub(1))) / count)
+                        .clamp(10, chrome.px(32.0).max(18));
+                let swatch_h = rect.h.saturating_sub(8).clamp(10, 18);
+                let swatch_y = rect.y.saturating_add(rect.h.saturating_sub(swatch_h) / 2);
+                let mut cursor_x = start_x;
+                for (rgb, _) in swatches {
+                    if cursor_x.saturating_add(swatch_w) > clip_right {
+                        break;
+                    }
+                    graphite::fill_round_rect(
+                        buffer,
+                        stride,
+                        Rect::new(cursor_x, swatch_y, swatch_w, swatch_h),
+                        3.0,
+                        tok.field_line,
+                        255,
+                    );
+                    if swatch_w > 2 && swatch_h > 2 {
+                        graphite::fill_round_rect(
+                            buffer,
+                            stride,
+                            Rect::new(cursor_x + 1, swatch_y + 1, swatch_w - 2, swatch_h - 2),
+                            2.0,
+                            *rgb,
+                            255,
+                        );
+                    }
+                    cursor_x = cursor_x.saturating_add(swatch_w).saturating_add(gap);
+                }
+                return;
+            }
+            let caption = graphite::ellipsize(Face::SemiBold, small_px, label, inner_w as f32);
+            draw_text(
+                buffer,
+                stride,
+                Rect::new(inner_x, rect.y + 3, inner_w, cell_h),
+                Face::SemiBold,
+                small_px,
+                &caption,
+                tok.muted,
+                inner_x,
+                clip_right,
+            );
+            if swatches.is_empty() {
+                return;
+            }
+            let gap = chrome.px(6.0).max(4);
+            let count = swatches.len();
+            let slot_w =
+                inner_w.saturating_sub(gap.saturating_mul(count.saturating_sub(1))) / count;
+            let swatch_w = slot_w.clamp(14, chrome.px(56.0).max(24));
+            let swatch_h = cell_h.saturating_sub(2).clamp(12, 22);
+            let swatch_y = rect.y.saturating_add(cell_h).saturating_add(6);
+            let label_y = swatch_y.saturating_add(swatch_h).saturating_add(2);
+            let mut cursor_x = inner_x;
+            for (rgb, name) in swatches {
+                if cursor_x.saturating_add(swatch_w) > clip_right {
+                    break;
+                }
+                graphite::fill_round_rect(
+                    buffer,
+                    stride,
+                    Rect::new(cursor_x, swatch_y, swatch_w, swatch_h),
+                    4.0,
+                    tok.field_line,
+                    255,
+                );
+                if swatch_w > 2 && swatch_h > 2 {
+                    graphite::fill_round_rect(
+                        buffer,
+                        stride,
+                        Rect::new(cursor_x + 1, swatch_y + 1, swatch_w - 2, swatch_h - 2),
+                        3.0,
+                        *rgb,
+                        255,
+                    );
+                }
+                if label_y.saturating_add(cell_h / 2) < rect.y.saturating_add(rect.h) {
+                    let tiny_px = (small_px * 0.82).max(9.0);
+                    let short = graphite::ellipsize(Face::Mono, tiny_px, name, swatch_w as f32);
+                    let lw = graphite::text_width(Face::Mono, tiny_px, &short).ceil() as usize;
+                    let lx = cursor_x.saturating_add(swatch_w.saturating_sub(lw) / 2);
+                    draw_text(
+                        buffer,
+                        stride,
+                        Rect::new(lx, label_y, lw.max(1), cell_h.min(14)),
+                        Face::Mono,
+                        tiny_px,
+                        &short,
+                        tok.muted,
+                        cursor_x,
+                        cursor_x.saturating_add(swatch_w),
+                    );
+                }
+                cursor_x = cursor_x.saturating_add(swatch_w).saturating_add(gap);
+            }
+        }
+    }
+}
+
 /// Paint the shared fixed-height palette geometry with Graphite tokens.
 ///
 /// `anchor`, when set, places the panel's top-left at that point instead of
@@ -869,6 +1061,23 @@ pub(crate) fn palette(
         let hint = "←/→ filter";
         let hint_w = graphite::text_width(Face::Mono, small_px, hint).ceil() as usize;
         let hint_x = text_right.saturating_sub(hint_w);
+        let chip_pad = chrome.px(10.0).max(8);
+        let chip_gap = chrome.px(6.0).max(4);
+        // Keep the rows reserved by the shared layout so painting and hit testing agree.
+        for row in layout.filter_chips.chunk_by_mut(|a, b| a.y == b.y) {
+            let mut cursor_x = row[0].x;
+            for chip in row {
+                let label = labels[chip.index];
+                let label_w = graphite::text_width(Face::Regular, small_px, label).ceil() as usize;
+                chip.x = cursor_x;
+                chip.width = chip
+                    .width
+                    .min(label_w.saturating_add(chip_pad.saturating_mul(2)));
+                cursor_x = cursor_x
+                    .saturating_add(chip.width)
+                    .saturating_add(chip_gap.min(cell_w));
+            }
+        }
         for chip in &layout.filter_chips {
             let Some(label) = labels.get(chip.index) else {
                 continue;
@@ -892,16 +1101,14 @@ pub(crate) fn palette(
                     255,
                 );
             }
-            let label_x = chip.x.saturating_add(cell_w);
+            let label_w = graphite::text_width(Face::Regular, small_px, label).ceil() as usize;
+            let label_x = chip
+                .x
+                .saturating_add(chip.width.saturating_sub(label_w) / 2);
             draw_text(
                 buffer,
                 width,
-                Rect::new(
-                    label_x,
-                    chip.y,
-                    chip.width.saturating_sub(cell_w * 2),
-                    chip.height,
-                ),
+                Rect::new(label_x, chip.y, label_w.max(1), chip.height),
                 Face::Regular,
                 small_px,
                 label,
@@ -913,7 +1120,7 @@ pub(crate) fn palette(
         let chips_h = raster::palette_filter_chips_height(&layout.filter_chips, cell_h);
         let show_hint = chips_h <= cell_h
             && layout.filter_chips.last().is_none_or(|chip| {
-                chip.x.saturating_add(chip.width).saturating_add(cell_w) <= hint_x
+                chip.x.saturating_add(chip.width).saturating_add(chip_gap) <= hint_x
             });
         if show_hint {
             draw_text(
@@ -1245,6 +1452,24 @@ pub(crate) fn palette(
         );
         row_y = row_y.saturating_add(layout.geom.row_pitch_px);
     }
+    if let Some(sb) = layout.scrollbar {
+        graphite::fill_round_rect(
+            buffer,
+            width,
+            Rect::new(sb.thumb.x, sb.track.y, sb.thumb.width, sb.track.height),
+            sb.thumb.width as f32 / 2.0,
+            tok.hairline,
+            180,
+        );
+        graphite::fill_round_rect(
+            buffer,
+            width,
+            Rect::new(sb.thumb.x, sb.thumb.y, sb.thumb.width, sb.thumb.height),
+            sb.thumb.width as f32 / 2.0,
+            tok.muted,
+            235,
+        );
+    }
 
     let detail_y = layout
         .detail_y
@@ -1257,6 +1482,40 @@ pub(crate) fn palette(
             layout.panel_w.saturating_sub(inset),
             cell_h.saturating_mul(3),
         );
+        if let Some(preview) = detail.preview.as_ref() {
+            let gap_y = chrome.px(6.0);
+            let avail_h = detail_y.saturating_sub(row_y);
+            let full_h = cell_h.saturating_mul(3).saturating_add(chrome.px(6.0));
+            let compact_h = cell_h.saturating_add(chrome.px(8.0));
+            let preview_h = if avail_h >= full_h.saturating_add(gap_y) {
+                Some(full_h)
+            } else if matches!(preview, PalettePreview::ColorSwatches { .. })
+                && avail_h >= compact_h.saturating_add(gap_y)
+            {
+                Some(compact_h)
+            } else {
+                None
+            };
+            if let Some(preview_h) = preview_h {
+                let preview_rect = Rect::new(
+                    detail_rect.x,
+                    detail_y.saturating_sub(preview_h.saturating_add(gap_y)),
+                    detail_rect.w,
+                    preview_h,
+                );
+                paint_detail_preview(
+                    buffer,
+                    width,
+                    preview_rect,
+                    preview,
+                    chrome,
+                    px,
+                    small_px,
+                    cell_h,
+                    tok,
+                );
+            }
+        }
         graphite::fill_round_rect(buffer, width, detail_rect, 6.0, tok.field, 255);
         graphite::fill_round_rect(
             buffer,

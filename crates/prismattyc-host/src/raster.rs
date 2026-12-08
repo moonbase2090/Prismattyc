@@ -3198,6 +3198,101 @@ pub struct PaletteLayout {
     pub detail_y: Option<usize>,
     /// A window too short for the detail panel leaves it out for list rows.
     pub detail_hidden: bool,
+    /// Scrollbar track and thumb geometry when the list overflows its viewport.
+    pub scrollbar: Option<PaletteScrollbar>,
+}
+
+/// Geometry and drag math for a palette/settings list scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteScrollbar {
+    /// Interactive track bounds (wider than the painted thumb for easy pointer hits).
+    pub track: PaletteListViewport,
+    /// Painted thumb bounds inside the track.
+    pub thumb: PaletteListViewport,
+    /// Total logical lines in the list.
+    pub total: usize,
+    /// Number of visible lines shown in the viewport.
+    pub shown: usize,
+    /// Top visible line index.
+    pub start: usize,
+}
+
+impl PaletteScrollbar {
+    /// Compute the scroll offset when dragging the thumb from `origin_y` (at `origin_start`) to `y`.
+    #[must_use]
+    pub fn scroll_from_drag(self, origin_y: f64, y: f64, origin_start: usize) -> usize {
+        let max_scroll = self.total.saturating_sub(self.shown);
+        let travel = self.track.height.saturating_sub(self.thumb.height);
+        crate::space_rail::thumb_scroll_from_drag(origin_y, y, origin_start, max_scroll, travel)
+    }
+
+    /// Compute the scroll offset when clicking directly on the scrollbar track at `y`.
+    #[must_use]
+    pub fn scroll_from_track_y(self, y: usize) -> usize {
+        let max_scroll = self.total.saturating_sub(self.shown);
+        let travel = self.track.height.saturating_sub(self.thumb.height);
+        if max_scroll == 0 || travel == 0 {
+            return 0;
+        }
+        let rel = y
+            .saturating_sub(self.track.y)
+            .saturating_sub(self.thumb.height / 2)
+            .min(travel);
+        (rel.saturating_mul(max_scroll).saturating_add(travel / 2)) / travel
+    }
+}
+
+fn compute_palette_scrollbar(
+    list_viewport: PaletteListViewport,
+    total: usize,
+    shown: usize,
+    start: usize,
+) -> Option<PaletteScrollbar> {
+    if total <= shown || shown == 0 || list_viewport.height < 16 || list_viewport.width < 20 {
+        return None;
+    }
+    let track_y = list_viewport.y.saturating_add(4);
+    let track_h = list_viewport.height.saturating_sub(8);
+    if track_h < 12 {
+        return None;
+    }
+    let hit_w = 12usize;
+    let thumb_w = 4usize;
+    let track_x = list_viewport
+        .x
+        .saturating_add(list_viewport.width)
+        .saturating_sub(hit_w.saturating_add(2));
+    let thumb_x = list_viewport
+        .x
+        .saturating_add(list_viewport.width)
+        .saturating_sub(thumb_w.saturating_add(5));
+    let max_scroll = total.saturating_sub(shown);
+    let thumb_h = ((track_h.saturating_mul(shown)) / total)
+        .max(20.min(track_h))
+        .min(track_h);
+    let travel = track_h.saturating_sub(thumb_h);
+    let thumb_offset = if max_scroll == 0 || travel == 0 {
+        0
+    } else {
+        (travel.saturating_mul(start.min(max_scroll)) + max_scroll / 2) / max_scroll
+    };
+    Some(PaletteScrollbar {
+        track: PaletteListViewport {
+            x: track_x,
+            y: track_y,
+            width: hit_w,
+            height: track_h,
+        },
+        thumb: PaletteListViewport {
+            x: thumb_x,
+            y: track_y.saturating_add(thumb_offset),
+            width: thumb_w,
+            height: thumb_h,
+        },
+        total,
+        shown,
+        start: start.min(max_scroll),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3753,6 +3848,13 @@ pub fn palette_layout(
         }
         row_y = row_y.saturating_add(geom.row_pitch_px);
     }
+    let list_viewport = PaletteListViewport {
+        x,
+        y: list_y,
+        width,
+        height: list_px,
+    };
+    let scrollbar = compute_palette_scrollbar(list_viewport, total, shown, start);
     Some(PaletteLayout {
         geom,
         panel_x: x,
@@ -3764,15 +3866,11 @@ pub fn palette_layout(
         more_line,
         rows,
         filter_chips,
-        list_viewport: PaletteListViewport {
-            x,
-            y: list_y,
-            width,
-            height: list_px,
-        },
+        list_viewport,
         query_bounds,
         detail_y: None,
         detail_hidden: false,
+        scrollbar,
     })
 }
 
@@ -3938,6 +4036,13 @@ fn palette_fixed_layout(
         row_y = row_y.saturating_add(geom.row_pitch_px);
     }
 
+    let list_viewport = PaletteListViewport {
+        x,
+        y: list_y,
+        width,
+        height: list_bottom.saturating_sub(list_y),
+    };
+    let scrollbar = compute_palette_scrollbar(list_viewport, total, shown, start);
     Some(PaletteLayout {
         geom,
         panel_x: x,
@@ -3949,15 +4054,11 @@ fn palette_fixed_layout(
         more_line,
         rows,
         filter_chips,
-        list_viewport: PaletteListViewport {
-            x,
-            y: list_y,
-            width,
-            height: list_bottom.saturating_sub(list_y),
-        },
+        list_viewport,
         query_bounds,
         detail_y: Some(detail_y),
         detail_hidden: short,
+        scrollbar,
     })
 }
 
@@ -4389,6 +4490,17 @@ pub fn rasterize_palette_with_hover(
             text_right,
         );
         row_y = row_y.saturating_add(geom.row_pitch_px);
+    }
+    if let Some(sb) = layout.scrollbar {
+        fill_rect(
+            buffer,
+            stride_px,
+            sb.thumb.x,
+            sb.thumb.y,
+            sb.thumb.width,
+            sb.thumb.height,
+            muted,
+        );
     }
 
     let detail_y = layout
@@ -12155,6 +12267,7 @@ mod tests {
             chords: "C-S-\\ · C-S-E".into(),
             config_key: "split_right".into(),
             meta_line: None,
+            preview: None,
         };
         let frame = PaletteFrame {
             layout_mode: PaletteLayoutMode::FixedHeight,

@@ -16,6 +16,9 @@
 
 ### Fixed
 
+- When an update's new pmux server stops twice before it is found healthy, for example because the machine stopped during the update, the next start goes back to the previous release and restores the sessions saved before the update. With no previous release to go back to, it starts once more from that workspace and ends the update instead of retrying it.
+- A live update without a standby that loses its new server now goes back to the previous release and restores the sessions, or says that protection was limited when there was no release to go back to.
+- After an update is rolled back, `pmux restart` waits for the previous release to answer before it reports. pmux commands sent to a busy server, such as one taking many sessions back, now wait up to 30 seconds instead of failing with "Resource temporarily unavailable".
 - On Linux under Wayland with no X server running, the desktop app no longer stalls at startup or on paste while trying to reach X11 for the clipboard. It uses the Wayland clipboard when the compositor offers one and otherwise goes without a clipboard right away. X11 sessions, Wayland sessions with XWayland, macOS and Windows are unchanged.
 
 ## [0.3.93] - 2026-12-06

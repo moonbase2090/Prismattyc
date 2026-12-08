@@ -1523,20 +1523,24 @@ config choices, but the picker lists the curated built-ins.
 
 ### Complete settings editor
 
-Open the **Settings** tab in the command palette and choose `full_settings`, or
-run `space_settings` / choose **Spaces settings…** from a Space chip menu.
+Open the **Settings** tab in the command palette and choose `full_settings`,
+press `Cmd+,` or choose **Prismattyc → Settings…** on macOS, or run
+`space_settings` / choose **Spaces settings…** from a Space chip menu.
 Full Settings is on by default (`settings_panel = true`). Set
 `settings_panel = false` to return to the compact Space settings menu; the
 command palette's `full_settings` action always opens Full Settings directly.
 
-The top row selects a section with plain Left and Right arrows. Down enters
-that section's settings. Up and Down select rows; Up from the first setting
-returns to the section row. Left and Right adjust booleans, numbers, and
-choices. Enter opens an editor with Save, Reset / inherit, Reload from disk,
-and Cancel actions. In a text field, arrows move the caret and Escape cancels
-the text edit. Escape from the editor discards the draft. No Control modifier
-is needed for these navigation actions. In the command palette, plain Left
-and Right select filter chips.
+The top search bar filters setting labels, TOML keys, and keybinding actions
+across all 14 sections as you type; Escape clears the search before closing
+Full Settings. Persistent section tabs show all 14 sections and your current
+`N / 14` position so you can click any section directly, or use plain Left and
+Right arrows on the section row. Down enters that section's settings. Up and
+Down select rows; Up from the first setting returns to the section row. Left
+and Right adjust booleans, numbers, and choices. Enter opens an editor with
+Save, Reset / inherit, Reload from disk, and Cancel actions. In a text field,
+arrows move the caret and Escape cancels the text edit. Escape from the editor
+discards the draft. No Control modifier is needed for these navigation actions.
+In the command palette, plain Left and Right select filter chips.
 
 All accepted settings and keybinding actions have controls, including nested
 accessibility, mux, and theme settings. Lists support adding, editing,
@@ -1563,7 +1567,8 @@ default font remains unchanged. Environment font overrides retain precedence,
 and the picker shows the primary face the host actually loaded. Selecting
 an unreadable path retains the normal fallback chain.
 
-Use the `open_config` palette action to open `config.toml` in `$VISUAL`, then
+Use **Open config.toml in editor** inside Full Settings or the `open_config`
+palette action in the **Settings** tab to open `config.toml` in `$VISUAL`, then
 `$EDITOR`, in a new terminal window. When neither is set, macOS and Linux use
 `nano` in that window, and Windows opens Notepad (`notepad.exe`) in its own
 window with no terminal window. The action creates the default template only when the

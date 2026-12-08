@@ -5,11 +5,34 @@
 ### Added
 
 - Native agent CLIs (`claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`, `agy`, `grok`) are resumed after a restart by default, with the OSC 7577 program resume protocol. A command name matches the real executable behind it, such as a versioned file behind a link, and never an interpreter, so a script run through `node` or `python` is not resumed. While the default list is in use, editor arguments that run code (`nvim -c`, `emacs --eval`) are not replayed, and an agent CLI is replayed only as a resume of a session (resume or continue with an id, a model, a working directory), never with a prompt or a permission flag; the record is kept with the reason. A `[mux] resume_trusted` list replaces the defaults and these rules. See `docs/program-resume.md`.
+- Full Settings now shows persistent horizontal section tabs for all 14 sections (plus the current `N / 14` position in the header) so you can jump directly to any section in one click, and a live search bar at the top that filters setting labels, TOML keys, and keybinding actions across all 14 sections.
 
 ### Changed
 
+- In Full Settings, boolean, choice, and numeric settings now render compact toggle pills (`ON` / `OFF`), segmented choices (such as `bars | sidebar`), and numeric steppers (`− value +`) in place of bare `Cycle` / `Enter` labels.
+- Graphite Command Palette filter chips now measure their pill width with proportional `Face::Regular` text width and center their labels tightly, long scrollable lists in the Command Palette and Full Settings now show a thin draggable scrollbar thumb, and short Full Settings sections such as **Fonts** and **Theme colors** now display a contextual live preview (font specimen or color swatches) above the detail card.
+- On macOS, `Cmd+,` and **Prismattyc → Settings…** now open Full Settings instead of spawning an external editor on `config.toml`. **Open config.toml in editor** is available inside Full Settings and via `open_config` in the command palette's **Settings** tab.
+- In Full Settings, `settings_panel` now lives under **Advanced** instead of row 1 of **Appearance** so pressing Enter on the first Appearance setting cannot disable Full Settings, and `macos_present` is now a Cycle choice (`tiles` or `iosurface`) instead of free-form text.
+
+### Fixed
+
+- On Linux under Wayland with no X server running, the desktop app no longer stalls at startup or on paste while trying to reach X11 for the clipboard. It uses the Wayland clipboard when the compositor offers one and otherwise goes without a clipboard right away. X11 sessions, Wayland sessions with XWayland, macOS and Windows are unchanged.
+
+## [0.3.93] - 2026-12-06
+
+This release also carries every change listed under 0.3.92, which was tagged but not published.
+
+### Changed
+
+- A live update of the pmux server now keeps the panes in a standby until the new server proves healthy, and goes back to the previous release when it does not. The new server has 20 seconds to take over every pane, answer on its socket with its own version and save the workspace. If it ends or hangs before then, the previous release is checked again (by digest on Linux, by signature on macOS), put back as the installed release, and its server takes the panes back. Programs in the panes keep running, with their screens, throughout.
 - The command palette's **Layout** tab now features `chrome_layout` (`layout: bars | sidebar`) as its top option so switching between Bars and Sidebar is immediately discoverable.
 - Full Settings is out of preview, enabled by default (`settings_panel = true`), and now has its own **Settings** tab and `full_settings` action in the command palette. Set `settings_panel = false` to opt back into the compact Space settings menu.
+
+### Fixed
+
+- A live update of the pmux server with many sessions now hands them over in seconds. The server used to write each pane's whole output log as JSON numbers, one small write at a time; with about 60 sessions that took tens of minutes, and the server did not answer meanwhile. Pane output now travels compactly, a pane with a saved screen hands over only its recent output, and an update whose preparation takes over 10 seconds is refused with the sessions left running. The running server writes the hand-over, so updates from this release onward are fast; the update to it from an earlier release still runs at the old speed.
+- `pmux restart`, and the update that runs it, now waits up to 20 seconds for a busy server to list its sessions, and says so after 5. If a live update of that server is already under way, it says that instead of reporting that the sessions could not be read.
+- On macOS and Linux, a program in a pane that ignores the hangup no longer keeps running after the pmux server stops. A client still connected at that moment, such as an attached window, used to keep the server from ending its panes. Ending a pane also no longer waits 50 ms when its program exits on the hangup.
 
 ## [0.3.92] - 2026-12-06
 

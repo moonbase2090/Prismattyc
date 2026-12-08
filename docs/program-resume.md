@@ -73,12 +73,18 @@ nothing, when:
 - its time is more than 60 seconds from the clock, or older than the last
   report accepted from the same pid;
 - it is longer than 2048 bytes, counting the escape sequence;
-- any process in the pane (its first process or a descendant) runs as
-  another user, runs in a sandbox, or has another root directory or
-  namespace than the pmux server, because such a process may hold the token
-  without the user's authority. The same applies when the pane's processes
-  cannot all be listed and checked. The pmux server logs this once for the
-  pane.
+- the server has observed a confined process among the pane's descendants
+  or on its controlling terminal. The server samples these processes once a
+  second. A process running as another user, in another root or namespace,
+  or in a sandbox makes the pane ineligible for further reports until its
+  program restarts. A live handoff preserves this decision. An incomplete
+  inspection also prevents acceptance until the processes can be checked.
+  The server logs the refusal once per pane.
+
+A launcher must still strip the token when it starts a restricted child.
+A process that starts and exits between inspections may go unobserved.
+The resume client requires an absolute executable verified by the server.
+A missing executable ends the handoff and clears the pending record.
 
 What is detected:
 

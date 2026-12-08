@@ -668,8 +668,10 @@ impl OwnerLookup for SystemLookup {
     }
 
     fn in_pane(&self, pid: u32) -> bool {
-        self.root
-            .is_some_and(|root| crate::procinfo::is_process_descendant(root, pid))
+        self.root.is_some_and(|root| {
+            crate::procinfo::is_process_descendant(root, pid)
+                || crate::procinfo::same_controlling_terminal(root, pid)
+        })
     }
 
     fn server_uid(&self) -> Option<u32> {
@@ -683,8 +685,15 @@ impl OwnerLookup for SystemLookup {
             .ok_or(UNCHECKED);
         pane_authority(
             self.root,
-            crate::procinfo::process_tree_strict,
-            crate::procinfo::process_facts,
+            crate::procinfo::pane_processes,
+            |pid| {
+                crate::procinfo::process_facts(pid).map_err(|()| {
+                    match (self.identity(pid), self.server_uid()) {
+                        (Some(owner), Some(uid)) if owner.uid != uid => OTHER_USER,
+                        _ => UNCHECKED,
+                    }
+                })
+            },
             server,
         )
     }
@@ -707,25 +716,30 @@ pub(crate) const UNCHECKED: &str = "the pane's processes could not be checked";
 /// should remove the token from children it restricts. When one does not,
 /// a confined child (another user, another root or namespace, a sandbox)
 /// still holds the token. So while any such process is in the pane — its
-/// first process or any descendant — reports are ignored. Anything that
+/// first process, a descendant, or another process on its terminal — reports are ignored. Anything that
 /// cannot be checked counts against the pane.
 pub(crate) fn pane_authority(
     root: Option<u32>,
     tree: impl Fn(u32) -> Option<Vec<u32>>,
-    facts: impl Fn(u32) -> Result<Option<crate::procinfo::ProcessFacts>, ()>,
+    facts: impl Fn(u32) -> Result<Option<crate::procinfo::ProcessFacts>, &'static str>,
     server: Result<crate::procinfo::ProcessFacts, &'static str>,
 ) -> Result<(), &'static str> {
     let server = server?;
     let root = root.ok_or(UNCHECKED)?;
-    let first = facts(root).ok().flatten().ok_or(UNCHECKED)?;
+    let first = facts(root)?.ok_or(UNCHECKED)?;
+    let mut checked = Ok(());
     for pid in tree(root).ok_or(UNCHECKED)? {
         let process = match facts(pid) {
             Ok(Some(process)) => process,
             // Exited since the tree was listed: no longer in the pane.
             Ok(None) => continue,
-            Err(()) => return Err(UNCHECKED),
+            Err(reason) if reason != UNCHECKED => return Err(reason),
+            Err(_) => {
+                checked = Err(UNCHECKED);
+                continue;
+            }
         };
-        if process.uid != first.uid {
+        if process.uid != first.uid || process.uid != server.uid {
             return Err(OTHER_USER);
         }
         if process.sandboxed {
@@ -735,7 +749,7 @@ pub(crate) fn pane_authority(
             return Err(OTHER_ROOT);
         }
     }
-    Ok(())
+    checked
 }
 
 /// The user the pmux server runs as, on Unix.
@@ -780,6 +794,58 @@ pub(crate) enum Outcome {
     Cleared,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Distrust {
+    OtherUser,
+    Sandboxed,
+    OtherRoot,
+}
+
+impl Distrust {
+    fn observed(reason: &str) -> Option<Self> {
+        match reason {
+            OTHER_USER => Some(Self::OtherUser),
+            SANDBOXED => Some(Self::Sandboxed),
+            OTHER_ROOT => Some(Self::OtherRoot),
+            _ => None,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::OtherUser => OTHER_USER,
+            Self::Sandboxed => SANDBOXED,
+            Self::OtherRoot => OTHER_ROOT,
+        }
+    }
+}
+
+type Authority = Result<(), &'static str>;
+
+fn sample_authority(root: u32) -> std::sync::mpsc::Receiver<Authority> {
+    use std::sync::{mpsc, OnceLock};
+    type Job = (u32, mpsc::Sender<Authority>);
+    static WORKER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("pane-resume-inspection".into())
+            .spawn(move || {
+                for (root, reply) in rx {
+                    let _ = reply.send(SystemLookup { root: Some(root) }.pane_authority());
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    let (reply, result) = mpsc::channel();
+    if let Some(worker) = worker {
+        let _ = worker.send((root, reply));
+    }
+    result
+}
+
 /// A pane's token and record.
 #[derive(Debug, Default)]
 pub(crate) struct PaneResume {
@@ -787,7 +853,9 @@ pub(crate) struct PaneResume {
     record: Option<ResumeRecord>,
     last_time: BTreeMap<u32, u64>,
     /// Whether this pane has already logged that it is not trusted.
-    distrust_noted: bool,
+    pub(crate) distrust_noted: bool,
+    distrust: Option<Distrust>,
+    sample: Option<std::sync::mpsc::Receiver<Authority>>,
 }
 
 impl PaneResume {
@@ -796,8 +864,43 @@ impl PaneResume {
             token,
             record,
             last_time: BTreeMap::new(),
-            distrust_noted: false,
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn needs_sample(&self) -> bool {
+        self.token.is_some() && self.distrust.is_none()
+    }
+
+    pub(crate) fn start_sample(&mut self, root: Option<u32>) {
+        if self.needs_sample() && self.sample.is_none() {
+            self.sample = root.map(sample_authority);
+        }
+    }
+
+    pub(crate) fn collect_sample(&mut self, wait: bool) {
+        let Some(sample) = &self.sample else { return };
+        let result = if wait {
+            sample.recv().unwrap_or(Err(UNCHECKED))
+        } else {
+            match sample.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err(UNCHECKED),
+            }
+        };
+        self.sample = None;
+        self.observe(result);
+    }
+
+    fn observe(&mut self, authority: Authority) {
+        if self.distrust.is_none() {
+            self.distrust = authority.err().and_then(Distrust::observed);
+        }
+    }
+
+    pub(crate) fn distrust(&self) -> Option<Distrust> {
+        self.distrust
     }
 
     pub(crate) fn record(&self) -> Option<&ResumeRecord> {
@@ -824,12 +927,16 @@ impl PaneResume {
         token: Option<String>,
         record: Option<ResumeRecord>,
         last_time: BTreeMap<u32, u64>,
+        distrust: Option<Distrust>,
+        distrust_noted: bool,
     ) -> Self {
         Self {
             token,
             record,
             last_time,
-            distrust_noted: false,
+            distrust,
+            distrust_noted,
+            sample: None,
         }
     }
 
@@ -868,7 +975,13 @@ impl PaneResume {
         if let Verdict::Ignored(reason) = verdict {
             return Outcome::Ignored(reason);
         }
-        if let Err(reason) = lookup.pane_authority() {
+        self.collect_sample(false);
+        let authority = match self.distrust {
+            Some(distrust) => Err(distrust.reason()),
+            None => lookup.pane_authority(),
+        };
+        self.observe(authority);
+        if let Err(reason) = authority {
             let first = !std::mem::replace(&mut self.distrust_noted, true);
             return Outcome::PaneNotTrusted { reason, first };
         }
@@ -1482,6 +1595,19 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_owned_by_another_user_than_the_server_is_untrusted() {
+        assert_eq!(
+            pane_authority(
+                Some(10),
+                |root| (root == 10).then(|| vec![10, 11, 12]),
+                |_| Ok(Some(facts(501))),
+                Ok(facts(1000)),
+            ),
+            Err(OTHER_USER)
+        );
+    }
+
+    #[test]
     fn a_descendant_of_another_user_makes_the_pane_untrusted() {
         assert_eq!(authority_with(|p| p.uid = 0), Err(OTHER_USER));
     }
@@ -1513,7 +1639,7 @@ mod tests {
                 Some(10),
                 tree,
                 |pid| if pid == 11 {
-                    Err(())
+                    Err(UNCHECKED)
                 } else {
                     Ok(Some(facts(501)))
                 },
@@ -1588,7 +1714,7 @@ mod tests {
                 .read_line(&mut line)
                 .unwrap();
             assert_eq!(line.trim(), "ready", "the stand-in child did not start");
-            let tree = crate::procinfo::process_tree_strict(self.0.id()).unwrap();
+            let tree = crate::procinfo::macos::descendants_strict(self.0.id()).unwrap();
             assert!(tree.len() >= 2, "the child is in the pane: {tree:?}");
             self.lookup().pane_authority()
         }
@@ -1597,7 +1723,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     impl Drop for FakePane {
         fn drop(&mut self) {
-            for pid in crate::procinfo::process_tree_strict(self.0.id()).unwrap_or_default() {
+            for pid in crate::procinfo::macos::descendants_strict(self.0.id()).unwrap_or_default() {
                 let _ = rustix::process::kill_process(
                     rustix::process::Pid::from_raw(pid as i32).unwrap(),
                     rustix::process::Signal::KILL,
@@ -1646,6 +1772,39 @@ mod tests {
             pane.receive(b"pid=7:time=1:clear=1:mac=00", NOW, &lookup),
             Outcome::Ignored(_)
         ));
+    }
+
+    #[test]
+    fn observed_confinement_survives_process_exit_and_handoff_until_pane_restart() {
+        let lookup = FakeLookup::new(&[7]);
+        lookup.runs(7, "/bin/editor");
+        let report = set_report(7, NOW, "editor");
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        pane.sample = Some(rx);
+        tx.send(Err(OTHER_USER)).unwrap();
+        assert_eq!(
+            pane.receive(&report, NOW, &lookup),
+            Outcome::PaneNotTrusted {
+                reason: OTHER_USER,
+                first: true
+            }
+        );
+        assert!(pane.record().is_none());
+        let (token, record, times) = pane.handoff_parts();
+        let mut adopted =
+            PaneResume::from_handoff(token, record, times, pane.distrust(), pane.distrust_noted);
+        assert_eq!(
+            adopted.receive(&report, NOW, &lookup),
+            Outcome::PaneNotTrusted {
+                reason: OTHER_USER,
+                first: false
+            }
+        );
+        assert!(adopted.record().is_none());
+        let mut fresh = PaneResume::new(Some(TOKEN.into()), None);
+        assert_eq!(fresh.receive(&report, NOW, &lookup), Outcome::Recorded);
+        assert_eq!(fresh.record().unwrap().argv, ["editor"]);
     }
 
     fn set_report(pid: u32, time: u64, program: &str) -> Vec<u8> {

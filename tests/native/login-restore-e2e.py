@@ -66,9 +66,9 @@ class Fixture:
         self.children.append(child)
         return child
 
-    def cli(self, *args):
+    def cli(self, *args, timeout=20):
         result = subprocess.run([str(self.binaries / "pmux"), "--socket", str(self.socket), *map(str, args)],
-                                env=self.env, cwd=self.root, text=True, capture_output=True, timeout=20)
+                                env=self.env, cwd=self.root, text=True, capture_output=True, timeout=timeout)
         assert result.returncode == 0, result.stderr
         return result.stdout
 
@@ -788,6 +788,87 @@ def live_update(f):
             "result": "PASS"}
 
 
+
+def live_update_load(f):
+    """Run the real update coordinator against sixty full pane histories."""
+    import hashlib
+    import resource
+
+    # 45,000 lines of 97 bytes exceed the default 4 MiB pane log.
+    lines, bytes_per_line = 45_000, 97
+    producer = f.root / "fill-pane.sh"
+    producer.write_text(
+        "awk 'BEGIN {for (i=0;i<96;i++) line=line \"x\"; "
+        "for (i=0;i<45000;i++) print line}'\n"
+        "printf 'load-ready-%s\\n' \"$$\"\nexec /bin/sh -i\n"
+    )
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+        daemon = f.spawn("pmuxd", "--socket", f.socket, "--", "/bin/sh", producer)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    wait_for(f.snapshot, "private daemon")
+
+    def session(name):
+        return next(s for s in f.snapshot() if s["name"] == name)
+
+    def start_pane(name):
+        if name != "default":
+            f.cli("new", "--no-attach", name, "--", "/bin/sh", producer)
+        pane = session(name)["windows"][0]["panes"][0]
+        key = (session(name)["id"], pane["id"], pane["child_pid"])
+        wait_for(lambda: f"load-ready-{key[2]}" in f.cli("save-buffer", key[1], "-"),
+                 f"{name} drained its output", timeout=60)
+        return key
+
+    names = ["default", *(f"load-{number:02}" for number in range(1, 60))]
+    before = {name: start_pane(name) for name in names}
+
+    def history_digest(pane):
+        history = f.cli("save-buffer", pane, "-", "--history")
+        assert history.count("x" * 80) >= 1000, "expected a full history"
+        return hashlib.sha256(history.encode()).hexdigest()
+
+    histories = {pane: history_digest(pane) for _, pane, _ in before.values()}
+    before_budget = f.socket.with_suffix(".fd-budget").read_text().strip()
+    used, limit = map(int, before_budget.split())
+    assert used < limit and limit > 256, before_budget
+
+    # Separate executable paths make it possible to verify that the server
+    # actually exec'd even when both binaries report the same version.
+    replacement = f.root / "replacement-pmuxd"
+    shutil.copy2(f.binaries / "pmuxd", replacement)
+    f.env["PMUX_SERVER"] = str(replacement)
+    consent = f.root / "load-consent.json"
+    f.cli("session-config", "save", consent)
+    start = time.monotonic()
+    receipt = json.loads(f.cli("restart", "--daemon", "--stop-sessions", "--consented-config",
+                               consent, "--worker", "--json", timeout=60).strip().splitlines()[-1])
+    elapsed = time.monotonic() - start
+    (f.root / "load-restart.log").write_text(json.dumps(receipt, indent=2))
+    assert elapsed < 30, f"loaded hand-over took {elapsed:.1f}s"
+    assert [c["status"] for c in receipt["components"] if c["component"] == "daemon"] == ["updated_live"], receipt
+    assert daemon.poll() is None, "the server exited instead of handing over"
+    executable = subprocess.check_output(["ps", "-p", str(daemon.pid), "-o", "comm="], text=True).strip()
+    assert Path(executable).resolve() == replacement, executable
+    after = {s["name"]: (s["id"], pane["id"], pane["child_pid"]) for s in f.snapshot()
+             for pane in s["windows"][0]["panes"]}
+    assert after == before, "session IDs, pane IDs or child PIDs changed"
+
+    for _, pane, pid in after.values():
+        assert history_digest(pane) == histories[pane], f"history changed in pane {pane}"
+        f.cli("send", pane, "echo ready-after-$$", "--enter")
+        wait_for(lambda: f"ready-after-{pid}" in f.cli("save-buffer", pane, "-"),
+                 f"pane {pane} answers after the hand-over")
+    f.cli("stop", timeout=60)
+    assert daemon.wait(timeout=60) == 0, "the private daemon did not shut down cleanly"
+    return {"case": "live-update-load", "sessions": len(before), "bytes_per_pane": lines * bytes_per_line,
+            "session_ids_pane_ids_and_pids": "kept", "history_and_input": "kept",
+            "initial_soft_limit": 256, "open_file_budget": before_budget,
+            "handoff_seconds": round(elapsed, 2), "result": "PASS"}
+
+
 def live_update_previous(f):
     """The update flow's restart, as a newer pmux runs it against a server one
     protocol generation behind: every request in that generation's shapes.
@@ -1158,6 +1239,9 @@ def restart_hand_off_timeout(f):
                      'exec "$REAL" "$@"\n')
     f.env["PMUX_SERVER"] = str(hangs)
     f.env["PMUX_HANDOFF_WAIT_MS"] = "2000"
+    # As a server from before the update standby: with one, the standby stops
+    # a hung new server at the trial's deadline and rolls back instead.
+    f.env["PMUX_TEST_UPDATE_FAULT"] = "no-standby"
     server = f.daemon()
     pane_id, pid = live_session(f)
     server_pid = int(wait_for(lambda: f.socket.with_suffix(".pid").read_text(), "pid file"))
@@ -1327,7 +1411,7 @@ def live_update_launch_forms(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bins", type=Path, required=True)
-    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "up-overlap-crash", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-silent-hand-off", "restart-keeps-a-later-session", "all"], default="all")
+    parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "up-overlap-crash", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-silent-hand-off", "restart-keeps-a-later-session", "live-update-load", "all"], default="all")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
@@ -1356,6 +1440,7 @@ def main():
                           "migration": lambda: migration(fixture, args.host),
                           "corrupt": lambda: corrupt_checkpoint(fixture), "service": lambda: service(fixture),
                           "live-update": lambda: live_update(fixture),
+                          "live-update-load": lambda: live_update_load(fixture),
                           "live-update-attach": lambda: live_update_attach(fixture),
                           "live-update-fallbacks": lambda: live_update_fallbacks(fixture),
                           "live-update-launch-forms": lambda: live_update_launch_forms(fixture),

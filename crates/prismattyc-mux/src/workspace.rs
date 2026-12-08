@@ -649,7 +649,11 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     crate::platform::set_mode(parent, 0o700)?;
     #[cfg(windows)]
     crate::platform::require_private_directory(parent)?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    // Writers in one process (the checkpointer and a save on demand) each
+    // get their own temporary file, so one rename never takes the other's.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_extension(format!("tmp-{}-{write}", std::process::id()));
     let result = (|| -> Result<()> {
         let mut file = crate::platform::private_options()
             .write(true)
@@ -670,17 +674,53 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Write the running plane's workspace now, as a checkpoint would, whatever
-/// the checkpoint setting. Used when the system ends the daemon. Returns the
-/// number of sessions saved.
+/// the checkpoint setting. Used when the system ends the daemon, and when a
+/// live update commits. Returns the number of sessions saved.
 pub fn save_now(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
-    let mut saved = plane
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .saved_workspace()?;
+    let (mut saved, generation) = snapshot(plane)?;
     saved.refresh_process_metadata()?;
     saved.view = crate::attach_tabs::load(&crate::attach_tabs::layout_path_from_socket(socket));
-    saved.save(socket)?;
+    // A newer snapshot already written holds at least this state.
+    write_if_newest(
+        &path(socket),
+        generation,
+        serde_json::to_string_pretty(&saved)?.as_bytes(),
+    )?;
     Ok(saved.sessions.len())
+}
+
+/// Snapshots of running planes, counted in the order they were taken.
+static SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The newest snapshot written to each workspace file by this process.
+static WRITTEN: Mutex<std::collections::BTreeMap<PathBuf, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The plane's workspace and its generation. The generation is taken under
+/// the plane lock, so a later generation never holds an older state.
+fn snapshot(plane: &Arc<Mutex<ControlPlane>>) -> Result<(Workspace, u64)> {
+    let plane = plane
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let saved = plane.saved_workspace()?;
+    let generation = SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    Ok((saved, generation))
+}
+
+/// Write `bytes`, the snapshot of `generation`, to `path` unless a newer
+/// snapshot was written there first. Saves serialize and write outside the
+/// plane lock, so the checkpointer and a save on demand can finish in either
+/// order; this keeps the newest state. Returns whether it wrote. Writes to
+/// the file are serialized here, never under the plane lock.
+fn write_if_newest(path: &Path, generation: u64, bytes: &[u8]) -> Result<bool> {
+    let mut written = WRITTEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if written.get(path).is_some_and(|&newest| newest > generation) {
+        return Ok(false);
+    }
+    write_private(path, bytes)?;
+    written.insert(path.to_owned(), generation);
+    Ok(true)
 }
 
 /// The worker copies metadata under the plane lock, then serializes and writes
@@ -805,17 +845,18 @@ impl Checkpointer {
                         if !supervised.checkpoints() && !crate::login::enabled(&socket)? {
                             return Ok(());
                         }
-                        let mut saved = plane
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .saved_workspace()?;
+                        let (mut saved, generation) = snapshot(&plane)?;
                         saved.refresh_process_metadata()?;
                         saved.view = crate::attach_tabs::load(
                             &crate::attach_tabs::layout_path_from_socket(&socket),
                         );
                         let bytes = serde_json::to_string(&saved)?;
                         if previous != bytes {
-                            saved.save(&socket)?;
+                            let pretty = serde_json::to_string_pretty(&saved)?;
+                            if !write_if_newest(&path(&socket), generation, pretty.as_bytes())? {
+                                // A save on demand wrote a newer state.
+                                return Ok(());
+                            }
                             previous = bytes;
                             // A rolling copy at most every 15 minutes, on
                             // this thread, so layouts from earlier stay.
@@ -856,6 +897,70 @@ impl Drop for Checkpointer {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn private_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pmux-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn an_older_snapshot_that_finishes_last_never_replaces_a_newer_one() {
+        // The checkpointer took its snapshot (generation 1), then a live
+        // update's commit took and wrote a newer one (generation 2) before
+        // the checkpointer's write came.
+        let dir = private_dir("save-order");
+        let path = dir.join("workspace.json");
+        assert!(write_if_newest(&path, 2, b"newer").unwrap());
+        assert!(!write_if_newest(&path, 1, b"older").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        // A snapshot taken after that is written.
+        assert!(write_if_newest(&path, 3, b"newest").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"newest");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_writers_in_one_process_both_write_the_workspace() {
+        // The checkpointer and a save on demand (an update's commit) can
+        // write the same file at once from two threads.
+        let dir = std::env::temp_dir().join(format!(
+            "pmux-write-private-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("workspace.json");
+        let writers: Vec<_> = (0..2u8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        write_private(&path, &[b'0' + writer; 4096])?;
+                    }
+                    anyhow::Ok(())
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        let written = std::fs::read(&path).unwrap();
+        assert!(written == [b'0'; 4096] || written == [b'1'; 4096]);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["workspace.json"], "temporary files were left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_fresh_start_never_restores_and_still_checkpoints() {

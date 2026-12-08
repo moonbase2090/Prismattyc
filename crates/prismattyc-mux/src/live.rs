@@ -842,8 +842,8 @@ impl LivePane {
 
     /// The pane as a live-update record, reached through `transport`.
     #[cfg(any(unix, windows))]
-    fn to_handoff(
-        &self,
+    fn export_pane_handoff(
+        &mut self,
         pane_id: u64,
         transport: crate::handoff::PaneTransport,
     ) -> crate::handoff::PaneHandoff {
@@ -853,6 +853,7 @@ impl LivePane {
         } else {
             self.log.oldest_seq().unwrap_or(1).saturating_sub(1)
         };
+        self.resume.collect_sample(true);
         let (resume_token, resume_record, resume_times) = self.resume.handoff_parts();
         crate::handoff::PaneHandoff {
             pane_id,
@@ -871,11 +872,14 @@ impl LivePane {
             snapshot,
             snapshot_seq,
             tail: self.log.frames(),
+            compact_tail: None,
             logged_cwd: self.logged_cwd.clone(),
             size_owner: self.size_owner,
             resume_token,
             resume_record,
             resume_times,
+            resume_distrust: self.resume.distrust(),
+            resume_distrust_noted: self.resume.distrust_noted,
         }
     }
 
@@ -921,6 +925,8 @@ impl LivePane {
                 record.resume_token,
                 record.resume_record,
                 record.resume_times,
+                record.resume_distrust,
+                record.resume_distrust_noted,
             ),
             resume_checked: None,
         })
@@ -981,6 +987,8 @@ impl LivePane {
                 record.resume_token,
                 record.resume_record,
                 record.resume_times,
+                record.resume_distrust,
+                record.resume_distrust_noted,
             ),
             resume_checked: None,
         })
@@ -988,7 +996,7 @@ impl LivePane {
 
     /// At most once a second: forget a resume record whose owner has exited.
     fn refresh_resume_owner(&mut self) {
-        if self.resume.record().is_none() {
+        if self.resume.record().is_none() && !self.resume.needs_sample() {
             return;
         }
         let now = Instant::now();
@@ -999,6 +1007,8 @@ impl LivePane {
             return;
         }
         self.resume_checked = Some(now);
+        self.resume.collect_sample(false);
+        self.resume.start_sample(self.child_pid);
         let lookup = crate::program_resume::SystemLookup {
             root: self.child_pid,
         };
@@ -1145,9 +1155,7 @@ impl LivePane {
                         reason,
                         first: true,
                     } => {
-                        eprintln!(
-                            "pmuxd: program resume reports from a pane are ignored while {reason}"
-                        );
+                        eprintln!("pmuxd: program resume report refused: {reason}");
                     }
                     _ => {}
                 }
@@ -1439,10 +1447,16 @@ fn note_spawn_failure(pane_id: u64, error: &anyhow::Error) {
 
 impl Drop for LiveRuntime {
     fn drop(&mut self) {
-        // Each adopted pane waits out its own hangup. Doing that one after
-        // another holds shutdown for the sum of the waits. Overlap them.
-        // A single pane keeps the ordinary drop.
+        self.end_panes_together();
+    }
+}
+
+impl LiveRuntime {
+    /// End every pane. Each waits out its own hangup, and doing that one
+    /// after another holds shutdown for the sum of the waits, so overlap them.
+    fn end_panes_together(&mut self) {
         if self.panes.len() <= 1 {
+            self.panes.clear();
             return;
         }
         let panes: Vec<LivePane> = self.panes.drain().map(|(_, pane)| pane).collect();
@@ -1734,25 +1748,28 @@ impl LiveRuntime {
 
     /// Give every pane up for a live update, after
     /// [`LiveRuntime::quiesce_for_handoff`]. Each record comes with a duplicate
-    /// of its PTY master; the programs keep running. On an error nothing has
+    /// of its PTY master; the programs keep running. `encode` sees the records
+    /// before any pane is given up. On an error from it or here nothing has
     /// been given up.
     #[cfg(unix)]
-    pub(crate) fn export_handoff(
+    pub(crate) fn export_handoff<T>(
         &mut self,
-    ) -> Result<Vec<(crate::handoff::PaneHandoff, std::os::fd::OwnedFd)>> {
+        encode: impl FnOnce(&mut [crate::handoff::KeptPane]) -> Result<T>,
+    ) -> Result<(Vec<crate::handoff::KeptPane>, T)> {
         use std::os::fd::AsRawFd;
 
         let mut ids: Vec<u64> = self.panes.keys().copied().collect();
         ids.sort_unstable();
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let pane = &self.panes[id];
+            let pane = self.panes.get_mut(id).expect("listed pane");
             let master = pane
                 .session
                 .dup_master()
                 .with_context(|| format!("keep the PTY of pane {id}"))?;
-            out.push((pane.to_handoff(*id, master.as_raw_fd()), master));
+            out.push((pane.export_pane_handoff(*id, master.as_raw_fd()), master));
         }
+        let encoded = encode(&mut out)?;
         for id in ids {
             if let Some(mut pane) = self.panes.remove(&id) {
                 // The program keeps running for the next server. Drop joins
@@ -1761,27 +1778,32 @@ impl LiveRuntime {
             }
         }
         self.watch.note();
-        Ok(out)
+        Ok((out, encoded))
     }
 
     /// Give every Windows pane up for a live update, after
     /// [`LiveRuntime::quiesce_for_handoff`]: each record names the pane's
     /// holder, and each holder is told to keep its program for the next
-    /// server. On an error nothing has been given up.
+    /// server. `encode` sees the records before any pane is given up. On an
+    /// error from it or here nothing has been given up.
     #[cfg(windows)]
-    pub(crate) fn export_handoff(&mut self) -> Result<Vec<crate::handoff::KeptPane>> {
+    pub(crate) fn export_handoff<T>(
+        &mut self,
+        encode: impl FnOnce(&mut [crate::handoff::KeptPane]) -> Result<T>,
+    ) -> Result<(Vec<crate::handoff::KeptPane>, T)> {
         let mut ids: Vec<u64> = self.panes.keys().copied().collect();
         ids.sort_unstable();
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let pane = &self.panes[id];
+            let pane = self.panes.get_mut(id).expect("listed pane");
             let endpoint = match &pane.holder {
                 _ if !pane.child_alive() => crate::pty_holder::HolderEndpoint::default(),
                 Some(holder) => holder.endpoint(),
                 None => anyhow::bail!("pane {id} runs without a pane holder"),
             };
-            out.push(pane.to_handoff(*id, endpoint));
+            out.push(pane.export_pane_handoff(*id, endpoint));
         }
+        let encoded = encode(&mut out)?;
         for id in ids {
             if let Some(mut pane) = self.panes.remove(&id) {
                 if let Some(holder) = pane.holder.as_ref().filter(|_| pane.child_alive()) {
@@ -1795,7 +1817,7 @@ impl LiveRuntime {
             }
         }
         self.watch.note();
-        Ok(out)
+        Ok((out, encoded))
     }
 
     /// Take over Windows panes from a live update by reconnecting to their
@@ -1858,14 +1880,17 @@ impl LiveRuntime {
         (runtime, failed)
     }
 
-    /// End every pane: stop its program and close its pseudoconsole, so its
-    /// console host exits with the daemon instead of outliving it.
-    #[cfg(windows)]
+    /// End every pane at daemon shutdown, so no program it started outlives
+    /// the daemon. On Windows this also closes each pseudoconsole, so its
+    /// console host exits too.
     pub(crate) fn close_all(&mut self) {
         if self.panes.is_empty() {
             return;
         }
+        #[cfg(windows)]
         self.panes.clear();
+        #[cfg(unix)]
+        self.end_panes_together();
         self.watch.note();
     }
 
@@ -2747,7 +2772,7 @@ mod tests {
             }
         }
         assert!(shows_marker(&runtime), "the command did not finish");
-        let pane = runtime.panes.get(&1).expect("pane");
+        let pane = runtime.panes.get_mut(&1).expect("pane");
         assert!(!pane.child_alive());
         // Its holder ended with the program: nothing answers at this pipe.
         let gone = crate::pty_holder::HolderEndpoint {
@@ -2755,7 +2780,7 @@ mod tests {
             token: "00".repeat(crate::pty_holder_frame::TOKEN_LEN),
             holder_pid: 0,
         };
-        let record = pane.to_handoff(1, gone);
+        let record = pane.export_pane_handoff(1, gone);
         assert!(record.exited);
 
         let (adopted, failed) = LiveRuntime::adopt_handoff(vec![record], None, PaneLogWatch::new());
@@ -3465,7 +3490,7 @@ mod handoff_tests {
     fn hand_over(mut old: LiveRuntime) -> LiveRuntime {
         old.quiesce_for_handoff(Duration::from_secs(5))
             .expect("quiesce");
-        let panes = old.export_handoff().expect("export");
+        let (panes, ()) = old.export_handoff(|_| Ok(())).expect("export");
         drop(old);
         // The record survives a round trip through its wire form.
         let panes = panes
@@ -3559,7 +3584,7 @@ mod handoff_tests {
         old.write(1, b"go\n".to_vec()).expect("write");
         old.quiesce_for_handoff(Duration::from_secs(5))
             .expect("quiesce");
-        let panes = old.export_handoff().expect("export");
+        let (panes, ()) = old.export_handoff(|_| Ok(())).expect("export");
         drop(old);
         // Wait, with no server reading, until the program's output is in the PTY.
         {
@@ -3627,7 +3652,7 @@ mod handoff_tests {
         let second = old.child_pid(2).expect("pid");
         old.quiesce_for_handoff(Duration::from_secs(5))
             .expect("quiesce");
-        let mut panes = old.export_handoff().expect("export");
+        let (mut panes, ()) = old.export_handoff(|_| Ok(())).expect("export");
         drop(old);
         // Damage pane 2's record: no program pid.
         for (record, _) in &mut panes {

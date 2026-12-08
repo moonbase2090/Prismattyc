@@ -2170,6 +2170,11 @@ pub struct PtySession {
     reaped: bool,
     /// The program was given to another process. Distinct from `reaped`.
     handed_off: bool,
+    /// The program is a child of this process, so it may be signalled by
+    /// pid. False for a program that lives elsewhere ([`Self::from_parts`]),
+    /// whose pid means nothing here.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    own_child: bool,
 }
 
 /// Parse OSC 0/2 title params. Semicolons in the title are rejoined.
@@ -2388,6 +2393,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: false,
             handed_off: false,
+            own_child: true,
         })
     }
 
@@ -2406,6 +2412,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: false,
             handed_off: false,
+            own_child: false,
         })
     }
 
@@ -2427,6 +2434,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: exited,
             handed_off: false,
+            own_child: true,
         })
     }
 
@@ -2613,11 +2621,64 @@ impl PtySession {
             self.reaped = true;
             return;
         }
+        #[cfg(unix)]
+        if self.own_child && self.hang_up_then_kill() {
+            self.reaped = true;
+            return;
+        }
+        #[cfg(unix)]
+        if !self.own_child {
+            let _ = self.child.kill();
+        }
+        #[cfg(not(unix))]
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.reaped = true;
     }
+
+    /// Hang up on the child, give it [`HANGUP_GRACE`] to exit, then kill it.
+    /// True when it exited within the grace and has been reaped. Only for a
+    /// program that is a child of this process.
+    ///
+    /// The PTY library's own kill checks only every 50 ms, so even a shell
+    /// that exits on the hangup held a shutdown for 50 ms. These checks start
+    /// a tenth of a millisecond apart and back off.
+    #[cfg(unix)]
+    fn hang_up_then_kill(&mut self) -> bool {
+        let Some(pid) = self
+            .child
+            .process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        else {
+            let _ = self.child.kill();
+            return false;
+        };
+        // SAFETY: plain signal sends. The child is not reaped yet, so the pid
+        // is still this process's child.
+        unsafe { libc::kill(pid, libc::SIGHUP) };
+        let deadline = std::time::Instant::now() + HANGUP_GRACE;
+        let mut pause = std::time::Duration::from_micros(100);
+        loop {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: as above; the child is still unreaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        false
+    }
 }
+
+/// How long a hung-up child may take to exit before it is killed: the grace
+/// the PTY library's kill gave it.
+#[cfg(all(unix, feature = "pty"))]
+const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Drop a PTY input writer without its end-of-file.
 ///
@@ -2798,6 +2859,8 @@ mod from_parts_tests {
         input: Vec<u8>,
         size: Option<PtySize>,
         kills: u32,
+        /// The pid the program reports; 4242 when unset.
+        pid: Option<u32>,
     }
 
     struct FakeMaster(Arc<Mutex<Shared>>);
@@ -2868,7 +2931,7 @@ mod from_parts_tests {
             Ok(ExitStatus::with_exit_code(1))
         }
         fn process_id(&self) -> Option<u32> {
-            Some(4242)
+            Some(self.0.lock().unwrap().pid.unwrap_or(4242))
         }
         #[cfg(windows)]
         fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
@@ -2905,6 +2968,30 @@ mod from_parts_tests {
         pty.resize(size).unwrap();
         assert_eq!(shared.lock().unwrap().size, Some(size));
         assert_eq!(pty.process_id(), Some(4242));
+    }
+
+    /// The pid of a program that lives elsewhere means nothing here and may be
+    /// any local process. Ending the session must go through the program's own
+    /// kill, never a signal to that pid.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_session_from_parts_never_signals_the_pid_it_reports() {
+        let mut bystander =
+            prismattyc_process::spawn(std::process::Command::new("sleep").arg("30"))
+                .expect("start a bystander");
+        let shared = Arc::new(Mutex::new(Shared {
+            pid: Some(bystander.id()),
+            ..Shared::default()
+        }));
+        drop(session(&shared));
+        let survived = bystander.try_wait().unwrap().is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(
+            survived,
+            "the session signalled the pid its program reported"
+        );
+        assert_eq!(shared.lock().unwrap().kills, 1);
     }
 
     #[test]

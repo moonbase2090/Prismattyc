@@ -863,6 +863,8 @@ mod record_tests {
             size_owner: None,
             resume_token: None,
             resume_record: None,
+            resume_distrust: None,
+            resume_distrust_noted: false,
             resume_times: BTreeMap::new(),
         }
     }

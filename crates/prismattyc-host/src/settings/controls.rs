@@ -148,6 +148,21 @@ fn choice(key: &str) -> Kind {
     assert!(!values.is_empty(), "finite serde choice for {key}");
     Kind::Choice(values)
 }
+fn config_key_choice(key: &str) -> Kind {
+    let range = CONFIG_KEYS
+        .iter()
+        .find(|meta| meta.name == key)
+        .expect("CONFIG_KEYS entry for choice")
+        .range;
+    let values: Vec<String> = range
+        .split('|')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert!(!values.is_empty(), "CONFIG_KEYS choice values for {key}");
+    Kind::Choice(values)
+}
 fn row(section: Section, key: &str, kind: Kind) -> Control {
     let meta = CONFIG_KEYS.iter().find(|meta| meta.name == key);
     let mux_meta = key.strip_prefix("mux.").and_then(|name| {
@@ -253,7 +268,7 @@ pub(super) fn catalog() -> Vec<Control> {
         row(
             Section::Advanced,
             "macos_present",
-            Kind::Choice(vec!["tiles".into(), "iosurface".into()]),
+            config_key_choice("macos_present"),
         ),
         row(
             Section::Advanced,

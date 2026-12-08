@@ -13,7 +13,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::config;
 use crate::config_document::{Change, Destination, Edit};
-use crate::palette::{PaletteDetail, PalettePreview, PaletteRow, StatusTone};
+use crate::palette::{PaletteDetail, PalettePreview, PaletteRow, RowControl, StatusTone};
 use crate::server_state::{CardAction, ServerState};
 use controls::{Control, Kind, Section};
 
@@ -850,28 +850,7 @@ impl Panel {
                     format!("No settings match \"{}\"", self.query.trim()),
                 )];
             }
-            let theme = self.config.loaded_theme();
-            let default_keymap = crate::keybind::KeyMap::default();
-            let keymap = crate::keybind::KeyMap::from_config(self.config.keys.as_ref())
-                .unwrap_or_else(|_| default_keymap.clone());
-            return matches
-                .into_iter()
-                .map(|index| {
-                    let control = &self.controls[index];
-                    let (value, swatches) =
-                        self.effective_display(control, &theme, &keymap, &default_keymap);
-                    PaletteRow::plain(
-                        control.label.clone(),
-                        value,
-                        if control.kind.cycles_on_enter() {
-                            "Cycle".into()
-                        } else {
-                            "Enter".into()
-                        },
-                    )
-                    .with_swatches(swatches)
-                })
-                .collect();
+            return self.control_rows(matches).collect();
         }
         if Section::ALL[self.section] == Section::Plugins {
             let notice = self.plugins.notice();
@@ -896,31 +875,97 @@ impl Panel {
         if Section::ALL[self.section] == Section::Mux {
             self.server_rows(&mut rows);
         }
-        let theme = self.config.loaded_theme();
-        let default_keymap = crate::keybind::KeyMap::default();
-        let keymap = crate::keybind::KeyMap::from_config(self.config.keys.as_ref())
-            .unwrap_or_else(|_| default_keymap.clone());
-        rows.extend(self.indices().into_iter().map(|index| {
-            let control = &self.controls[index];
-            let (value, swatches) =
-                self.effective_display(control, &theme, &keymap, &default_keymap);
-            PaletteRow::plain(
-                control.label.clone(),
-                value,
-                if control.kind.cycles_on_enter() {
-                    "Cycle".into()
-                } else {
-                    "Enter".into()
-                },
-            )
-            .with_swatches(swatches)
-        }));
+        rows.extend(self.control_rows(self.indices()));
         rows.push(PaletteRow::plain(
             OPEN_CONFIG_LABEL.into(),
             "Edit config.toml directly in your editor".into(),
             "Open".into(),
         ));
         rows
+    }
+
+    fn control_rows(&self, indices: Vec<usize>) -> impl Iterator<Item = PaletteRow> + '_ {
+        let theme = self.config.loaded_theme();
+        let default_keymap = crate::keybind::KeyMap::default();
+        let keymap = crate::keybind::KeyMap::from_config(self.config.keys.as_ref())
+            .unwrap_or_else(|_| default_keymap.clone());
+        indices.into_iter().map(move |index| {
+            let control = &self.controls[index];
+            let (value, swatches) =
+                self.effective_display(control, &theme, &keymap, &default_keymap);
+            let (chord_label, affordance) = self.row_control(control);
+            PaletteRow::plain(control.label.clone(), value, chord_label)
+                .with_swatches(swatches)
+                .with_control(affordance)
+        })
+    }
+
+    fn row_control(&self, control: &Control) -> (String, Option<RowControl>) {
+        match &control.kind {
+            Kind::Bool => {
+                let on = self
+                    .configured(control)
+                    .as_ref()
+                    .or(control.default.as_ref())
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    if on { "ON" } else { "OFF" }.into(),
+                    Some(RowControl::Toggle { on }),
+                )
+            }
+            Kind::Choice(choices) => {
+                let active_str = if control.key() == "space_rail" {
+                    Some(self.config.space_rail().as_str().to_owned())
+                } else if let Some(val) =
+                    self.configured(control).or_else(|| control.default.clone())
+                {
+                    val.as_str().map(str::to_owned)
+                } else {
+                    match control.key().as_str() {
+                        "chrome_style" => Some("graphite".into()),
+                        "layout" => Some("bars".into()),
+                        _ => None,
+                    }
+                };
+                let active = active_str
+                    .as_deref()
+                    .and_then(|value| choices.iter().position(|choice| choice == value));
+                let chord = choices.join(" | ");
+                (
+                    chord,
+                    Some(RowControl::Segmented {
+                        options: choices.clone(),
+                        active,
+                    }),
+                )
+            }
+            Kind::Integer { .. } | Kind::Float { .. } => {
+                let value = self
+                    .configured(control)
+                    .or_else(|| control.default.clone())
+                    .map(|v| format_toml_value(&v))
+                    .unwrap_or_else(|| "0".into());
+                let chord = format!("− {value} +");
+                (chord, Some(RowControl::Stepper { value }))
+            }
+            Kind::ChipWidth => {
+                let value = self
+                    .configured(control)
+                    .map(|v| format_toml_value(&v))
+                    .unwrap_or_else(|| "auto".into());
+                let chord = format!("− {value} +");
+                (chord, Some(RowControl::Stepper { value }))
+            }
+            _ => (
+                if control.kind.cycles_on_enter() {
+                    "Cycle".into()
+                } else {
+                    "Enter".into()
+                },
+                None,
+            ),
+        }
     }
 
     pub fn rows(&self) -> (String, Vec<PaletteRow>) {

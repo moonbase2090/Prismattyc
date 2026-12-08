@@ -164,6 +164,21 @@ fn digit_range(label: &str, first: char) -> String {
     out
 }
 
+/// Visual affordance painted on the right side of a settings row in place of
+/// a bare verb label (`Cycle` / `Enter`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowControl {
+    /// Compact ON / OFF toggle pill for boolean settings.
+    Toggle { on: bool },
+    /// Segmented choice pill (e.g. `bars | sidebar`) with the active option highlighted.
+    Segmented {
+        options: Vec<String>,
+        active: Option<usize>,
+    },
+    /// Compact numeric stepper (`− value +`) for integer, float, and chip-width settings.
+    Stepper { value: String },
+}
+
 /// One row displayed by the command palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteRow {
@@ -178,6 +193,8 @@ pub struct PaletteRow {
     /// Optional color swatches (1 for a single color, 2 for a fg/bg pair)
     /// painted at the start of the middle value column.
     pub swatches: [Option<[u8; 3]>; 2],
+    /// Optional visual control affordance painted on the right side of the row.
+    pub control: Option<RowControl>,
 }
 
 /// What a palette row is. Only [`RowKind::Action`] takes focus.
@@ -220,6 +237,7 @@ impl PaletteRow {
             full_width: false,
             kind: RowKind::Action,
             swatches: [None, None],
+            control: None,
         }
     }
 
@@ -234,6 +252,7 @@ impl PaletteRow {
             full_width: false,
             kind: RowKind::Action,
             swatches: [None, None],
+            control: None,
         }
     }
 
@@ -241,6 +260,13 @@ impl PaletteRow {
     #[must_use]
     pub fn with_swatches(mut self, swatches: [Option<[u8; 3]>; 2]) -> Self {
         self.swatches = swatches;
+        self
+    }
+
+    /// Attach a visual control affordance painted on the right side of the row.
+    #[must_use]
+    pub fn with_control(mut self, control: Option<RowControl>) -> Self {
+        self.control = control;
         self
     }
 

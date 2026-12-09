@@ -473,18 +473,7 @@ fn previous_release(socket: &Path) -> std::result::Result<PathBuf, String> {
             {
                 tamper(&target.location);
             }
-            crate::release_update::recheck(target).map_err(|why| {
-                format!(
-                    "the installed {} failed its check at rollback: {why}",
-                    target.version
-                )
-            })?;
-            crate::release_update::reinstate(target).map_err(|error| {
-                format!(
-                    "the installed {} could not be put back: {error:#}",
-                    target.version
-                )
-            })
+            crate::release_update::put_back(target)
         }
         None => std::env::current_exe()
             .map_err(|error| format!("this standby's own executable cannot be found: {error}")),
@@ -509,6 +498,11 @@ fn tamper(location: &Path) {
 /// release on the panes, or adopt them here when it cannot be started.
 fn roll_back(args: Args, watch: &mut ServerWatch, reason: &str) -> Result<Standby> {
     eprintln!("pmuxd standby: rolling back the update: {reason}");
+    // From here this process serves the panes, as itself or as the release
+    // it starts in place: a command meanwhile must find it running.
+    if let Err(error) = crate::daemon_lock::DaemonLock::record_holder(&args.socket) {
+        eprintln!("pmuxd standby: could not record itself as the server: {error}");
+    }
     end_server(watch);
     let adopt_here = |why: &str| {
         record_rolled_back(

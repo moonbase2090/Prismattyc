@@ -596,7 +596,7 @@ fn start_prepare(app: &mut App) {
     show(app, text, &[]);
     let proxy = app.event_proxy.clone();
     std::thread::spawn(move || {
-        let result = prepare().map_err(|e| format!("{e:#}"));
+        let result = prepare().map_err(|error| prepare_failure(&error));
         let _ = proxy.send_event(UserAction::FullUpdate(Event::Prepared(result)));
     });
 }
@@ -948,6 +948,30 @@ fn reopen_views(app: &mut App) {
         }
         host.cache_writer = true;
         host.local_views.fresh = false;
+    }
+}
+
+/// What the dialog says when the check before an update fails. A server
+/// that does not answer in time is busy, for example while it hands a large
+/// set of sessions to a new version; it has not failed, and nothing stopped.
+fn prepare_failure(error: &anyhow::Error) -> String {
+    let busy = error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        })
+    });
+    if busy {
+        format!(
+            "The pmux server is busy and did not answer in {} s. It may be handing its \
+             sessions to a new version. Nothing was stopped and your sessions are still \
+             running. Check again in a minute.",
+            PROBE_LIMIT.as_secs()
+        )
+    } else {
+        format!("{error:#}")
     }
 }
 
@@ -2458,6 +2482,25 @@ echo note >&2"#,
             elapsed < std::time::Duration::from_secs(10),
             "returned when the command exited, not when its child did: {elapsed:?}"
         );
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_too_busy_to_answer_reads_as_busy_not_failed() {
+        let _run = run_lock();
+        let pmux = fake_pmux("busy-plan", "exec sleep 30");
+        let busy = prepare_failure(&sessions(&pmux).unwrap_err());
+        assert!(busy.contains("The pmux server is busy"), "{busy}");
+        assert!(busy.contains("Nothing was stopped"), "{busy}");
+        assert!(!busy.contains("did not finish"), "{busy}");
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+
+        // A server that answers with an error still shows that error.
+        let pmux = fake_pmux("refused-plan", "echo 'foreign control socket' >&2; exit 1");
+        let refused = prepare_failure(&sessions(&pmux).unwrap_err());
+        assert!(refused.contains("foreign control socket"), "{refused}");
+        assert!(!refused.contains("busy"), "{refused}");
         std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
     }
 

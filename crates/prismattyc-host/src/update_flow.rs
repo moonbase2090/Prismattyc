@@ -332,6 +332,10 @@ struct UpdateRolledBack {
     release: String,
     /// The restart's one-line notice, with the reason.
     notice: String,
+    /// The restart was installing `release` as a new release. A restart of
+    /// the installed release has no release to offer again, only the
+    /// restart itself.
+    installs: bool,
 }
 
 impl std::fmt::Display for UpdateRolledBack {
@@ -344,7 +348,7 @@ impl std::error::Error for UpdateRolledBack {}
 
 /// The rollback a `pmux restart --json` report names, if the restart put
 /// the previous release back.
-fn update_rolled_back(report: &str, release: &str) -> Option<UpdateRolledBack> {
+fn update_rolled_back(report: &str, release: &str, installs: bool) -> Option<UpdateRolledBack> {
     let report: Value = serde_json::from_str(report).ok()?;
     report["components"]
         .as_array()?
@@ -363,6 +367,7 @@ fn update_rolled_back(report: &str, release: &str) -> Option<UpdateRolledBack> {
                 .unwrap_or_else(|| {
                     format!("The update to {release} did not start and was rolled back.")
                 }),
+            installs,
         })
 }
 
@@ -380,41 +385,38 @@ fn after_rollback(
         Ok(next) => next,
         Err(error) => {
             return (
-                format!(
-                    "{notice}
-It is not tried again automatically: the rollback could not be recorded ({error})."
-                ),
+                format!("{notice}\nIt is not tried again automatically: the rollback could not be recorded ({error})."),
                 false,
             )
         }
     };
     if next == crate::update_reoffer::AfterRollback::Hold {
+        let how = if rolled_back.installs {
+            "it is not offered again automatically. Update and restart still installs it."
+        } else {
+            "it is not tried again automatically. Restart now still tries it."
+        };
         return (
-            format!("{notice}
-It was rolled back before, so it is not offered again automatically. Update and restart still installs it."),
+            format!("{notice}\nIt was rolled back before, so {how}"),
             false,
         );
     }
+    // The consent the idle restart compares with its fresh check: the new
+    // release when there is one, none for a restart of the installed one.
     let armed = plugins().and_then(|plugins| {
         let consent = IdleConsent {
-            release: Some(rolled_back.release.clone()),
+            release: rolled_back.installs.then(|| rolled_back.release.clone()),
             plugins,
         };
         remember_idle_restart(idle, &consent).map_err(anyhow::Error::from)
     });
     match armed {
         Ok(()) => (
-            format!(
-                "{notice}
-It is tried once more after the last session ends."
-            ),
+            format!("{notice}\nIt is tried once more after the last session ends."),
             true,
         ),
         Err(error) => (
-            format!(
-                "{notice}
-It could not be set to try again later: {error:#}"
-            ),
+            format!("{notice}\nIt could not be set to try again later: {error:#}"),
             false,
         ),
     }
@@ -1505,8 +1507,13 @@ fn complete_install(
     let mut restart = restart_daemon_args(consent, delete_consent, restore_saved, live_only);
     restart.extend(["--worker".to_string(), "--json".to_string()]);
     let restart_args = restart.iter().map(String::as_str).collect::<Vec<_>>();
-    let (restarted, steps) = match restart_daemon(&installed, &restart_args, plan.target(), report)
-    {
+    let (restarted, steps) = match restart_daemon(
+        &installed,
+        &restart_args,
+        plan.target(),
+        plan.update_available,
+        report,
+    ) {
         Err(error) if error.is::<UpdateRolledBack>() => {
             // The previous release is back in place. App windows restarted
             // above run the new one, so they restart again onto it.
@@ -1617,13 +1624,14 @@ fn restart_daemon(
     pmux: &Path,
     args: &[&str],
     release: &str,
+    installs: bool,
     report: &dyn Fn(Event),
 ) -> Result<(String, usize)> {
     let (restarted, steps) = restart_daemon_steps(pmux, args, report)?;
     if let Some(reason) = hand_off_deferred(&restarted) {
         return Err(HandOffDeferred(reason).into());
     }
-    if let Some(rolled_back) = update_rolled_back(&restarted, release) {
+    if let Some(rolled_back) = update_rolled_back(&restarted, release, installs) {
         return Err(rolled_back.into());
     }
     Ok((restarted, steps))
@@ -2750,7 +2758,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
         let mut args = restart_daemon_args(Some(&saved), false, false, true);
         args.extend(["--worker".into(), "--json".into()]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let error = restart_daemon(&pmux, &args, "0.4.0", &|_| {}).unwrap_err();
+        let error = restart_daemon(&pmux, &args, "0.4.0", true, &|_| {}).unwrap_err();
         let HandOffDeferred(reason) = error
             .downcast_ref::<HandOffDeferred>()
             .unwrap_or_else(|| panic!("not a deferral: {error:#}"));
@@ -2781,7 +2789,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
         let rolled_back = r#"{"status":"restart_results","components":[{"component":"daemon","status":"rolled_back","version":"0.3.9","attempted":"0.4.0","detail":"The update to 0.4.0 did not start (the new pmux server 0.4.0 ended before it was found healthy) and was rolled back. Your sessions kept running on 0.3.9."},{"component":"sessions","status":"kept","kept":["work"],"restored":[],"failed":[]}]}"#;
         let pmux = fake_pmux("rolled-back", &format!("echo '{rolled_back}'"));
         let args = ["restart", "--daemon", "--worker", "--json"];
-        let error = restart_daemon(&pmux, &args, "0.4.0", &|_| {}).unwrap_err();
+        let error = restart_daemon(&pmux, &args, "0.4.0", true, &|_| {}).unwrap_err();
         let found = error
             .downcast_ref::<UpdateRolledBack>()
             .unwrap_or_else(|| panic!("not a rollback: {error:#}"));
@@ -2795,6 +2803,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
         let bare = update_rolled_back(
             r#"{"components":[{"component":"daemon","status":"rolled_back"}]}"#,
             "0.4.1",
+            true,
         )
         .expect("a rollback");
         assert_eq!(bare.release, "0.4.1");
@@ -2808,7 +2817,10 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
             r#"{"components":[{"component":"sessions","status":"rolled_back"}]}"#,
             "not json",
         ] {
-            assert!(update_rolled_back(report, "0.4.0").is_none(), "{report}");
+            assert!(
+                update_rolled_back(report, "0.4.0", true).is_none(),
+                "{report}"
+            );
         }
         std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
     }
@@ -2827,6 +2839,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
         let rolled_back = UpdateRolledBack {
             release: "0.4.0".into(),
             notice: "The update to 0.4.0 did not start (it crashed) and was rolled back.".into(),
+            installs: true,
         };
         let plugins = || Ok(vec!["monitor\t1.0.0\t1.1.0".to_string()]);
 
@@ -2859,6 +2872,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
         let newer = UpdateRolledBack {
             release: "0.4.1".into(),
             notice: "The update to 0.4.1 did not start and was rolled back.".into(),
+            installs: true,
         };
         let (text, try_again) = after_rollback(&newer, &record, &idle, || {
             anyhow::bail!("the pending official plug-ins were not listed")
@@ -2866,6 +2880,48 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
         assert!(!try_again);
         assert!(
             text.ends_with("It could not be set to try again later: the pending official plug-ins were not listed"),
+            "{text}"
+        );
+        assert!(!idle_restart_waiting(&idle));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A restart of the installed release that is rolled back is tried once
+    /// more as a restart: the idle restart's fresh check of a plan with no
+    /// new release must agree with what was saved, or it would be withdrawn
+    /// instead of run.
+    #[test]
+    fn a_rolled_back_restart_without_a_new_release_is_retried_as_a_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "restart-rollback-{}-{}",
+            std::process::id(),
+            prismattyc_mux::host_render_status::unix_ms()
+        ));
+        let record = dir.join("rolled-back-release");
+        let idle = dir.join("restart-when-idle");
+        let rolled_back = UpdateRolledBack {
+            release: "0.4.0".into(),
+            notice: "The update to 0.4.0 did not start (it crashed) and was rolled back.".into(),
+            installs: false,
+        };
+        let plugins = || Ok(Vec::new());
+        let (text, try_again) = after_rollback(&rolled_back, &record, &idle, plugins);
+        assert!(try_again, "{text}");
+        // What `idle_consent_for` gives a plan with nothing newer to install.
+        let fresh = IdleConsent {
+            release: None,
+            plugins: Vec::new(),
+        };
+        let saved = idle_restart_consent(&idle);
+        assert!(
+            idle_restart_matches(saved.as_ref(), Some(&fresh)),
+            "{saved:?}"
+        );
+        clear_idle_restart(&idle);
+        let (text, try_again) = after_rollback(&rolled_back, &record, &idle, plugins);
+        assert!(!try_again);
+        assert!(
+            text.ends_with("It was rolled back before, so it is not tried again automatically. Restart now still tries it."),
             "{text}"
         );
         assert!(!idle_restart_waiting(&idle));
@@ -3321,7 +3377,7 @@ echo '{"status":"installed"}'"#,
         let seen = std::cell::RefCell::new(Vec::new());
         let report = |event| seen.borrow_mut().push(event);
         let (output, steps) =
-            restart_daemon(&pmux, &["restart", "--json"], "0.4.0", &report).unwrap();
+            restart_daemon(&pmux, &["restart", "--json"], "0.4.0", true, &report).unwrap();
         assert_eq!(output, r#"{"status":"restart_results"}"#);
         assert_eq!(steps, 5);
         assert_eq!(
@@ -3353,7 +3409,7 @@ echo '{"status":"restart_results"}'"#,
         let seen = std::cell::RefCell::new(Vec::new());
         let report = |event| seen.borrow_mut().push(event);
         let (output, steps) =
-            restart_daemon(&pmux, &["restart", "--json"], "0.4.0", &report).unwrap();
+            restart_daemon(&pmux, &["restart", "--json"], "0.4.0", true, &report).unwrap();
         assert_eq!(output, r#"{"status":"restart_results"}"#);
         assert_eq!(steps, 1);
         assert_eq!(
@@ -3450,7 +3506,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
         );
         let args = restart_after_preflight(Action::SkipAndContinue, true, false);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let error = restart_daemon(&pmux, &args, "0.4.0", &|_| {})
+        let error = restart_daemon(&pmux, &args, "0.4.0", true, &|_| {})
             .expect_err("Skip must never stop the server, so a refused hand-over defers");
         assert!(
             error.downcast_ref::<HandOffDeferred>().is_some(),

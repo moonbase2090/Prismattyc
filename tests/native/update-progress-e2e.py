@@ -37,7 +37,8 @@ of 97 bytes, over the 4 MiB pane log), on a server started with a soft
 open-file limit of 256, as a long-running login may have. After the relaunch
 every loaded session must have kept its session ID, pane ID and program
 (the server was handed over live, so nothing restarted), its history must be
-byte for byte the same, and every pane must answer a command. The restart,
+byte for byte what it was with the consent dialog open (after the app opened
+and sized its windows), and every pane must answer a command. The restart,
 from Save and restart to the relaunched app, must finish within --load-limit
 seconds (default 120); the time is recorded as restart_seconds.
 
@@ -92,7 +93,10 @@ FAILED = 'Failed at step '
 HAND_OVER = 'Handing the sessions to the new pmux server'
 # Prints a full pane history: more than the 4 MiB the server keeps per pane.
 LOAD_FILL = ("awk 'BEGIN {for (i=0;i<96;i++) line=line \"x\"; for (i=0;i<45000;i++) print line}'\n"
-             "printf 'load-ready-%s\\n' \"$$\"\nexec /bin/sh -i\n")
+             "printf 'load-ready-%s\\n' \"$$\"\nPS1='load-prompt$ ' exec /bin/sh -i\n")
+# The shell's prompt, printed once the pane has drawn all of its output.
+LOAD_PROMPT = 'load-prompt$'
+
 BINARIES = ('pmux', 'pmuxd', 'pmux-attach', 'pmux-mcp', 'prismattyc', 'prismattyc-host')
 EXE = '.exe' if os.name == 'nt' else ''
 # No Option/Alt: on macOS, Option+letter can be a dead key.
@@ -413,17 +417,30 @@ exec {real} "$@"
         """The server's open files and its limit, as it publishes them."""
         return (socket_path.with_suffix('.fd-budget')).read_text().strip()
 
-    def history_digest(pane):
-        history = cli('save-buffer', pane, '-', '--history')
-        assert history.count('x' * 80) >= 1000, f'pane {pane} has no full history'
-        return hashlib.sha256(history.encode()).hexdigest()
+    def pane_history(pane):
+        """The pane's history: its digest, length and last lines."""
+        text = cli('save-buffer', pane, '-', '--history')
+        assert text.count('x' * 80) >= 1000, f'pane {pane} has no full history'
+        return hashlib.sha256(text.encode()).hexdigest(), len(text), text[-600:]
 
     def program(pane):
         return json.loads(cli('pane', 'inspect', pane, '--json'))['spawn_pid']
 
+    def pane_sizes():
+        """{pane id: 'COLSxROWS'} from `pmux ls`."""
+        return {words[1]: words[3] for words in map(str.split, cli('ls').splitlines())
+                if words[:1] == ['pane'] and len(words) > 3}
+
+    def read_loaded(loaded):
+        """Each loaded pane's history and size, read while the app shows the
+        consent dialog: after the app has opened and sized what it shows, and
+        right before the restart."""
+        sizes = pane_sizes()
+        return {name: (pane_history(pane), sizes.get(pane)) for name, (_, pane, _) in loaded.items()}
+
     def fill_sessions(count):
         """Start `count` sessions that each print a full history, and return
-        {name: (session id, pane id, program pid, history digest)}."""
+        {name: (session id, pane id, program pid)}."""
         producer = out / 'fill-pane.sh'
         producer.write_text(LOAD_FILL)
         names = [f'load-{number:02}' for number in range(1, count + 1)]
@@ -433,18 +450,23 @@ exec {real} "$@"
         found = {}
         for name in names:
             session, (pane,) = ids[name]['id'], ids[name]['panes']
-            await_marker(name, pane, 'load-ready-')
-            found[name] = (session, pane, program(pane), history_digest(pane))
+            # The prompt comes last, so the history is complete when it shows.
+            await_marker(name, pane, LOAD_PROMPT)
+            found[name] = (session, pane, program(pane))
         return found
 
-    def check_loaded(before):
+    def check_loaded(before, kept):
         ids = pane_ids()
-        for name, (session, pane, pid, digest) in before.items():
+        now = read_loaded(before)
+        for name, (session, pane, pid) in before.items():
             assert ids.get(name) == {'id': session, 'panes': [pane]}, (name, ids.get(name))
             assert program(pane) == pid, f'{name}: its program was restarted'
-            assert history_digest(pane) == digest, f'{name}: its history changed'
+            (digest, *seen), size = kept[name]
+            (digest_now, *seen_now), size_now = now[name]
+            assert digest_now == digest, \
+                f'{name}: its history changed: {size} {seen} then {size_now} {seen_now}'
         record(f'all {len(before)} loaded sessions kept their session ID, pane ID, program and full history')
-        for name, (_, pane, pid, _) in before.items():
+        for name, (_, pane, pid) in before.items():
             cli('send', pane, f'echo answered-$((6)){pid}', '--enter')
             await_marker(name, pane, f'answered-6{pid}')
         record(f'all {len(before)} loaded panes answered a command after the restart')
@@ -507,7 +529,8 @@ exec {real} "$@"
         if args.load:
             loaded = fill_sessions(args.load)
             result['load'] = {'sessions': len(loaded), 'bytes_per_pane': 45_000 * 97,
-                              'open_file_budget': open_file_budget()}
+                              'open_file_budget': open_file_budget(),
+                              'pane_sizes_before_app': sorted(set(pane_sizes().values()))}
             record(f'{len(loaded)} sessions each hold a full pane history; '
                    f'server open files {result["load"]["open_file_budget"]}')
         host = subprocess.Popen([str(bins / ('prismattyc-host' + EXE)), '--no-splash', *attach],
@@ -528,6 +551,9 @@ exec {real} "$@"
         rows = [row.removesuffix(': ') for row in (window().get('space_details') or {}).get('rows', [])]
         select(rows, panel_selected(opened['ui']), 'Update and restart all components', panel_selected)
         consent = change(lambda ui: dialog_state(ui) == 'consent', 'restart dialog', 120)
+        if loaded:
+            kept = read_loaded(loaded)
+            result['load']['pane_sizes'] = sorted({size for _, size in kept.values()})
         if args.save:
             # Read here, after the app has drawn several frames, so its tab
             # list is published; right after the first frame it may not be.
@@ -626,7 +652,7 @@ exec {real} "$@"
                 assert titles(before) and titles(after) == titles(before), (before['tabs'], after['tabs'])
                 record('the app reopened the same tabs without asking')
                 if loaded:
-                    check_loaded(loaded)
+                    check_loaded(loaded, kept)
                 keys.press('Escape')
                 closed = change(lambda ui: ui.get('panel') is None, 'panel closed')
                 shutil.copy(frames / f"frame-{closed['seq']:06d}.png", out / 'after.png')

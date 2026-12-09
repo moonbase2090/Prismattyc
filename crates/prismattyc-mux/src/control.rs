@@ -2708,6 +2708,10 @@ pub struct ControlPlane {
     pane_log_pending_mark: Option<u64>,
     pane_log_captured: std::collections::HashMap<u64, (u64, String, usize)>,
     pane_log_capture: Option<CheckpointCapture>,
+    /// Panes this server took over live, with their programs and screens.
+    /// The pane-log restore is for programs started again, so it leaves
+    /// these alone.
+    taken_over_panes: HashSet<u64>,
 }
 
 impl ControlPlane {
@@ -2831,6 +2835,7 @@ impl ControlPlane {
             pane_log_pending_mark: None,
             pane_log_captured: std::collections::HashMap::new(),
             pane_log_capture: None,
+            taken_over_panes: HashSet::new(),
         })
     }
 
@@ -3139,6 +3144,7 @@ impl ControlPlane {
         let mut respawned = Vec::new();
         for pane in plane.all_geometry()? {
             if live.has_pane(pane.pane_id) {
+                plane.taken_over_panes.insert(pane.pane_id);
                 continue;
             }
             let spawn = spawns
@@ -3728,7 +3734,16 @@ impl ControlPlane {
         if !path.exists() {
             return;
         }
-        let keys = self.persist_keys();
+        // A pane taken over live brought its screen, newer than the last
+        // checkpoint, and its program is still running: restoring the
+        // checkpoint over it would drop that output and start the program's
+        // screen on a new line, as if the program had been started again.
+        let taken_over = std::mem::take(&mut self.taken_over_panes);
+        let keys: Vec<_> = self
+            .persist_keys()
+            .into_iter()
+            .filter(|(pane, _, _)| !taken_over.contains(pane))
+            .collect();
         let Some(live) = self.live.as_mut() else {
             return;
         };
@@ -3739,9 +3754,12 @@ impl ControlPlane {
                     ScreenCodec::id(&EmulatorStateCodec),
                 ) {
                     Ok(()) => live.restore_persist(&file.panes, &keys, &EmulatorStateCodec),
+                    // The reset notice replaces a screen: never a live one.
+                    Err(_) if !taken_over.is_empty() => {}
                     Err(fail) => live.reset_first_pane_log(fail.log_reason()),
                 }
             }
+            Err(_) if !taken_over.is_empty() => {}
             Err(_) => live.reset_first_pane_log("corrupt persist"),
         }
     }

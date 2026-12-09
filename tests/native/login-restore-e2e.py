@@ -804,6 +804,9 @@ def live_update_load(f, limit=30):
         "for (i=0;i<45000;i++) print line}'\n"
         "printf 'load-ready-%s\\n' \"$$\"\nexec /bin/sh -i\n"
     )
+    # Pane-log checkpoints on, as an installed server keeps them: the new
+    # server must not lay the last checkpoint over the panes it takes over.
+    f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))

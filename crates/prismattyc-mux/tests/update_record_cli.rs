@@ -1,6 +1,7 @@
 //! The pending-update record through the real server and CLI: a live
 //! hand-over records its trial and leaves nothing behind, and a server start
-//! acts on a trial that was cut off.
+//! acts on a trial that was cut off. A hand-over also keeps each running
+//! program's screen exactly as it was.
 #![cfg(unix)]
 
 mod support;
@@ -14,7 +15,9 @@ use prismattyc_mux::release_update::Check;
 use prismattyc_mux::release_update::RollbackTarget;
 use prismattyc_mux::update_record::{self, Loaded, Phase, Record};
 
-struct Root(PathBuf);
+/// A private server's directory. The flag turns on its pane-log checkpoints,
+/// as an installed server has them.
+struct Root(PathBuf, bool);
 
 impl Root {
     fn new(tag: &str) -> Self {
@@ -34,7 +37,14 @@ impl Root {
         let host = root.join("host-stub");
         std::fs::write(&host, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Self(root)
+        Self(root, false)
+    }
+
+    /// [`Root::new`] for a server that keeps pane-log checkpoints.
+    fn with_pane_log(tag: &str) -> Self {
+        let mut root = Self::new(tag);
+        root.1 = true;
+        root
     }
 
     fn socket(&self) -> PathBuf {
@@ -56,6 +66,9 @@ impl Root {
             .env("PRISMATTYC_NO_LOGIN_SERVICE", "1")
             .env_remove("PMUX_AGENT")
             .env_remove("PRISMATTYC_PANE_ID");
+        if self.1 {
+            command.env("PMUX_PANE_LOG", self.0.join("pane-log.json"));
+        }
     }
 
     /// Start pmuxd on the socket and wait until it says it is ready. Its
@@ -195,6 +208,76 @@ fn a_live_hand_over_runs_as_a_recorded_trial_and_leaves_no_record() {
     );
     // Committed, reported, and then gone.
     assert_eq!(update_record::load(&root.socket()), Loaded::Missing);
+    root.stop(server);
+}
+
+/// Wait until the session's screen shows `text`. A watching attach prints a
+/// line for each screen revision, so this waits on the server, not on time.
+fn await_screen(root: &Root, session: &str, text: &str) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pmux"));
+    root.isolate(&mut command);
+    let mut watch = prismattyc_process::spawn(
+        command
+            .arg("--socket")
+            .arg(root.socket())
+            .args(["attach", session, "--watch", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .expect("spawn a watching attach");
+    let found = std::io::BufReader::new(watch.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.contains(text));
+    let _ = watch.kill();
+    let _ = watch.wait();
+    assert!(found, "{text:?} never showed in {session}");
+}
+
+/// A pane's program keeps running through a live hand-over, so its screen
+/// must come through unchanged: a full screen keeps its cursor on the prompt
+/// line, where the next input appears, and its history gains nothing. The
+/// pane-log checkpoint, written just before the hand-over, is for programs
+/// that are started again and must not be laid over a running one.
+#[test]
+fn a_live_hand_over_keeps_a_full_screen_and_its_cursor() {
+    let root = Root::with_pane_log("full-screen");
+    let server = root.start();
+    // Thirty lines fill the 24-row screen, so the prompt is on the bottom
+    // row; cat then leaves the cursor after it, and the terminal echoes
+    // typed text there.
+    root.ok(&[
+        "new",
+        "--no-attach",
+        "work",
+        "/bin/sh",
+        "-c",
+        "i=0; while [ $i -lt 30 ]; do echo line-$i; i=$((i+1)); done; printf 'ready$ '; exec cat",
+    ]);
+    await_screen(&root, "work", "ready$");
+    let history = root.ok(&["save-buffer", "work", "-", "--history"]);
+    assert!(
+        history.contains("line-0 "),
+        "the screen did not scroll: {history}"
+    );
+
+    let receipt = root.ok(&["restart", "--daemon"]);
+    assert!(receipt.contains("\"updated_live\""), "{receipt}");
+    assert_eq!(
+        root.ok(&["save-buffer", "work", "-", "--history"]),
+        history,
+        "the hand-over changed the pane's history"
+    );
+    root.ok(&["send", "work", "typed"]);
+    await_screen(&root, "work", "typed");
+    let screen = root.ok(&["save-buffer", "work", "-"]);
+    let last = screen.lines().rev().find(|line| !line.trim().is_empty());
+    assert_eq!(
+        last.map(str::trim_end),
+        Some("ready$ typed"),
+        "typed text must follow the prompt: {screen}"
+    );
     root.stop(server);
 }
 

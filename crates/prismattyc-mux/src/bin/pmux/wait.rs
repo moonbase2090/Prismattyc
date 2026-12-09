@@ -43,7 +43,7 @@ enum Mode {
 }
 
 struct Args {
-    panes: Vec<u64>,
+    targets: Vec<String>,
     mode: Mode,
     timeout: Option<Duration>,
     json: bool,
@@ -78,8 +78,33 @@ pub(super) fn run(paths: &Paths, rest: Vec<String>) -> Result<()> {
         }
     };
     let deadline = args.timeout.map(|timeout| Instant::now() + timeout);
-    let mut panes: Vec<Pane> = args
-        .panes
+    // A label or session name is read once, now; the wait follows the id.
+    // Numeric targets need no connection, so they behave as they always did.
+    let mut snapshot: Option<Snapshot> = None;
+    let mut ids = Vec::new();
+    for target in &args.targets {
+        if let Ok(id) = target.parse::<u64>() {
+            ids.push(id);
+            continue;
+        }
+        let seen = match snapshot.take() {
+            Some(seen) => seen,
+            None => {
+                let (mut client, _client_id) = connect_registered(paths)?;
+                take_snapshot(&mut client)?
+            }
+        };
+        let resolved = resolve_pane_target(&seen, target);
+        snapshot = Some(seen);
+        match resolved {
+            Ok(id) => ids.push(id),
+            Err(error) => {
+                eprintln!("pmux wait: {error:#}");
+                std::process::exit(BAD_TARGET);
+            }
+        }
+    }
+    let mut panes: Vec<Pane> = ids
         .iter()
         .map(|&id| Pane {
             id,
@@ -135,13 +160,12 @@ fn parse(rest: Vec<String>) -> Result<Args> {
                 timeout = Some(parse_duration(&value)?);
             }
             other if other.starts_with('-') => bail!("unexpected argument {other}"),
-            other => panes.push(
-                other
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|&id| id != 0)
-                    .with_context(|| format!("{other:?} is not a pane ID"))?,
-            ),
+            other => {
+                if other.parse::<u64>() == Ok(0) {
+                    bail!("{other:?} is not a pane ID");
+                }
+                panes.push(other.to_string());
+            }
         }
     }
     let mode = match (any, all, panes.len()) {
@@ -153,7 +177,7 @@ fn parse(rest: Vec<String>) -> Result<Args> {
         (false, false, _) => bail!("more than one pane needs --any or --all"),
     };
     Ok(Args {
-        panes,
+        targets: panes,
         mode,
         timeout,
         json,
@@ -551,11 +575,14 @@ mod tests {
         assert_eq!(parse(args(&["4"])).unwrap().mode, Mode::One);
         assert_eq!(parse(args(&["4", "5", "--any"])).unwrap().mode, Mode::Any);
         assert_eq!(parse(args(&["--all", "4", "5"])).unwrap().mode, Mode::All);
+        // A word that is not a number is a label or session, read when the
+        // wait starts; only the digits-only zero is refused here.
+        let named = parse(args(&["work:build", "4", "--all"])).unwrap();
+        assert_eq!(named.targets, ["work:build", "4"]);
         for bad in [
             &["4", "5"][..],
             &["4", "--any", "--all"],
             &[],
-            &["four"],
             &["0"],
             &["4", "--bogus"],
             &["4", "--timeout"],

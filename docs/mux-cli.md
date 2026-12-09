@@ -949,7 +949,10 @@ Rules:
   anything and says which label and pane clash.
 
 Every PANE argument (`send`, `save-buffer`, `pipe-pane`, `rename-pane`,
-`label`, `break-pane`, `join-pane`) reads the same address:
+`label`, `break-pane`, `join-pane`, `wait` and `pane inspect`) reads the same
+address. `wait` resolves a label or session name once, when it starts, and
+then follows the pane id. `pane-write` is the one exception: it takes a
+numeric pane id only, so a write never lands in a pane picked by a name:
 
 1. All digits: a pane id.
 2. `SESSION:LABEL`: that session's pane with the label. The last `:` splits

@@ -133,6 +133,7 @@ pmux rename-pane PANE|SESSION [TITLE...]  # set a pane title; no TITLE clears
 pmux rename-pane --session KEY [TITLE...]  # KEY = name or id; one pane; no pane id
 pmux label PANE NAME     # give a pane a label scripts can address
 pmux label PANE --clear  # remove it; `pmux label PANE` prints it
+pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]  # wait for pane programs to exit; exit with their status
 pmux break-pane PANE     # move a pane into its own window
 pmux join-pane PANE --to TAB [-h|-v]  # move a pane onto another window
 pmux arrange SESSION KIND  # retile: main-vertical|main-horizontal|even-h|even-v|grid
@@ -949,7 +950,7 @@ Rules:
   anything and says which label and pane clash.
 
 Every PANE argument (`send`, `save-buffer`, `pipe-pane`, `rename-pane`,
-`label`, `break-pane`, `join-pane`) reads the same address:
+`label`, `break-pane`, `join-pane`, `wait`) reads the same address:
 
 1. All digits: a pane id.
 2. `SESSION:LABEL`: that session's pane with the label. The last `:` splits

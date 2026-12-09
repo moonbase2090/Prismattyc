@@ -5,7 +5,7 @@
 ### Added
 
 - Panes can have a label that scripts address them by. `pmux label PANE NAME` and `pmux new --label NAME` set it, `pmux label PANE --clear` removes it, and `pmux ls` and the new `pmux ls --json` show it. A label is 1 to 32 of `A-Z a-z 0-9 . _ -`, not all digits, unique within its session ignoring case, and independent of the pane title. Every PANE argument now also accepts `SESSION:LABEL` or a bare label, read in the caller's own session first; an ambiguous bare word lists the qualified candidates. Labels persist in space and layout files and through a live update. `layout apply` and `space open` refuse a saved label that clashes with a pane of the session before they create anything.
-- `pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]` waits for the programs in the given panes to exit and returns their status: the exit code, 128 plus the signal number for a program killed by a signal, 124 on timeout, and 1 when the pane is closed or the server stops first. A wait carries on through a live update of the server.
+- `pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]` waits for the programs in the given panes to exit and returns their status: the exit code, 128 plus the signal number for a program killed by a signal, 124 on timeout, and 1 when the pane is closed or the server stops first. A PANE may be a pane ID, `SESSION:LABEL` or a label. A wait carries on through a live update of the server.
 - Full Settings now shows persistent horizontal section tabs for all 14 sections (plus the current `N / 14` position in the header) so you can jump directly to any section in one click, and a live search bar at the top that filters setting labels, TOML keys, and keybinding actions across all 14 sections.
 
 ### Changed

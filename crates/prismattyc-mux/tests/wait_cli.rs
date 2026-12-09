@@ -270,6 +270,49 @@ fn a_missing_pane_or_bad_arguments_exit_2() {
 }
 
 #[test]
+fn a_wait_names_its_panes_by_label() {
+    let root = Root::new("label");
+    let mut server = root.start();
+    let work = root.pane("work", "exit \"$line\"");
+    let play = root.pane("play", "exit 0");
+    let tests = root.pane("checks", "exit \"$line\"");
+    root.ok(&["label", &work, "build"]);
+    root.ok(&["label", &play, "build"]);
+    root.ok(&["label", &tests, "tests"]);
+
+    let mut waiting = root.wait(&["work:build", "--json"]);
+    waiting.following();
+    root.release(&work, "5");
+    let (status, stdout, stderr) = finished(waiting);
+    assert_eq!(status, 5, "{stderr}");
+    let report = &json_lines(&stdout)[0];
+    assert_eq!(report["pane"].as_u64().unwrap().to_string(), work);
+    assert_eq!(report["target"], "work:build");
+
+    let mut waiting = root.wait(&["tests"]);
+    waiting.following();
+    root.release(&tests, "9");
+    assert_eq!(finished(waiting).0, 9);
+
+    // A label held in two sessions names neither; the error lists both.
+    let (status, _, stderr) = finished(root.wait(&["build"]));
+    assert_eq!(status, 2, "{stderr}");
+    assert!(
+        stderr.contains(&format!("work:build (pane {work})")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("play:build (pane {play})")),
+        "{stderr}"
+    );
+    let (status, _, stderr) = finished(root.wait(&["work:nope"]));
+    assert_eq!(status, 2, "{stderr}");
+    assert!(stderr.contains("no pane labeled"), "{stderr}");
+    root.ok(&["stop"]);
+    server.wait().unwrap();
+}
+
+#[test]
 fn a_pane_closed_before_its_program_exits_is_reported_as_closed() {
     let root = Root::new("closed");
     let mut server = root.start();

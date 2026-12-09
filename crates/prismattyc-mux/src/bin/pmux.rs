@@ -9401,11 +9401,12 @@ const BUSY_SERVER_WAIT: Duration = Duration::from_secs(30);
 
 /// Whether `error` means the server did not accept or answer in time, as a
 /// busy one does: `EAGAIN` (`WouldBlock`) on a full listen queue or an
-/// expired socket timeout, or `TimedOut`.
+/// expired socket timeout, or `TimedOut`. A wait cut short by a signal
+/// (`Interrupted`) is tried again the same way, so a signal does not end it.
 fn server_busy(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
     )
 }
 
@@ -9664,6 +9665,26 @@ fn protocol_report(answer: Result<prismattyc_mux::compat::ServerCompat>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_server_wait_survives_a_signal_but_not_a_refusal() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert!(
+                server_busy(&io::Error::from(kind)),
+                "{kind:?} ends the wait"
+            );
+        }
+        for kind in [io::ErrorKind::ConnectionRefused, io::ErrorKind::NotFound] {
+            assert!(
+                !server_busy(&io::Error::from(kind)),
+                "{kind:?} is waited on"
+            );
+        }
+    }
     #[cfg(unix)]
     use prismattyc_mux::judge_mail_wait;
 

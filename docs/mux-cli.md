@@ -133,6 +133,7 @@ pmux rename-pane PANE|SESSION [TITLE...]  # set a pane title; no TITLE clears
 pmux rename-pane --session KEY [TITLE...]  # KEY = name or id; one pane; no pane id
 pmux label PANE NAME     # give a pane a label scripts can address
 pmux label PANE --clear  # remove it; `pmux label PANE` prints it
+pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]  # wait for pane programs to exit; exit with their status
 pmux break-pane PANE     # move a pane into its own window
 pmux join-pane PANE --to TAB [-h|-v]  # move a pane onto another window
 pmux arrange SESSION KIND  # retile: main-vertical|main-horizontal|even-h|even-v|grid

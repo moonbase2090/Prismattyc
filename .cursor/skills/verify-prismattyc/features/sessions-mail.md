@@ -114,4 +114,5 @@ debug-build line on stderr), then acts. Every test stops its daemon on exit.
 - A pane closed before its program exits gives 1 with reason `closed`. A server stopped mid-wait gives 1 with reason `server_stopped` within seconds.
 - `--any` returns the first pane to exit and prints its ID. `--all` returns the first failing status in argument order.
 - A live update (`pmux restart --daemon`) in the middle of a wait: the wait finds the new server, follows the stream again and returns the program's later exit code.
-- A missing pane, a non-numeric target, two panes without a mode, or a bad duration gives 2.
+- A pane named by `SESSION:LABEL` or by a label held in one session is waited on like its ID, and the JSON report carries the address as `target`. A label held in two sessions gives 2 and lists both qualified names; an unknown label gives 2.
+- A missing pane, an unknown name, two panes without a mode, or a bad duration gives 2.

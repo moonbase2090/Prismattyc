@@ -789,8 +789,10 @@ def live_update(f):
 
 
 
-def live_update_load(f):
-    """Run the real update coordinator against sixty full pane histories."""
+def live_update_load(f, limit=30):
+    """Run the real update coordinator against sixty full pane histories.
+
+    The hand-over must finish within `limit` seconds."""
     import hashlib
     import resource
 
@@ -802,6 +804,9 @@ def live_update_load(f):
         "for (i=0;i<45000;i++) print line}'\n"
         "printf 'load-ready-%s\\n' \"$$\"\nexec /bin/sh -i\n"
     )
+    # Pane-log checkpoints on, as an installed server keeps them: the new
+    # server must not lay the last checkpoint over the panes it takes over.
+    f.env["PMUX_PANE_LOG"] = str(f.root / "pane-log.json")
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
@@ -847,10 +852,14 @@ def live_update_load(f):
                                consent, "--worker", "--json", timeout=60).strip().splitlines()[-1])
     elapsed = time.monotonic() - start
     (f.root / "load-restart.log").write_text(json.dumps(receipt, indent=2))
-    assert elapsed < 30, f"loaded hand-over took {elapsed:.1f}s"
+    assert elapsed < limit, f"loaded hand-over took {elapsed:.1f}s (limit {limit}s)"
     assert [c["status"] for c in receipt["components"] if c["component"] == "daemon"] == ["updated_live"], receipt
     assert daemon.poll() is None, "the server exited instead of handing over"
-    executable = subprocess.check_output(["ps", "-p", str(daemon.pid), "-o", "comm="], text=True).strip()
+    if os.uname().sysname == "Linux":
+        # `ps -o comm=` gives only a shortened name on Linux.
+        executable = os.readlink(f"/proc/{daemon.pid}/exe")
+    else:
+        executable = subprocess.check_output(["ps", "-p", str(daemon.pid), "-o", "comm="], text=True).strip()
     assert Path(executable).resolve() == replacement, executable
     after = {s["name"]: (s["id"], pane["id"], pane["child_pid"]) for s in f.snapshot()
              for pane in s["windows"][0]["panes"]}
@@ -1413,6 +1422,8 @@ def main():
     parser.add_argument("--bins", type=Path, required=True)
     parser.add_argument("--case", choices=["single-instance", "concurrent", "foreground", "stable-replay", "reboot", "supervisor", "up-crash-restart", "crash-loop", "up-overlap-crash", "sigterm-save", "snapshots-cli", "crash-restore-login-off", "stale-save-set-aside", "stale-save-read-only", "stale-save-archived-space", "stale-save-fresh-retry", "adopt-gone-first-look", "new-install", "migration", "corrupt", "service", "live-update", "live-update-attach", "live-update-fallbacks", "live-update-launch-forms", "live-update-previous", "restart-hands-off", "restart-falls-back", "restart-hand-off-timeout", "restart-previous", "restart-late-hand-off", "restart-silent-hand-off", "restart-keeps-a-later-session", "live-update-load", "all"], default="all")
     parser.add_argument("--host", action="store_true")
+    parser.add_argument("--handoff-limit", type=float, default=30,
+                        help="seconds the loaded hand-over may take (live-update-load)")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
@@ -1440,7 +1451,7 @@ def main():
                           "migration": lambda: migration(fixture, args.host),
                           "corrupt": lambda: corrupt_checkpoint(fixture), "service": lambda: service(fixture),
                           "live-update": lambda: live_update(fixture),
-                          "live-update-load": lambda: live_update_load(fixture),
+                          "live-update-load": lambda: live_update_load(fixture, args.handoff_limit),
                           "live-update-attach": lambda: live_update_attach(fixture),
                           "live-update-fallbacks": lambda: live_update_fallbacks(fixture),
                           "live-update-launch-forms": lambda: live_update_launch_forms(fixture),

@@ -5,9 +5,11 @@
 A server that is busy, such as one taking many panes back after a live
 update, does not accept or answer in time. Depending on the system and the
 call that shows as `WouldBlock` (EAGAIN: a full listen queue, or an expired
-socket timeout) or as `TimedOut`. Code that matches one of the two must
-match the other, so a busy server is never taken for a failed one on one
-system only.
+socket timeout) or as `TimedOut`, and a call cut short by a signal shows as
+`Interrupted`. Code that matches one of the first two must match the other,
+and handle `Interrupted` with them, so a busy server is never taken for a
+failed one on one system only. A busy error is matched by its kind, never by
+its number (`EAGAIN` is 35 on macOS and 11 on Linux).
 
 A match that is about something else (a lock attempt, a non-blocking read)
 says so with a `busy-io:` comment and a reason on the same line or the line
@@ -27,6 +29,11 @@ UPDATE_PATH = [
     "crates/prismattyc-mux/src/handoff.rs",
     "crates/prismattyc-mux/src/update_record.rs",
     "crates/prismattyc-mux/src/local_socket.rs",
+    # The app's side of Update and Restart: it reads the sessions through
+    # `pmux` before it asks, and again before it restarts the server.
+    "crates/prismattyc-host/src/update_flow.rs",
+    "crates/prismattyc-host/src/safe_restart.rs",
+    "crates/prismattyc-host/src/update_check.rs",
 ]
 
 KINDS = ("WouldBlock", "TimedOut")
@@ -34,6 +41,10 @@ KIND = re.compile(r"ErrorKind::(WouldBlock|TimedOut)\b")
 # Building an error of that kind is not a match on it.
 BUILT = re.compile(r"(Error::(from|new)\(\s*(std::)?(io::)?ErrorKind::\w+|Err\(\s*(std::)?(io::)?ErrorKind::\w+\))")
 WINDOW = 3
+# `Interrupted` is often its own arm a few lines above the busy one.
+INTERRUPTED_WINDOW = 6
+# A busy error matched by its number rather than its kind.
+RAW = re.compile(r"libc::(EAGAIN|EWOULDBLOCK|EINTR|ETIMEDOUT)\b|raw_os_error\(\)\s*==\s*Some\(\s*\d")
 
 
 def code_lines(text):
@@ -69,19 +80,35 @@ def findings(path, text):
                 before = lines[number - 1].rstrip() + before.strip()
             if BUILT.search(before[-60:] + found.group(0) + line[found.end() : found.end() + 1]):
                 continue
+            if reasoned(lines, number):
+                continue
             kind = found.group(1)
             other = KINDS[1] if kind == KINDS[0] else KINDS[0]
-            start, end = max(0, number - WINDOW), min(len(lines), number + WINDOW + 1)
-            near = "\n".join(lines[start:end])
-            if "ErrorKind::" + other in near:
-                continue
-            if "busy-io:" in line or (number > 0 and "busy-io:" in lines[number - 1]):
-                continue
+            if "ErrorKind::" + other not in near(lines, number, WINDOW):
+                out.append(
+                    f"{path}:{number + 1}: matches {kind} without {other}; a busy server shows as either. "
+                    f"Match both, or say why not with a `busy-io:` comment"
+                )
+            elif "ErrorKind::Interrupted" not in near(lines, number, INTERRUPTED_WINDOW):
+                out.append(
+                    f"{path}:{number + 1}: matches {kind} without Interrupted; a signal during a wait on a "
+                    f"busy server must not end it. Handle Interrupted too, or say why not with a `busy-io:` comment"
+                )
+        if RAW.search(line) and "from_raw_os_error" not in line and not reasoned(lines, number):
             out.append(
-                f"{path}:{number + 1}: matches {kind} without {other}; a busy server shows as either. "
-                f"Match both, or say why not with a `busy-io:` comment"
+                f"{path}:{number + 1}: matches a busy error by its number; the numbers differ between "
+                f"systems. Match the ErrorKind, or say why not with a `busy-io:` comment"
             )
     return out
+
+
+def near(lines, number, window):
+    start, end = max(0, number - window), min(len(lines), number + window + 1)
+    return "\n".join(lines[start:end])
+
+
+def reasoned(lines, number):
+    return "busy-io:" in lines[number] or (number > 0 and "busy-io:" in lines[number - 1])
 
 
 def main(root):

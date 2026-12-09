@@ -10,7 +10,8 @@ use prismattyc_mux::{EventFilter, PaneExit, PaneInspection};
 const USAGE: &str = "pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]\n\
   Wait for the programs in the given panes to exit. More than one PANE needs\n\
   --any (return on the first exit) or --all. DUR is a number of seconds, or\n\
-  a number with ms, s, m or h.\n\
+  a number with ms, s, m or h. PANE is a pane ID, SESSION:LABEL or a label,\n\
+  as for the other PANE arguments.\n\
   Exit status: the program's exit code; 128+N when it was killed by signal N;\n\
   125 when its status is unknown; 124 on timeout; 1 when the pane was closed\n\
   or the server stopped first; 2 for a bad argument or pane.";
@@ -43,7 +44,8 @@ enum Mode {
 }
 
 struct Args {
-    targets: Vec<String>,
+    /// The addresses as given: pane IDs or labels.
+    panes: Vec<String>,
     mode: Mode,
     timeout: Option<Duration>,
     json: bool,
@@ -60,6 +62,8 @@ enum Outcome {
 #[derive(Clone, Debug)]
 struct Pane {
     id: u64,
+    /// The address this pane was named by on the command line.
+    target: String,
     session_id: Option<u64>,
     session_name: Option<String>,
     outcome: Option<Outcome>,
@@ -78,36 +82,19 @@ pub(super) fn run(paths: &Paths, rest: Vec<String>) -> Result<()> {
         }
     };
     let deadline = args.timeout.map(|timeout| Instant::now() + timeout);
-    // A label or session name is read once, now; the wait follows the id.
-    // Numeric targets need no connection, so they behave as they always did.
-    let mut snapshot: Option<Snapshot> = None;
-    let mut ids = Vec::new();
-    for target in &args.targets {
-        if let Ok(id) = target.parse::<u64>() {
-            ids.push(id);
-            continue;
+    let ids = match pane_ids(paths, &args.panes)? {
+        Ok(ids) => ids,
+        Err(error) => {
+            eprintln!("pmux wait: {error:#}");
+            std::process::exit(BAD_TARGET);
         }
-        let seen = match snapshot.take() {
-            Some(seen) => seen,
-            None => {
-                let (mut client, _client_id) = connect_registered(paths)?;
-                take_snapshot(&mut client)?
-            }
-        };
-        let resolved = resolve_pane_target(&seen, target);
-        snapshot = Some(seen);
-        match resolved {
-            Ok(id) => ids.push(id),
-            Err(error) => {
-                eprintln!("pmux wait: {error:#}");
-                std::process::exit(BAD_TARGET);
-            }
-        }
-    }
+    };
     let mut panes: Vec<Pane> = ids
-        .iter()
-        .map(|&id| Pane {
+        .into_iter()
+        .zip(args.panes)
+        .map(|(id, target)| Pane {
             id,
+            target,
             session_id: None,
             session_name: None,
             outcome: None,
@@ -160,12 +147,16 @@ fn parse(rest: Vec<String>) -> Result<Args> {
                 timeout = Some(parse_duration(&value)?);
             }
             other if other.starts_with('-') => bail!("unexpected argument {other}"),
-            other => {
-                if other.parse::<u64>() == Ok(0) {
-                    bail!("{other:?} is not a pane ID");
-                }
-                panes.push(other.to_string());
+            // All digits is a pane ID; anything else is a label address.
+            other if other.bytes().all(|b| b.is_ascii_digit()) => {
+                other
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&id| id != 0)
+                    .with_context(|| format!("{other:?} is not a pane ID"))?;
+                panes.push(arg);
             }
+            _ => panes.push(arg),
         }
     }
     let mode = match (any, all, panes.len()) {
@@ -177,11 +168,31 @@ fn parse(rest: Vec<String>) -> Result<Args> {
         (false, false, _) => bail!("more than one pane needs --any or --all"),
     };
     Ok(Args {
-        targets: panes,
+        panes,
         mode,
         timeout,
         json,
     })
+}
+
+/// The pane ID for each address. Only a label needs the server's tree, so a
+/// wait on pane IDs makes no extra request. The outer error is the link; the
+/// inner one is an address that names no single pane.
+fn pane_ids(paths: &Paths, targets: &[String]) -> Result<Result<Vec<u64>>> {
+    let numbered: Option<Vec<u64>> = targets.iter().map(|t| t.parse().ok()).collect();
+    if let Some(ids) = numbered {
+        return Ok(Ok(ids));
+    }
+    let mut client = Client::connect(&paths.socket)?;
+    let snapshot = take_snapshot(&mut client)?;
+    Ok(targets
+        .iter()
+        .map(|target| match target.parse::<u64>() {
+            // A missing pane ID is reported by the first look, as before.
+            Ok(id) => Ok(id),
+            Err(_) => resolve_pane_target(&snapshot, target),
+        })
+        .collect())
 }
 
 fn parse_duration(value: &str) -> Result<Duration> {
@@ -529,6 +540,7 @@ fn report(panes: &[Pane], mode: Mode, json: bool) -> Result<i32> {
                 "{}",
                 serde_json::json!({
                     "pane": pane.id,
+                    "target": pane.target,
                     "session": pane.session_id,
                     "session_name": pane.session_name,
                     "exit_code": exit_code,
@@ -575,15 +587,15 @@ mod tests {
         assert_eq!(parse(args(&["4"])).unwrap().mode, Mode::One);
         assert_eq!(parse(args(&["4", "5", "--any"])).unwrap().mode, Mode::Any);
         assert_eq!(parse(args(&["--all", "4", "5"])).unwrap().mode, Mode::All);
-        // A word that is not a number is a label or session, read when the
-        // wait starts; only the digits-only zero is refused here.
-        let named = parse(args(&["work:build", "4", "--all"])).unwrap();
-        assert_eq!(named.targets, ["work:build", "4"]);
+        // A word is a label address, kept as given for the server to resolve.
+        let labeled = parse(args(&["work:build", "tests", "7", "--all"])).unwrap();
+        assert_eq!(labeled.panes, ["work:build", "tests", "7"]);
         for bad in [
             &["4", "5"][..],
             &["4", "--any", "--all"],
             &[],
             &["0"],
+            &["99999999999999999999"],
             &["4", "--bogus"],
             &["4", "--timeout"],
         ] {
@@ -631,6 +643,7 @@ mod tests {
     fn pane(id: u64, outcome: Option<Outcome>) -> Pane {
         Pane {
             id,
+            target: id.to_string(),
             session_id: None,
             session_name: None,
             outcome,

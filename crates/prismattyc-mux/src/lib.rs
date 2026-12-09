@@ -110,12 +110,12 @@ pub use control::{
     parse_hive_cell_address, probe_socket_liveness, rle_style_runs, systemd_user_runtime_dir,
     ArrangementWire, AxisWire, ColorWire, ControlError, ControlErrorCode, ControlIdMatch,
     ControlPlane, ControlRequest, ControlResponse, ControlResponseBody, ControlResponseData,
-    ControlServer, CursorShapeWire, Event, EventBatch, EventEnvelope, LayoutSnapshot,
+    ControlServer, CursorShapeWire, Event, EventBatch, EventEnvelope, EventFilter, LayoutSnapshot,
     MailAttentionState, MailInjectDiagnostic, MailInjectOutcome, MailWake, MutationAck,
-    OverlayKind, OverlayRun, PaneContent, PaneEvent, PaneGeometry, PaneInputLedger, PaneLogFrame,
-    PaneOverlay, PaneSnapshot, PaneStyled, PaneWriteSubmit, RuntimeDirMiss, SessionSnapshot,
-    ShutdownTrigger, Snapshot, SocketLiveness, SpawnSpec, StyleRun, WindowBounds, WindowSnapshot,
-    CONTROL_STALE_SKIP_MAX, MAIL_ATTENTION_CELL, MAIL_INJECT_DIRTY_IDLE_MS,
+    OverlayKind, OverlayRun, PaneContent, PaneEvent, PaneGeometry, PaneInputLedger, PaneInspection,
+    PaneLogFrame, PaneOverlay, PaneSnapshot, PaneStyled, PaneWriteSubmit, RuntimeDirMiss,
+    SessionSnapshot, ShutdownTrigger, Snapshot, SocketLiveness, SpawnSpec, StyleRun, WindowBounds,
+    WindowSnapshot, CONTROL_STALE_SKIP_MAX, MAIL_ATTENTION_CELL, MAIL_INJECT_DIRTY_IDLE_MS,
     MAIL_INJECT_INPUT_IDLE_MS, MAIL_INJECT_NUDGE_DELAY_MS, MAIL_INJECT_PAYLOAD,
     MAX_PANE_STATE_BYTES, PMUX_MAIL_NOTIFICATION, PROTOCOL_VERSION,
 };
@@ -129,6 +129,7 @@ pub use inject_submit::{
     classify_agent_argv0, classify_cmdline, detect_inject_agent, inject_agent_slug, inject_writes,
     pid_in_tree, InjectAgent, CURSOR_SUBMIT,
 };
+pub use live::PaneExit;
 
 pub use config::{
     load_mux_section, merge_mux_section, mux_unknown_key_warnings, prism_config_path,

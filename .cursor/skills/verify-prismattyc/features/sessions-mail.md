@@ -21,6 +21,14 @@ Preconditions: build and set the variables in the skill's Launch section; use a 
 - It sends body `literal-mail-proof`, claims exactly that letter, commits its returned ID, and requires the next claim to contain no letters.
 - Inspect `commands.jsonl`, `pane.txt`, and `result.json`. The final snapshot must preserve the session ID and child PID. Cleanup must preserve those evidence files.
 
+## OSC output and reattach
+
+Use the OSC terminal and attach checks in [testing policy](../../../../docs/testing-policy.md#verify-osc-handling).
+The attach test sends a child notification with an 8-bit ST terminator. It
+checks the daemon snapshot, the live client notification, and a second client's
+restored screen and notification. For a live capture, run `scripts/osc-demo.sh 99`
+in a private pane while a second client is attached.
+
 ## Directory listings (`pmux dir list`)
 
 The go-to-directory picker lists folders through `pmux dir list`, locally and over SSH. Run the helper with `--feature dir-list`:
@@ -84,3 +92,26 @@ test and GPU adapter enumeration commands from `.github/workflows/ci.yml`.
 Record the runner OS and each job result. A macOS fallback pass does not prove
 the GNU executable path or Ubuntu preview. If that runner is unavailable,
 report Ubuntu coverage pending and retain the local targeted result.
+
+## Pane inspection and lifecycle events
+
+Run `cargo test -p prismattyc-mux --test umbrella_cli pane_queries_report_child_exit`
+and `cargo test -p prismattyc-mux --test umbrella_cli pane_events_report` on
+macOS or Linux. Each test starts a private daemon and stops it on exit.
+
+- List the shell with `pmux pane list --json --session NAME`. Its row includes the live PID, executable basename and working directory.
+- After the shell exits with status 7, `pmux pane inspect ID --json` retains the PID and status. Replaying `pmux events --json --after 0 --kind child_exited --pane ID --timeout 100` returns one matching event. The timeout is measured in idle milliseconds.
+- Register two clients, disconnect one explicitly and close the other's socket. The stream distinguishes both reasons. A legacy event poll can advance beyond both disconnects.
+
+## Waiting for pane programs
+
+Run `cargo test -p prismattyc-mux --test wait_cli` on macOS or Linux. Each test
+starts a private daemon, waits until `pmux wait` follows the event stream (a
+debug-build line on stderr), then acts. Every test stops its daemon on exit.
+
+- A program that exits 0 or 7 gives that status. One killed by SIGTERM gives 143. A later wait on the same pane answers at once from its retained exit.
+- `--timeout 300ms` on a running program gives 124 and leaves the program running.
+- A pane closed before its program exits gives 1 with reason `closed`. A server stopped mid-wait gives 1 with reason `server_stopped` within seconds.
+- `--any` returns the first pane to exit and prints its ID. `--all` returns the first failing status in argument order.
+- A live update (`pmux restart --daemon`) in the middle of a wait: the wait finds the new server, follows the stream again and returns the program's later exit code.
+- A missing pane, a non-numeric target, two panes without a mode, or a bad duration gives 2.

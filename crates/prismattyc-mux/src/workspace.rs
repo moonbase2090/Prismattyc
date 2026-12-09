@@ -759,6 +759,16 @@ pub fn set_aside(socket: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(kept))
 }
 
+/// Make the workspace file at `saved` the one the next start restores, and
+/// set the current one aside. The bytes are copied as they are, not written
+/// again by this release.
+pub fn put_in_place(socket: &Path, saved: &Path) -> Result<()> {
+    let bytes = std::fs::read(saved)
+        .with_context(|| format!("read the saved workspace {}", saved.display()))?;
+    set_aside(socket).context("set the current workspace aside")?;
+    write_private(&path(socket), &bytes)
+}
+
 /// Set by the supervisor on the daemon it starts. The daemon takes it out of
 /// its own environment at once, so pane programs and servers started from a
 /// pane never inherit it, and puts it back only for a live update's successor.

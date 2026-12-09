@@ -9,6 +9,9 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
+#[cfg(not(target_os = "macos"))]
+use prismattyc_mux::release_update::Check;
+use prismattyc_mux::release_update::RollbackTarget;
 use prismattyc_mux::update_record::{self, Loaded, Phase, Record};
 
 struct Root(PathBuf);
@@ -94,6 +97,32 @@ impl Root {
         child
     }
 
+    /// Start pmuxd as the new release on trial, and have it killed as it
+    /// starts, as when the machine stops again during the retry.
+    fn start_cut_off(&self) {
+        use std::os::unix::process::ExitStatusExt;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pmuxd"));
+        self.isolate(&mut command);
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.stderr())
+            .unwrap();
+        let status = prismattyc_process::spawn(
+            command
+                .env(prismattyc_mux::update_fault::VAR, "kill-at-start")
+                .arg("--socket")
+                .arg(self.socket())
+                .args(["--", "/bin/sh", "-c", "exec sleep 999"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr),
+        )
+        .and_then(|mut child| child.wait())
+        .expect("run pmuxd");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{}", self.log());
+    }
+
     fn pmux(&self, args: &[&str]) -> Output {
         let mut command = prismattyc_process::capture_command(env!("CARGO_BIN_EXE_pmux"));
         self.isolate(&mut command);
@@ -170,41 +199,60 @@ fn a_live_hand_over_runs_as_a_recorded_trial_and_leaves_no_record() {
 }
 
 #[test]
-fn a_start_retries_a_cut_off_trial_once_then_keeps_it_for_the_rollback() {
+fn a_retried_trial_commits_once_the_server_is_healthy() {
     // The machine stopped during a trial: no server is left, and the record
-    // says the new release (this build) was on trial.
+    // says the new release (this build) was on trial. It names the trial's
+    // standby, whose pid another process may have now: here a live `sleep`,
+    // which a SIGUSR1 would end.
     let root = Root::new("cut-off");
     let socket = root.socket();
+    let mut other = prismattyc_process::spawn(
+        Command::new("/bin/sleep")
+            .arg("999")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .expect("spawn sleep");
     let cut_off = Record {
         phase: Phase::Trial,
         trial_deadline_ms: Some(update_record::now_ms()),
+        standby_pid: Some(other.id()),
         ..Record::new("0.0.1", env!("CARGO_PKG_VERSION"), None)
     };
     update_record::write(&socket, &cut_off).unwrap();
 
-    // The first start is the one retry, counted before it goes on.
+    // The first start is the one retry, counted before it goes on, and
+    // commits once it is healthy, so no later start rolls it back.
     let server = root.start();
-    assert_eq!(record(&socket).attempts, 1);
-    root.stop(server);
+    let committed_line = format!("the update to {} is committed", env!("CARGO_PKG_VERSION"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // The server writes the record, then says so: wait for both before it
+    // is stopped. Each look also asks the server for its sessions; no fixed
+    // wait.
+    while record(&socket).phase != Phase::Committed || !root.log().contains(&committed_line) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retry did not commit: {:?}\n{}",
+            record(&socket),
+            root.log()
+        );
+        root.ok(&["ls"]);
+    }
+    let committed = record(&socket);
+    assert_eq!(committed.attempts, 1);
+    assert_eq!(committed.standby_pid, None);
     assert!(
-        root.log()
-            .contains("pending update: an update's trial was cut off; this start is its one retry"),
-        "{}",
-        root.log()
+        other.try_wait().unwrap().is_none(),
+        "the dead trial's standby pid was signalled"
     );
-
-    // A second cut-off start does not retry again: the update is to be
-    // rolled back, which a later release does, so the record stays.
-    let server = root.start();
     root.stop(server);
+    let log = root.log();
     assert!(
-        root.log()
-            .contains("the update is to be rolled back (record kept)"),
-        "{}",
-        root.log()
+        log.contains("pending update: an update's trial was cut off; this start is its one retry"),
+        "{log}"
     );
-    let kept = record(&socket);
-    assert_eq!((kept.phase, kept.attempts), (Phase::Trial, 1));
+    let _ = other.kill();
+    let _ = other.wait();
 }
 
 #[test]
@@ -435,5 +483,212 @@ fn a_server_busy_with_a_live_update_is_reported_as_one() {
     );
     assert!(!stderr.contains("No sessions were stopped"), "{stderr}");
     update_record::remove(&root.socket()).unwrap();
+    root.stop(server);
+}
+
+/// A trial cut off with no server left, whose new release (this build) is
+/// killed again as its one retry starts, with the workspace frozen before
+/// the hand-over and a later checkpoint that has other sessions.
+fn cut_off_twice(root: &Root, from: &str, rollback: Option<RollbackTarget>) {
+    save_session(root, "frozen");
+    let frozen = root.0.join("update-workspace.json");
+    std::fs::copy(saved_workspace(root), &frozen).unwrap();
+    save_session(root, "later");
+    let cut_off = Record {
+        phase: Phase::Trial,
+        trial_deadline_ms: Some(update_record::now_ms()),
+        rollback,
+        ..Record::new(from, env!("CARGO_PKG_VERSION"), Some(frozen))
+    };
+    update_record::write(&root.socket(), &cut_off).unwrap();
+    root.start_cut_off();
+    let retried = record(&root.socket());
+    assert_eq!((retried.phase, retried.attempts), (Phase::Trial, 1));
+}
+
+#[test]
+fn a_start_cut_off_twice_with_nothing_to_go_back_to_runs_once_more_and_ends_the_update() {
+    let root = Root::new("nothing-kept");
+    let socket = root.socket();
+    cut_off_twice(&root, "0.0.1", None);
+
+    // The next start has no release to go back to: it starts once more from
+    // the frozen workspace and ends the update with the reason.
+    let server = root.start();
+    let sessions = root.ok(&["ls"]);
+    assert!(sessions.contains("frozen"), "{sessions}\n{}", root.log());
+    assert!(!sessions.contains("later"), "{sessions}");
+    let ended = record(&socket);
+    assert_eq!(ended.phase, Phase::Committed);
+    let reason = ended.reason.unwrap_or_default();
+    assert!(
+        reason.contains("could not be rolled back: this pmux was not installed by pmux update"),
+        "{reason}"
+    );
+    root.stop(server);
+    let log = root.log();
+    assert!(
+        log.contains(&format!("pmuxd: pending update: {reason}")),
+        "{log}"
+    );
+
+    // Never retried or rolled back again.
+    let server = root.start();
+    root.stop(server);
+    let log = root.log();
+    assert_eq!(
+        log.matches("this start is its one retry").count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(log.matches("the update is rolled back").count(), 1, "{log}");
+}
+
+/// Install this build as the managed release, as the updater lays it out:
+/// launchers for `pmux` and `pmuxd`, the other core binaries, and digests.
+/// Returns the installation to go back to.
+#[cfg(not(target_os = "macos"))]
+fn install_this_build(root: &Root) -> RollbackTarget {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let version = env!("CARGO_PKG_VERSION");
+    let target = prismattyc_mux::release_update::target().unwrap();
+    let name = format!("v{version}-{target}-1");
+    let updates = root.0.join("data").join("prismattyc").join("updates");
+    let directory = updates.join(&name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut digests = serde_json::Map::new();
+    for binary in prismattyc_mux::release_update::BINARIES {
+        let path = directory.join(binary);
+        let body = match binary {
+            "pmux" => format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_pmux")),
+            "pmuxd" => format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_pmuxd")),
+            _ => format!("#!/bin/sh\necho {binary} {version}\n"),
+        };
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = format!("sha256:{:x}", Sha256::digest(std::fs::read(&path).unwrap()));
+        digests.insert(binary.into(), digest.into());
+    }
+    std::fs::write(
+        directory.join("receipt.json"),
+        serde_json::json!({
+            "repository": prismattyc_mux::release_update::REPOSITORY,
+            "version": version,
+            "target": target,
+            "bin_dir": root.0.join("bin"),
+            "digests": digests,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&name, updates.join("current")).unwrap();
+    RollbackTarget {
+        version: version.into(),
+        location: std::fs::canonicalize(&directory).unwrap(),
+        check: Check::Digests,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_start_cut_off_twice_goes_back_to_the_kept_release_with_the_frozen_workspace() {
+    let root = Root::new("kept");
+    let socket = root.socket();
+    let kept = install_this_build(&root);
+    let pmuxd = kept.location.join("pmuxd");
+    cut_off_twice(&root, env!("CARGO_PKG_VERSION"), Some(kept));
+
+    // The next start checks the kept release again and starts it in its
+    // place, without being asked to restore: the kept release restores the
+    // frozen workspace, not the later checkpoint.
+    let server = root.start();
+    let sessions = root.ok(&["ls"]);
+    assert!(sessions.contains("frozen"), "{sessions}\n{}", root.log());
+    assert!(!sessions.contains("later"), "{sessions}");
+    let rolled_back = record(&socket);
+    assert_eq!(rolled_back.phase, Phase::RolledBack);
+    let reason = rolled_back.reason.unwrap_or_default();
+    assert!(
+        reason.contains("stopped twice before it was found healthy"),
+        "{reason}"
+    );
+    root.stop(server);
+    let log = root.log();
+    assert!(
+        log.contains(&format!(
+            "going back to the previous release: starting {}",
+            pmuxd.display()
+        )),
+        "{log}"
+    );
+    // The kept release restored it, not this one before it was replaced.
+    assert!(!log.contains("sessions saved before the update"), "{log}");
+    assert!(
+        log.contains("an update just finished; its record is kept for the restart to report"),
+        "{log}"
+    );
+    // The later checkpoint was set aside, not lost.
+    let set_aside = std::fs::read_dir(saved_workspace(&root).parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("workspace-set-aside-")
+        })
+        .expect("the later checkpoint was set aside");
+    assert!(std::fs::read_to_string(set_aside.path())
+        .unwrap()
+        .contains("\"later\""));
+}
+
+/// A command sent to a busy server, as one taking many panes back after an
+/// update is, waits for it and says so, instead of failing when its first
+/// read times out.
+#[test]
+fn a_command_waits_for_a_busy_server_instead_of_failing() {
+    let root = Root::new("busy-command");
+    let server = root.start();
+    root.ok(&[
+        "new",
+        "--no-attach",
+        "work",
+        "/bin/sh",
+        "-c",
+        "exec sleep 999",
+    ]);
+    let paused = Paused::pause(&server);
+    let mut command = prismattyc_process::capture_command(env!("CARGO_BIN_EXE_pmux"));
+    root.isolate(&mut command);
+    command
+        .arg("--socket")
+        .arg(root.socket())
+        .arg("ls")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut ls = prismattyc_process::spawn(&mut command).expect("run pmux ls");
+    // The server is resumed only once the command has said it waits, so a
+    // command that gives up on its first timed-out read fails here.
+    let mut said = Vec::new();
+    let mut stderr = std::io::BufReader::new(ls.stderr.take().unwrap());
+    loop {
+        let mut line = String::new();
+        if stderr.read_line(&mut line).unwrap() == 0 {
+            panic!("pmux ls ended without waiting for the busy server: {said:?}");
+        }
+        let waiting = line.contains("the pmux server is busy; waiting for it to answer");
+        said.push(line);
+        if waiting {
+            break;
+        }
+    }
+    drop(paused);
+    let output = ls.wait_with_output().unwrap();
+    let listing = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said:?}\n{listing}");
+    assert!(listing.contains("session work "), "{listing}");
     root.stop(server);
 }

@@ -31,7 +31,6 @@ const FROM_PTY_CAP: usize = 64;
 const TO_CHILD_CAP: usize = 32;
 const MAX_DRAIN_PER_PANE: usize = 16;
 const MAX_SCROLLBACK: usize = 10_000;
-#[cfg(windows)]
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 #[cfg(windows)]
 const EXIT_OUTPUT_QUIET: Duration = Duration::from_millis(50);
@@ -130,6 +129,7 @@ pub(crate) struct OutputActivityTick {
     pub pane_id: u64,
     pub revision: u64,
     pub child_alive: bool,
+    pub child_exit: Option<PaneExit>,
     /// Latest validated agent-attention message drained this pass.
     pub attention: Option<String>,
     /// PTY payload bytes drained this pass. Spinner ticks are small;
@@ -154,9 +154,20 @@ pub struct CellExitNotice {
     pub signal: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PaneExit {
+    pub pid: Option<u32>,
+    pub exit_code: Option<u32>,
+    pub signal: Option<String>,
+    pub exited_at_ms: u64,
+}
+
 enum ChildExitState {
     Running {
         #[cfg(windows)]
+        next_poll: Instant,
+    },
+    OutputClosed {
         next_poll: Instant,
     },
     #[cfg(windows)]
@@ -192,6 +203,8 @@ struct LivePane {
     cell_h: u32,
     revision: u64,
     exit: ChildExitState,
+    last_exit: Option<PaneExit>,
+    exit_published: bool,
     /// `HIVE_CELL` from `SpawnSpec.env` at spawn, if present. Absent ⇒ not a Hive seat.
     hive_cell: Option<String>,
     /// PID captured at spawn (and kept for the exit notice). Diagnostic only.
@@ -761,6 +774,8 @@ impl LivePane {
             cell_w,
             cell_h,
             revision: 0,
+            last_exit: None,
+            exit_published: false,
             exit: ChildExitState::Running {
                 #[cfg(windows)]
                 next_poll: Instant::now() + EXIT_POLL_INTERVAL,
@@ -801,13 +816,13 @@ impl LivePane {
         loop {
             match self.from_pty_rx.try_recv() {
                 Ok(Ok(chunk)) if chunk.bytes.is_empty() => {
-                    return (self.observe_death(pane_id), bytes);
+                    return (self.observe_output_closed(pane_id), bytes);
                 }
                 Ok(Ok(chunk)) => {
                     bytes = bytes.saturating_add(chunk.bytes.len());
                     let _ = self.apply_pty_chunk(chunk);
                 }
-                Ok(Err(_)) => return (self.observe_death(pane_id), bytes),
+                Ok(Err(_)) => return (self.observe_output_closed(pane_id), bytes),
                 Err(_) => return (None, bytes),
             }
         }
@@ -863,6 +878,7 @@ impl LivePane {
             holder: transport,
             pid: self.child_pid,
             exited: !self.child_alive(),
+            last_exit: self.last_exit.clone(),
             cols: u16::try_from(self.cols).unwrap_or(u16::MAX),
             rows: u16::try_from(self.rows).unwrap_or(u16::MAX),
             outer_rows: u16::try_from(self.outer_rows).unwrap_or(u16::MAX),
@@ -914,6 +930,8 @@ impl LivePane {
             } else {
                 ChildExitState::Running {}
             },
+            last_exit: record.last_exit,
+            exit_published: record.exited,
             hive_cell: record.hive_cell,
             child_pid: Some(pid),
             controller_id: None,
@@ -976,6 +994,8 @@ impl LivePane {
                     next_poll: Instant::now() + EXIT_POLL_INTERVAL,
                 }
             },
+            last_exit: record.last_exit,
+            exit_published: record.exited,
             hive_cell: record.hive_cell,
             child_pid,
             controller_id: None,
@@ -1035,26 +1055,51 @@ impl LivePane {
         let _ = unsafe { CancelSynchronousIo(self.reader_thread.as_raw_handle()) };
     }
 
-    /// Flip `child_alive` true→false and, if this pane is a Hive seat, produce at most
-    /// one [`CellExitNotice`]. Subsequent calls are no-ops (idempotent on the edge).
-    fn observe_death(&mut self, pane_id: u64) -> Option<CellExitNotice> {
+    /// The PTY can close while the child is still running. A periodic drain
+    /// polls for its status without blocking the other panes.
+    fn observe_output_closed(&mut self, pane_id: u64) -> Option<CellExitNotice> {
+        let now = Instant::now();
+        let status = match &self.exit {
+            ChildExitState::Exited => return None,
+            ChildExitState::OutputClosed { next_poll } if now < *next_poll => return None,
+            #[cfg(windows)]
+            ChildExitState::Draining { status, .. } => Some(status.clone()),
+            _ => match self.session.try_wait() {
+                Ok(Some(status)) => Some(status),
+                Ok(None) => {
+                    self.exit = ChildExitState::OutputClosed {
+                        next_poll: now + EXIT_POLL_INTERVAL,
+                    };
+                    return None;
+                }
+                Err(_) => None,
+            },
+        };
+        self.record_death(pane_id, status)
+    }
+
+    fn record_death(
+        &mut self,
+        pane_id: u64,
+        status: Option<portable_pty::ExitStatus>,
+    ) -> Option<CellExitNotice> {
         if !self.child_alive() {
             return None;
         }
-        let status = match std::mem::replace(&mut self.exit, ChildExitState::Exited) {
-            ChildExitState::Running { .. } => self.session.try_wait().ok().flatten(),
-            #[cfg(windows)]
-            ChildExitState::Draining { status, .. } => Some(status),
-            ChildExitState::Exited => unreachable!("exited pane returned as alive"),
-        };
+        self.exit = ChildExitState::Exited;
         self.emulator.reset_input_reporting();
         self.record(PaneEvent::Output {
             bytes: prismattyc_emulator::RESET_INPUT_REPORTING.to_vec(),
         });
         self.revision = self.revision.saturating_add(1);
-        // Non-blocking: never wait on the child here — drain must not stall the mux loop.
         let (exit_code, signal) = status.as_ref().map_or((None, None), |status| {
             (Some(status.exit_code()), status.signal().map(str::to_owned))
+        });
+        self.last_exit = Some(PaneExit {
+            pid: self.child_pid,
+            exit_code,
+            signal: signal.clone(),
+            exited_at_ms: crate::control::now_unix_ms(),
         });
         self.record(PaneEvent::Exited {
             code: exit_code,
@@ -1185,6 +1230,9 @@ impl LivePane {
         if !self.child_alive() {
             return (None, 0, None, false);
         }
+        if matches!(self.exit, ChildExitState::OutputClosed { .. }) {
+            return (self.observe_output_closed(pane_id), 0, None, false);
+        }
         self.refresh_resume_owner();
         let mut died = false;
         let mut nbytes = 0usize;
@@ -1256,7 +1304,9 @@ impl LivePane {
                         }
                     }
                     ChildExitState::Running { .. } => {}
-                    ChildExitState::Exited => unreachable!("exited pane reached drain"),
+                    ChildExitState::OutputClosed { .. } | ChildExitState::Exited => {
+                        unreachable!("closed pane reached output drain")
+                    }
                 }
             }
             if cancel_reader {
@@ -1270,7 +1320,7 @@ impl LivePane {
         #[cfg(not(windows))]
         let exit_ready = died;
         let notice = if exit_ready {
-            self.observe_death(pane_id)
+            self.observe_output_closed(pane_id)
         } else {
             None
         };
@@ -1994,6 +2044,14 @@ impl LiveRuntime {
         }
     }
 
+    pub(crate) fn is_alive(&self, pane: u64) -> bool {
+        self.panes.get(&pane).is_some_and(LivePane::child_alive)
+    }
+
+    pub(crate) fn exit_info(&self, pane: u64) -> Option<&PaneExit> {
+        self.panes.get(&pane)?.last_exit.as_ref()
+    }
+
     pub(crate) fn child_pid(&self, pane_id: u64) -> Option<u32> {
         self.panes
             .get(&pane_id)
@@ -2097,18 +2155,26 @@ impl LiveRuntime {
             let before_revision = runtime.revision;
             let before_alive = runtime.child_alive();
             let (notice, nbytes, attention, pane_more) = runtime.drain(pane_id);
+            let child_exit = if runtime.exit_published {
+                None
+            } else {
+                runtime.exit_published = runtime.last_exit.is_some();
+                runtime.last_exit.clone()
+            };
             more |= pane_more;
             if let Some(notice) = notice {
                 notices.push(notice);
             }
             if runtime.revision != before_revision
                 || runtime.child_alive() != before_alive
+                || child_exit.is_some()
                 || attention.is_some()
             {
                 activity.push(OutputActivityTick {
                     pane_id,
                     revision: runtime.revision,
                     child_alive: runtime.child_alive(),
+                    child_exit,
                     attention,
                     nbytes,
                 });
@@ -2706,7 +2772,7 @@ mod tests {
         // Observe death without a seat produces no notice.
         let mut pane = pane;
         // Force the death edge without waiting on a real PTY drain.
-        let notice = pane.observe_death(1);
+        let notice = pane.record_death(1, None);
         assert!(
             notice.is_none(),
             "non-seated pane must not emit cell_exited"
@@ -2714,17 +2780,55 @@ mod tests {
         assert!(!pane.child_alive());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pane_with_closed_output_reports_the_eventual_child_status_once() {
+        let mut spec = exiting_spawn(BTreeMap::from([(HIVE_CELL_ENV.into(), "cell:1@1".into())]));
+        spec.argv = vec!["-c".into(), "read -r release; exit 7".into()];
+        let mut pane = spawn_test_pane(1, &spec, None);
+        assert!(pane.observe_output_closed(1).is_none());
+        assert!(pane.child_alive());
+        assert!(pane.last_exit.is_none());
+        assert!(
+            !pane.drain(1).3,
+            "pending status must not request a busy loop"
+        );
+
+        pane.to_child_tx.send(b"release\n".to_vec()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let notice = loop {
+            if let (Some(notice), ..) = pane.drain(1) {
+                break notice;
+            }
+            assert!(Instant::now() < deadline, "child status never arrived");
+            pane.watch.wait_output(EXIT_POLL_INTERVAL);
+        };
+        assert_eq!(notice.exit_code, Some(7));
+        assert_eq!(pane.last_exit.as_ref().unwrap().exit_code, Some(7));
+        assert!(!pane.child_alive());
+        assert!(pane.drain(1).0.is_none());
+        let codes: Vec<_> = pane
+            .log
+            .iter()
+            .filter_map(|entry| match entry.event {
+                PaneEvent::Exited { code, .. } => Some(code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes, [Some(7)]);
+    }
+
     #[test]
     fn seated_pane_emits_exactly_one_notice_on_death_edge() {
         let mut env = BTreeMap::new();
         env.insert(HIVE_CELL_ENV.into(), "cell:9@3".into());
         let mut pane = spawn_test_pane(9, &sleep_spawn(env), None);
-        let first = pane.observe_death(9).expect("first death must emit");
+        let first = pane.record_death(9, None).expect("first death must emit");
         assert_eq!(first.cell, "cell:9@3");
         assert_eq!(first.pane_id, 9);
         assert_eq!(first.pid, pane.child_pid);
         // Second observation of the same edge is a no-op (already dead + notified).
-        assert!(pane.observe_death(9).is_none());
+        assert!(pane.record_death(9, None).is_none());
     }
 
     /// A pane whose program finished before a live update has no holder
@@ -3087,7 +3191,7 @@ mod tests {
             text: Some("busy".into()),
         });
         pane.log.append(PaneEvent::MailDepth { depth: 2 });
-        let _ = pane.observe_death(1);
+        let _ = pane.record_death(1, None);
         let mut saw_title = false;
         let mut saw_cwd = false;
         let mut saw_attention = false;
@@ -3126,7 +3230,7 @@ mod tests {
         }
         assert!(saw_title && saw_cwd && saw_attention && saw_status && saw_mail && saw_exit);
         assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
-        let _ = pane.observe_death(1);
+        let _ = pane.record_death(1, None);
         let exit_count = pane
             .log
             .iter()
@@ -3417,7 +3521,7 @@ mod handoff_tests {
         let left = deadline.saturating_duration_since(Instant::now());
         match pane.from_pty_rx.recv_timeout(left) {
             Ok(Ok(chunk)) if chunk.bytes.is_empty() => {
-                let _ = pane.observe_death(id);
+                let _ = pane.observe_output_closed(id);
                 true
             }
             Ok(Ok(chunk)) => {
@@ -3425,7 +3529,7 @@ mod handoff_tests {
                 true
             }
             Ok(Err(_)) => {
-                let _ = pane.observe_death(id);
+                let _ = pane.observe_output_closed(id);
                 true
             }
             Err(_) => false,
@@ -3609,11 +3713,15 @@ mod handoff_tests {
         let mut old = one_pane("echo last-words");
         wait_for(&mut old, "last-words");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while old.panes[&1].child_alive() {
-            assert!(
-                await_output(&mut old, 1, deadline),
-                "the program never ended"
-            );
+        loop {
+            old.drain();
+            let pane = &old.panes[&1];
+            if !pane.child_alive() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the program never ended");
+            pane.watch.wait_output(left.min(EXIT_POLL_INTERVAL));
         }
         let new = hand_over(old);
         assert!(!new.panes[&1].child_alive());

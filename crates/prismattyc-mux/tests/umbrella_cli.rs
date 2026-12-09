@@ -5947,3 +5947,260 @@ fn space_rename_updates_the_attached_view_name() {
         "rename must update the attached view's Space name"
     );
 }
+
+#[test]
+fn pane_events_respect_the_registered_connections_space() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let mut ctl = TestClient::connect(&socket);
+    let session = ctl.snapshot().sessions[0].id;
+    let owner = "a".repeat(32);
+    let mut observer = TestClient::connect(&socket);
+    let client = register_client(&mut observer);
+    observer.request(|request_id| ControlRequest::SetClientSpace {
+        version: PROTOCOL_VERSION,
+        request_id,
+        client_id: client,
+        space_id: owner.clone(),
+    });
+    let rename = |ctl: &mut TestClient, name: &str| {
+        ctl.request(|request_id| ControlRequest::NameSession {
+            version: PROTOCOL_VERSION,
+            request_id,
+            session_id: session,
+            name: name.into(),
+            agent_id: None,
+        })
+    };
+    rename(&mut ctl, "before");
+    ctl.request(|request_id| ControlRequest::TransferSpaceSessions {
+        version: PROTOCOL_VERSION,
+        request_id,
+        session_ids: vec![session],
+        from: None,
+        to: Some(owner),
+    });
+    let ControlResponseData::Mutation { ack } = rename(&mut ctl, "after") else {
+        panic!("expected a rename acknowledgement")
+    };
+    let response = observer.request(|request_id| ControlRequest::SubscribeEvents {
+        version: PROTOCOL_VERSION,
+        request_id,
+        stream_version: 1,
+        after_sequence: Some(0),
+        filters: prismattyc_mux::EventFilter {
+            kinds: ["session_named".to_owned()].into(),
+            ..Default::default()
+        },
+        timeout_ms: 100,
+    });
+    let ControlResponseData::EventStream { frames, .. } = response else {
+        panic!("expected a stream batch")
+    };
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["session_id"], session);
+    assert_eq!(frames[0]["sequence"], ack.sequence);
+}
+
+#[test]
+fn pane_queries_report_child_exit_and_replay_only_metadata() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let mut ctl = TestClient::connect(&socket);
+    let snapshot = ctl.snapshot();
+    let session = &snapshot.sessions[0];
+    let pane = session.windows[0].panes[0].id;
+    let pane_arg = pane.to_string();
+
+    let query = |args: &[&str]| {
+        let out = umbrella(&socket, args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let list: serde_json::Value = serde_json::from_str(&query(&[
+        "pane",
+        "list",
+        "--session",
+        &session.name,
+        "--json",
+    ]))
+    .unwrap();
+    let live = &list[0];
+    assert_eq!(live["pane_id"], pane);
+    assert_eq!(live["child_alive"], true);
+    assert!(live["spawn_pid"].as_u64().unwrap() > 0);
+    assert!(live["cwd"]
+        .as_str()
+        .is_some_and(|cwd| Path::new(cwd).is_absolute()));
+    assert!(live["process"]
+        .as_str()
+        .is_some_and(|name| !name.is_empty() && !name.contains('/')));
+    assert!(live["last_exit"].is_null());
+
+    let client = register_client(&mut ctl);
+    write_pane_as(
+        &mut ctl,
+        client,
+        pane,
+        "printf 'private-output-marker\\n'; exit 7\n",
+    );
+    let mut observer = TestClient::connect(&socket);
+    let ControlResponseData::EventStream { frames, .. } =
+        observer.request(|request_id| ControlRequest::SubscribeEvents {
+            version: PROTOCOL_VERSION,
+            request_id,
+            stream_version: 1,
+            after_sequence: Some(snapshot.sequence),
+            filters: prismattyc_mux::EventFilter {
+                kinds: ["child_exited".to_owned()].into(),
+                pane_id: Some(pane),
+                session_id: Some(session.id),
+            },
+            timeout_ms: 0,
+        })
+    else {
+        panic!("expected a child exit");
+    };
+    assert_eq!(frames[0]["exit_code"], 7);
+    drop(observer);
+    let raw = query(&["pane", "inspect", &pane_arg, "--json"]);
+    assert!(!raw.contains("private-output-marker"));
+    let ended: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(ended["last_exit"]["exit_code"], 7);
+    assert_eq!(ended["child_alive"], false);
+    assert_eq!(ended["last_exit"]["pid"], live["spawn_pid"]);
+    assert!(ended["last_exit"]["signal"].is_null());
+    let args = [
+        "events",
+        "--json",
+        "--after",
+        "0",
+        "--kind",
+        "child_exited",
+        "--session",
+        &session.name,
+        "--pane",
+        &pane_arg,
+        "--timeout",
+        "30",
+    ];
+    let replay = query(&args);
+    let event: serde_json::Value = serde_json::from_str(&replay).expect("exactly one exit");
+    assert_eq!(event["kind"], "child_exited");
+    assert_eq!(event["schema_version"], 1);
+    assert_eq!(event["session_id"], session.id);
+    assert_eq!(event["pane_id"], pane);
+    assert_eq!(event["exit_code"], 7);
+    assert_eq!(event["pid"], live["spawn_pid"]);
+    assert_eq!(event["exited_at_ms"], ended["last_exit"]["exited_at_ms"]);
+    assert!(event["boot_epoch"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(event["sequence"].as_u64().unwrap() > snapshot.sequence);
+    assert!(!replay.contains("private-output-marker"));
+}
+
+/// A label change is announced with its pane and session but never the label
+/// text, like every other user-provided string.
+#[test]
+fn a_label_change_event_names_the_pane_but_not_the_label() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let created = umbrella(&socket, &["new", "--no-attach", "evlab", "--", "/bin/sh"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let mut ctl = TestClient::connect(&socket);
+    let _ = register_client(&mut ctl);
+    let before = ctl.snapshot();
+    let pane = session_window(&before, "evlab").panes[0].id;
+    let set = umbrella(&socket, &["label", &pane.to_string(), "secret-label-text"]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    let raw = umbrella(
+        &socket,
+        &[
+            "events",
+            "--json",
+            "--after",
+            &before.sequence.to_string(),
+            "--kind",
+            "pane_label_changed",
+            "--timeout",
+            "250",
+        ],
+    );
+    assert!(raw.status.success(), "{}", stderr(&raw));
+    let text = stdout(&raw);
+    let event: serde_json::Value =
+        serde_json::from_str(text.lines().next().expect("one event")).expect("event is JSON");
+    assert_eq!(event["kind"], "pane_label_changed");
+    assert_eq!(event["pane_id"], pane);
+    assert!(event["session_id"].is_u64(), "{event}");
+    assert!(!text.contains("secret-label-text"), "{text}");
+}
+
+#[test]
+fn pane_events_report_explicit_and_dropped_clients_without_breaking_legacy_cursors() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let mut observer = TestClient::connect(&socket);
+    let cursor = observer.snapshot().sequence;
+    let mut explicit = TestClient::connect(&socket);
+    let first = register_client(&mut explicit);
+    explicit.request(|request_id| ControlRequest::DisconnectClient {
+        version: PROTOCOL_VERSION,
+        request_id,
+        client_id: first,
+    });
+    let mut dropped = TestClient::connect(&socket);
+    let second = register_client(&mut dropped);
+    drop(dropped);
+    let raw = umbrella(
+        &socket,
+        &[
+            "events",
+            "--json",
+            "--after",
+            &cursor.to_string(),
+            "--kind",
+            "client_connected",
+            "--kind",
+            "client_disconnected",
+            "--timeout",
+            "250",
+        ],
+    );
+    assert!(raw.status.success(), "{}", stderr(&raw));
+    let events: Vec<serde_json::Value> = stdout(&raw)
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let edges: Vec<_> = events
+        .iter()
+        .filter(|e| e["client_id"] == first || e["client_id"] == second)
+        .map(|e| {
+            (
+                e["client_id"].as_u64().unwrap(),
+                e["kind"].as_str().unwrap(),
+                e["reason"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        edges,
+        vec![
+            (first, "client_connected", None),
+            (first, "client_disconnected", Some("explicit")),
+            (second, "client_connected", None),
+            (second, "client_disconnected", Some("eof"))
+        ]
+    );
+    let ControlResponseData::Events { batch } =
+        observer.request(|request_id| ControlRequest::Events {
+            version: PROTOCOL_VERSION,
+            request_id,
+            after_sequence: cursor,
+            limit: None,
+        })
+    else {
+        panic!("expected legacy events");
+    };
+    assert!(batch.through_sequence >= events.last().unwrap()["sequence"].as_u64().unwrap());
+    assert!(!batch.has_more);
+}

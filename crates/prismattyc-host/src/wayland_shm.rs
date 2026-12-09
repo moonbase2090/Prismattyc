@@ -275,25 +275,24 @@ impl WaylandShmPresent {
         };
         self.buffers[self.back].generation = Some(generation);
         self.buffers[self.back].attach(&self.surface);
-        // `damage` (v1) is surface coordinates. The host's damage rects are
-        // in buffer pixels; fractional scale still uploads those pixels and
-        // the compositor clips them to the surface.
+        // FrameDamage is in buffer pixels. A viewport can scale, crop, or
+        // transform those pixels before they reach surface coordinates.
         match &compositor_damage {
-            FrameDamage::Full => {
-                self.surface.damage(0, 0, i32::MAX, i32::MAX);
-            }
             FrameDamage::Rects(rects) if rects.is_empty() => {}
-            FrameDamage::Rects(rects) => {
+            FrameDamage::Rects(rects) if self.surface.version() >= 4 => {
                 for rect in rects {
                     let x = i32::try_from(rect.x).unwrap_or(0);
                     let y = i32::try_from(rect.y).unwrap_or(0);
                     let w = i32::try_from(rect.width).unwrap_or(i32::MAX);
                     let h = i32::try_from(rect.height).unwrap_or(i32::MAX);
                     if w > 0 && h > 0 {
-                        self.surface.damage(x, y, w, h);
+                        self.surface.damage_buffer(x, y, w, h);
                     }
                 }
             }
+            // Full damage covers the surface at every scale, including on
+            // older surfaces that only accept surface-local coordinates.
+            _ => self.surface.damage(0, 0, i32::MAX, i32::MAX),
         }
         self.surface.commit();
         self.queue.flush().context("wayland flush")?;

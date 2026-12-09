@@ -133,6 +133,8 @@ mod activity_emit;
 mod dir;
 #[path = "pmux/lifecycle.rs"]
 mod lifecycle;
+#[path = "pmux/pane_queries.rs"]
+mod pane_queries;
 #[path = "pmux/pane_write.rs"]
 mod pane_write;
 #[path = "pmux/session_config.rs"]
@@ -141,6 +143,8 @@ mod session_config;
 mod skills;
 #[path = "pmux/spaces.rs"]
 mod space_commands;
+#[path = "pmux/wait.rs"]
+mod wait;
 #[path = "pmux/workspace_cmd.rs"]
 mod workspace_cmd;
 
@@ -202,6 +206,14 @@ session
     attach --session-id ID --space-id SPACE
                                   attach only if the Space still owns the
                                   session; never starts a server (remote).
+    events --json [--after SEQ] [--kind KIND]... [--session NAME|ID]
+                  [--pane ID] [--timeout MS]
+                                  stream mux events, one JSON object per line
+    pane list --json [--session NAME|ID]
+                                  list panes and their running processes
+    pane inspect ID --json        show process, working directory and last exit
+    wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]
+                                  wait for pane programs to exit; their status
     ls                            list sessions, windows, and panes
     whoami [--json]               this pane: session name, id, pane, agent
     tab list [--json]             list host tabs and target tokens
@@ -395,6 +407,9 @@ enum Verb {
     Plugin,
     Send,
     PaneWrite,
+    Events,
+    Pane,
+    Wait,
     SaveBuffer,
     PipePane,
     RenamePane,
@@ -456,6 +471,9 @@ fn when_reader_goes(cli: &Cli) -> ReaderGone {
     let only_reads = matches!(first, Some("--help" | "-h"))
         || match verb {
             Verb::Ls
+            | Verb::Events
+            | Verb::Pane
+            | Verb::Wait
             | Verb::Whoami
             | Verb::SaveBuffer
             | Verb::RenderStatus
@@ -496,6 +514,9 @@ const VERBS: &[(&str, Verb)] = &[
     ("plugin", Verb::Plugin),
     ("send", Verb::Send),
     ("pane-write", Verb::PaneWrite),
+    ("events", Verb::Events),
+    ("pane", Verb::Pane),
+    ("wait", Verb::Wait),
     ("save-buffer", Verb::SaveBuffer),
     ("pipe-pane", Verb::PipePane),
     ("rename-pane", Verb::RenamePane),
@@ -743,6 +764,12 @@ fn main() -> Result<()> {
             reject_session_flag(cli_session.as_deref(), "activity")?;
             activity_emit::run_activity(&paths.socket, rest)
         }
+        Verb::Events => pane_queries::events(&paths, cli_session, rest),
+        Verb::Pane => pane_queries::panes(&paths, cli_session, rest),
+        Verb::Wait => {
+            reject_session_flag(cli_session.as_deref(), "wait")?;
+            wait::run(&paths, rest)
+        }
         Verb::PaneWrite => {
             reject_session_flag(cli_session.as_deref(), "pane-write")?;
             pane_write::run(&paths, rest)
@@ -943,7 +970,7 @@ _prismattyc_mux() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
-  local cmds="up start attach ls list whoami status-set resume activity-emit activity send save-buffer pipe-pane rename-pane label break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login"
+  local cmds="up start attach ls list whoami status-set resume activity-emit activity events pane wait send save-buffer pipe-pane rename-pane label break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login"
   case "$prev" in
     --instance) return ;;
     --session) return ;;
@@ -1024,7 +1051,7 @@ _arguments -C \
   '--session[Session name or id for stop]:name:' \
   '--socket[Absolute socket path]:path:_files' \
   '(-h --help)'{-h,--help}'[Help]' \
-  '1:command:(up start attach ls list whoami status-set resume activity-emit activity send save-buffer pipe-pane rename-pane label break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login)' \
+  '1:command:(up start attach ls list whoami status-set resume activity-emit activity events pane wait send save-buffer pipe-pane rename-pane label break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login)' \
   '*::arg:->args'
 case $state in
   args)
@@ -1104,6 +1131,10 @@ complete -c pmux -n '__fish_use_subcommand' -a 'whoami' -d 'This pane session id
 complete -c pmux -n '__fish_use_subcommand' -a 'status-set' -d 'Set this pane attach status'
 complete -c pmux -n '__fish_use_subcommand' -a 'resume' -d 'Record how to resume this pane program'
 complete -c pmux -n '__fish_use_subcommand' -a 'send' -d 'Write keys to a pane id'
+complete -c pmux -n '__fish_use_subcommand' -a 'events' -d 'Stream mux events'
+complete -c pmux -n '__fish_use_subcommand' -a 'pane' -d 'Inspect live panes'
+complete -c pmux -n '__fish_seen_subcommand_from pane' -a 'list inspect'
+complete -c pmux -n '__fish_use_subcommand' -a 'wait' -d 'Wait for pane programs to exit'
 complete -c pmux -n '__fish_use_subcommand' -a 'save-buffer' -d 'Write pane screen text to a file'
 complete -c pmux -n '__fish_use_subcommand' -a 'pipe-pane' -d 'Stream pane Output bytes to a file or command'
 complete -c pmux -n '__fish_use_subcommand' -a 'rename-pane' -d 'Set or clear a pane title'
@@ -1553,7 +1584,16 @@ fn attach_all_no_display_message(socket: &Path) -> String {
 }
 
 fn list_sessions(paths: &Paths) -> Result<Vec<(u64, String)>> {
-    let mut client = Client::connect(&paths.socket)?;
+    sessions_of(Client::connect(&paths.socket)?)
+}
+
+/// [`list_sessions`] that fails at once on a busy server, for a caller that
+/// does its own waiting.
+fn list_sessions_once(paths: &Paths) -> Result<Vec<(u64, String)>> {
+    sessions_of(Client::connect_once(&paths.socket)?)
+}
+
+fn sessions_of(mut client: Client) -> Result<Vec<(u64, String)>> {
     let _ = client.request(|request_id| ControlRequest::RegisterClient {
         version: PROTOCOL_VERSION,
         request_id,
@@ -2501,6 +2541,7 @@ fn read_play_key(timeout: Duration) -> Result<Option<PlayKey>> {
     match stdin.lock().read(&mut byte) {
         Ok(0) => Ok(None),
         Ok(_) => Ok(Some(play_key_from_byte(byte[0]))),
+        // busy-io: a non-blocking read of the terminal, not the server.
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
         Err(error) => Err(error.into()),
@@ -4663,6 +4704,7 @@ fn run_login_supervisor(paths: &Paths, supervision: &Supervision) -> Result<()> 
         .open(paths.socket.with_extension("login.lock"))?;
     match prismattyc_mux::platform::try_lock_exclusive(&lock) {
         Ok(()) => {}
+        // busy-io: a lock held by another process, not the server.
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
         Err(error) => return Err(error.into()),
     }
@@ -8904,7 +8946,7 @@ when the session has one pane.
 /// Ask the daemon to sample, then read the published count before this
 /// connection closes. A key delivered to a pane does not come through here.
 fn sampled_fd_line(socket: &Path) -> Option<String> {
-    let mut client = Client::connect(socket).ok()?;
+    let mut client = Client::connect_once(socket).ok()?;
     match client.request(|request_id| ControlRequest::Ping {
         version: PROTOCOL_VERSION,
         request_id,
@@ -8951,7 +8993,8 @@ fn cmd_status(paths: &Paths) -> Result<()> {
 }
 
 fn try_shutdown_via_verb(socket: &Path) -> bool {
-    let mut client = match Client::connect(socket) {
+    // A server that does not answer at once is stopped another way.
+    let mut client = match Client::connect_once(socket) {
         Ok(client) => client,
         Err(_) => return false,
     };
@@ -9332,12 +9375,61 @@ struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next_request_id: u64,
+    /// How long a busy server may take to accept or answer before the
+    /// request fails: see [`BUSY_SERVER_WAIT`].
+    busy_wait: Duration,
+}
+
+/// How long a command waits for a server that is busy, such as one taking
+/// many panes back after an update, before it gives up. Each connect and
+/// each read still times out after two seconds; a timed-out connect is
+/// tried again, and a timed-out read keeps waiting for the same answer, so
+/// no request is sent twice.
+const BUSY_SERVER_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether `error` means the server did not accept or answer in time, as a
+/// busy one does: `EAGAIN` (`WouldBlock`) on a full listen queue or an
+/// expired socket timeout, or `TimedOut`.
+fn server_busy(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// Say once per command that the server is busy and this command waits.
+fn note_busy_server() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("pmux: the pmux server is busy; waiting for it to answer"));
 }
 
 impl Client {
+    /// Connect to the server on `path`, waiting up to [`BUSY_SERVER_WAIT`]
+    /// for a busy one.
     fn connect(path: &Path) -> Result<Self> {
-        let stream = prismattyc_mux::local_socket::connect_timeout(path, Duration::from_secs(2))
-            .with_context(|| format!("connect {}", path.display()))?;
+        Self::connect_waiting(path, BUSY_SERVER_WAIT)
+    }
+
+    /// [`Client::connect`] for a caller that does its own waiting on a busy
+    /// server: a connect or read that times out fails at once.
+    fn connect_once(path: &Path) -> Result<Self> {
+        Self::connect_waiting(path, Duration::ZERO)
+    }
+
+    fn connect_waiting(path: &Path, busy_wait: Duration) -> Result<Self> {
+        let until = Instant::now() + busy_wait;
+        let stream = loop {
+            match prismattyc_mux::local_socket::connect_timeout(path, Duration::from_secs(2)) {
+                Ok(stream) => break stream,
+                Err(error) if server_busy(&error) && Instant::now() < until => {
+                    note_busy_server();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("connect {}", path.display()))
+                }
+            }
+        };
         let socket_identity = prismattyc_mux::platform::socket_identity(path)?;
         let mut client = Self {
             socket: path.to_path_buf(),
@@ -9345,6 +9437,7 @@ impl Client {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
             next_request_id: 1,
+            busy_wait,
         };
         // macOS refuses socket options on a connection the peer already
         // closed. That is the same lost link as a failed read.
@@ -9422,13 +9515,22 @@ impl Client {
         Ok(request_id)
     }
 
+    /// Read the next answer. A busy server's answer is waited for, up to
+    /// this client's busy wait: the bytes read so far are kept, and the
+    /// request is not sent again.
     fn read_response(&mut self) -> Result<ControlResponse> {
-        let mut line = String::new();
-        match self.reader.read_line(&mut line) {
-            Ok(0) => Err(self.link_lost()),
-            Ok(_) => Ok(serde_json::from_str(&line)?),
-            Err(error) if transport_link_lost(&error) => Err(self.link_lost()),
-            Err(error) => Err(error.into()),
+        let until = Instant::now() + self.busy_wait;
+        let mut line = Vec::new();
+        loop {
+            match self.reader.read_until(b'\n', &mut line) {
+                Ok(0) if line.is_empty() => return Err(self.link_lost()),
+                Ok(_) => return Ok(serde_json::from_slice(&line)?),
+                Err(error) if server_busy(&error) && Instant::now() < until => {
+                    note_busy_server();
+                }
+                Err(error) if transport_link_lost(&error) => return Err(self.link_lost()),
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 
@@ -9613,6 +9715,7 @@ mod tests {
             reader: BufReader::new(stream.try_clone().unwrap()),
             writer: stream,
             next_request_id: 2,
+            busy_wait: Duration::ZERO,
         };
         let first = client
             .request(|request_id| ControlRequest::RegisterClient {
@@ -12922,6 +13025,7 @@ mod tests {
             reader: BufReader::new(stream.try_clone().unwrap()),
             writer: stream,
             next_request_id: 1,
+            busy_wait: Duration::ZERO,
         };
         (client, peer)
     }

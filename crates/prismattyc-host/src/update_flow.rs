@@ -959,6 +959,7 @@ fn prepare_failure(error: &anyhow::Error) -> String {
         cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
             matches!(
                 io.kind(),
+                // busy-io: the probe's own deadline; a signal does not end it.
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
             )
         })

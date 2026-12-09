@@ -142,6 +142,8 @@ mod session_config;
 mod skills;
 #[path = "pmux/spaces.rs"]
 mod space_commands;
+#[path = "pmux/wait.rs"]
+mod wait;
 #[path = "pmux/workspace_cmd.rs"]
 mod workspace_cmd;
 
@@ -209,6 +211,8 @@ session
     pane list --json [--session NAME|ID]
                                   list panes and their running processes
     pane inspect ID --json        show process, working directory and last exit
+    wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]
+                                  wait for pane programs to exit; their status
     ls                            list sessions, windows, and panes
     whoami [--json]               this pane: session name, id, pane, agent
     tab list [--json]             list host tabs and target tokens
@@ -402,6 +406,7 @@ enum Verb {
     PaneWrite,
     Events,
     Pane,
+    Wait,
     SaveBuffer,
     PipePane,
     RenamePane,
@@ -464,6 +469,7 @@ fn when_reader_goes(cli: &Cli) -> ReaderGone {
             Verb::Ls
             | Verb::Events
             | Verb::Pane
+            | Verb::Wait
             | Verb::Whoami
             | Verb::SaveBuffer
             | Verb::RenderStatus
@@ -506,6 +512,7 @@ const VERBS: &[(&str, Verb)] = &[
     ("pane-write", Verb::PaneWrite),
     ("events", Verb::Events),
     ("pane", Verb::Pane),
+    ("wait", Verb::Wait),
     ("save-buffer", Verb::SaveBuffer),
     ("pipe-pane", Verb::PipePane),
     ("rename-pane", Verb::RenamePane),
@@ -754,6 +761,10 @@ fn main() -> Result<()> {
         }
         Verb::Events => pane_queries::events(&paths, cli_session, rest),
         Verb::Pane => pane_queries::panes(&paths, cli_session, rest),
+        Verb::Wait => {
+            reject_session_flag(cli_session.as_deref(), "wait")?;
+            wait::run(&paths, rest)
+        }
         Verb::PaneWrite => {
             reject_session_flag(cli_session.as_deref(), "pane-write")?;
             pane_write::run(&paths, rest)
@@ -950,7 +961,7 @@ _prismattyc_mux() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
-  local cmds="up start attach ls list whoami status-set resume activity-emit activity events pane send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login"
+  local cmds="up start attach ls list whoami status-set resume activity-emit activity events pane wait send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login"
   case "$prev" in
     --instance) return ;;
     --session) return ;;
@@ -1031,7 +1042,7 @@ _arguments -C \
   '--session[Session name or id for stop]:name:' \
   '--socket[Absolute socket path]:path:_files' \
   '(-h --help)'{-h,--help}'[Help]' \
-  '1:command:(up start attach ls list whoami status-set resume activity-emit activity events pane send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login)' \
+  '1:command:(up start attach ls list whoami status-set resume activity-emit activity events pane wait send save-buffer pipe-pane rename-pane break-pane join-pane arrange new doctor render-status kick attention mail space session tab layout sync status stop restart versions session-config dir update completions config skills login)' \
   '*::arg:->args'
 case $state in
   args)
@@ -1113,6 +1124,7 @@ complete -c pmux -n '__fish_use_subcommand' -a 'send' -d 'Write keys to a pane i
 complete -c pmux -n '__fish_use_subcommand' -a 'events' -d 'Stream mux events'
 complete -c pmux -n '__fish_use_subcommand' -a 'pane' -d 'Inspect live panes'
 complete -c pmux -n '__fish_seen_subcommand_from pane' -a 'list inspect'
+complete -c pmux -n '__fish_use_subcommand' -a 'wait' -d 'Wait for pane programs to exit'
 complete -c pmux -n '__fish_use_subcommand' -a 'save-buffer' -d 'Write pane screen text to a file'
 complete -c pmux -n '__fish_use_subcommand' -a 'pipe-pane' -d 'Stream pane Output bytes to a file or command'
 complete -c pmux -n '__fish_use_subcommand' -a 'rename-pane' -d 'Set or clear a pane title'

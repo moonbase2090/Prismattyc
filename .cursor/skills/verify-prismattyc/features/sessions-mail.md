@@ -102,3 +102,16 @@ macOS or Linux. Each test starts a private daemon and stops it on exit.
 - List the shell with `pmux pane list --json --session NAME`. Its row includes the live PID, executable basename and working directory.
 - After the shell exits with status 7, `pmux pane inspect ID --json` retains the PID and status. Replaying `pmux events --json --after 0 --kind child_exited --pane ID --timeout 100` returns one matching event. The timeout is measured in idle milliseconds.
 - Register two clients, disconnect one explicitly and close the other's socket. The stream distinguishes both reasons. A legacy event poll can advance beyond both disconnects.
+
+## Waiting for pane programs
+
+Run `cargo test -p prismattyc-mux --test wait_cli` on macOS or Linux. Each test
+starts a private daemon, waits until `pmux wait` follows the event stream (a
+debug-build line on stderr), then acts. Every test stops its daemon on exit.
+
+- A program that exits 0 or 7 gives that status. One killed by SIGTERM gives 143. A later wait on the same pane answers at once from its retained exit.
+- `--timeout 300ms` on a running program gives 124 and leaves the program running.
+- A pane closed before its program exits gives 1 with reason `closed`. A server stopped mid-wait gives 1 with reason `server_stopped` within seconds.
+- `--any` returns the first pane to exit and prints its ID. `--all` returns the first failing status in argument order.
+- A live update (`pmux restart --daemon`) in the middle of a wait: the wait finds the new server, follows the stream again and returns the program's later exit code.
+- A missing pane, a non-numeric target, two panes without a mode, or a bad duration gives 2.

@@ -62,7 +62,8 @@ pmux attach work --json # force the JSON ReadPane dump
 pmux attach --read-only  # view only; never take the input lease
 pmux attach --all        # open prismattyc-host; sessions as panes in tabs
 pmux attach --session-id 3 --space-id SPACE  # only if SPACE still owns session 3; never starts a server (remote attach)
-pmux ls                  # sessions → windows (tabs) → panes (liveness, pids, leases)
+pmux ls                  # sessions → windows (tabs) → panes (liveness, pids, leases, labels)
+pmux ls --json           # the same tree as JSON: panes carry id, label, title, size
 pmux tab list --json     # host-local tab names and target tokens
 pmux tab name --view 1 --tab 3 "Release Work"
 pmux whoami              # this pane: session name, opaque id, pane, agent
@@ -72,6 +73,7 @@ pmux attention work "needs input" # send OSC 9 to the session pane
 pmux attention work                  # default message: needs your attention
 pmux new work            # create a named session (TTY: attach)
 pmux new work --no-attach  # create only; print the attach hint
+pmux new --label build work  # label the session's first pane (not with --headless: no pane)
 pmux doctor              # pane shell, child pid, lease, VIEWER vs NESTED attach
 pmux doctor work         # same, one session
 pmux render-status --json # live host render guards, frame age, and pane state
@@ -129,6 +131,8 @@ pmux save-buffer PANE|SESSION FILE [--history]  # write screen text (`-` = stdou
 pmux pipe-pane PANE|SESSION (FILE | --exec CMD)  # stream Output bytes until Ctrl-C or pane exit
 pmux rename-pane PANE|SESSION [TITLE...]  # set a pane title; no TITLE clears
 pmux rename-pane --session KEY [TITLE...]  # KEY = name or id; one pane; no pane id
+pmux label PANE NAME     # give a pane a label scripts can address
+pmux label PANE --clear  # remove it; `pmux label PANE` prints it
 pmux break-pane PANE     # move a pane into its own window
 pmux join-pane PANE --to TAB [-h|-v]  # move a pane onto another window
 pmux arrange SESSION KIND  # retile: main-vertical|main-horizontal|even-h|even-v|grid
@@ -918,6 +922,49 @@ TITLE`. Right-click a pane handle or a tab with one pane to open its
 context menu. Select **Rename session** for an attached session or
 **Rename title** for a local shell. Right-click a tab with multiple panes
 to rename the tab. Press Enter to save the name or Escape to cancel.
+
+## Pane labels and addresses
+
+A label is a short name a script can use in place of a pane id. Set it with
+`pmux label PANE NAME` or `pmux new --label NAME`, and remove it with
+`pmux label PANE --clear`. `pmux label PANE` prints the current label.
+
+Rules:
+
+- 1 to 32 characters of `A-Z a-z 0-9 . _ -`, starting with a letter or digit.
+  At least one character is not a digit, so a label never reads as a pane id.
+  No `:`.
+- Unique within a session, ignoring case. The same label may exist in
+  different sessions. Setting a label another pane of the session has fails
+  and names that pane; nothing is taken over.
+- A label is independent of the pane title (`rename-pane`), host tab names
+  and session names. It does not change any of them.
+- A label moves with its pane. Moving or breaking a pane into a session where
+  the label is taken is refused. The label ends when the pane closes.
+- Labels persist through `space save` and `layout save` (`"label"` on the
+  leaf), the live update hand-over and a server restart that restores the
+  workspace. `space open` and `layout apply` give new panes their saved
+  labels. If a saved label is already used by a pane of the session the
+  layout is added to, or twice in the file, the apply fails before it creates
+  anything and says which label and pane clash.
+
+Every PANE argument (`send`, `save-buffer`, `pipe-pane`, `rename-pane`,
+`label`, `break-pane`, `join-pane`) reads the same address:
+
+1. All digits: a pane id.
+2. `SESSION:LABEL`: that session's pane with the label. The last `:` splits
+   the two, so a session name may contain colons.
+3. A bare word: first a label in the caller's own session when the command
+   runs inside a pane (`PRISMATTYC_PANE_ID`), then a label found in exactly
+   one session, then a session that has exactly one pane.
+
+A bare word that fits more than one of these (a label in several sessions, or
+a label and a session name) is an error that lists the qualified candidates,
+for example `work:build (pane 4), play:build (pane 9)`. Nothing is guessed.
+
+`pmux ls` prints `— label NAME` after the pane state. `pmux ls --json`
+prints sessions, windows and panes as JSON (it fails when no server is running rather than printing text); a pane has `id`, `title`,
+`cols`, `rows` and, when set, `label`.
 
 ## Shared attach
 

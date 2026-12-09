@@ -25,6 +25,9 @@ pub(crate) struct SavedPane {
     pub id: u64,
     pub title: String,
     pub title_pinned: bool,
+    /// Script address, unique per session. Older records have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub spawn: SpawnSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
@@ -196,6 +199,7 @@ impl Workspace {
                     cwd,
                     command,
                     title,
+                    label,
                     ..
                 } => {
                     let id = *next;
@@ -206,6 +210,7 @@ impl Workspace {
                         id,
                         title: title.clone().unwrap_or_default(),
                         title_pinned: title.is_some(),
+                        label: label.clone(),
                         spawn: SpawnSpec {
                             program,
                             argv: command_line,
@@ -409,6 +414,7 @@ impl Workspace {
                             id: pane.id,
                             title: pane.title,
                             title_pinned: pane.title_pinned,
+                            label: pane.label,
                             spawn: pane
                                 .spawn
                                 .context("workspace pane has no spawn specification")?,
@@ -1050,6 +1056,81 @@ mod tests {
             record.not_resumed.as_deref(),
             Some(crate::program_resume::UNBOUND)
         );
+    }
+
+    fn labeled_workspace(labels: [Option<&str>; 2]) -> Workspace {
+        let pane = |id: u64, label: Option<&str>| {
+            serde_json::json!({
+                "id": id, "title": "", "title_pinned": false, "label": label,
+                "spawn": {"program": "/bin/sh", "argv": [], "cwd": null, "env": {}}
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "next_ids": {"session": 2, "window": 2, "pane": 3},
+            "sessions": [{
+                "id": 1, "name": "work", "agent_id": null, "space_id": null,
+                "windows": [{
+                    "id": 1, "title": "w",
+                    "bounds": {"window_id": 1, "cols": 80, "rows": 24},
+                    "layout": {"kind": "split", "axis": "horizontal", "ratio": 0.5,
+                        "first": {"kind": "leaf", "pane_id": 1},
+                        "second": {"kind": "leaf", "pane_id": 2}},
+                    "sync_input": false,
+                    "panes": [pane(1, labels[0]), pane(2, labels[1])]
+                }]
+            }],
+            "view": null
+        }))
+        .unwrap()
+    }
+
+    fn pane_labels(plane: &ControlPlane) -> Vec<Option<String>> {
+        plane.snapshot().unwrap().sessions[0].windows[0]
+            .panes
+            .iter()
+            .map(|pane| pane.label.clone())
+            .collect()
+    }
+
+    #[test]
+    fn labels_survive_a_live_update_hand_over_and_a_restore() {
+        let socket = std::env::temp_dir().join(format!("lbl-{}.sock", std::process::id()));
+        let saved = labeled_workspace([Some("build"), Some("logs")]);
+        let (plane, _) = saved.restore_plane(&socket).unwrap();
+        assert_eq!(
+            pane_labels(&plane),
+            [Some("build".to_string()), Some("logs".to_string())]
+        );
+        // The live update takes a snapshot, writes it as the workspace record
+        // and the new server restores from that record.
+        let handed = Workspace::for_update(plane.snapshot().unwrap(), None).unwrap();
+        let json = serde_json::to_string(&handed).unwrap();
+        assert!(json.contains("\"label\":\"build\""), "{json}");
+        let again: Workspace = serde_json::from_str(&json).unwrap();
+        let (restored, _) = again.restore_plane(&socket).unwrap();
+        assert_eq!(pane_labels(&restored), pane_labels(&plane));
+
+        let unlabeled = labeled_workspace([None, None]);
+        assert!(!serde_json::to_string(&unlabeled).unwrap().contains("label"));
+        let (plain, _) = unlabeled.restore_plane(&socket).unwrap();
+        assert_eq!(pane_labels(&plain), [None, None]);
+    }
+
+    #[test]
+    fn a_saved_record_with_a_clashing_or_bad_label_is_refused() {
+        let socket = std::env::temp_dir().join(format!("lbl-bad-{}.sock", std::process::id()));
+        for labels in [
+            [Some("Build"), Some("build")],
+            [Some("12"), None],
+            [Some("a:b"), None],
+        ] {
+            let error = labeled_workspace(labels)
+                .restore_plane(&socket)
+                .err()
+                .unwrap_or_else(|| panic!("{labels:?} should be refused"));
+            assert!(error.to_string().contains("label"), "{labels:?}: {error:#}");
+        }
     }
 
     #[test]

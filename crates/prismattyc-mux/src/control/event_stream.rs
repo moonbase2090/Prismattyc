@@ -134,7 +134,8 @@ impl EventHistoryEntry {
                 | LeaseChanged { pane_id, .. }
                 | OutputActivity { pane_id, .. }
                 | PaneStatusChanged { pane_id, .. }
-                | PaneRenamed { pane_id, .. },
+                | PaneRenamed { pane_id, .. }
+                | PaneLabelChanged { pane_id, .. },
             ) => {
                 window = domain.pane_owner(PaneId::from_raw(*pane_id));
                 None
@@ -360,6 +361,10 @@ impl EventHistoryEntry {
                 ("pane_status_changed", json!({"pane_id": pane_id}))
             }
             Legacy(PaneRenamed { pane_id, .. }) => ("pane_renamed", json!({"pane_id": pane_id})),
+            // The label text is user-provided, so only the pane id is exported.
+            Legacy(PaneLabelChanged { pane_id, .. }) => {
+                ("pane_label_changed", json!({"pane_id": pane_id}))
+            }
             Legacy(SyncInputChanged { window_id, enabled }) => (
                 "sync_input_changed",
                 json!({"window_id": window_id, "enabled": enabled}),

@@ -4,6 +4,8 @@
 
 ### Added
 
+- Panes can have a label that scripts address them by. `pmux label PANE NAME` and `pmux new --label NAME` set it, `pmux label PANE --clear` removes it, and `pmux ls` and the new `pmux ls --json` show it. A label is 1 to 32 of `A-Z a-z 0-9 . _ -`, not all digits, unique within its session ignoring case, and independent of the pane title. Every PANE argument now also accepts `SESSION:LABEL` or a bare label, read in the caller's own session first; an ambiguous bare word lists the qualified candidates. Labels persist in space and layout files and through a live update. `layout apply` and `space open` refuse a saved label that clashes with a pane of the session before they create anything.
+- `pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]` waits for the programs in the given panes to exit and returns their status: the exit code, 128 plus the signal number for a program killed by a signal, 124 on timeout, and 1 when the pane is closed or the server stops first. A PANE may be a pane ID, `SESSION:LABEL` or a label. A wait carries on through a live update of the server.
 - Full Settings now shows persistent horizontal section tabs for all 14 sections (plus the current `N / 14` position in the header) so you can jump directly to any section in one click, and a live search bar at the top that filters setting labels, TOML keys, and keybinding actions across all 14 sections.
 
 ### Changed
@@ -11,10 +13,16 @@
 - In Full Settings, boolean, choice, and numeric settings now render compact toggle pills (`ON` / `OFF`), segmented choices (such as `bars | sidebar`), and numeric steppers (`− value +`) in place of bare `Cycle` / `Enter` labels.
 - Graphite Command Palette filter chips now measure their pill width with proportional `Face::Regular` text width and center their labels tightly, long scrollable lists in the Command Palette and Full Settings now show a thin draggable scrollbar thumb, and short Full Settings sections such as **Fonts** and **Theme colors** now display a contextual live preview (font specimen or color swatches) above the detail card.
 - On macOS, `Cmd+,` and **Prismattyc → Settings…** now open Full Settings instead of spawning an external editor on `config.toml`. **Open config.toml in editor** is available inside Full Settings and via `open_config` in the command palette's **Settings** tab.
+- When an update is rolled back because the new release did not start, the app now says why and tries the same release once more after the last session ends, instead of reporting a version mismatch. If that release is rolled back again, the automatic update check stops offering it; **Update and restart** still installs it, and a newer release is offered as usual.
 - In Full Settings, `settings_panel` now lives under **Advanced** instead of row 1 of **Appearance** so pressing Enter on the first Appearance setting cannot disable Full Settings, and `macos_present` is now a Cycle choice (`tiles` or `iosurface`) instead of free-form text.
 
 ### Fixed
 
+- After a live update, a running program's screen is now exactly as it was. The new pmux server used to lay its last saved checkpoint over every pane it took over, so the next command typed after an update appeared on the line under the prompt, output written just before the update could be replaced by the older checkpoint, and a long history gained a blank line.
+- When the app cannot get an answer from a pmux server that is busy, for example while it hands its sessions to a new version, Update and Restart now says the server is busy, that nothing was stopped, and to check again in a minute, instead of showing the raw error.
+- When an update's new pmux server stops twice before it is found healthy, for example because the machine stopped during the update, the next start goes back to the previous release and restores the sessions saved before the update. With no previous release to go back to, it starts once more from that workspace and ends the update instead of retrying it.
+- A live update without a standby that loses its new server now goes back to the previous release and restores the sessions, or says that protection was limited when there was no release to go back to.
+- After an update is rolled back, `pmux restart` waits for the previous release to answer before it reports. pmux commands sent to a busy server, such as one taking many sessions back, now wait up to 30 seconds instead of failing with "Resource temporarily unavailable".
 - On Linux under Wayland with no X server running, the desktop app no longer stalls at startup or on paste while trying to reach X11 for the clipboard. It uses the Wayland clipboard when the compositor offers one and otherwise goes without a clipboard right away. X11 sessions, Wayland sessions with XWayland, macOS and Windows are unchanged.
 
 ## [0.3.93] - 2026-12-06

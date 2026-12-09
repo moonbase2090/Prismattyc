@@ -95,6 +95,26 @@ Do not repeat the complete workspace suite solely because documentation,
 version stamps, or gate thresholds changed. Repeat a broader suite when a
 new failure or a shared-code change justifies it.
 
+## Verify OSC handling
+
+Run the emulator tests and the interactive attach conformance test.
+
+```sh
+cargo test -p prismattyc-emulator --locked osc
+cargo test -p prismattyc-mux --locked --test interactive_attach osc_conformance
+```
+
+The attach test starts a private daemon and writes byte sequences through a real
+child PTY. It checks the daemon's pane state, the attached client's
+notification, and the restored screen and notification after reattach.
+Use `write_osc_fixture` in `interactive_attach.rs` to add cases.
+
+For a live capture, run `scripts/osc-demo.sh` in a disposable pane with a
+second client attached. Pass an OSC number to observe one sequence at a time.
+For example, run `scripts/osc-demo.sh 99` to see an attention notification.
+The OSC 7 sample reports `/tmp` as the pane's working directory. The OSC 7577
+sample contains an unsigned report that the daemon rejects.
+
 ## Run Local Actions in stages
 
 Use `scripts/la-staged-pr.sh` on the 32 GiB host. The stages are

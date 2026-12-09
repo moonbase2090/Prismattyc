@@ -31,6 +31,16 @@ pane's scrollback, and the app must show the same tabs. It writes before/after
 state (before.json, after.json) and captures (before.png, after-notice.png
 once the receipt is closed, after.png).
 
+--load N (macOS and Linux, with --save) is the release gate's loaded run. Before
+the app starts, N more sessions each print a full pane history (45,000 lines
+of 97 bytes, over the 4 MiB pane log), on a server started with a soft
+open-file limit of 256, as a long-running login may have. After the relaunch
+every loaded session must have kept its session ID, pane ID and program
+(the server was handed over live, so nothing restarted), its history must be
+byte for byte the same, and every pane must answer a command. The restart,
+from Save and restart to the relaunched app, must finish within --load-limit
+seconds (default 120); the time is recorded as restart_seconds.
+
 Every successful run also checks the progress across the relaunch: the
 restart's steps (from `pmux restart --progress` and the app's own) appear in
 order in the step lines of both apps, and the relaunched app finishes the
@@ -64,6 +74,7 @@ stalled or closed relay fails at the per-key bound and cleanup never blocks.
       [--fail-changed-sessions] [--save]
 """
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -78,6 +89,10 @@ import time
 from pathlib import Path
 
 FAILED = 'Failed at step '
+HAND_OVER = 'Handing the sessions to the new pmux server'
+# Prints a full pane history: more than the 4 MiB the server keeps per pane.
+LOAD_FILL = ("awk 'BEGIN {for (i=0;i<96;i++) line=line \"x\"; for (i=0;i<45000;i++) print line}'\n"
+             "printf 'load-ready-%s\\n' \"$$\"\nexec /bin/sh -i\n")
 BINARIES = ('pmux', 'pmuxd', 'pmux-attach', 'pmux-mcp', 'prismattyc', 'prismattyc-host')
 EXE = '.exe' if os.name == 'nt' else ''
 # No Option/Alt: on macOS, Option+letter can be a dead key.
@@ -248,7 +263,12 @@ def main():
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--key-relay', type=Path)
     parser.add_argument('--save', action='store_true', help='choose Save and restart and check the sessions return')
+    parser.add_argument('--load', type=int, default=0, metavar='N',
+                        help='with --save: N more sessions, each with a full pane history')
+    parser.add_argument('--load-limit', type=float, default=120,
+                        help='seconds a loaded restart may take, from Save and restart to the relaunch')
     args = parser.parse_args()
+    assert not args.load or (args.save and os.name != 'nt'), '--load needs --save, on macOS or Linux'
     assert not (args.fail_download and not sys.platform.startswith('linux')), '--fail-download is Linux only'
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -307,7 +327,7 @@ exec {real} "$@"
         env['PATH'] = str(shim) + os.pathsep + env['PATH']
 
     mode = ('fail-download' if args.fail_download else 'fail-changed-sessions' if args.fail_changed_sessions
-            else 'save' if args.save else 'update')
+            else f'save-load-{args.load}' if args.load else 'save' if args.save else 'update')
     result = {'status': 'FAIL', 'mode': mode,
               'platform': sys.platform, 'checks': []}
     keys = app = None
@@ -389,6 +409,50 @@ exec {real} "$@"
     def host_state():
         return {'sessions': pane_ids(), 'tabs': json.loads(cli('tab', 'list', '--json'))}
 
+    def open_file_budget():
+        """The server's open files and its limit, as it publishes them."""
+        return (socket_path.with_suffix('.fd-budget')).read_text().strip()
+
+    def history_digest(pane):
+        history = cli('save-buffer', pane, '-', '--history')
+        assert history.count('x' * 80) >= 1000, f'pane {pane} has no full history'
+        return hashlib.sha256(history.encode()).hexdigest()
+
+    def program(pane):
+        return json.loads(cli('pane', 'inspect', pane, '--json'))['spawn_pid']
+
+    def fill_sessions(count):
+        """Start `count` sessions that each print a full history, and return
+        {name: (session id, pane id, program pid, history digest)}."""
+        producer = out / 'fill-pane.sh'
+        producer.write_text(LOAD_FILL)
+        names = [f'load-{number:02}' for number in range(1, count + 1)]
+        for name in names:
+            cli('new', '--no-attach', name, '--', '/bin/sh', str(producer))
+        ids = pane_ids()
+        found = {}
+        for name in names:
+            session, (pane,) = ids[name]['id'], ids[name]['panes']
+            await_marker(name, pane, 'load-ready-')
+            found[name] = (session, pane, program(pane), history_digest(pane))
+        return found
+
+    def check_loaded(before):
+        ids = pane_ids()
+        for name, (session, pane, pid, digest) in before.items():
+            assert ids.get(name) == {'id': session, 'panes': [pane]}, (name, ids.get(name))
+            assert program(pane) == pid, f'{name}: its program was restarted'
+            assert history_digest(pane) == digest, f'{name}: its history changed'
+        record(f'all {len(before)} loaded sessions kept their session ID, pane ID, program and full history')
+        for name, (_, pane, pid, _) in before.items():
+            cli('send', pane, f'echo answered-$((6)){pid}', '--enter')
+            await_marker(name, pane, f'answered-6{pid}')
+        record(f'all {len(before)} loaded panes answered a command after the restart')
+        assert result['restart_seconds'] < args.load_limit, \
+            f"the loaded restart took {result['restart_seconds']} s (limit {args.load_limit} s)"
+        record(f"the loaded restart finished in {result['restart_seconds']} s "
+               f"(limit {args.load_limit} s), open files {open_file_budget()}")
+
     try:
         result['update_check'] = json.loads(subprocess.run(
             [str(bins / ('pmux' + EXE)), 'update', '--check', '--json'], env=env, capture_output=True,
@@ -398,8 +462,14 @@ exec {real} "$@"
         # is the newest release, or newer, runs Restart components.
         assert update or not args.fail_download, result['update_check']
         socket = ['--socket', str(socket_path)] if socket_path else []
+        def low_file_limit():
+            import resource
+            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+
         daemon = subprocess.Popen([str(bins / ('pmuxd' + EXE)), *socket], env=env, cwd=out / 'project',
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace',
+                                  preexec_fn=low_file_limit if args.load else None)
         owned.append(daemon)
         daemon_out = LineReader(daemon, out / 'daemon.log', lambda line: True)
         readers.append(daemon_out)
@@ -433,6 +503,13 @@ exec {real} "$@"
                     cli('send', pane, typed, '--enter')
                     await_marker(session, pane, marker)
             assert len(markers) == 3, markers
+        loaded = {}
+        if args.load:
+            loaded = fill_sessions(args.load)
+            result['load'] = {'sessions': len(loaded), 'bytes_per_pane': 45_000 * 97,
+                              'open_file_budget': open_file_budget()}
+            record(f'{len(loaded)} sessions each hold a full pane history; '
+                   f'server open files {result["load"]["open_file_budget"]}')
         host = subprocess.Popen([str(bins / ('prismattyc-host' + EXE)), '--no-splash', *attach],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 errors='replace')
@@ -464,6 +541,7 @@ exec {real} "$@"
             cli('new', '--no-attach', 'late')
         select(window()['restart_modal']['rows'], dialog_selected(consent['ui']),
                'Save and restart' if args.save else 'Restart without saving', dialog_selected)
+        chosen = time.monotonic()
         change(lambda ui: dialog_state(ui) == 'running', 'progress view')
         if args.fail_changed_sessions:
             failed = change(lambda ui: dialog_state(ui) == 'failed', 'held failure', args.timeout)
@@ -496,6 +574,7 @@ exec {real} "$@"
         else:
             result['relaunch_line'] = app.await_line(lambda line: line.startswith(FONT), 'relaunched app',
                                                      args.timeout).strip()
+            result['restart_seconds'] = round(time.monotonic() - chosen, 2)
             # The relaunched app numbers its frames from 1 again; keep the
             # first run's frames before it overwrites them.
             shutil.copytree(frames, out / 'frames-first')
@@ -546,6 +625,8 @@ exec {real} "$@"
                                   for view in manifest.get('views', []) for tab in view.get('tabs', []))
                 assert titles(before) and titles(after) == titles(before), (before['tabs'], after['tabs'])
                 record('the app reopened the same tabs without asking')
+                if loaded:
+                    check_loaded(loaded)
                 keys.press('Escape')
                 closed = change(lambda ui: ui.get('panel') is None, 'panel closed')
                 shutil.copy(frames / f"frame-{closed['seq']:06d}.png", out / 'after.png')
@@ -602,6 +683,17 @@ exec {real} "$@"
                 if ' (' in detail and stage_of(line) == 'Restart' and detail not in details:
                     details.append(detail)
             wanted = [f'{item} ({index} of {len(restart)})' for index, item in enumerate(restart, 1)]
+            if any(detail.startswith(HAND_OVER) for detail in details):
+                # The sessions were handed to the new server live: its own
+                # steps replace stopping and restarting the server. Each step
+                # still comes once, numbered in order, and the app's last
+                # steps close the run.
+                total = len(details)
+                wanted = [f"{detail.rsplit(' (', 1)[0]} ({index} of {total})"
+                          for index, detail in enumerate(details, 1)]
+                ends = [detail.rsplit(' (', 1)[0] for detail in details[-2:]]
+                if ends != ['Relaunching the app', 'Opening the windows'] or len(set(details)) != total:
+                    wanted = []
             result['restart_steps'] = details
             if (stages == expected and (len(downloads) >= 2 or not update or args.fail_changed_sessions)
                     and bool(failed) == bool(failing) and details == wanted):

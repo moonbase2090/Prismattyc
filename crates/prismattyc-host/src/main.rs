@@ -107,6 +107,7 @@ mod update_check;
 mod update_flow;
 mod update_meter;
 mod update_notes;
+mod update_reoffer;
 mod warmup;
 // cargo-mutants 27.1 does not recognize nested cfg(all(test, ...)).
 // Keep cfg(test) separate so mutation targets exclude the test fixture.
@@ -23214,7 +23215,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) if check.update_available => {
+                        // A release rolled back twice is offered only when
+                        // the user checks.
+                        let held = automatic
+                            && update_reoffer::held(&update_reoffer::file(), &check.available);
                         if (!automatic || self.automatic_update_checks)
+                            && !held
                             && macos_menu::prompt_update(&check.available, &check.release_notes)
                         {
                             update_flow::action(self, update_flow::Action::StartOneConfirm);
@@ -23238,9 +23244,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) => {
+                        // A release rolled back twice is not announced.
+                        let held = check.update_available
+                            && update_reoffer::held(&update_reoffer::file(), &check.available);
                         if let Some(notice) = self
                             .update_announced
-                            .notice(&check, self.automatic_update_checks)
+                            .notice(&check, self.automatic_update_checks && !held)
                         {
                             for host in self.windows.values_mut() {
                                 update_notice_toast(host, &notice);

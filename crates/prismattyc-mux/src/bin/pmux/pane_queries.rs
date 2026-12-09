@@ -2,7 +2,7 @@ use super::*;
 use prismattyc_mux::EventFilter;
 
 const EVENTS: &str = "pmux events --json [--after SEQ] [--kind KIND]... [--session NAME|ID] [--pane ID] [--timeout MS]";
-const PANES: &str = "pmux pane list --json [--session NAME|ID]\npmux pane inspect ID --json";
+const PANES: &str = "pmux pane list --json [--session NAME|ID]\npmux pane inspect PANE --json";
 
 fn session_id(client: &mut Client, name: Option<String>) -> Result<Option<u64>> {
     name.map(|key| resolve_session(&take_snapshot(client)?, &key).map(|(id, _)| id))
@@ -97,10 +97,9 @@ pub(super) fn panes(paths: &Paths, mut session: Option<String>, rest: Vec<String
     let mut args = rest.into_iter();
     match args.next().as_deref() {
         Some("inspect") => {
-            let pane_id = value(&mut args, "inspect")?
-                .parse()
-                .context("invalid pane ID")?;
+            let target = value(&mut args, "inspect")?;
             anyhow::ensure!(session.is_none() && args.next().is_none(), "{PANES}");
+            let pane_id = resolve_pane_arg(paths, &target)?;
             let mut client = Client::connect(&paths.socket)?;
             let ControlResponseData::PaneInspection { pane } =
                 client.request(|request_id| ControlRequest::InspectPane {

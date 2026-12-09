@@ -4007,6 +4007,18 @@ names. With no NAME the current label is printed.
     Ok(())
 }
 
+/// `resolve_pane_target` for verbs that may not need the server otherwise: an
+/// all-digit target is the pane id and costs no connection; anything else is
+/// read through a fresh snapshot.
+fn resolve_pane_arg(paths: &Paths, target: &str) -> Result<u64> {
+    if let Ok(id) = target.parse::<u64>() {
+        return Ok(id);
+    }
+    let (mut client, _client_id) = connect_registered(paths)?;
+    let snapshot = take_snapshot(&mut client)?;
+    resolve_pane_target(&snapshot, target)
+}
+
 /// Every PANE argument: a pane id, `SESSION:LABEL`, a label, or a session
 /// name that owns exactly one pane. Inside a pane (`PRISMATTYC_PANE_ID`) a
 /// bare label is read in that pane's own session first.

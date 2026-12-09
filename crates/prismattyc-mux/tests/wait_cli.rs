@@ -219,6 +219,48 @@ fn a_wait_returns_the_programs_exit_code() {
 }
 
 #[test]
+fn a_wait_and_pane_inspect_take_a_label_as_well_as_an_id() {
+    let root = Root::new("label");
+    let mut server = root.start();
+    let pane = root.pane("jobs", "exit \"$line\"");
+    root.ok(&["label", &pane, "build"]);
+
+    // SESSION:LABEL names the pane while it runs; a bare label finds the
+    // exit it left behind. Both report the pane id and the program's status.
+    let mut waiting = root.wait(&["jobs:build", "--json"]);
+    waiting.following();
+    root.release(&pane, "5");
+    let (status, stdout, stderr) = finished(waiting);
+    assert_eq!(status, 5, "{stderr}");
+    assert_eq!(
+        json_lines(&stdout)[0]["pane"].as_u64().unwrap().to_string(),
+        pane
+    );
+    let (status, stdout, stderr) = finished(root.wait(&["build", "--json"]));
+    assert_eq!(status, 5, "{stderr}");
+    assert_eq!(
+        json_lines(&stdout)[0]["pane"].as_u64().unwrap().to_string(),
+        pane
+    );
+
+    let inspected: serde_json::Value =
+        serde_json::from_str(&root.ok(&["pane", "inspect", "jobs:build", "--json"])).unwrap();
+    assert_eq!(inspected["pane_id"].as_u64().unwrap().to_string(), pane);
+    let bare: serde_json::Value =
+        serde_json::from_str(&root.ok(&["pane", "inspect", "build", "--json"])).unwrap();
+    assert_eq!(bare["pane_id"], inspected["pane_id"]);
+
+    // A label nothing carries is a bad target (2), and inspect fails.
+    let (status, _, stderr) = finished(root.wait(&["jobs:nothing"]));
+    assert_eq!(status, 2, "{stderr}");
+    assert!(stderr.contains("nothing"), "{stderr}");
+    let missing = root.pmux(&["pane", "inspect", "jobs:nothing", "--json"]);
+    assert!(!missing.status.success());
+    root.ok(&["stop"]);
+    server.wait().unwrap();
+}
+
+#[test]
 fn a_program_killed_by_a_signal_gives_128_plus_its_number() {
     let root = Root::new("signal");
     let mut server = root.start();

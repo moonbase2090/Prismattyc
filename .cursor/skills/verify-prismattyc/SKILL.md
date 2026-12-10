@@ -92,6 +92,16 @@ kill timeout fails there. A PR that removes sleeps runs
 `python3 scripts/check-test-rules.py --write` and commits the lowered baseline.
 See [fixed sleeps and retries](../../../docs/testing-policy.md#fixed-sleeps-and-retries).
 
+The `check` job also runs `scripts/check-busy-io.py` (with its
+`scripts/check-busy-io_test.py`). On the update path (including the app's
+update flow) and in the CLI client, code that matches `ErrorKind::WouldBlock`
+must also match `ErrorKind::TimedOut`, and the other way round, since a busy
+server shows as either; such a match must also handle `ErrorKind::Interrupted`,
+and raw errno numbers (`libc::EAGAIN`, `raw_os_error() == Some(35)`) are
+refused. A match that is not about the server says why with a `busy-io:`
+comment on the line or the line above. Run both scripts after changing those
+files.
+
 For changes to process-detection fixtures or Linux test runners, follow the
 [session and mail portability checks](features/sessions-mail.md#linux-test-portability).
 The Ubuntu 26.04 preview job in `.github/workflows/ci.yml` is advisory

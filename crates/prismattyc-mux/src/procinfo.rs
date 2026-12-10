@@ -155,6 +155,23 @@ pub(crate) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
     }
 }
 
+/// The image name reported by the OS for a running process.
+pub(crate) fn process_basename(pid: u32) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::with_process(pid, |p| p.name().to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        Some(
+            process_executable(pid)?
+                .file_name()?
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
 /// The canonical path of the executable `pid` is running, on Linux and macOS.
 pub(crate) fn process_executable(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]

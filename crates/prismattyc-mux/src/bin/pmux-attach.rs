@@ -6057,6 +6057,7 @@ mod tests {
                         id: pane_id,
                         title: name.into(),
                         title_pinned: false,
+                        label: None,
                         controller_id: None,
                         geometry: PaneGeometry {
                             pane_id,

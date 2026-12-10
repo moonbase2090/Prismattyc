@@ -279,7 +279,8 @@ fn running_sessions(paths: &Paths, wait: Duration) -> Result<RunningSessions> {
                             .map(|session| (session.id, session.name))
                             .collect()
                     } else {
-                        list_sessions(paths)?
+                        // This loop does its own waiting on a busy server.
+                        list_sessions_once(paths)?
                     };
                     Ok(RunningSessions { previous, sessions })
                 }
@@ -439,12 +440,12 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                         prismattyc_mux::workspace::Workspace::for_update(snapshot, view).context(
                             "could not record the sessions to restore; no sessions were stopped",
                         )?;
-                    let live = match live_update_binary() {
+                    let (live, way_back) = match live_update_binary() {
                         Ok(binary) => {
                             steps.start("Handing the sessions to the new pmux server");
                             live_update(paths, &mut client, client_id, &binary, None, None)
                         }
-                        Err(reason) => LiveUpdate::Off(reason),
+                        Err(reason) => (LiveUpdate::Off(reason), None),
                     };
                     drop(client);
                     match live {
@@ -502,6 +503,9 @@ pub(super) fn restart(paths: &Paths, args: Vec<String>) -> Result<()> {
                             if let LiveUpdate::Refused(reason) | LiveUpdate::Lost(reason) = &live {
                                 results.push(json!({"component":"daemon","status":"live_update_skipped","detail":reason}));
                                 steps.add(2);
+                            }
+                            if let (LiveUpdate::Lost(reason), Some(way_back)) = (&live, &way_back) {
+                                results.extend(go_back_after_lost(way_back, reason).1);
                             }
                             let stuck =
                                 prismattyc_mux::daemon_lock::DaemonLock::is_held(&paths.socket)
@@ -670,7 +674,8 @@ fn live_update_binary() -> std::result::Result<PathBuf, String> {
 /// asked, so an update cut off from here on is found by the next start. It
 /// ends `committed` when the new server answers; the restart deletes it once
 /// the result is reported. Any other outcome deletes it here, and the caller
-/// handles that outcome as before.
+/// handles that outcome as before. Once the server was asked, it also
+/// returns what the update can go back to if its new server is lost.
 fn live_update(
     paths: &Paths,
     client: &mut Client,
@@ -678,11 +683,14 @@ fn live_update(
     binary: &Path,
     workspace: Option<&Path>,
     checked: Option<prismattyc_mux::release_update::TargetCheck>,
-) -> LiveUpdate {
+) -> (LiveUpdate, Option<WayBack>) {
     let refused = |reason: String| {
-        LiveUpdate::Refused(format!(
-            "the new pmux server refused the hand-over: {reason}"
-        ))
+        (
+            LiveUpdate::Refused(format!(
+                "the new pmux server refused the hand-over: {reason}"
+            )),
+            None,
+        )
     };
     let expected = match prismattyc_mux::handoff::probe(binary) {
         Ok(reply) => reply.package_version,
@@ -699,23 +707,35 @@ fn live_update(
         Err(error) => return refused(format!("{error:#}")),
     };
     use prismattyc_mux::release_update::{rollback_target, TargetCheck};
-    let rollback = match checked.unwrap_or_else(|| rollback_target(&from)) {
-        TargetCheck::Verified(target) => Some(target),
+    let check = checked.unwrap_or_else(|| rollback_target(&from));
+    let rollback = match &check {
+        TargetCheck::Verified(target) => Some(target.clone()),
         // Not installed by the updater: nothing managed to go back to, so
         // the update runs with the protection it had before.
         TargetCheck::Unmanaged => None,
         TargetCheck::Unusable(why) => {
-            return LiveUpdate::Deferred(format!(
-                "the update did not start and the server was left running: {why}"
-            ))
+            return (
+                LiveUpdate::Deferred(format!(
+                    "the update did not start and the server was left running: {why}"
+                )),
+                None,
+            )
         }
     };
     let wait = prismattyc_mux::update_record::trial_deadline();
     if let Err(error) = begin_trial(paths, &from, &expected, workspace, rollback, wait) {
-        return LiveUpdate::Refused(format!(
-            "the update could not be recorded, so the server was not asked to hand over: {error:#}"
-        ));
+        return (
+            LiveUpdate::Refused(format!(
+                "the update could not be recorded, so the server was not asked to hand over: {error:#}"
+            )),
+            None,
+        );
     }
+    let way_back = WayBack {
+        from: from.clone(),
+        to: expected.clone(),
+        check,
+    };
     // The server probes the new binary, quiesces the panes, and prepares
     // the record before acknowledging. The normal control timeout is for
     // interactive requests, not this operation.
@@ -724,7 +744,7 @@ fn live_update(
         .set_read_timeout(Some(wait.max(Duration::from_secs(20))))
     {
         let outcome = refused(error.to_string());
-        end_trial(paths, &outcome);
+        end_trial(paths, &outcome.0);
         return outcome;
     }
     let accepted = client.request(|request_id| ControlRequest::HandoffUpgrade {
@@ -735,7 +755,7 @@ fn live_update(
     });
     let outcome = match accepted {
         Ok(ControlResponseData::ShutdownAccepted) => await_trial(paths, expected),
-        Ok(other) => refused(format!("unexpected answer {other:?}")),
+        Ok(other) => refused(format!("unexpected answer {other:?}")).0,
         Err(error) => {
             // A lost acknowledgement does not prove the request failed:
             // the writer may already own the panes. Protocol refusals are
@@ -744,7 +764,7 @@ fn live_update(
                 .downcast_ref::<prismattyc_mux::ControlError>()
                 .is_some()
             {
-                refused(format!("{error:#}"))
+                refused(format!("{error:#}")).0
             } else {
                 LiveUpdate::Undecided(format!(
                     "The pmux server did not confirm its hand-over. The sessions were left alone; run pmux versions to check the result. {error:#}"
@@ -753,7 +773,7 @@ fn live_update(
         }
     };
     end_trial(paths, &outcome);
-    outcome
+    (outcome, Some(way_back))
 }
 
 /// Record that the server on `paths` is about to be asked to hand over from
@@ -851,6 +871,24 @@ fn forget_reported_update(paths: &Paths) {
     }
 }
 
+/// Wait for the release a standby rolled back to to answer: it takes every
+/// pane back before it serves, which takes a while with many panes and
+/// long scrollback. The rollback is reported once it serves, so the result
+/// is true when it arrives and the next command finds the server. Waits at
+/// most the report grace, then says the sessions are still coming back.
+fn previous_release_answers(paths: &Paths) {
+    let until = Instant::now() + prismattyc_mux::update_record::REPORT_GRACE;
+    while answering_server_version(paths).is_none() {
+        if Instant::now() >= until {
+            eprintln!(
+                "pmux: the previous release is still taking the sessions back; it serves them once it has"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// After the old server accepted a live update, wait for its outcome.
 ///
 /// With a standby keeping the panes, the record decides: `committed`, or
@@ -876,13 +914,14 @@ fn await_trial(paths: &Paths, expected: String) -> LiveUpdate {
                     }
                 }
                 Phase::RolledBack => {
+                    previous_release_answers(paths);
                     return LiveUpdate::RolledBack {
                         from: record.from_version,
                         to: record.to_version,
                         reason: record
                             .reason
                             .unwrap_or_else(|| "no reason was recorded".into()),
-                    }
+                    };
                 }
                 Phase::Trial if record.standby_pid.is_some() => {
                     let decide_by = record.trial_deadline_ms.unwrap_or(0).saturating_add(grace);
@@ -948,7 +987,8 @@ impl NewServerWait {
     fn poll(&mut self, paths: &Paths, answer_counts: bool) -> Option<LiveUpdate> {
         let running = answer_counts
             .then(|| {
-                Client::connect(&paths.socket).and_then(|mut client| {
+                // The caller polls until its own deadline.
+                Client::connect_once(&paths.socket).and_then(|mut client| {
                     client.request(|request_id| ControlRequest::ServerInfo {
                         version: PROTOCOL_VERSION,
                         request_id,
@@ -1005,7 +1045,56 @@ fn rolled_back(from: &str, to: &str, reason: &str) -> serde_json::Value {
         "The update to {to} did not start ({reason}) and was rolled back. Your sessions kept running on {from}."
     );
     eprintln!("pmux: {notice}");
-    json!({"component":"daemon","status":"rolled_back","version":from,"attempted":to,"detail":notice})
+    json!({"component":"daemon","status":"rolled_back","version":from,"attempted":to,"sessions":"kept_running","detail":notice})
+}
+
+/// What a live update can go back to if its new server is lost: the release
+/// it came from, and how its installation checked out.
+struct WayBack {
+    from: String,
+    to: String,
+    check: prismattyc_mux::release_update::TargetCheck,
+}
+
+/// Before the restore that follows a hand-over whose new server was lost
+/// with no standby keeping the sessions: put back the release the update
+/// came from, checked again, so the restore starts it rather than the
+/// release that failed. Returns whether it was put back, and the result to
+/// report: a rollback with the sessions restored, or the limited protection
+/// the restore runs under. A restart onto the same release reports nothing.
+fn go_back_after_lost(way_back: &WayBack, reason: &str) -> (bool, Option<serde_json::Value>) {
+    use prismattyc_mux::release_update::TargetCheck;
+    let WayBack { from, to, check } = way_back;
+    if from == to {
+        return (false, None);
+    }
+    let why = match check {
+        TargetCheck::Verified(target) => match prismattyc_mux::release_update::put_back(target) {
+            Ok(_) => return (true, Some(restored_rollback(&target.version, to, reason))),
+            Err(why) => why,
+        },
+        TargetCheck::Unmanaged => {
+            "this pmux was not installed by pmux update, so no release was kept to go back to"
+                .to_owned()
+        }
+        TargetCheck::Unusable(why) => why.clone(),
+    };
+    let detail = format!("the sessions are restored on {to} from the saved workspace: {why}");
+    eprintln!("pmux: limited update protection: {detail}");
+    (
+        false,
+        Some(json!({"component":"daemon","status":"limited_protection","detail":detail})),
+    )
+}
+
+/// The result of a live update rolled back after its new server was lost,
+/// and the one-line notice that says so.
+fn restored_rollback(from: &str, to: &str, reason: &str) -> serde_json::Value {
+    let notice = format!(
+        "The update to {to} did not start ({reason}) and was rolled back. Your sessions were restored on {from} from the saved workspace; their programs were started again."
+    );
+    eprintln!("pmux: {notice}");
+    json!({"component":"daemon","status":"rolled_back","version":from,"attempted":to,"sessions":"restored","detail":notice})
 }
 
 /// Whether the running server speaks the protocol generation before this
@@ -1133,7 +1222,8 @@ fn restart_previous_generation(
     )?;
     steps.start("Handing the sessions to the new pmux server");
     let names = running.iter().map(|session| session.name.clone()).collect();
-    match previous_live_update(paths, &binary) {
+    let (live, way_back) = previous_live_update(paths, &binary);
+    match live {
         LiveUpdate::Done { version } => {
             results.push(
                 json!({"component":"daemon","status":"updated_live","version":version,
@@ -1166,29 +1256,44 @@ fn restart_previous_generation(
                 "the live update did not finish and the old pmux server still holds its socket: {reason}"
             );
             steps.start("The old daemon has stopped");
+            if let Some(way_back) = &way_back {
+                results.extend(go_back_after_lost(way_back, &reason).1);
+            }
             Ok((false, Some(names)))
         }
     }
 }
 
-/// A live update of a previous-generation server, asked in its shapes.
-fn previous_live_update(paths: &Paths, binary: &Path) -> LiveUpdate {
+/// A live update of a previous-generation server, asked in its shapes, and
+/// once the server was asked, what the update can go back to if its new
+/// server is lost.
+fn previous_live_update(paths: &Paths, binary: &Path) -> (LiveUpdate, Option<WayBack>) {
     let expected = match prismattyc_mux::handoff::probe(binary) {
         Ok(reply) => reply.package_version,
-        Err(error) => return LiveUpdate::Refused(error.to_string()),
+        Err(error) => return (LiveUpdate::Refused(error.to_string()), None),
     };
-    let accepted = (|| -> Result<()> {
+    let accepted = (|| -> Result<String> {
         let mut old = prismattyc_mux::compat::previous::Connection::open(
             &paths.socket,
             Duration::from_secs(10),
         )?;
         let client_id = old.register_client()?;
-        old.handoff_upgrade(client_id, binary)
+        let from = old.server_info()?.package_version;
+        old.handoff_upgrade(client_id, binary)?;
+        Ok(from)
     })();
-    if let Err(error) = accepted {
-        return LiveUpdate::Refused(format!("{error:#}"));
-    }
-    wait_for_new_server(paths, expected)
+    let from = match accepted {
+        Ok(from) => from,
+        Err(error) => return (LiveUpdate::Refused(format!("{error:#}")), None),
+    };
+    // Only a lost new server needs the way back: the restore uses it.
+    let live = wait_for_new_server(paths, expected.clone());
+    let way_back = matches!(live, LiveUpdate::Lost(_)).then(|| WayBack {
+        check: prismattyc_mux::release_update::rollback_target(&from),
+        from,
+        to: expected,
+    });
+    (live, way_back)
 }
 
 /// Stop a previous-generation server in order, in its shapes, and wait for
@@ -1333,12 +1438,14 @@ fn hand_off_running(paths: &Paths, opts: &Options, results: &mut Vec<serde_json:
                 checked,
             )
         }
-        Err(reason) => LiveUpdate::Off(reason.clone()),
+        Err(reason) => (LiveUpdate::Off(reason.clone()), None),
     };
+    let (live, way_back) = live;
     drop(client);
     // A server that accepted the hand-over and never answered again still
     // holds the panes and the lock under its old process id.
     let stuck = matches!(live, LiveUpdate::Lost(_)).then_some(server_pid);
+    let (mut went_back, mut lost_receipt) = (false, None);
     let fallback = match live {
         LiveUpdate::Done { version } => {
             let _ = std::fs::remove_file(&pending);
@@ -1353,6 +1460,9 @@ fn hand_off_running(paths: &Paths, opts: &Options, results: &mut Vec<serde_json:
             json!({"component":"daemon","status":"live_update_skipped","detail":reason})
         }
         LiveUpdate::Lost(reason) => {
+            if let Some(way_back) = &way_back {
+                (went_back, lost_receipt) = go_back_after_lost(way_back, &reason);
+            }
             json!({"component":"daemon","status":"live_update_failed","detail":reason})
         }
         // Nothing was touched, so nothing is stopped or restored.
@@ -1376,7 +1486,20 @@ fn hand_off_running(paths: &Paths, opts: &Options, results: &mut Vec<serde_json:
         }
     };
     results.push(fallback);
-    match restore_detached(paths, opts, &pending, stuck) {
+    results.extend(lost_receipt);
+    // Going back, the restore runs from this release, which knows how, and
+    // starts the release put back.
+    let worker = match (
+        went_back,
+        prismattyc_mux::release_update::installed_binary("pmux"),
+    ) {
+        (false, Some(installed)) => Ok(installed),
+        _ => std::env::current_exe(),
+    };
+    let restored = worker
+        .map_err(anyhow::Error::from)
+        .and_then(|worker| restore_detached(paths, opts, &worker, &pending, stuck));
+    match restored {
         Ok(components) => results.extend(components),
         Err(error) => deferred(
             results,
@@ -1414,7 +1537,8 @@ fn hand_off_previous(
     // Hand over, check, plug-ins.
     let mut steps = Steps { index: 0, count: 3 };
     steps.start("Handing the sessions to the new pmux server");
-    match previous_live_update(paths, &binary) {
+    let (live, way_back) = previous_live_update(paths, &binary);
+    match live {
         LiveUpdate::Done { version } => {
             results.push(
                 json!({"component":"daemon","status":"updated_live","version":version,
@@ -1452,6 +1576,9 @@ fn hand_off_previous(
                 );
                 return Ok(());
             }
+            if let Some(way_back) = &way_back {
+                results.extend(go_back_after_lost(way_back, &reason).1);
+            }
             steps.add(1);
             steps.start("Starting the new daemon");
             let executable = prismattyc_mux::release_update::installed_binary("pmux")
@@ -1478,11 +1605,10 @@ fn pending_workspace(socket: &Path) -> PathBuf {
 fn restore_detached(
     paths: &Paths,
     opts: &Options,
+    executable: &Path,
     pending: &Path,
     stuck: Option<u32>,
 ) -> Result<Vec<serde_json::Value>> {
-    let executable = prismattyc_mux::release_update::installed_binary("pmux")
-        .unwrap_or(std::env::current_exe()?);
     let log = paths.logfile.with_extension("restart.log");
     let receipt = pending.with_file_name(format!("restart-receipt-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&receipt);
@@ -1673,7 +1799,8 @@ fn fallback_stop(
 
 /// The package version of the server answering on the socket, if any.
 fn answering_server_version(paths: &Paths) -> Option<String> {
-    match Client::connect(&paths.socket)
+    // A probe: a server that does not answer now counts as stuck.
+    match Client::connect_once(&paths.socket)
         .ok()?
         .request(|request_id| ControlRequest::ServerInfo {
             version: PROTOCOL_VERSION,

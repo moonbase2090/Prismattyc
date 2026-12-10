@@ -105,8 +105,27 @@ session IDs, pane IDs and program PIDs must survive, all histories must
 retain their output, and every pane must respond to another command. The
 hand-over must finish in under 30 seconds.
 
-Record the candidate SHA, macOS version, JSON result and restart receipt
-on the release pull request. Stop the guest when the check finishes.
+Then run the same load through the app, in the guest's desktop session.
+Copy `tests/native/update-progress-e2e.py` from the release commit too:
+
+```sh
+python3 update-progress-e2e.py --bins candidate/Prismattyc.app/Contents/MacOS \
+  --out smoke/loaded-app-update --save --load 60 > smoke-loaded-app-update.txt
+```
+
+It starts 60 sessions with full histories on a server with a soft
+open-file limit of 256, opens the app, and chooses **Update and restart all
+components**, then **Save and restart**, with keys sent to the app. Keys
+reach the app as Quartz events, which need Accessibility permission for the
+shell running the drive; where the guest forbids that, pass
+`--key-relay DIR` and answer each key request from the VM console. Pass
+when the output ends with `"status": "PASS"`: the app relaunched with its
+receipt done, every loaded session kept its session ID, pane ID, program
+and history byte for byte, every pane answered a command, and the restart
+took under 120 seconds (`restart_seconds` in `result.json`).
+
+Record the candidate SHA, macOS version, both results and the restart
+receipt on the release pull request. Stop the guest when the checks finish.
 
 ## Windows (package)
 

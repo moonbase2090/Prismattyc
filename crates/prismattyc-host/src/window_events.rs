@@ -314,6 +314,7 @@ impl App {
         if is_synthetic {
             return;
         }
+        key_trace::input();
         // Every dialog, menu and overlay below matches Escape by its
         // logical key. Name it one way however the platform reports it.
         if is_escape_event(&event) {
@@ -956,6 +957,7 @@ fn key_to_terminal(host: &mut HostState, event: &winit::event::KeyEvent, guest_a
         },
     ) {
         let _ = host.try_send_bytes(bytes);
+        key_trace::written();
     }
     // The echo wakes the event loop. On Wayland an idle frame
     // commits in that turn instead of waiting for a callback.

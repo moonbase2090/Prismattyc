@@ -62,7 +62,8 @@ pmux attach work --json # force the JSON ReadPane dump
 pmux attach --read-only  # view only; never take the input lease
 pmux attach --all        # open prismattyc-host; sessions as panes in tabs
 pmux attach --session-id 3 --space-id SPACE  # only if SPACE still owns session 3; never starts a server (remote attach)
-pmux ls                  # sessions → windows (tabs) → panes (liveness, pids, leases)
+pmux ls                  # sessions → windows (tabs) → panes (liveness, pids, leases, labels)
+pmux ls --json           # the same tree as JSON: panes carry id, label, title, size
 pmux tab list --json     # host-local tab names and target tokens
 pmux tab name --view 1 --tab 3 "Release Work"
 pmux whoami              # this pane: session name, opaque id, pane, agent
@@ -72,13 +73,14 @@ pmux attention work "needs input" # send OSC 9 to the session pane
 pmux attention work                  # default message: needs your attention
 pmux new work            # create a named session (TTY: attach)
 pmux new work --no-attach  # create only; print the attach hint
+pmux new --label build work  # label the session's first pane (not with --headless: no pane)
 pmux doctor              # pane shell, child pid, lease, VIEWER vs NESTED attach
 pmux doctor work         # same, one session
 pmux render-status --json # live host render guards, frame age, and pane state
 pmux kick work           # SIGTERM nested attach, else viewers; session stays
 pmux clients [work] [--json]  # attach clients: pid, viewer/nested, session, pane
 pmux detach --other [work]    # SIGTERM every attach but your own; sessions stay
-pmux status              # socket liveness + server pid + log path
+pmux status              # socket liveness + server pid + log path + open files
 pmux stop                # ShutdownServer over the socket; TERM/KILL fallback
 pmux stop --save         # save every session, stop the server; `pmux up --restore-workspace` brings them back
 pmux --session work stop # destroy one named session; server stays up
@@ -129,6 +131,9 @@ pmux save-buffer PANE|SESSION FILE [--history]  # write screen text (`-` = stdou
 pmux pipe-pane PANE|SESSION (FILE | --exec CMD)  # stream Output bytes until Ctrl-C or pane exit
 pmux rename-pane PANE|SESSION [TITLE...]  # set a pane title; no TITLE clears
 pmux rename-pane --session KEY [TITLE...]  # KEY = name or id; one pane; no pane id
+pmux label PANE NAME     # give a pane a label scripts can address
+pmux label PANE --clear  # remove it; `pmux label PANE` prints it
+pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]  # wait for pane programs to exit; exit with their status
 pmux break-pane PANE     # move a pane into its own window
 pmux join-pane PANE --to TAB [-h|-v]  # move a pane onto another window
 pmux arrange SESSION KIND  # retile: main-vertical|main-horizontal|even-h|even-v|grid
@@ -419,7 +424,7 @@ again.
 The doorbell rings only an agent CLI. When the pane's foreground process is a
 plain shell (no known agent CLI in the terminal foreground; a background job does not count), `InjectMail` answers
 `deferred_no_agent`: nothing is typed, the `mail` cell stays lit, and the
-nudge retries once an agent starts (PT-94).
+nudge retries once an agent starts.
 
 ## Agent attention
 
@@ -615,7 +620,7 @@ commands write the attach-tabs cache and do not exec `pmux-attach`. The
 host opens a log-replica pane. If a leftover `bash` → `pmux-attach`
 child still appears, the host adopts it within a second and promotes
 that pane to a log replica. `PRISMATTYC_ATTACH_PTY=1` keeps the nested
-child. Then the mark drops when that attach exits (PT-210, PT-306).
+child. Then the mark drops when that attach exits.
 
 `save` writes JSON under `$XDG_DATA_HOME/prismattyc/layouts`, or
 `$HOME/.local/share/prismattyc/layouts` when `XDG_DATA_HOME` is unset.
@@ -783,8 +788,8 @@ The cache remains compatible with older files that omit these fields.
 | Spaces rail | `prismattyc-host` reads it | A view over the spaces directory, polled once a second. Rename and delete act on `spaces/NAME.json`; `+` runs `pmux space save`. The current chip is the space named in `{stem}.attach-tabs.json` (`space`), which `pmux space open` writes and the host preserves. |
 | Pane log | `pmuxd` | `$XDG_DATA_HOME/prismattyc/pane-log-<instance>.json` for a socket in the instance dir (`$XDG_RUNTIME_DIR/prismattyc/pmux.sock` or `pmux-NAME.sock`; `/tmp/prismattyc-<uid>/` fallback). `pmux.sock` uses instance `default`. Snapshot plus incremental event transactions (format 2; reads legacy format 1). An incomplete final transaction is ignored after a process crash. Older daemons cannot read format 2. The snapshot is `emulator-state-v1` (`serde_json` of `EmulatorStateV1`). A mid-sequence parser or pending graphics upload omits the snapshot and keeps the tail. A snapshot that fails import is dropped; restore replays the tail. Restore matches session name and pane index inside that session. A new session name gets nothing. A corrupt, version-mismatch, or `replay-v0` file starts empty with one reset line. `PMUX_PANE_LOG=off` disables persist. Any other non-empty `PMUX_PANE_LOG` is an explicit path. An explicit `--socket` outside the instance dir does not write the data dir. PTY children do not resurrect. |
 
-The host rewrites tab records when you open, close, or rename a tab, Detach a non-last tab, move a pane between tabs, or close a pane from the host. Tab select and focus mark the cache dirty and flush when the event loop waits. Child-exit of an attach pane keeps a placeholder and does not drop that session from the cache. Child-exit of a local shell still collapses the slot and updates only `active_tab` and `focused_session`. Drag the gap between two panes to change their split (the cursor turns into a resize arrow over it). Drag a tab chip in the strip to reorder. When a tab holds more than one pane, the strip grows a second row; drag a pane handle (1.5 cells wide) from that handle row onto another tab to move that pane, or onto the empty end of the strip to make a new tab. `break_pane` / `join_pane` are palette actions with no default chord (`break_pane` extracts the focused pane to a new tab; `join_pane` joins it to the previous tab). `move_tab_left` / `move_tab_right` are palette actions with no default chord. `swap_pane_prev` / `swap_pane_next` exchange the focused pane with its neighbour in layout order (splits and ratios stay; focus follows the pane) and `rotate_panes` / `rotate_panes_back` shift every pane one slot, like tmux `swap-pane` and `rotate-window`; all four are unbound by default. CLI verbs for the server come with PT-132. The cache is rewritten after every reorder or move. `space save` copies the cache into the space file.
-The host rewrites tab records when you open, close, or rename a tab, Detach a non-last tab, move a pane between tabs, or close a pane from the host. Tab select and focus mark the cache dirty and flush when the event loop waits. Child-exit of an attach pane keeps a placeholder and does not drop that session from the cache. Child-exit of a local shell still collapses the slot and updates only `active_tab` and `focused_session`. Drag the gap between two panes to change their split (the cursor turns into a resize arrow over it). Drag a tab chip in the strip to reorder. When a tab holds more than one pane, the strip grows a second row; drag a pane handle (1.5 cells wide) from that handle row onto another tab to move that pane, or onto the empty end of the strip to make a new tab. `break_pane` / `join_pane` are palette actions with no default chord (`break_pane` extracts the focused pane to a new tab; `join_pane` joins it to the previous tab). `move_tab_left` / `move_tab_right` are palette actions with no default chord. `focus_last_pane` and `last_tab` (no default chord) jump back to the previously focused pane in the tab or the previously active tab, like tmux `last-pane` / `last-window`; the attach-side chord lands with PT-99. The cache is rewritten after every reorder or move. `space save` copies the cache into the space file.
+The host rewrites tab records when you open, close, or rename a tab, Detach a non-last tab, move a pane between tabs, or close a pane from the host. Tab select and focus mark the cache dirty and flush when the event loop waits. Child-exit of an attach pane keeps a placeholder and does not drop that session from the cache. Child-exit of a local shell still collapses the slot and updates only `active_tab` and `focused_session`. Drag the gap between two panes to change their split (the cursor turns into a resize arrow over it). Drag a tab chip in the strip to reorder. When a tab holds more than one pane, the strip grows a second row; drag a pane handle (1.5 cells wide) from that handle row onto another tab to move that pane, or onto the empty end of the strip to make a new tab. `break_pane` / `join_pane` are palette actions with no default chord (`break_pane` extracts the focused pane to a new tab; `join_pane` joins it to the previous tab). `move_tab_left` / `move_tab_right` are palette actions with no default chord. `swap_pane_prev` / `swap_pane_next` exchange the focused pane with its neighbour in layout order (splits and ratios stay; focus follows the pane) and `rotate_panes` / `rotate_panes_back` shift every pane one slot, like tmux `swap-pane` and `rotate-window`; all four are unbound by default. `pmux` has no CLI verbs for them yet. The cache is rewritten after every reorder or move. `space save` copies the cache into the space file.
+The host rewrites tab records when you open, close, or rename a tab, Detach a non-last tab, move a pane between tabs, or close a pane from the host. Tab select and focus mark the cache dirty and flush when the event loop waits. Child-exit of an attach pane keeps a placeholder and does not drop that session from the cache. Child-exit of a local shell still collapses the slot and updates only `active_tab` and `focused_session`. Drag the gap between two panes to change their split (the cursor turns into a resize arrow over it). Drag a tab chip in the strip to reorder. When a tab holds more than one pane, the strip grows a second row; drag a pane handle (1.5 cells wide) from that handle row onto another tab to move that pane, or onto the empty end of the strip to make a new tab. `break_pane` / `join_pane` are palette actions with no default chord (`break_pane` extracts the focused pane to a new tab; `join_pane` joins it to the previous tab). `move_tab_left` / `move_tab_right` are palette actions with no default chord. `focus_last_pane` and `last_tab` (no default chord) jump back to the previously focused pane in the tab or the previously active tab, like tmux `last-pane` / `last-window`; `pmux attach` has no chord for them yet. The cache is rewritten after every reorder or move. `space save` copies the cache into the space file.
 
 ### Host attach panes are log replicas
 
@@ -879,12 +884,16 @@ fails with "not inside a pmux pane" when that variable is unset and
 
 The text is at most 64 bytes and must not contain control characters.
 `pmux status` is the daemon liveness verb. It does not set pane status.
+While the daemon is running it also prints open files in use against the
+soft limit (`fds: USED/LIMIT`). The daemon samples when a client connects
+or leaves, when a pane is created or removed, and again when this command
+asks. A daemon that has not published a count prints `fds: unavailable`.
 
 ## Pane titles
 
-`pmux rename-pane PANE|SESSION [TITLE...]` sets a pane title (PT-128).
+`pmux rename-pane PANE|SESSION [TITLE...]` sets a pane title.
 Words join with a space; no `TITLE` clears it. A non-empty rename pins
-the title on the server (PT-230). An empty rename clears the pin. While
+the title on the server. An empty rename clears the pin. While
 pinned, a child's OSC 0/2 does not change the host pane title. A plain
 terminal attach (`pmux space attach` over SSH) still shows the child's
 OSC title; the pin holds in the host.
@@ -914,6 +923,52 @@ TITLE`. Right-click a pane handle or a tab with one pane to open its
 context menu. Select **Rename session** for an attached session or
 **Rename title** for a local shell. Right-click a tab with multiple panes
 to rename the tab. Press Enter to save the name or Escape to cancel.
+
+## Pane labels and addresses
+
+A label is a short name a script can use in place of a pane id. Set it with
+`pmux label PANE NAME` or `pmux new --label NAME`, and remove it with
+`pmux label PANE --clear`. `pmux label PANE` prints the current label.
+
+Rules:
+
+- 1 to 32 characters of `A-Z a-z 0-9 . _ -`, starting with a letter or digit.
+  At least one character is not a digit, so a label never reads as a pane id.
+  No `:`.
+- Unique within a session, ignoring case. The same label may exist in
+  different sessions. Setting a label another pane of the session has fails
+  and names that pane; nothing is taken over.
+- A label is independent of the pane title (`rename-pane`), host tab names
+  and session names. It does not change any of them.
+- A label moves with its pane. Moving or breaking a pane into a session where
+  the label is taken is refused. The label ends when the pane closes.
+- Labels persist through `space save` and `layout save` (`"label"` on the
+  leaf), the live update hand-over and a server restart that restores the
+  workspace. `space open` and `layout apply` give new panes their saved
+  labels. If a saved label is already used by a pane of the session the
+  layout is added to, or twice in the file, the apply fails before it creates
+  anything and says which label and pane clash.
+
+Every PANE argument (`send`, `save-buffer`, `pipe-pane`, `rename-pane`,
+`label`, `break-pane`, `join-pane`, `wait` and `pane inspect`) reads the same
+address. `wait` resolves a label or session name once, when it starts, and
+then follows the pane id. `pane-write` is the one exception: it takes a
+numeric pane id only, so a write never lands in a pane picked by a name:
+
+1. All digits: a pane id.
+2. `SESSION:LABEL`: that session's pane with the label. The last `:` splits
+   the two, so a session name may contain colons.
+3. A bare word: first a label in the caller's own session when the command
+   runs inside a pane (`PRISMATTYC_PANE_ID`), then a label found in exactly
+   one session, then a session that has exactly one pane.
+
+A bare word that fits more than one of these (a label in several sessions, or
+a label and a session name) is an error that lists the qualified candidates,
+for example `work:build (pane 4), play:build (pane 9)`. Nothing is guessed.
+
+`pmux ls` prints `— label NAME` after the pane state. `pmux ls --json`
+prints sessions, windows and panes as JSON (it fails when no server is running rather than printing text); a pane has `id`, `title`,
+`cols`, `rows` and, when set, `label`.
 
 ## Shared attach
 

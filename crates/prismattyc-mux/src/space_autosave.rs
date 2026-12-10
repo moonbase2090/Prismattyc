@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Daemon-side autosave of Space window layouts (PT-56).
+//! Daemon-side autosave of Space window layouts.
 //!
 //! The desktop host saves the Space it shows. Nothing saved a layout change
 //! made without a host window (pane titles, splits, closed panes), so a
@@ -26,7 +26,9 @@ const TICK: Duration = Duration::from_millis(500);
 
 fn shape(node: &SavedNode) -> serde_json::Value {
     match node {
-        SavedNode::Leaf { title, .. } => serde_json::json!({ "title": title }),
+        SavedNode::Leaf { title, label, .. } => {
+            serde_json::json!({ "title": title, "label": label })
+        }
         SavedNode::Split {
             axis,
             ratio,
@@ -376,6 +378,7 @@ mod tests {
             id,
             title: title.into(),
             title_pinned: !title.is_empty(),
+            label: None,
             controller_id: None,
             geometry: PaneGeometry {
                 pane_id: id,

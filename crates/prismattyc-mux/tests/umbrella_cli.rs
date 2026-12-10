@@ -1219,7 +1219,7 @@ fn layout_space_save_apply_skips_default_and_binds_agent() {
     let stop_f = umbrella(&socket, &["stop", "pt56-b"]);
     assert!(stop_f.status.success(), "{}", stderr(&stop_f));
 
-    // `apply space` opens prismattyc-host (detached) since PT-59; tests
+    // `apply space` opens prismattyc-host (detached); tests
     // must restore only, or a developer's desktop fills with windows.
     let apply = umbrella_env(
         &socket,
@@ -2990,7 +2990,7 @@ fn send_keys_refuses_dirty_input_unless_force() {
     assert!(forced.status.success(), "{}", stderr(&forced));
 }
 
-/// PT-140: the dirty refusal is the server's, not only the CLI's snapshot
+/// The dirty refusal is the server's, not only the CLI's snapshot
 /// read. A lease-free `WritePane` into a partial line fails with
 /// `InputDirty`; taking the lease (`pmux send --force`) writes; once the
 /// line is submitted the lease-free path is open again.
@@ -3053,7 +3053,7 @@ fn write_pane_lease_free_is_refused_while_input_dirty_until_force() {
     assert!(clean.is_ok(), "lease-free write after submit: {clean:?}");
 }
 
-/// PT-128: `rename-pane` by session name, shown by `ls`, saved into the
+/// `rename-pane` by session name, shown by `ls`, saved into the
 /// space file, and restored by `space open` after the session is gone.
 #[test]
 fn rename_pane_shows_in_ls_and_round_trips_through_a_space() {
@@ -3086,7 +3086,7 @@ fn rename_pane_shows_in_ls_and_round_trips_through_a_space() {
         "build server"
     );
 
-    // --session takes the name or the opaque id (PT-148: the host knows its
+    // --session takes the name or the opaque id (the host knows its
     // attach panes by session id, which must not read as a pane id).
     let session_id = ctl
         .snapshot()
@@ -3138,7 +3138,7 @@ fn rename_pane_shows_in_ls_and_round_trips_through_a_space() {
     assert_eq!(session_window(&ctl.snapshot(), "pt128").panes[0].title, "");
 
     // Live unpinned session: `space open` reuses it and restores the saved
-    // title (PT-230). A pinned live rename is not clobbered.
+    // title. A pinned live rename is not clobbered.
     let reopened = umbrella_env(&socket, xdg, &["space", "open", "titled", "--no-attach"]);
     assert!(reopened.status.success(), "{}", stderr(&reopened));
     assert_eq!(
@@ -3168,7 +3168,206 @@ fn rename_pane_shows_in_ls_and_round_trips_through_a_space() {
     );
 }
 
-/// PT-150: a leftover all-digit word with `--session` is a pane id, not a title.
+/// `--label` and `pmux label` name panes, the name shows in `ls` and
+/// `ls --json`, addresses a pane through `SESSION:LABEL` or a bare label,
+/// is unique per session, and is saved into and restored from a space.
+#[test]
+fn pane_labels_address_panes_and_round_trip_through_a_space() {
+    let socket = socket_path();
+    let _guard = start_server(&socket);
+    let data = layout_data_dir();
+    let xdg = &[("XDG_DATA_HOME", data.0.as_path())];
+
+    let bad = umbrella(&socket, &["new", "--no-attach", "--label", "123", "labsa"]);
+    assert!(!bad.status.success());
+    assert!(stderr(&bad).contains("label must be"), "{}", stderr(&bad));
+    let created = umbrella(
+        &socket,
+        &[
+            "new",
+            "--no-attach",
+            "--label",
+            "build",
+            "labsa",
+            "--",
+            "/bin/sh",
+        ],
+    );
+    assert!(created.status.success(), "{}", stderr(&created));
+    assert!(
+        stdout(&created).contains("label: build"),
+        "{}",
+        stdout(&created)
+    );
+    let other = umbrella(
+        &socket,
+        &[
+            "new",
+            "--no-attach",
+            "--label",
+            "Build",
+            "labsb",
+            "--",
+            "/bin/sh",
+        ],
+    );
+    assert!(
+        other.status.success(),
+        "the same label may exist in another session"
+    );
+
+    let listed = umbrella(&socket, &["ls"]);
+    assert!(
+        stdout(&listed).contains("label build"),
+        "{}",
+        stdout(&listed)
+    );
+    let json = umbrella(&socket, &["ls", "--json"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout(&json)).expect("ls --json is JSON");
+    let first = parsed
+        .as_array()
+        .and_then(|sessions| sessions.iter().find(|s| s["name"] == "labsa"))
+        .expect("labsa listed");
+    assert_eq!(first["windows"][0]["panes"][0]["label"], "build");
+
+    let mut ctl = TestClient::connect(&socket);
+    let _ = register_client(&mut ctl);
+    let snapshot = ctl.snapshot();
+    let window = session_window(&snapshot, "labsa");
+    let (window_id, first_pane) = (window.id, window.panes[0].id);
+    let split = ctl.request(|request_id| ControlRequest::Split {
+        version: PROTOCOL_VERSION,
+        request_id,
+        window_id,
+        target_pane_id: first_pane,
+        axis: AxisWire::Vertical,
+        ratio: 0.5,
+        spawn: sh_spawn(),
+        client_id: None,
+    });
+    assert!(
+        matches!(split, ControlResponseData::Mutation { .. }),
+        "{split:?}"
+    );
+    let second_pane = session_window(&ctl.snapshot(), "labsa")
+        .panes
+        .iter()
+        .map(|pane| pane.id)
+        .find(|id| *id != first_pane)
+        .expect("a second pane");
+
+    let taken = umbrella(&socket, &["label", &second_pane.to_string(), "BUILD"]);
+    assert!(!taken.status.success());
+    assert!(
+        stderr(&taken).contains(&format!("already used by pane {first_pane}")),
+        "{}",
+        stderr(&taken)
+    );
+    let logs = umbrella(&socket, &["label", &second_pane.to_string(), "logs"]);
+    assert!(logs.status.success(), "{}", stderr(&logs));
+    let shown = umbrella(&socket, &["label", "labsa:LOGS"]);
+    assert_eq!(stdout(&shown).trim(), "logs", "{}", stderr(&shown));
+    let by_bare = umbrella(&socket, &["label", "logs"]);
+    assert_eq!(
+        stdout(&by_bare).trim(),
+        "logs",
+        "a label in one session only"
+    );
+
+    let ambiguous = umbrella(&socket, &["label", "build"]);
+    assert!(!ambiguous.status.success());
+    let message = stderr(&ambiguous);
+    assert!(
+        message.contains("ambiguous")
+            && message.contains("labsa:build")
+            && message.contains("labsb:Build"),
+        "{message}"
+    );
+
+    let save = umbrella_env(&socket, xdg, &["space", "save", "labelled"]);
+    assert!(save.status.success(), "{}", stderr(&save));
+    let file = std::fs::read_to_string(spaces_data_dir(&data.0, &socket).join("labelled.json"))
+        .expect("space file");
+    assert!(
+        file.contains("\"label\": \"build\"") && file.contains("\"label\": \"logs\""),
+        "{file}"
+    );
+
+    let layout = umbrella_env(&socket, xdg, &["layout", "save", "labsa"]);
+    assert!(layout.status.success(), "{}", stderr(&layout));
+    let before = session_window(&ctl.snapshot(), "labsa").panes.len();
+    let refused = umbrella_env(&socket, xdg, &["layout", "apply", "labsa"]);
+    assert!(!refused.status.success(), "a clashing label is refused");
+    assert!(
+        stderr(&refused).contains("already used by pane")
+            && stderr(&refused).contains("nothing was applied"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        ctl.snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.name == "labsa")
+            .map(|s| s.windows.len()),
+        Some(1),
+        "nothing was added"
+    );
+    assert_eq!(session_window(&ctl.snapshot(), "labsa").panes.len(), before);
+
+    let cleared = umbrella(&socket, &["label", "labsa:logs", "--clear"]);
+    assert!(cleared.status.success(), "{}", stderr(&cleared));
+    assert!(!umbrella(&socket, &["label", "logs"]).status.success());
+
+    let stopped = umbrella(&socket, &["stop", "labsa"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    let restored = umbrella_env(&socket, xdg, &["space", "open", "labelled", "--no-attach"]);
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    let labels: Vec<Option<String>> = session_window(&ctl.snapshot(), "labsa")
+        .panes
+        .iter()
+        .map(|pane| pane.label.clone())
+        .collect();
+    assert!(
+        labels.contains(&Some("build".to_string())) && labels.contains(&Some("logs".to_string())),
+        "{labels:?}"
+    );
+}
+
+/// `new --headless --label` is refused before a session is created, and
+/// `ls --json` never prints plain text: with no server it fails.
+#[test]
+fn headless_label_creates_nothing_and_ls_json_fails_without_a_server() {
+    let socket = socket_path();
+    let down = umbrella(&socket, &["ls", "--json"]);
+    assert!(!down.status.success(), "ls --json with no server must fail");
+    assert!(
+        stdout(&down).trim().is_empty()
+            || serde_json::from_str::<serde_json::Value>(&stdout(&down)).is_ok(),
+        "stdout must be empty or valid JSON: {}",
+        stdout(&down)
+    );
+
+    let _guard = start_server(&socket);
+    let refused = umbrella(&socket, &["new", "--headless", "--label", "x", "ghost"]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("--headless"),
+        "{}",
+        stderr(&refused)
+    );
+    let listed = umbrella(&socket, &["ls", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert!(
+        !stdout(&listed).contains("ghost"),
+        "no orphaned headless session: {}",
+        stdout(&listed)
+    );
+}
+
+/// A leftover all-digit word with `--session` is a pane id, not a title.
 #[test]
 fn rename_pane_rejects_pane_id_with_session_flag() {
     let socket = socket_path();
@@ -3220,7 +3419,7 @@ fn rename_pane_rejects_pane_id_with_session_flag() {
     );
 }
 
-/// PT-150: `--session` and a session-name target both require exactly one pane.
+/// `--session` and a session-name target both require exactly one pane.
 #[test]
 fn rename_pane_session_target_rejects_a_split_session() {
     let socket = socket_path();
@@ -3283,7 +3482,7 @@ fn rename_pane_session_target_rejects_a_split_session() {
     assert_eq!(titled, Some("left"));
 }
 
-/// PT-154: the legacy `pmux mail SESSION [--pane ID]` arming verb (cmd_mail,
+/// The legacy `pmux mail SESSION [--pane ID]` arming verb (cmd_mail,
 /// 0 % covered before) sets sticky mail attention on the session's only pane
 /// and reports the inject outcome; bad targets exit nonzero without arming.
 #[test]
@@ -3350,7 +3549,7 @@ fn mail_session_arming_sets_attention_and_rejects_bad_targets() {
     );
 }
 
-/// PT-154: `pmux sync on|off|status` (cmd_sync, 0 % covered before) flips
+/// `pmux sync on|off|status` (cmd_sync, 0 % covered before) flips
 /// every window of the session and reports it; the global `--session` flag
 /// and the positional name both resolve; bad verbs and a missing verb exit
 /// nonzero.
@@ -4221,7 +4420,7 @@ fn space_save_tabs_a_live_session_the_cache_omits() {
     let save = umbrella_env(&socket, xdg, &["space", "save", "partial"]);
     assert!(save.status.success(), "{}", stderr(&save));
     // No-list save follows the live window (cache). A live session the
-    // cache omits is not saved (PT-213). Explicit SESSION still includes it.
+    // cache omits is not saved. Explicit SESSION still includes it.
     let err = stderr(&save);
     assert!(
         !err.contains("pt108-b"),
@@ -4388,7 +4587,7 @@ fn space_open_tabless_space_replaces_stale_cache_with_one_tab_per_session() {
         .find(|session| session.name == "pt66-empty-a")
         .map(|session| session.id.to_string())
         .expect("pt66-empty-a is live");
-    // PT-142: a space with no tabs section opens one tab per session, so a
+    // A space with no tabs section opens one tab per session, so a
     // live host regroups to what a fresh host would spawn; the stale record
     // is gone.
     let loaded = attach_tabs::load(&cache).expect("cache rewritten");
@@ -4713,7 +4912,7 @@ fn layout_apply_all_binds_agent_and_skips_existing() {
     assert_eq!(alpha_after.windows.len(), 1);
 }
 
-/// PT-116: `pmux save-buffer` writes ReadPane screen text; `-` is stdout;
+/// `pmux save-buffer` writes ReadPane screen text; `-` is stdout;
 /// `--history` is accepted; a missing target and a missing file fail.
 #[test]
 fn save_buffer_writes_readpane_text() {
@@ -4855,7 +5054,7 @@ impl Drop for SpawnGuard {
     }
 }
 
-/// PT-116: pipe-pane streams from the current seq (BEFORE is absent,
+/// `pipe-pane` streams from the current seq (BEFORE is absent,
 /// AFTER is present), stops when the pane exits, and `--exec` cleanup
 /// does not hang on a child that ignores stdin EOF.
 #[test]
@@ -5747,4 +5946,261 @@ fn space_rename_updates_the_attached_view_name() {
         Some("beta"),
         "rename must update the attached view's Space name"
     );
+}
+
+#[test]
+fn pane_events_respect_the_registered_connections_space() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let mut ctl = TestClient::connect(&socket);
+    let session = ctl.snapshot().sessions[0].id;
+    let owner = "a".repeat(32);
+    let mut observer = TestClient::connect(&socket);
+    let client = register_client(&mut observer);
+    observer.request(|request_id| ControlRequest::SetClientSpace {
+        version: PROTOCOL_VERSION,
+        request_id,
+        client_id: client,
+        space_id: owner.clone(),
+    });
+    let rename = |ctl: &mut TestClient, name: &str| {
+        ctl.request(|request_id| ControlRequest::NameSession {
+            version: PROTOCOL_VERSION,
+            request_id,
+            session_id: session,
+            name: name.into(),
+            agent_id: None,
+        })
+    };
+    rename(&mut ctl, "before");
+    ctl.request(|request_id| ControlRequest::TransferSpaceSessions {
+        version: PROTOCOL_VERSION,
+        request_id,
+        session_ids: vec![session],
+        from: None,
+        to: Some(owner),
+    });
+    let ControlResponseData::Mutation { ack } = rename(&mut ctl, "after") else {
+        panic!("expected a rename acknowledgement")
+    };
+    let response = observer.request(|request_id| ControlRequest::SubscribeEvents {
+        version: PROTOCOL_VERSION,
+        request_id,
+        stream_version: 1,
+        after_sequence: Some(0),
+        filters: prismattyc_mux::EventFilter {
+            kinds: ["session_named".to_owned()].into(),
+            ..Default::default()
+        },
+        timeout_ms: 100,
+    });
+    let ControlResponseData::EventStream { frames, .. } = response else {
+        panic!("expected a stream batch")
+    };
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["session_id"], session);
+    assert_eq!(frames[0]["sequence"], ack.sequence);
+}
+
+#[test]
+fn pane_queries_report_child_exit_and_replay_only_metadata() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let mut ctl = TestClient::connect(&socket);
+    let snapshot = ctl.snapshot();
+    let session = &snapshot.sessions[0];
+    let pane = session.windows[0].panes[0].id;
+    let pane_arg = pane.to_string();
+
+    let query = |args: &[&str]| {
+        let out = umbrella(&socket, args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let list: serde_json::Value = serde_json::from_str(&query(&[
+        "pane",
+        "list",
+        "--session",
+        &session.name,
+        "--json",
+    ]))
+    .unwrap();
+    let live = &list[0];
+    assert_eq!(live["pane_id"], pane);
+    assert_eq!(live["child_alive"], true);
+    assert!(live["spawn_pid"].as_u64().unwrap() > 0);
+    assert!(live["cwd"]
+        .as_str()
+        .is_some_and(|cwd| Path::new(cwd).is_absolute()));
+    assert!(live["process"]
+        .as_str()
+        .is_some_and(|name| !name.is_empty() && !name.contains('/')));
+    assert!(live["last_exit"].is_null());
+
+    let client = register_client(&mut ctl);
+    write_pane_as(
+        &mut ctl,
+        client,
+        pane,
+        "printf 'private-output-marker\\n'; exit 7\n",
+    );
+    let mut observer = TestClient::connect(&socket);
+    let ControlResponseData::EventStream { frames, .. } =
+        observer.request(|request_id| ControlRequest::SubscribeEvents {
+            version: PROTOCOL_VERSION,
+            request_id,
+            stream_version: 1,
+            after_sequence: Some(snapshot.sequence),
+            filters: prismattyc_mux::EventFilter {
+                kinds: ["child_exited".to_owned()].into(),
+                pane_id: Some(pane),
+                session_id: Some(session.id),
+            },
+            timeout_ms: 0,
+        })
+    else {
+        panic!("expected a child exit");
+    };
+    assert_eq!(frames[0]["exit_code"], 7);
+    drop(observer);
+    let raw = query(&["pane", "inspect", &pane_arg, "--json"]);
+    assert!(!raw.contains("private-output-marker"));
+    let ended: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(ended["last_exit"]["exit_code"], 7);
+    assert_eq!(ended["child_alive"], false);
+    assert_eq!(ended["last_exit"]["pid"], live["spawn_pid"]);
+    assert!(ended["last_exit"]["signal"].is_null());
+    let args = [
+        "events",
+        "--json",
+        "--after",
+        "0",
+        "--kind",
+        "child_exited",
+        "--session",
+        &session.name,
+        "--pane",
+        &pane_arg,
+        "--timeout",
+        "30",
+    ];
+    let replay = query(&args);
+    let event: serde_json::Value = serde_json::from_str(&replay).expect("exactly one exit");
+    assert_eq!(event["kind"], "child_exited");
+    assert_eq!(event["schema_version"], 1);
+    assert_eq!(event["session_id"], session.id);
+    assert_eq!(event["pane_id"], pane);
+    assert_eq!(event["exit_code"], 7);
+    assert_eq!(event["pid"], live["spawn_pid"]);
+    assert_eq!(event["exited_at_ms"], ended["last_exit"]["exited_at_ms"]);
+    assert!(event["boot_epoch"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(event["sequence"].as_u64().unwrap() > snapshot.sequence);
+    assert!(!replay.contains("private-output-marker"));
+}
+
+/// A label change is announced with its pane and session but never the label
+/// text, like every other user-provided string.
+#[test]
+fn a_label_change_event_names_the_pane_but_not_the_label() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let created = umbrella(&socket, &["new", "--no-attach", "evlab", "--", "/bin/sh"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let mut ctl = TestClient::connect(&socket);
+    let _ = register_client(&mut ctl);
+    let before = ctl.snapshot();
+    let pane = session_window(&before, "evlab").panes[0].id;
+    let set = umbrella(&socket, &["label", &pane.to_string(), "secret-label-text"]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    let raw = umbrella(
+        &socket,
+        &[
+            "events",
+            "--json",
+            "--after",
+            &before.sequence.to_string(),
+            "--kind",
+            "pane_label_changed",
+            "--timeout",
+            "250",
+        ],
+    );
+    assert!(raw.status.success(), "{}", stderr(&raw));
+    let text = stdout(&raw);
+    let event: serde_json::Value =
+        serde_json::from_str(text.lines().next().expect("one event")).expect("event is JSON");
+    assert_eq!(event["kind"], "pane_label_changed");
+    assert_eq!(event["pane_id"], pane);
+    assert!(event["session_id"].is_u64(), "{event}");
+    assert!(!text.contains("secret-label-text"), "{text}");
+}
+
+#[test]
+fn pane_events_report_explicit_and_dropped_clients_without_breaking_legacy_cursors() {
+    let socket = socket_path();
+    let _server = start_server(&socket);
+    let mut observer = TestClient::connect(&socket);
+    let cursor = observer.snapshot().sequence;
+    let mut explicit = TestClient::connect(&socket);
+    let first = register_client(&mut explicit);
+    explicit.request(|request_id| ControlRequest::DisconnectClient {
+        version: PROTOCOL_VERSION,
+        request_id,
+        client_id: first,
+    });
+    let mut dropped = TestClient::connect(&socket);
+    let second = register_client(&mut dropped);
+    drop(dropped);
+    let raw = umbrella(
+        &socket,
+        &[
+            "events",
+            "--json",
+            "--after",
+            &cursor.to_string(),
+            "--kind",
+            "client_connected",
+            "--kind",
+            "client_disconnected",
+            "--timeout",
+            "250",
+        ],
+    );
+    assert!(raw.status.success(), "{}", stderr(&raw));
+    let events: Vec<serde_json::Value> = stdout(&raw)
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let edges: Vec<_> = events
+        .iter()
+        .filter(|e| e["client_id"] == first || e["client_id"] == second)
+        .map(|e| {
+            (
+                e["client_id"].as_u64().unwrap(),
+                e["kind"].as_str().unwrap(),
+                e["reason"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        edges,
+        vec![
+            (first, "client_connected", None),
+            (first, "client_disconnected", Some("explicit")),
+            (second, "client_connected", None),
+            (second, "client_disconnected", Some("eof"))
+        ]
+    );
+    let ControlResponseData::Events { batch } =
+        observer.request(|request_id| ControlRequest::Events {
+            version: PROTOCOL_VERSION,
+            request_id,
+            after_sequence: cursor,
+            limit: None,
+        })
+    else {
+        panic!("expected legacy events");
+    };
+    assert!(batch.through_sequence >= events.last().unwrap()["sequence"].as_u64().unwrap());
+    assert!(!batch.has_more);
 }

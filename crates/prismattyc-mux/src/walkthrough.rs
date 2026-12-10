@@ -1,4 +1,4 @@
-//! Shared walkthrough catalog, progress, and detectors (PT-192–198).
+//! Shared walkthrough catalog, progress, and detectors.
 //!
 //! Pure parse, validation, XDG progress load/save, `detect_step`, and the
 //! boss snapshot matcher. Host caption geometry and `WalkthroughLive` stay
@@ -228,7 +228,7 @@ fn show_me_matches(expect: &Expect, show_me: &ShowMe) -> bool {
     }
 }
 
-/// Saved walkthrough progress (PT-195). Step IDs only.
+/// Saved walkthrough progress. Step IDs only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
     pub schema_version: u32,
@@ -347,7 +347,7 @@ pub fn rfc3339_utc(now: SystemTime) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
 }
 
-/// In-memory walkthrough cursor plus completed/skipped IDs (PT-196).
+/// In-memory walkthrough cursor plus completed/skipped IDs.
 /// Host wraps this with caption state. `pmux tutorial --play` uses it directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -627,7 +627,7 @@ pub fn scripted_fact(expect: &Expect) -> Detected {
     }
 }
 
-/// Boss snapshot comparison (PT-198). Session count, tab count, and
+/// Boss snapshot comparison. Session count, tab count, and
 /// panes-per-tab multiset. Names, cwd, agents, and pids are ignored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BossVerdict {
@@ -789,7 +789,7 @@ title = "The window"
 
     fn progress_fixture_path(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "pt-196-progress-{}-{}-{}",
+            "walkthrough-progress-{}-{}-{}",
             std::process::id(),
             tag,
             SystemTime::now()

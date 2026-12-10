@@ -142,7 +142,7 @@ pub const HOLD_FRAME_MS: u64 = 80;
 /// Blank columns left of the art: room for the top-left flare's streak and
 /// rays. Front-ends indent the text lines below the art by the same amount
 /// so they stay aligned with the first letter. Equal to [`ART_MARGIN`] so
-/// both streaks run out the same distance (PT-88); the beam's start column
+/// both streaks run out the same distance; the beam's start column
 /// is [`BEAM_X_MIN`], not this margin.
 pub const ART_MARGIN_LEFT: usize = 8;
 /// Blank columns right of the art: room for the lower-right flare's streak.
@@ -413,7 +413,7 @@ pub fn art_frame(elapsed_ms: u64) -> Vec<Vec<ArtCell>> {
                 if dy == 0 {
                     // Fade to nothing inside the margin the streak runs
                     // into, so the tail never ends in a hard cut at the
-                    // frame edge (PT-58): `room` is the cell count between
+                    // frame edge: `room` is the cell count between
                     // the flare and that edge, and the edge cell itself
                     // stays blank.
                     let room = if dx < 0 {
@@ -685,7 +685,7 @@ mod tests {
     fn streaks_taper_and_stop_short_of_the_frame_edge() {
         // Walk outward from each flare along its streak row: brightness
         // never rises, and the streak ends before the outermost margin
-        // cell, so a narrow margin cannot cut the tail (PT-58).
+        // cell, so a narrow margin cannot cut the tail.
         let block_row = ART.iter().rposition(|l| l.contains('█')).unwrap();
         let last_col = ART[block_row]
             .chars()
@@ -731,7 +731,7 @@ mod tests {
     #[test]
     fn streaks_run_out_equally_on_both_sides_at_full_flash() {
         // Equal margins give both streaks the same room, so at each flare's
-        // peak flash the two runs are the same length (PT-88).
+        // peak flash the two runs are the same length.
         assert_eq!(ART_MARGIN_LEFT, ART_MARGIN);
         let block_row = ART.iter().rposition(|l| l.contains('█')).unwrap();
         let last_col = ART[block_row]

@@ -3027,7 +3027,7 @@ mod tests {
         );
     }
 
-    /// PT-153: table over `encode_key_kitty_functional_or_u` — every arm,
+    /// Table over `encode_key_kitty_functional_or_u` — every arm,
     /// the plain-vs-modified form switch, and the event-type subfield.
     #[test]
     fn kitty_functional_keys_table_covers_every_arm() {
@@ -3125,7 +3125,7 @@ mod tests {
         assert_eq!(enc(KeyCode::Tab, KeyModifiers::SHIFT, 1, false), None);
     }
 
-    /// PT-153: with event types enabled a plain press keeps the long form
+    /// With event types enabled a plain press keeps the long form
     /// (`1;1`), and repeat/release add the `:2` / `:3` subfield on arrows,
     /// tilde keys, and both F-key shapes.
     #[test]
@@ -3176,7 +3176,7 @@ mod tests {
         assert_eq!(enc(KeyCode::F(13), none, 3), None);
     }
 
-    /// PT-153: the public entry point routes functional keys to this encoder
+    /// The public entry point routes functional keys to this encoder
     /// under every Kitty flag set that reaches it.
     #[test]
     fn kitty_flags_route_functional_keys_through_the_functional_encoder() {

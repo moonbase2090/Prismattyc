@@ -652,6 +652,8 @@ pub(crate) trait OwnerLookup {
     fn executable(&self, pid: u32) -> Option<PathBuf>;
     /// Whether `pid` is the pane's first process or one of its descendants.
     fn in_pane(&self, pid: u32) -> bool;
+    /// Whether `pid` is a process started, directly or not, by `ancestor`.
+    fn is_descendant(&self, ancestor: u32, pid: u32) -> bool;
     /// The user the pmux server runs as.
     fn server_uid(&self) -> Option<u32>;
     /// Whether the pane's processes may speak for it: see [`pane_authority`].
@@ -677,6 +679,10 @@ impl OwnerLookup for SystemLookup {
             crate::procinfo::is_process_descendant(root, pid)
                 || crate::procinfo::same_controlling_terminal(root, pid)
         })
+    }
+
+    fn is_descendant(&self, ancestor: u32, pid: u32) -> bool {
+        ancestor != pid && crate::procinfo::is_process_descendant(ancestor, pid)
     }
 
     fn server_uid(&self) -> Option<u32> {
@@ -866,6 +872,8 @@ struct InspectedOwners {
     authority: Authority,
     uid: Option<u32>,
     owners: BTreeMap<u32, OwnerInfo>,
+    /// Pairs `(ancestor, descendant)` among the inspected processes.
+    descent: std::collections::BTreeSet<(u32, u32)>,
 }
 
 impl OwnerLookup for InspectedOwners {
@@ -877,6 +885,9 @@ impl OwnerLookup for InspectedOwners {
     }
     fn in_pane(&self, pid: u32) -> bool {
         self.owners.get(&pid).is_some_and(|owner| owner.in_pane)
+    }
+    fn is_descendant(&self, ancestor: u32, pid: u32) -> bool {
+        self.descent.contains(&(ancestor, pid))
     }
     fn server_uid(&self) -> Option<u32> {
         self.uid
@@ -912,10 +923,19 @@ impl InspectedOwners {
                 }
             });
         }
+        let mut descent = std::collections::BTreeSet::new();
+        for ancestor in owners.keys() {
+            for pid in owners.keys() {
+                if system.is_descendant(*ancestor, *pid) {
+                    descent.insert((*ancestor, *pid));
+                }
+            }
+        }
         Self {
             authority,
             uid: system.server_uid(),
             owners,
+            descent,
         }
     }
 }
@@ -1257,6 +1277,21 @@ impl PaneResume {
                     return Outcome::Rejected("owner is not running");
                 };
                 self.remember(pid, time);
+                // A program that started this one keeps the record: resuming
+                // the outer program brings the inner one back with it.
+                let ancestor_lives = self
+                    .record
+                    .as_ref()
+                    .and_then(|record| record.owner)
+                    .is_some_and(|owner| {
+                        lookup
+                            .identity(owner.pid)
+                            .is_some_and(|alive| alive.start == owner.start)
+                            && lookup.is_descendant(owner.pid, pid)
+                    });
+                if ancestor_lives {
+                    return Outcome::Ignored("a program that started this one has a record");
+                }
                 self.record = Some(ResumeRecord {
                     argv,
                     cwd,
@@ -1754,6 +1789,7 @@ mod tests {
         processes: RefCell<BTreeMap<u32, ProcessIdentity>>,
         exes: RefCell<BTreeMap<u32, PathBuf>>,
         pane: Vec<u32>,
+        parents: RefCell<BTreeMap<u32, u32>>,
         uid: u32,
         authority: std::cell::Cell<Result<(), &'static str>>,
     }
@@ -1777,9 +1813,14 @@ mod tests {
                 processes: RefCell::new(processes),
                 exes: RefCell::new(BTreeMap::new()),
                 pane: pane.to_vec(),
+                parents: RefCell::new(BTreeMap::new()),
                 uid: 501,
                 authority: std::cell::Cell::new(Ok(())),
             }
+        }
+
+        fn child_of(&self, pid: u32, parent: u32) {
+            self.parents.borrow_mut().insert(pid, parent);
         }
 
         fn runs(&self, pid: u32, exe: &str) {
@@ -1797,6 +1838,17 @@ mod tests {
         }
         fn in_pane(&self, pid: u32) -> bool {
             self.pane.contains(&pid)
+        }
+        fn is_descendant(&self, ancestor: u32, pid: u32) -> bool {
+            let parents = self.parents.borrow();
+            let mut current = pid;
+            while let Some(parent) = parents.get(&current) {
+                if *parent == ancestor {
+                    return true;
+                }
+                current = *parent;
+            }
+            false
         }
         fn server_uid(&self) -> Option<u32> {
             Some(self.uid)
@@ -1989,6 +2041,66 @@ mod tests {
         assert_eq!(boxed.authority_when_ready(), Err(SANDBOXED));
     }
 
+    /// The ancestor rule through the snapshot production uses: a real shell
+    /// and the `sleep` it started, read by `SystemLookup` into
+    /// `InspectedOwners`. The child's report is ignored, and the shell's own
+    /// later report still replaces its record.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_descendant_is_ignored_and_the_owner_itself_is_not() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        struct Tree(std::process::Child, u32);
+        impl Drop for Tree {
+            fn drop(&mut self) {
+                for pid in [self.1, self.0.id()] {
+                    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                    }
+                }
+                let _ = self.0.wait();
+            }
+        }
+        let mut shell = prismattyc_process::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 30 & echo $!; wait"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let sh = shell.id();
+        let sleeper: u32 = line.trim().parse().expect("the shell names its child");
+        let _tree = Tree(shell, sleeper);
+        let owners = InspectedOwners::read(
+            &SystemLookup { root: Some(sh) },
+            [sh, sleeper].into_iter(),
+            || Some(vec![sh, sleeper]),
+            |_| Ok(()),
+        );
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let mut report = |pid, time, program| {
+            pane.apply(
+                check(&set_report(pid, time, program), TOKEN, time, |_| None),
+                &owners,
+            )
+        };
+        assert_eq!(report(sh, NOW, "outer"), Outcome::Recorded);
+        assert!(matches!(
+            report(sleeper, NOW + 1, "inner"),
+            Outcome::Ignored(_)
+        ));
+        assert_eq!(report(sh, NOW + 2, "outer2"), Outcome::Recorded);
+        assert_eq!(
+            pane.record().map(|record| record.argv.clone()),
+            Some(vec!["outer2".to_string()])
+        );
+    }
+
     #[test]
     fn reports_from_an_untrusted_pane_change_nothing_and_are_logged_once() {
         let lookup = FakeLookup::new(&[7]);
@@ -2032,6 +2144,7 @@ mod tests {
                 authority: Err(OTHER_USER),
                 uid: None,
                 owners: BTreeMap::new(),
+                descent: Default::default(),
             },
             tracked: None,
             reports: vec![],
@@ -2329,6 +2442,68 @@ mod tests {
         let clear = send(&["--clear", "--pid", "7"], NOW);
         assert_eq!(pane.receive(&clear, NOW, &lookup), Outcome::Cleared);
         assert!(pane.record().is_none());
+    }
+
+    #[test]
+    fn a_record_of_a_program_that_started_the_reporter_is_kept() {
+        let lookup = FakeLookup::new(&[7, 8, 9]);
+        lookup.child_of(8, 7);
+        lookup.child_of(9, 8);
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        assert_eq!(
+            pane.receive(&set_report(7, NOW, "tmux"), NOW, &lookup),
+            Outcome::Recorded
+        );
+        // 9 was started by 8, which 7 started: the outer record stays.
+        assert!(matches!(
+            pane.receive(&set_report(9, NOW + 1, "nvim"), NOW + 1, &lookup),
+            Outcome::Ignored(_)
+        ));
+        assert_eq!(pane.record().unwrap().argv, ["tmux"]);
+        // A report from a program that is not below the owner still replaces it.
+        let other = FakeLookup::new(&[7, 20]);
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        pane.receive(&set_report(7, NOW, "tmux"), NOW, &other);
+        assert_eq!(
+            pane.receive(&set_report(20, NOW + 1, "nvim"), NOW + 1, &other),
+            Outcome::Recorded
+        );
+        assert_eq!(pane.record().unwrap().argv, ["nvim"]);
+        // An ancestor reporting after its descendant takes the record.
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        pane.receive(&set_report(9, NOW, "nvim"), NOW, &lookup);
+        assert_eq!(
+            pane.receive(&set_report(7, NOW + 1, "tmux"), NOW + 1, &lookup),
+            Outcome::Recorded
+        );
+        assert_eq!(pane.record().unwrap().argv, ["tmux"]);
+    }
+
+    #[test]
+    fn the_token_and_record_survive_a_live_update_so_running_programs_still_report() {
+        let lookup = FakeLookup::new(&[7]);
+        let mut before = PaneResume::new(Some(TOKEN.into()), None);
+        before.receive(&set_report(7, NOW, "nvim"), NOW, &lookup);
+        let (token, record, times) = before.handoff_parts();
+        let mut after = PaneResume::from_handoff(token, record, times, None, false);
+        assert_eq!(after.record().unwrap().argv, ["nvim"]);
+        // A program that was running before the update reports with the token it
+        // was started with, and the new server accepts it.
+        assert_eq!(
+            after.receive(&set_report(7, NOW + 1, "nvim -S"), NOW + 1, &lookup),
+            Outcome::Recorded
+        );
+        // A report made with some other token is still refused.
+        let message = format!("pid=7:time={}:argv=bnZpbQ==", NOW + 2);
+        let other = format!(
+            "{message}:mac={}",
+            mac_hex(message.as_bytes(), "not-the-token")
+        )
+        .into_bytes();
+        assert!(matches!(
+            after.receive(&other, NOW + 2, &lookup),
+            Outcome::Ignored(_)
+        ));
     }
 
     #[test]

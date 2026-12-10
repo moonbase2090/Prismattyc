@@ -14,8 +14,9 @@ instead: the new pmux server takes over the pane, and nothing is resumed (see
 Resume runs when that hand-over cannot happen, and after a `pmux restart`
 without saved sessions or a login restore.
 
-The pmux server implements the OSC 7577 program resume protocol. It is on by
-default on Linux and macOS.
+The pmux server implements revision 0.6 of the OSC 7577 program resume
+protocol (Rex Program Resume Protocol, 2026-12-01). It is on by default on
+Linux and macOS.
 
 ## What a program does
 
@@ -49,7 +50,11 @@ for arg in "$@"; do
   argv="$argv${argv:+,}$(printf '%s' "$arg" | base64 | tr -d '\n')"
 done
 msg="pid=$$:time=$(date +%s):argv=$argv:cwd=$(pwd | tr -d '\n' | base64 | tr -d '\n')"
-mac=$(printf '%s:%s' "$msg" "$OSC7577_TOKEN" | shasum -a 256 | cut -c1-64)
+if command -v sha256sum >/dev/null 2>&1; then
+  mac=$(printf '%s:%s' "$msg" "$OSC7577_TOKEN" | sha256sum | cut -c1-64)
+else
+  mac=$(printf '%s:%s' "$msg" "$OSC7577_TOKEN" | shasum -a 256 | cut -c1-64)
+fi
 printf '\033]7577;%s:mac=%s\007' "$msg" "$mac" >/dev/tty
 unset OSC7577_TOKEN
 exec "$@"
@@ -139,20 +144,22 @@ these hold:
   otherwise `[mux] space_open_runs_commands` decides);
 - the reported command is the program its owner was last seen running. An
   absolute program path must be that same file. A bare name must be that
-  file's name, and the name must find that same file on the restored
-  shell's `PATH`, so another program of the same name earlier on `PATH`
-  cannot take its place;
+  file's name, and the name must find that same file on the `PATH` the
+  pane is started with (its saved spawn environment, or the server's own
+  `PATH` when it saved none), so another program of the same name earlier on
+  `PATH` cannot take its place;
 - that program's name is trusted (see below);
-- the record was made by the same user;
+- the record was made by the same user. A record reported as another user
+  is discarded, not kept;
 - the reported directory still exists;
 - the last resume of this record started and stayed up for ten seconds. A
   resume that failed, or crashed the server, is not tried again.
 
 Otherwise it falls back to what it restored before: the command it finds by
-inspecting the pane's processes. A record it skips is kept, logged with the
-reason, and shows the reason as `not_resumed` in the pane snapshot. A record
-whose command never matched its program says "reported command does not
-match the running program".
+inspecting the pane's processes. A record it skips (except one reported as
+another user) is kept, logged with the reason, and shows the reason as
+`not_resumed` in the pane snapshot. A record whose command never matched its
+program says "reported command does not match the running program".
 
 To resume, the server types `pmux resume-run ID` into the restored pane's
 shell, after the shell has read its startup files. That command fetches the
@@ -298,6 +305,36 @@ resume_trusted = ["nvim", "lazygit", "htop"]
 
 The list is read when the pmux server starts.
 
+## One record per pane
+
+A pane keeps one record. When a program reports while another program in the
+pane that started it (directly or through other programs) still has a record,
+the report is ignored: restoring the outer program brings the inner one back
+with it, so the ancestor's record wins. A report from a program that is not
+below the record's owner replaces it, and an ancestor that reports after its
+descendant takes the record.
+
+## When records are saved
+
+A record is part of the pane in the saved workspace, so it is written when
+the workspace is: within a second of a record being accepted or cleared,
+while workspace saving is on (start at login with restore workspace, or a
+supervised server). With workspace saving off, nothing is saved, as for the
+rest of the workspace. The file stays private to the user.
+
+## The token across a live update
+
+Revision 0.6 says a terminal issues a new token every time it starts. A live
+update (**Save and restart** that keeps programs running) is not a start of
+those programs: the pane's programs keep running with the token in their
+environment, and they cannot be given a new one. Rotating it would silently
+stop every running program from reporting until it was started again, with no
+gain, since every process in the pane already holds the token and the new
+server runs as the same user. pmux therefore keeps the pane's token and its
+record across a live update, and issues a fresh token to every pane it
+starts, including panes resumed after a restart. This is a deliberate
+exception to the revision, pinned by a test.
+
 ## Root, Windows and other systems
 
 - When the pmux server runs as root, it sets no tokens, takes no reports and
@@ -306,6 +343,9 @@ The list is read when the pmux server starts.
 - On Windows the pmux server does not set `OSC7577_TOKEN` and keeps restoring
   from its own process inspection. It cannot yet check a report's owner or
   start a resume without building command text for `cmd` or PowerShell.
+  Revision 0.6 adds absolute paths and command names for Windows; they are
+  not supported, because the resume would have to be handed to `cmd` or
+  PowerShell as text, which is what the handoff avoids on macOS and Linux.
 - Systems other than Linux, macOS and Windows behave like Windows.
 
 ## Limits

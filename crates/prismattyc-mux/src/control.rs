@@ -4968,6 +4968,13 @@ impl ControlPlane {
         Ok(ControlResponseData::ResumeDropped)
     }
 
+    /// See [`LiveRuntime::settle_resume_reports`].
+    pub(crate) fn settle_resume_reports(&mut self) {
+        if let Some(live) = self.live.as_mut() {
+            live.settle_resume_reports();
+        }
+    }
+
     pub(crate) fn saved_workspace(&self) -> anyhow::Result<crate::workspace::Workspace> {
         crate::workspace::Workspace::capture(self, self.domain.next_ids())
     }

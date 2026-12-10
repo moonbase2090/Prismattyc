@@ -779,6 +779,24 @@ impl Emulator {
     /// Side-channel replies (e.g. CPR for `CSI 6 n`) accumulate in
     /// [`Self::pending_replies`] for the host to forward to the child PTY.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<CollectedApc> {
+        self.feed_inner(bytes, None)
+    }
+
+    /// Deliver complete resume reports directly to a receiver that can authenticate
+    /// them before admitting them to its bounded queue.
+    pub fn feed_with_resume_handler(
+        &mut self,
+        bytes: &[u8],
+        handler: &mut dyn FnMut(Vec<u8>),
+    ) -> Vec<CollectedApc> {
+        self.feed_inner(bytes, Some(handler))
+    }
+
+    fn feed_inner(
+        &mut self,
+        bytes: &[u8],
+        mut handler: Option<&mut dyn FnMut(Vec<u8>)>,
+    ) -> Vec<CollectedApc> {
         let cursor_before = self.screen.cursor();
         self.screen.begin_deferred_cursor_damage();
         let graphics_events = self.graphics_apc.push_with_offsets(bytes);
@@ -799,7 +817,7 @@ impl Emulator {
         for event in &graphics_events {
             let alt_before = self.screen.alt_active();
             let clears_before = self.screen.full_clears();
-            self.advance_parser(&bytes[offset..event.end]);
+            self.advance_parser(&bytes[offset..event.end], &mut handler);
             self.clear_graphics_if_screen_changed(alt_before, clears_before);
             if !graphics::GraphicsState::is_query(&event.apc) {
                 self.graphics
@@ -809,7 +827,7 @@ impl Emulator {
         }
         let alt_before = self.screen.alt_active();
         let clears_before = self.screen.full_clears();
-        self.advance_parser(&bytes[offset..]);
+        self.advance_parser(&bytes[offset..], &mut handler);
         self.clear_graphics_if_screen_changed(alt_before, clears_before);
         self.screen.end_deferred_cursor_damage(cursor_before);
         events
@@ -821,7 +839,7 @@ impl Emulator {
         }
     }
 
-    fn advance_parser(&mut self, bytes: &[u8]) {
+    fn advance_parser(&mut self, bytes: &[u8], handler: &mut Option<&mut dyn FnMut(Vec<u8>)>) {
         let Self {
             parser,
             screen,
@@ -848,6 +866,7 @@ impl Emulator {
         } = self;
         parser.advance(
             &mut ScreenPerformer {
+                resume_handler: handler,
                 screen,
                 bracketed_paste,
                 cursor_visible,
@@ -895,7 +914,8 @@ fn validate_keyboard_state(state: &KeyboardModeStateV1) -> Result<(), StateError
     Ok(())
 }
 
-struct ScreenPerformer<'a> {
+struct ScreenPerformer<'a, 'handler> {
+    resume_handler: &'a mut Option<&'handler mut dyn FnMut(Vec<u8>)>,
     screen: &'a mut Screen,
     bracketed_paste: &'a mut bool,
     cursor_visible: &'a mut bool,
@@ -918,7 +938,7 @@ struct ScreenPerformer<'a> {
     cell_height_px: u32,
 }
 
-impl ScreenPerformer<'_> {
+impl ScreenPerformer<'_, '_> {
     fn keyboard_mut(&mut self) -> &mut KeyboardModeStack {
         if self.screen.alt_active() {
             self.keyboard_alt
@@ -928,7 +948,7 @@ impl ScreenPerformer<'_> {
     }
 }
 
-impl Perform for ScreenPerformer<'_> {
+impl Perform for ScreenPerformer<'_, '_> {
     fn print(&mut self, character: char) {
         self.screen.put_char(character);
     }
@@ -5027,15 +5047,62 @@ mod tests {
     }
 
     #[test]
-    fn osc7577_keeps_only_the_newest_reports_between_takes() {
+    fn osc7577_chunking_preserves_complete_reports_and_both_size_boundaries() {
+        let mut seed = 7577u32;
+        let widths: [usize; 48] = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 16) % 97 + 1) as usize
+        });
+        for terminator in [&b"\x07"[..], &b"\x1b\\"[..]] {
+            for length in [2048, 2049] {
+                let body = vec![b'x'; length - 7 - terminator.len()];
+                let packet = [&b"\x1b]7577;"[..], body.as_slice(), terminator].concat();
+                for pattern in [&[1usize][..], &widths[..], &[2048, 1][..], &[2049][..]] {
+                    let mut em = Emulator::new(10, 2, 0);
+                    let mut offset = 0;
+                    for &width in pattern.iter().cycle() {
+                        let end = (offset + width).min(packet.len());
+                        em.feed(&packet[offset..end]);
+                        offset = end;
+                        if end == packet.len() {
+                            break;
+                        }
+                    }
+                    let reports = em.take_resume_reports();
+                    if length == 2048 {
+                        assert_eq!(reports.as_slice(), std::slice::from_ref(&body));
+                    } else {
+                        assert!(reports.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn osc7577_keeps_the_first_raw_reports_between_takes() {
         let mut emulator = Emulator::new(40, 2, 10);
         for index in 0..12 {
             emulator.feed(format!("\x1b]7577;n={index}\x07").as_bytes());
         }
         let taken = emulator.take_resume_reports();
         assert_eq!(taken.len(), 8);
-        assert_eq!(taken[0], b"n=4");
-        assert_eq!(taken[7], b"n=11");
+        assert_eq!(taken[0], b"n=0");
+        assert_eq!(taken[7], b"n=7");
+    }
+
+    #[test]
+    fn osc7577_junk_cannot_crowd_out_a_well_formed_signed_report() {
+        let mut emulator = Emulator::new(40, 2, 10);
+        for _ in 0..100 {
+            emulator.feed(b"\x1b]7577;junk\x07");
+        }
+        let valid = b"pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93";
+        emulator.feed(&[b"\x1b]7577;".as_slice(), valid, b"\x07"].concat());
+
+        let reports = emulator.take_resume_reports();
+        assert_eq!(reports.len(), 8);
+        assert_eq!(reports.last().map(Vec::as_slice), Some(valid.as_slice()));
     }
 
     #[test]

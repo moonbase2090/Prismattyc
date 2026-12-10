@@ -135,10 +135,28 @@ pub const INTRO_MS: u64 = 1100;
 pub const REFLECT_MS: u64 = 1400;
 /// Rest between passes ("pause a few seconds").
 pub const HOLD_MS: u64 = 2600;
-/// Frame period the front-ends tick at while something sweeps (~30 fps).
-pub const FRAME_MS: u64 = 33;
-/// Frame period during a hold: only the flare twinkle moves.
-pub const HOLD_FRAME_MS: u64 = 80;
+/// Frame period the front-ends tick at, in microseconds (60 fps). Frames sit
+/// on absolute slots `shown_at + n * FRAME_US`, so a late wake never moves a
+/// later frame.
+pub const FRAME_US: u64 = 16_667;
+/// Frame period in whole milliseconds, rounded (~60 fps), for callers that
+/// only count milliseconds.
+pub const FRAME_MS: u64 = 17;
+/// Frame period during a hold. The flare twinkle moves there too, so a hold
+/// runs at the same rate as a sweep.
+pub const HOLD_FRAME_MS: u64 = FRAME_MS;
+
+/// The frame slot `elapsed_us` microseconds after the splash appeared.
+#[must_use]
+pub const fn frame_slot(elapsed_us: u64) -> u64 {
+    elapsed_us / FRAME_US
+}
+
+/// Microseconds after the splash appeared at which `slot` begins.
+#[must_use]
+pub const fn slot_start_us(slot: u64) -> u64 {
+    slot.saturating_mul(FRAME_US)
+}
 /// Blank columns left of the art: room for the top-left flare's streak and
 /// rays. Front-ends indent the text lines below the art by the same amount
 /// so they stay aligned with the first letter. Equal to [`ART_MARGIN`] so
@@ -644,6 +662,16 @@ mod tests {
             );
         }
         assert!(in_hold(SETTLED_MS));
+    }
+
+    #[test]
+    fn frame_slots_are_absolute_sixty_per_second() {
+        assert_eq!(frame_slot(0), 0);
+        assert_eq!(frame_slot(FRAME_US - 1), 0);
+        assert_eq!(frame_slot(FRAME_US), 1);
+        assert_eq!(slot_start_us(60), 1_000_020);
+        assert_eq!(frame_slot(slot_start_us(12_345)), 12_345);
+        assert_eq!(slot_start_us(u64::MAX), u64::MAX);
     }
 
     #[test]

@@ -486,6 +486,7 @@ mod tests {
                 | Action::SpaceRailPrev
                 | Action::SaveSpace
                 | Action::OpenConfig
+                | Action::FullSettings
                 | Action::PaletteFilterNext
                 | Action::PaletteFilterPrev
                 | Action::Walkthrough
@@ -606,6 +607,22 @@ mod tests {
         assert!(map.chords(action).is_empty());
         assert_eq!(action.group(), ActionGroup::ViewEdit);
         assert!(action.describe().contains("hidden"));
+    }
+
+    #[test]
+    fn chrome_layout_is_in_layout_and_full_settings_is_in_settings() {
+        let map = KeyMap::from_config_with_platform(None, false, false).unwrap();
+        assert_eq!(Action::ChromeLayout.group(), ActionGroup::Layout);
+        assert!(Action::ChromeLayout
+            .describe()
+            .contains("layout: bars | sidebar"));
+        assert_eq!(Action::FullSettings.name(), "full_settings");
+        assert_eq!(
+            Action::from_name("full_settings"),
+            Some(Action::FullSettings)
+        );
+        assert!(map.chords(Action::FullSettings).is_empty());
+        assert_eq!(Action::FullSettings.group(), ActionGroup::Settings);
     }
 
     #[test]
@@ -1036,14 +1053,18 @@ mod tests {
     #[test]
     fn macos_settings_binding_respects_overrides_and_unbinding() {
         let mac = KeyMap::from_config_with_platform(None, false, true).unwrap();
-        assert_eq!(mac.spellings(Action::OpenConfig), vec!["super+,"]);
-        let custom =
-            KeyMap::from_config_with_platform(Some(&one("open_config", "ctrl+alt+,")), false, true)
-                .unwrap();
-        assert_eq!(custom.spellings(Action::OpenConfig), vec!["ctrl+alt+,"]);
-        let keys = BTreeMap::from([("open_config".into(), KeysValue::Many(vec![]))]);
+        assert_eq!(mac.spellings(Action::FullSettings), vec!["super+,"]);
+        assert!(mac.chords(Action::OpenConfig).is_empty());
+        let custom = KeyMap::from_config_with_platform(
+            Some(&one("full_settings", "ctrl+alt+,")),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(custom.spellings(Action::FullSettings), vec!["ctrl+alt+,"]);
+        let keys = BTreeMap::from([("full_settings".into(), KeysValue::Many(vec![]))]);
         let unbound = KeyMap::from_config_with_platform(Some(&keys), false, true).unwrap();
-        assert!(unbound.chords(Action::OpenConfig).is_empty());
+        assert!(unbound.chords(Action::FullSettings).is_empty());
     }
 
     #[test]

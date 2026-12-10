@@ -284,11 +284,8 @@ def run_case(args,desktop,style):
             assert pane_lines()==before_text,'Settings input reached the PTY'
             result.update(status='PASS',sessions='preserved',graph_styles='block-ascii-braille-saved-and-reset')
             return result
-        key(97,(1<<18)|(1<<19)) # F6 opens legacy settings.
-        key(115) # Home.
-        if style=='graphite':key(125);key(125) # Skip layout choices.
-        key(36)
-        wait(lambda:saved().get('settings_panel') is True,'full settings enable');capture('enabled',True)
+        key(97,(1<<18)|(1<<19)) # F6 opens Full Settings by default.
+        capture('enabled',True)
         key(125);key(125) # Enter Appearance settings and select tab_strip.
         key(36)
         wait(lambda:saved().get('tab_strip')=='always','Enter cycles and persists a finite choice')
@@ -321,9 +318,8 @@ def run_case(args,desktop,style):
             wait(lambda:('font '+label+' (') in (root/'host.log').read_text(),'actual primary font load')
             key(53);key(53);time.sleep(1);capture(identity.split(':')[1],False)
         graph_styles()
-        key(97,(1<<18)|(1<<19));key(125);key(36) # Appearance, first setting, exact bool editor.
-        press_row(': Reset / inherit ')
-        wait(lambda:'settings_panel' not in saved(),'gate reset')
+        key(97,(1<<18)|(1<<19));key(125);key(36) # Appearance, first setting (settings_panel), toggles false -> compact fallback.
+        wait(lambda:saved().get('settings_panel') is False,'compact fallback opt-out')
         capture('legacy-restored',True)
         result.update(status='PASS',sessions='preserved',choice_cycle='enter-arrow-directions-shift-enter-reset',font_px='saved-and-reset',fonts='selected-through-native-accessibility',graph_styles='block-ascii-braille-saved-and-reset',gate='enabled-and-reset')
     except Exception as error:

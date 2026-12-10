@@ -141,7 +141,7 @@ spaces_e2e() {
   return "$status"
 }
 
-# PT-295: double-click [show me] on a walkthrough caption. Same X11 test
+# Double-click [show me] on a walkthrough caption. Same X11 test
 # image as spaces-e2e. No --privileged.
 walkthrough_caption_e2e() {
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -170,9 +170,9 @@ walkthrough_caption_e2e() {
     "$cid" bash /home/tester/walkthrough-caption-e2e.sh
 }
 
-# PT-290: same prismattyc-native-tests image, weston headless. Sway ignored
+# Same prismattyc-native-tests image, weston headless. Sway ignored
 # WAYLAND_DISPLAY and created wayland-1. Weston --socket=pt290-wayland
-# is the unique name. No --privileged (PT-278). No extra caps.
+# is the unique name. No --privileged. No extra caps.
 spaces_e2e_wayland() {
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "ERROR: image $IMAGE is missing. Run: $0 build" >&2

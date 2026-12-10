@@ -57,6 +57,11 @@ of only a generic failure.
 | Linux | A systemd user unit with the same name and a `.service` extension | Enabled for `default.target`, restart on failure after 10 seconds. Requires a user service manager. |
 | Windows | Per-user Startup shortcut with the same name and a `.lnk` extension | Starts the supervisor at login. The supervisor restarts a crashed daemon. |
 
+The generated macOS LaunchAgent and Linux user unit set the open-file limit
+to 8192, or to the hard limit when that is lower. The next `pmux login sync`,
+including the one the host runs at startup, rewrites an existing registration.
+No prompt is shown.
+
 Each registration runs the installed `pmux login run` supervisor without a
 host window. The supervisor adopts an existing daemon or starts one, and
 handles crashes as described under [Crash supervision](#crash-supervision).

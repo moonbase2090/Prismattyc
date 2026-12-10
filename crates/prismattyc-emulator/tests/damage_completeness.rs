@@ -1,5 +1,5 @@
-//! Damage completeness (PT-242): incremental repaint from damage matches
-//! a full snapshot. PT-243 trusts this so it never leaves stale pixels.
+//! Damage completeness: incremental repaint from damage matches
+//! a full snapshot. The partial raster trusts this so it never leaves stale pixels.
 
 use prismattyc_core::Screen;
 use prismattyc_emulator::Emulator;

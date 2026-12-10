@@ -1,4 +1,4 @@
-//! Registered windowed host next to the mux socket (PT-65).
+//! Registered windowed host next to the mux socket.
 //!
 //! The host writes `{stem}.host.pid` at start and removes it on exit.
 //! Alive means `kill(pid, 0)` succeeds. A second host does not overwrite a
@@ -115,7 +115,7 @@ pub fn touch_host_ack(path: &Path) -> std::io::Result<()> {
 /// `PRISMATTYC_HOST=1` on a pane spawned by the windowed host.
 ///
 /// `true`/`false` replacements are follow-up coverage
-/// (PT-306 mux scrollbar/seat-route). Callers still pass the
+/// (mux scrollbar and seat route). Callers still pass the
 /// value into `should_host_route_seat`, which stays mutatable.
 #[must_use]
 #[mutants::skip]
@@ -126,7 +126,7 @@ pub fn host_pane_nested() -> bool {
     )
 }
 
-/// `PRISMATTYC_ATTACH_PTY=1` keeps the pre-PT-111 nested attach child.
+/// `PRISMATTYC_ATTACH_PTY=1` keeps the older nested attach child.
 #[must_use]
 pub fn attach_pty_fallback() -> bool {
     matches!(
@@ -136,7 +136,7 @@ pub fn attach_pty_fallback() -> bool {
 }
 
 /// True when an interactive seat attach under the host must write the
-/// attach-tabs cache instead of nesting `pmux-attach` (PT-306).
+/// attach-tabs cache instead of nesting `pmux-attach`.
 #[must_use]
 pub fn should_host_route_seat(under_host: bool, pty_fallback: bool, dump_or_write: bool) -> bool {
     under_host && !pty_fallback && !dump_or_write

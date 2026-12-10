@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PR cargo-mutants gate (PT-225).
+"""PR cargo-mutants gate.
 
 Caught rate is caught / (caught + missed + timeout). Unviable mutants
 are excluded. The gate fails when that rate is below --min-caught
@@ -210,7 +210,7 @@ def log_reports_no_mutants(text: str) -> bool:
 def missing_outcomes_disposition(mutants_status: int, no_mutants: bool) -> str:
     """What to do when cargo-mutants did not write outcomes.json.
 
-    skip: exit 0 and the log said there was nothing to mutate (PT-266).
+    skip: exit 0 and the log said there was nothing to mutate.
     oom: exit 137.
     error: any other missing-file case, including exit 0 without that log line.
     """
@@ -229,7 +229,7 @@ def read_oom_kill(path: Path) -> int | None:
     """Return the cgroup `oom_kill` counter, or None if the file is absent.
 
     A present file with no `oom_kill` field is an error: do not treat that
-    as zero (PT-261).
+    as zero.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -710,7 +710,7 @@ def main(argv: list[str] | None = None) -> int:
         if ok:
             print(summary)
             return 0
-        print(f"error: {summary} (PT-305)", file=sys.stderr)
+        print(f"error: {summary}", file=sys.stderr)
         return 1
 
     if args.check_tmpdir:
@@ -728,7 +728,7 @@ def main(argv: list[str] | None = None) -> int:
             mounts_text=mounts_text,
         )
         if reason:
-            print(f"error: {reason} (PT-305)", file=sys.stderr)
+            print(f"error: {reason}", file=sys.stderr)
             return 1
         shown = args.fstype
         if shown is None and path.strip():

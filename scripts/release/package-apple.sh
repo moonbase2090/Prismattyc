@@ -103,11 +103,12 @@ for name in prismattyc-host pmux pmuxd pmux-attach pmux-mcp prismattyc pmux-acti
 import subprocess
 import sys
 
+from launch_timeout import launch_timeout
 from release_version import reports_release_version
 
 binary, version = sys.argv[1:]
 output = subprocess.run(
-    [binary, "--version"], capture_output=True, text=True, timeout=10, check=True
+    [binary, "--version"], capture_output=True, text=True, timeout=launch_timeout(binary), check=True
 ).stdout
 if not reports_release_version(output, version):
     raise SystemExit(f"{binary} reports a version that does not match {version}")

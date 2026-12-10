@@ -1,4 +1,4 @@
-//! Per-pane event log (PT-76) and SubscribePane catch-up (PT-77).
+//! Per-pane event log and SubscribePane catch-up.
 //!
 //! Sequence numbers are monotonic and never reused. The ring is bounded by
 //! payload bytes (default 4 MiB), not event count.
@@ -135,7 +135,7 @@ pub enum PaneEvent {
     MailDepth {
         depth: u32,
     },
-    /// Who owns the window size (PT-202). Independent of Resize.
+    /// Who owns the window size. Independent of Resize.
     SizeOwnerChanged {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<crate::remote_size::SizeOwner>,
@@ -207,12 +207,12 @@ impl PaneEvent {
         }
     }
 
-    /// Map a pane event to the approved PT-268 behavior policy.
+    /// Map a pane event to the approved behavior policy.
     pub fn frame_policy(&self) -> PaneFramePolicy {
         self.frame_kind().policy()
     }
 
-    fn byte_len(&self) -> usize {
+    pub(crate) fn byte_len(&self) -> usize {
         // 8-byte seq + 1-byte tag, counted with the payload.
         PANE_FRAME_OVERHEAD
             + match self {

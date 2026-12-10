@@ -1856,11 +1856,13 @@ fn first_watched_match(
 /// the new server. When that cannot happen it stops nothing and says so,
 /// and the app asks before stopping them another way.
 /// A live-only restart against a server whose installed release takes the
-/// hand-over and then runs `then` in place of the new server. Returns the
-/// restart's report and whether the process that took the hand-over still
-/// runs and holds the lock.
+/// hand-over and then runs `then` in place of the new server. `standby` is
+/// whether the old server keeps the panes in a standby, as this release
+/// does; without one it hands over as a release from before the standby.
+/// Returns the restart's report and whether the process that took the
+/// hand-over still runs and holds the lock.
 #[cfg(unix)]
-fn live_only_after_a_lost_hand_over(kind: &str, then: &str) -> (String, bool) {
+fn live_only_after_a_lost_hand_over(kind: &str, then: &str, standby: bool) -> (String, bool) {
     let root = temp_root(kind);
     let current = root.join("data/prismattyc/updates/current");
     std::fs::create_dir_all(&current).unwrap();
@@ -1879,7 +1881,12 @@ fn live_only_after_a_lost_hand_over(kind: &str, then: &str) -> (String, bool) {
     )
     .unwrap();
     let socket = socket_path(&root);
-    let mut server = start_server(&socket, &root);
+    let faults: &[(&str, &str)] = if standby {
+        &[]
+    } else {
+        &[(prismattyc_mux::update_fault::VAR, "no-standby")]
+    };
+    let mut server = start_server_with_env(&socket, &root, faults);
     let pmux = |args: &[&str]| pmux(&socket, &root, &[], args);
     // A program that never changes the session's configuration, so the
     // consent check right before the restart sees what was saved. A login
@@ -1924,7 +1931,7 @@ fn live_only_after_a_lost_hand_over(kind: &str, then: &str) -> (String, bool) {
 fn a_live_only_restart_leaves_a_server_whose_hand_over_never_finishes() {
     // Hangs in place: the same process, holding the lock and the panes.
     let (restarted, holding) =
-        live_only_after_a_lost_hand_over("live-only-lost", "exec tail -f /dev/null");
+        live_only_after_a_lost_hand_over("live-only-lost", "exec tail -f /dev/null", false);
     assert!(
         restarted.contains(r#""live_only":true"#) && restarted.contains(r#""status":"deferred""#),
         "{restarted}"
@@ -1946,7 +1953,7 @@ fn a_live_only_restart_leaves_a_server_whose_hand_over_never_finishes() {
 #[cfg(unix)]
 #[test]
 fn a_live_only_restart_stops_and_starts_nothing_after_any_lost_hand_over() {
-    let (restarted, holding) = live_only_after_a_lost_hand_over("live-only-gone", "exit 1");
+    let (restarted, holding) = live_only_after_a_lost_hand_over("live-only-gone", "exit 1", false);
     assert!(!holding, "the stand-in exited");
     assert!(
         restarted.contains(r#""live_only":true"#) && restarted.contains(r#""status":"deferred""#),
@@ -1954,6 +1961,29 @@ fn a_live_only_restart_stops_and_starts_nothing_after_any_lost_hand_over() {
     );
     assert!(
         !restarted.contains(r#""status":"restarted""#)
+            && !restarted.contains("Stopping the old daemon"),
+        "{restarted}"
+    );
+}
+
+/// With a standby, the hand-over is not lost: the new server that failed is
+/// rolled back, the previous release runs the same sessions, and the
+/// live-only restart still stops and starts nothing.
+#[cfg(unix)]
+#[test]
+fn a_live_only_restart_reports_a_rolled_back_trial_and_stops_nothing() {
+    let (restarted, _) = live_only_after_a_lost_hand_over("live-only-rolled-back", "exit 1", true);
+    assert!(
+        restarted.contains(r#""status":"rolled_back""#),
+        "{restarted}"
+    );
+    assert!(
+        restarted.contains(r#""status":"kept""#) && restarted.contains(r#""kept":["#),
+        "{restarted}"
+    );
+    assert!(
+        !restarted.contains(r#""status":"restarted""#)
+            && !restarted.contains(r#""status":"restored""#)
             && !restarted.contains("Stopping the old daemon"),
         "{restarted}"
     );

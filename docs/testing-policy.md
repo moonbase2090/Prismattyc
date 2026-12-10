@@ -28,7 +28,7 @@ not `/tmp`, otherwise
 Do not use `/tmp/prismattyc-la`. Docker creates that bind as
 `root:root` mode 755, and the runner uid cannot write `owner`.
 Acquire creates the lock dir mode 1777 when it can. If the dir is
-not writable, acquire fails with a PT-305 message. It does not raise
+not writable, acquire fails with a message that names the lock. It does not raise
 a raw `PermissionError`.
 Only the process that received the owner token may release the lock.
 A second process in the same job, or another job on the same host,
@@ -47,6 +47,7 @@ Unit tests use a temp lock dir and do not append tokens to
 | Box e2e Wayland | `spaces-e2e-wayland` | `tests/native/spaces-e2e-wayland.sh`; weston headless `--socket=pt290-wayland`; native `wl_shm` ARGB8888 |
 | Render bench | `render-bench` | `tests/native/render-bench.sh` in the native test container; per-frame cells max/mean; archive under `build/render-bench/<version>` |
 | Test rules | `check` | `scripts/check-test-rules.py`: fixed sleeps in test code stay at or below the pinned per-file counts; no nextest retries; nextest kill timeouts only go down |
+| Busy-server I/O | `check` | `scripts/check-busy-io.py`: on the update path and in the CLI client, a match on `WouldBlock` also matches `TimedOut` and the other way round and handles `Interrupted`, a busy error is never matched by its number (`EAGAIN` and the like), and the app's update files are included; an exception says why with a `busy-io:` comment |
 CRAP and mutation are not merge gates. A new test must be able to fail:
 break the code it covers and watch it go red, and say so in the PR. The
 proof in the PR (commands run and their output, or a screenshot from a
@@ -93,6 +94,26 @@ has not changed. Test the new diff and the affected integration paths.
 Do not repeat the complete workspace suite solely because documentation,
 version stamps, or gate thresholds changed. Repeat a broader suite when a
 new failure or a shared-code change justifies it.
+
+## Verify OSC handling
+
+Run the emulator tests and the interactive attach conformance test.
+
+```sh
+cargo test -p prismattyc-emulator --locked osc
+cargo test -p prismattyc-mux --locked --test interactive_attach osc_conformance
+```
+
+The attach test starts a private daemon and writes byte sequences through a real
+child PTY. It checks the daemon's pane state, the attached client's
+notification, and the restored screen and notification after reattach.
+Use `write_osc_fixture` in `interactive_attach.rs` to add cases.
+
+For a live capture, run `scripts/osc-demo.sh` in a disposable pane with a
+second client attached. Pass an OSC number to observe one sequence at a time.
+For example, run `scripts/osc-demo.sh 99` to see an attention notification.
+The OSC 7 sample reports `/tmp` as the pane's working directory. The OSC 7577
+sample contains an unsigned report that the daemon rejects.
 
 ## Run Local Actions in stages
 
@@ -216,17 +237,17 @@ A failed or timed-out baseline must fail the gate. Choose a suite timeout from
 an observed baseline; the duration of the focused window test does not measure
 the full host suite.
 
-## Present backends (PT-290)
+## Present backends
 
 The owner runs KDE Wayland (KWin). The native test container has two e2e jobs on one
 image:
 
 | Job | Present path | What it proves | What it does not prove |
 | --- | --- | --- | --- |
-| `spaces-e2e` | X11 softbuffer via Xvfb + Openbox | X11 layout, xdotool steps, PT-243 partial raster | Native `wl_shm` |
-| `walkthrough-caption-e2e` | X11 softbuffer via Xvfb + Openbox | Double-click `[show me]` advances the caption by one step and does not skip (PT-295 / PT-297) | Native `wl_shm` |
+| `spaces-e2e` | X11 softbuffer via Xvfb + Openbox | X11 layout, xdotool steps, partial raster | Native `wl_shm` |
+| `walkthrough-caption-e2e` | X11 softbuffer via Xvfb + Openbox | Double-click `[show me]` advances the caption by one step and does not skip | Native `wl_shm` |
 | `spaces-e2e-wayland` run 1 | weston headless `--socket=pt290-wayland`, `window_opacity = 0.95`, host `wl_shm` ARGB8888 | `wl_shm`, buffer rotation, and our damage handling against a conforming compositor | KWin buffer-release timing |
-| `spaces-e2e-wayland` run 2 | same weston socket, `window_opacity = 1.0`, `window_blur = false`, host softbuffer | Opaque native Wayland does not take `wl_shm`; splash pixels are gone across two presents after dismiss and type (PT-294) | KWin buffer-release timing |
+| `spaces-e2e-wayland` run 2 | same weston socket, `window_opacity = 1.0`, `window_blur = false`, host softbuffer | Opaque native Wayland does not take `wl_shm`; splash pixels are gone across two presents after dismiss and type | KWin buffer-release timing |
 
 Do not treat the Wayland job as owner-KWin equivalence. Buffer-release
 timing and how long a compositor holds a buffer are what buffer-age
@@ -234,7 +255,7 @@ code depends on. A KWin-specific difference is the class that job
 cannot catch. The owner machine is the final check for that class.
 
 The job uses weston headless `--socket=pt290-wayland`. That is the
-socket this job creates. No `--privileged` (PT-278).
+socket this job creates. No `--privileged`.
 
 ### Env contracts
 
@@ -279,7 +300,7 @@ present1 and present2 are distinct presents. Splash signature pixels are SPECTRU
 so the job sets `PRISMATTYC_E2E_DISMISS_SPLASH_MS` (off by default).
 After N ms the host feeds one Enter through `dispatch_splash_key`,
 the same function `WindowEvent::KeyboardInput` uses, which calls
-`splash::key_action`. Typed text goes through `pmux send` (PT-126)
+`splash::key_action`. Typed text goes through `pmux send`
 into the real session PTY. X11 `spaces-e2e` still uses xdotool. Do
 not wait on grim or weston-screenshooter. Do not skip.
 

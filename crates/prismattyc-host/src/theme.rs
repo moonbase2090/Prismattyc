@@ -23,15 +23,15 @@ pub struct Theme {
     pub default_bg: Rgb,
     pub chrome_fg: Rgb,
     pub chrome_bg: Rgb,
-    /// Active tab-chip fill (PT-95). Derived from `chrome_bg` unless the
+    /// Active tab-chip fill. Derived from `chrome_bg` unless the
     /// theme file sets `tab_active_bg`.
     pub tab_active_bg: Rgb,
     /// `tab_active_bg` came from the theme file. Otherwise the host paints
-    /// the active chip as a variation of the focus colour (PT-136).
+    /// the active chip as a variation of the focus colour.
     pub tab_active_bg_explicit: bool,
     /// Frame ground painted behind every pane when no `background_image` is
     /// set. Pane opacity blends the cell background toward this colour, so it
-    /// must differ from `default_bg` or opacity is a no-op (PT-98).
+    /// must differ from `default_bg` or opacity is a no-op.
     pub pane_backdrop: Rgb,
     pub pane_border: Rgb,
     pub overlay_bg: Rgb,
@@ -504,7 +504,7 @@ fn min_channel_delta(a: Rgb, b: Rgb) -> u8 {
 ///
 /// Channels darker than the required step move *up* instead of down: a
 /// near-black `default_bg` cannot be darkened far enough, and clamping at 0
-/// would hand back the theme background itself — the PT-98 no-op.
+/// would hand back the theme background itself — the no-op.
 fn shade(rgb: Rgb, percent: u32) -> Rgb {
     let step = |channel: u8| {
         let scaled = (u32::from(channel) * percent) / 100;
@@ -563,7 +563,7 @@ pub fn derived_tab_active_bg(variant: ThemeVariant, chrome_bg: Rgb, chrome_fg: R
     out
 }
 
-/// Immediate hover colour composed over `base` (PT-96).
+/// Immediate hover colour composed over `base`.
 ///
 /// Dark themes use the configured blend toward `chrome_fg`. Light themes use
 /// 80% of it, which gives the specified 8% darkening at the default 0.10.
@@ -607,7 +607,7 @@ pub fn derived_pane_backdrop(variant: ThemeVariant, default_bg: Rgb) -> Rgb {
     }
 }
 
-/// `[theme_overrides]` in `config.toml` (PT-207): recolour keys of the named
+/// `[theme_overrides]` in `config.toml`: recolour keys of the named
 /// theme without copying a whole theme file. Every key is optional and takes
 /// `#RRGGBB`. `ansi` must list all 16 colours.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -633,7 +633,7 @@ pub struct ThemeOverrides {
     pub ansi: Option<Vec<String>>,
 }
 
-/// Apply `[theme_overrides]` on top of a loaded theme (PT-207). A bad value
+/// Apply `[theme_overrides]` on top of a loaded theme. A bad value
 /// rejects the config the same way a bad theme file does, so the running
 /// host keeps its last good palette.
 pub fn apply_overrides(theme: &mut Theme, overrides: &ThemeOverrides) -> Result<()> {
@@ -878,7 +878,7 @@ mod tests {
 
     /// A near-black `default_bg` cannot be darkened by
     /// [`MIN_BACKDROP_DELTA`], so the ground goes lighter instead of
-    /// collapsing onto the theme background (which is the PT-98 no-op).
+    /// collapsing onto the theme background (which is the no-op).
     #[test]
     fn pane_backdrop_lightens_when_default_bg_is_too_dark_to_darken() {
         for default_bg in [[0x00, 0x00, 0x00], [0x04, 0x06, 0x02], [0x07, 0x07, 0x07]] {

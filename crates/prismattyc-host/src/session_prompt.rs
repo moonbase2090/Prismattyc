@@ -605,7 +605,7 @@ pub(super) fn dispatch_resolved(
     match overlay {
         Some("paste") => {
             if host.clipboard.is_none() {
-                host.clipboard = arboard::Clipboard::new().ok();
+                host.clipboard = crate::clipboard_open::open().ok();
             }
             if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
                 let prompt = host.session_prompt.as_mut().unwrap();

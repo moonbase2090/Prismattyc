@@ -1,4 +1,4 @@
-//! Spaces rail (PT-91): the saved spaces (`spaces/*.json`) as fixed-width
+//! Spaces rail: the saved spaces (`spaces/*.json`) as fixed-width
 //! chips on one edge of the window, the space counterpart of the tab strip.
 //!
 //! The rail is a view over the spaces directory. It never owns a Session:
@@ -76,7 +76,7 @@ pub fn rail_thickness_px(side: RailSide, cell_w: usize, cell_h: usize, chip_cols
 /// Minimum inset of chip text from the chip's edge, shared with the tab strip.
 pub const RAIL_LABEL_INSET: usize = crate::raster::TAB_LABEL_INSET;
 
-/// Widest chip when `space_rail_chip_cols = 0` (PT-123).
+/// Widest chip when `space_rail_chip_cols = 0`.
 pub const DEFAULT_CHIP_CAP: usize = 28;
 /// Narrowest chip: room for a few glyphs plus the close cell.
 pub const MIN_CHIP_COLS: usize = 6;
@@ -177,7 +177,7 @@ impl RailDestinationView {
 }
 
 /// Pixel box of the rail and the chip grid inside it. Chips are sized to
-/// their labels (PT-123): `chip_px[i]` is chip `i`'s width on a horizontal
+/// their labels: `chip_px[i]` is chip `i`'s width on a horizontal
 /// rail; a side rail is one column, every chip the rail's width.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RailLayout {
@@ -1165,7 +1165,7 @@ impl SpaceRail {
     /// The host does not know its space (launched by `pmux attach --all`,
     /// or the cache was written by an older `pmux`). When exactly one saved
     /// space has the same tabs — the same session names grouped the same
-    /// way, order-free — that space is current (PT-123). Returns whether
+    /// way, order-free — that space is current. Returns whether
     /// `current` changed.
     pub fn infer_current(&mut self, live_tabs: &[Vec<String>]) -> bool {
         if self.current_index().is_some() || live_tabs.is_empty() {
@@ -1545,7 +1545,7 @@ impl SpaceRail {
             })
             .collect();
         // The `+` stays a compact glyph; its name editor is a modal dialog
-        // painted by the host (PT-123), so the chip only shows focus.
+        // painted by the host, so the chip only shows focus.
         let new_edit = self.edit.as_ref().filter(|edit| edit.target.is_none());
         views.push(RailChipView {
             label: "+".to_string(),
@@ -2205,6 +2205,7 @@ mod tests {
             cols: 80,
             rows: 24,
             root: prismattyc_mux::SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
@@ -2344,6 +2345,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     root: prismattyc_mux::SavedNode::Leaf {
+                        label: None,
                         cwd: None,
                         program: None,
                         command: None,

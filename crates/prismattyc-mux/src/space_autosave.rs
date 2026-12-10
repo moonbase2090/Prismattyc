@@ -26,7 +26,9 @@ const TICK: Duration = Duration::from_millis(500);
 
 fn shape(node: &SavedNode) -> serde_json::Value {
     match node {
-        SavedNode::Leaf { title, .. } => serde_json::json!({ "title": title }),
+        SavedNode::Leaf { title, label, .. } => {
+            serde_json::json!({ "title": title, "label": label })
+        }
         SavedNode::Split {
             axis,
             ratio,
@@ -376,6 +378,7 @@ mod tests {
             id,
             title: title.into(),
             title_pinned: !title.is_empty(),
+            label: None,
             controller_id: None,
             geometry: PaneGeometry {
                 pane_id: id,

@@ -39,7 +39,15 @@ impl App {
             host.arm_pace_callback = false;
             let dirty = host.dirty;
             let skip = pacing && !dirty;
-            if !skip {
+            let deferred = if cfg!(target_os = "macos") && dirty && !skip {
+                pace_deferral(host, Instant::now())
+            } else {
+                None
+            };
+            if let Some(due) = deferred {
+                wake_no_later_than(event_loop, due);
+            } else if !skip {
+                host.frame_pacer.painted(Instant::now());
                 if let Err(e) = Self::paint(host) {
                     eprintln!("prismattyc-host: paint error: {e:#}");
                 } else if dirty && host.a11y.is_some() {
@@ -314,6 +322,7 @@ impl App {
         if is_synthetic {
             return;
         }
+        key_trace::input();
         // Every dialog, menu and overlay below matches Escape by its
         // logical key. Name it one way however the platform reports it.
         if is_escape_event(&event) {
@@ -956,6 +965,7 @@ fn key_to_terminal(host: &mut HostState, event: &winit::event::KeyEvent, guest_a
         },
     ) {
         let _ = host.try_send_bytes(bytes);
+        key_trace::written();
     }
     // The echo wakes the event loop. On Wayland an idle frame
     // commits in that turn instead of waiting for a callback.

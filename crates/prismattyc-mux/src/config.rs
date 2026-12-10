@@ -55,7 +55,7 @@ pub struct MuxSection {
     pub activity_webhook_secret: Option<String>,
     /// Commands a program may ask the pmux server to resume after a restart
     /// (OSC 7577), matched on the command's file name. `*` trusts every
-    /// command. Unset uses a short list of editors and Git interfaces.
+    /// command. Unset uses a short list of editors, Git interfaces and native agent CLIs.
     pub resume_trusted: Option<Vec<String>>,
     /// Take program resume reports and resume programs while the pmux server
     /// runs as root. Default false.
@@ -394,7 +394,7 @@ pub const MUX_KEYS: &[MuxKeySpec] = &[
     MuxKeySpec {
         name: "resume_trusted",
         doc: "Commands a program may ask the pmux server to resume after a restart (OSC 7577), by file name; \"*\" trusts all",
-        range: "list of names; default common editors and Git interfaces",
+        range: "list of names; default common editors, Git interfaces and native agent CLIs",
         kind: MuxKeyKind::CommentedValue("[\"nvim\", \"lazygit\"]"),
     },
     MuxKeySpec {

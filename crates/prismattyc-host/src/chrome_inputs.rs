@@ -115,6 +115,8 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         last_painted_selection: _,
         frame_pace: _,
         arm_pace_callback: _,
+        frame_pacer: _,
+        last_refresh_query: _,
         pre_scrim: _,
         last_layout_snapshot: _,
         last_chrome_snapshot: _,

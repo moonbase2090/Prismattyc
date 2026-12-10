@@ -29,7 +29,7 @@ pub(crate) fn acquire(file: &File, path: &Path, kind: &str) -> io::Result<()> {
     }
 }
 
-fn owner_path(path: &Path) -> PathBuf {
+pub(crate) fn owner_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".owner");
     PathBuf::from(name)

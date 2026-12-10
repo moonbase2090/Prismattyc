@@ -42,12 +42,16 @@ mod icon;
 mod instance;
 mod keybind;
 use keybind::KeyMapExt;
+mod frame_pacer;
+mod key_trace;
 mod keys;
 mod launch_timing;
 mod link_click;
 mod local_views;
 #[cfg(target_os = "macos")]
 mod mac_present;
+#[cfg(target_os = "macos")]
+mod macos_key_visible;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 #[cfg(target_os = "macos")]
@@ -107,6 +111,7 @@ mod update_check;
 mod update_flow;
 mod update_meter;
 mod update_notes;
+mod update_reoffer;
 mod warmup;
 // cargo-mutants 27.1 does not recognize nested cfg(all(test, ...)).
 // Keep cfg(test) separate so mutation targets exclude the test fixture.
@@ -1226,6 +1231,9 @@ struct HostState {
     frame_pace: present_pace::FramePace,
     /// The next redraw is the pacing callback for a commit that already happened.
     arm_pace_callback: bool,
+    /// Caps macOS paints to the display's refresh interval.
+    frame_pacer: frame_pacer::FramePacer,
+    last_refresh_query: Option<Instant>,
     /// Clean pixels from before the modal scrim, so a partial update can be
     /// scrimmed again without darkening the rest of the frame.
     pre_scrim: Vec<u32>,
@@ -4541,7 +4549,20 @@ impl App {
                     host.window.request_redraw();
                 }
             } else if should_request_redraw(host.dirty, redrawing == Some(id)) {
-                host.window.request_redraw();
+                // Damage inside the last frame's refresh interval waits for
+                // it. The wake time joins the loop's deadlines, so nothing
+                // spins on redraw requests that would only be deferred.
+                let deferred = if cfg!(target_os = "macos") {
+                    pace_deferral(host, Instant::now())
+                } else {
+                    None
+                };
+                match deferred {
+                    Some(due) => {
+                        next_deadline = Some(next_deadline.map_or(due, |known| known.min(due)));
+                    }
+                    None => host.window.request_redraw(),
+                }
             }
             if should_close_exited_host(
                 host.mux.all_children_exited(),
@@ -4897,6 +4918,8 @@ impl App {
                 last_painted_selection: HashMap::new(),
                 frame_pace: present_pace::FramePace::default(),
                 arm_pace_callback: false,
+                frame_pacer: frame_pacer::FramePacer::default(),
+                last_refresh_query: None,
                 pre_scrim: Vec::new(),
                 last_layout_snapshot: None,
                 last_chrome_snapshot: None,
@@ -5210,6 +5233,7 @@ impl App {
     }
 
     fn paint(host: &mut HostState) -> Result<()> {
+        key_trace::frame_started();
         let size = host.window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -5254,7 +5278,22 @@ impl App {
             host.render_frame.present_succeeded = false;
             return Err(error);
         }
+        let present = host.render_frame.present.unwrap_or_default();
+        let parts = key_trace::Parts {
+            raster_us: host.render_frame.timing.raster_us,
+            present_us: host.render_frame.timing.present_us,
+            write_us: present.write_us,
+            commit_us: present.commit_us,
+            dirty_tiles: present.dirty_tiles,
+            changed_tiles: present.changed_tiles.unwrap_or(present.dirty_tiles),
+        };
         Self::finish_paint(host);
+        #[cfg(target_os = "macos")]
+        if key_trace::committed(parts) {
+            macos_key_visible::arm(&host.window);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = key_trace::committed(parts);
         Ok(())
     }
 
@@ -5331,6 +5370,34 @@ impl App {
             }
         }
     }
+}
+
+/// When this host must wait before painting damage that arrived at `now`.
+/// The refresh rate is re-read about once a second so a window moved to
+/// another display follows it.
+fn pace_deferral(host: &mut HostState, now: Instant) -> Option<Instant> {
+    let stale = host
+        .last_refresh_query
+        .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+    if stale {
+        host.last_refresh_query = Some(now);
+        let millihertz = host
+            .window
+            .current_monitor()
+            .and_then(|monitor| monitor.refresh_rate_millihertz());
+        host.frame_pacer.set_refresh(millihertz);
+    }
+    host.frame_pacer.defer_until(now)
+}
+
+/// Make sure the loop wakes by `at`, keeping any earlier wake it already has.
+fn wake_no_later_than(event_loop: &ActiveEventLoop, at: Instant) {
+    let flow = match event_loop.control_flow() {
+        ControlFlow::Poll => ControlFlow::Poll,
+        ControlFlow::WaitUntil(existing) => ControlFlow::WaitUntil(existing.min(at)),
+        ControlFlow::Wait => ControlFlow::WaitUntil(at),
+    };
+    event_loop.set_control_flow(flow);
 }
 
 fn gpu_timing_enabled() -> bool {
@@ -9658,6 +9725,9 @@ impl App {
             |session, session_id| remove_exited_session_from_space(host, session, session_id),
         ));
         let (pty_dirty, more) = host.mux.drain_all_until(deadline);
+        if pty_dirty {
+            key_trace::echoed();
+        }
         let exited_attaches = host.mux.take_exited_attach_sessions();
         for (pane, session_id, session) in &exited_attaches {
             host.mux.clear_attach_session(*pane);
@@ -23214,7 +23284,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) if check.update_available => {
+                        // A release rolled back twice is offered only when
+                        // the user checks.
+                        let held = automatic
+                            && update_reoffer::held(&update_reoffer::file(), &check.available);
                         if (!automatic || self.automatic_update_checks)
+                            && !held
                             && macos_menu::prompt_update(&check.available, &check.release_notes)
                         {
                             update_flow::action(self, update_flow::Action::StartOneConfirm);
@@ -23238,9 +23313,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) => {
+                        // A release rolled back twice is not announced.
+                        let held = check.update_available
+                            && update_reoffer::held(&update_reoffer::file(), &check.available);
                         if let Some(notice) = self
                             .update_announced
-                            .notice(&check, self.automatic_update_checks)
+                            .notice(&check, self.automatic_update_checks && !held)
                         {
                             for host in self.windows.values_mut() {
                                 update_notice_toast(host, &notice);

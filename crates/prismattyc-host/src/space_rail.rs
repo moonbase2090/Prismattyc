@@ -2205,6 +2205,7 @@ mod tests {
             cols: 80,
             rows: 24,
             root: prismattyc_mux::SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
@@ -2344,6 +2345,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     root: prismattyc_mux::SavedNode::Leaf {
+                        label: None,
                         cwd: None,
                         program: None,
                         command: None,

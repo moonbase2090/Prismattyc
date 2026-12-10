@@ -15,7 +15,10 @@ pty = ["dep:portable-pty"]
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 flate2 = "1"
+log = "0.4"
+memchr = "2"
 portable-pty = { workspace = true, optional = true }
 png = "0.17"
 prismattyc-core = { path = "../prismattyc-core" }

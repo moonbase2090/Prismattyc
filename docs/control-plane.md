@@ -172,7 +172,9 @@ the pane reported with OSC 7577 (see [Program resume](program-resume.md)).
 `ResumeStart { handoff, pid }` is sent by `pmux resume-run` in a restored
 pane. `handoff` is the one-time id the server typed into that pane, and `pid`
 must be a process inside the pane, running as the server's user; it becomes
-the record's owner. The reply is `ResumeCommand { argv, cwd }`. An id is
+the record's owner. The reply is `ResumeCommand { argv, cwd, program }`. `program` is the
+executable the server verified, and the client runs that file instead of
+looking the name up again. An id is
 used once. `ResumeFailed { handoff }` reports that the claimed resume could
 not start, and the server drops the record so it is not tried again.
 

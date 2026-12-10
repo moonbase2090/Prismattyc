@@ -71,6 +71,10 @@ pub enum SavedNode {
         /// pane had no title at save time; `space open` restores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// Pane label set with `pmux label`. Applying a layout refuses a label
+        /// that another pane of the session already has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     Split {
         axis: AxisWire,
@@ -183,6 +187,7 @@ pub fn stub_space_session(name: impl Into<String>) -> SavedSpaceSession {
                 program: None,
                 command: None,
                 title: None,
+                label: None,
             },
         }],
     }
@@ -329,6 +334,23 @@ impl SavedNode {
         out
     }
 
+    /// Pane labels per leaf in apply order (same walk as [`Self::leaf_titles`]).
+    pub fn leaf_labels(&self) -> Vec<Option<&str>> {
+        let mut out = Vec::new();
+        self.collect_leaf_labels(&mut out);
+        out
+    }
+
+    fn collect_leaf_labels<'a>(&'a self, out: &mut Vec<Option<&'a str>>) {
+        match self {
+            Self::Leaf { label, .. } => out.push(label.as_deref()),
+            Self::Split { first, second, .. } => {
+                first.collect_leaf_labels(out);
+                second.collect_leaf_labels(out);
+            }
+        }
+    }
+
     fn collect_leaf_titles<'a>(&'a self, out: &mut Vec<Option<&'a str>>) {
         match self {
             Self::Leaf { title, .. } => out.push(title.as_deref()),
@@ -425,10 +447,12 @@ struct LeafMeta {
     program: Option<String>,
     command: Option<String>,
     title: Option<String>,
+    label: Option<String>,
 }
 
 fn leaf_meta(pane: &PaneSnapshot, cwd_source: CwdSource) -> LeafMeta {
     LeafMeta {
+        label: pane.label.clone(),
         title: Some(pane.title.clone()).filter(|title| !title.is_empty()),
         cwd: pane_cwd(pane, cwd_source),
         program: pane
@@ -477,6 +501,7 @@ fn convert_layout(layout: &LayoutSnapshot, meta_by_pane: &HashMap<u64, LeafMeta>
                 program: meta.program,
                 command: meta.command,
                 title: meta.title,
+                label: meta.label,
             }
         }
         LayoutSnapshot::Split {
@@ -1188,6 +1213,7 @@ mod tests {
             id,
             title: format!("p{id}"),
             title_pinned: false,
+            label: None,
             controller_id: None,
             geometry: PaneGeometry {
                 pane_id: id,
@@ -1320,12 +1346,14 @@ mod tests {
             axis: AxisWire::Horizontal,
             ratio: 1.0,
             first: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
                 title: None,
             }),
             second: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
@@ -1339,12 +1367,14 @@ mod tests {
             axis: AxisWire::Horizontal,
             ratio: 0.0,
             first: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
                 title: None,
             }),
             second: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
@@ -1357,12 +1387,14 @@ mod tests {
             axis: AxisWire::Horizontal,
             ratio: f64::NAN,
             first: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
                 title: None,
             }),
             second: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
@@ -1437,6 +1469,7 @@ mod tests {
                 program,
                 command,
                 title: _,
+                label: _,
             } => {
                 assert_eq!(cwd.as_deref(), Some(Path::new("/a")));
                 assert_eq!(program, None);
@@ -1457,6 +1490,7 @@ mod tests {
                         program,
                         command,
                         title: _,
+                        label: _,
                     } => {
                         assert_eq!(cwd.as_deref(), Some(Path::new("/a")));
                         assert_eq!(program.as_deref(), Some("/bin/sh"));
@@ -1998,6 +2032,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     root: SavedNode::Leaf {
+                        label: None,
                         cwd: None,
                         program: None,
                         command: None,

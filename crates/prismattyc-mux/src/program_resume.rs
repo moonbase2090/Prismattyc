@@ -872,6 +872,8 @@ struct InspectedOwners {
     authority: Authority,
     uid: Option<u32>,
     owners: BTreeMap<u32, OwnerInfo>,
+    /// Pairs `(ancestor, descendant)` among the inspected processes.
+    descent: std::collections::BTreeSet<(u32, u32)>,
 }
 
 impl OwnerLookup for InspectedOwners {
@@ -883,6 +885,9 @@ impl OwnerLookup for InspectedOwners {
     }
     fn in_pane(&self, pid: u32) -> bool {
         self.owners.get(&pid).is_some_and(|owner| owner.in_pane)
+    }
+    fn is_descendant(&self, ancestor: u32, pid: u32) -> bool {
+        self.descent.contains(&(ancestor, pid))
     }
     fn server_uid(&self) -> Option<u32> {
         self.uid
@@ -918,10 +923,19 @@ impl InspectedOwners {
                 }
             });
         }
+        let mut descent = std::collections::BTreeSet::new();
+        for ancestor in owners.keys() {
+            for pid in owners.keys() {
+                if system.is_descendant(*ancestor, *pid) {
+                    descent.insert((*ancestor, *pid));
+                }
+            }
+        }
         Self {
             authority,
             uid: system.server_uid(),
             owners,
+            descent,
         }
     }
 }
@@ -2070,6 +2084,7 @@ mod tests {
                 authority: Err(OTHER_USER),
                 uid: None,
                 owners: BTreeMap::new(),
+                descent: Default::default(),
             },
             tracked: None,
             reports: vec![],
@@ -2410,7 +2425,7 @@ mod tests {
         let mut before = PaneResume::new(Some(TOKEN.into()), None);
         before.receive(&set_report(7, NOW, "nvim"), NOW, &lookup);
         let (token, record, times) = before.handoff_parts();
-        let mut after = PaneResume::from_handoff(token, record, times);
+        let mut after = PaneResume::from_handoff(token, record, times, None, false);
         assert_eq!(after.record().unwrap().argv, ["nvim"]);
         // A program that was running before the update reports with the token it
         // was started with, and the new server accepts it.

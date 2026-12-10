@@ -32,6 +32,8 @@ use vte::{Params, Perform};
 
 mod graphics;
 mod osc;
+pub mod program_status;
+mod status_frame;
 mod stream_parser;
 #[cfg(test)]
 mod utf8_chunk_tests;
@@ -371,6 +373,8 @@ impl ParserBoundary {
 /// Stateful decoder for the conservative VT subset supported by the MVP.
 pub struct Emulator {
     parser: Parser,
+    status_frame: status_frame::StatusFrame,
+    program_status: program_status::ProgramStatus,
     screen: Screen,
     /// Present only when experimental APC collection is enabled.
     apc: Option<ApcCollector>,
@@ -428,6 +432,8 @@ impl Emulator {
     pub fn new(columns: usize, rows: usize, max_scrollback: usize) -> Self {
         Self {
             parser: Parser::new(),
+            status_frame: Default::default(),
+            program_status: Default::default(),
             screen: Screen::new(columns, rows, max_scrollback),
             apc: None,
             bracketed_paste: false,
@@ -458,6 +464,8 @@ impl Emulator {
     pub fn new_experimental(columns: usize, rows: usize, max_scrollback: usize) -> Self {
         Self {
             parser: Parser::new(),
+            status_frame: Default::default(),
+            program_status: Default::default(),
             screen: Screen::new(columns, rows, max_scrollback),
             apc: Some(ApcCollector::new()),
             bracketed_paste: false,
@@ -495,7 +503,7 @@ impl Emulator {
     /// Export stable emulator state. Call this only between complete parser
     /// sequences; split CSI/OSC/DCS/APC and UTF-8 input is rejected.
     pub fn export_state(&self) -> Result<EmulatorStateV1, StateError> {
-        if !self.parser.is_at_boundary() || self.apc_pending() {
+        if !self.parser.is_at_boundary() || self.apc_pending() || self.status_frame.pending() {
             return Err(StateError::ParserNotAtBoundary);
         }
         let graphics = self
@@ -557,6 +565,8 @@ impl Emulator {
             graphics::GraphicsState::import_state(state.graphics).map_err(StateError::Invalid)?;
         Ok(Self {
             parser: Parser::new(),
+            status_frame: Default::default(),
+            program_status: Default::default(),
             screen,
             apc: state.collects_apc.then(ApcCollector::new),
             bracketed_paste: state.bracketed_paste,
@@ -764,6 +774,20 @@ impl Emulator {
         self.pending_title.take()
     }
 
+    pub fn program_status(&self) -> &program_status::ProgramStatus {
+        &self.program_status
+    }
+
+    /// A restored pane can replay screen bytes, but starts with fresh status.
+    pub fn forget_program_status(&mut self) {
+        self.program_status = Default::default();
+        self.status_frame.discard_pending();
+    }
+
+    pub fn program_exited(&mut self) {
+        self.program_status.end_command();
+    }
+
     /// Take the OSC 7577 program resume report bodies received since the
     /// last take, oldest first. Each is the raw text between `7577;` and the
     /// terminator. They are unverified: the caller checks each one's MAC
@@ -842,6 +866,8 @@ impl Emulator {
     fn advance_parser(&mut self, bytes: &[u8], handler: &mut Option<&mut dyn FnMut(Vec<u8>)>) {
         let Self {
             parser,
+            status_frame,
+            program_status,
             screen,
             bracketed_paste,
             cursor_visible,
@@ -864,8 +890,10 @@ impl Emulator {
             cell_height_px,
             ..
         } = self;
-        parser.advance(
+        status_frame.advance(
+            parser,
             &mut ScreenPerformer {
+                program_status,
                 resume_handler: handler,
                 screen,
                 bracketed_paste,
@@ -915,6 +943,7 @@ fn validate_keyboard_state(state: &KeyboardModeStateV1) -> Result<(), StateError
 }
 
 struct ScreenPerformer<'a, 'handler> {
+    program_status: &'a mut program_status::ProgramStatus,
     resume_handler: &'a mut Option<&'handler mut dyn FnMut(Vec<u8>)>,
     screen: &'a mut Screen,
     bracketed_paste: &'a mut bool,
@@ -1229,6 +1258,7 @@ impl Perform for ScreenPerformer<'_, '_> {
                     self.screen.leave_alt_screen(AltScreenMode::Mode1049);
                 }
                 self.screen.ris_reset();
+                *self.program_status = Default::default();
                 *self.bracketed_paste = false;
                 // mouse input: RIS clears application mouse modes.
                 self.mouse.clear();

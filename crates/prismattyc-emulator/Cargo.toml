@@ -15,6 +15,7 @@ pty = ["dep:portable-pty"]
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 flate2 = "1"
 log = "0.4"
 memchr = "2"

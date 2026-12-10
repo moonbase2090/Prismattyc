@@ -40,6 +40,10 @@ impl Perform for ScreenPerformer<'_, '_> {
         match number {
             b"0" | b"2" => self.osc_title(body),
             b"7" => self.osc7(body),
+            // A shell prompt starts: whatever command was running has ended.
+            b"133" if body.split(|byte| *byte == b';').next() == Some(b"A") => {
+                self.program_status.end_command();
+            }
             b"8" => self.osc8(body),
             b"9" => self.osc9(body),
             b"99" => self.osc99(body),

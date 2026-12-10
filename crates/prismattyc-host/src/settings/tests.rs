@@ -29,9 +29,14 @@ impl Fixture {
         assert!(!self.panel.key(&Key::Named(key), modifiers, false));
     }
     fn settle(&mut self) {
+        let _ = self.settle_disabled();
+    }
+    fn settle_disabled(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut disabled = false;
         while self.panel.pending.is_some() {
-            self.panel.poll();
+            let (_, was_disabled) = self.panel.poll();
+            disabled |= was_disabled;
             assert!(Instant::now() < deadline, "writer timeout");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -40,6 +45,7 @@ impl Fixture {
             "{}",
             self.panel.notice
         );
+        disabled
     }
     fn editor_row(&mut self, predicate: impl Fn(&Command) -> bool) {
         let target = if let Focus::Editing(editor) = &self.panel.focus {
@@ -605,6 +611,7 @@ fn enter_cycles_every_finite_choice_and_persists_immediately() {
         ("layout", &["bars", "sidebar"]),
         ("render_timer", &["off", "osd", "log", "both"]),
         ("renderer", &["gpu", "cpu"]),
+        ("macos_present", &["tiles", "iosurface"]),
         ("focus_border_animation", &["none", "light-cycle"]),
         ("space_rail", &["bottom", "left", "top", "right", "off"]),
         ("session_naming", &["ask", "auto", "blank"]),
@@ -688,7 +695,7 @@ fn open_multiplexer(fixture: &mut Fixture) {
     for _ in 0..4 {
         fixture.press(NamedKey::ArrowLeft);
     }
-    assert_eq!(fixture.panel.rows().0, "SETTINGS — Multiplexer");
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Multiplexer (11 / 14)");
 }
 
 #[test]
@@ -1454,7 +1461,7 @@ fn appearance_rows_put_animation_controls_next_to_focus_border() {
     }
     let focused = focused.expect("animation control is reachable");
     let (header, rows) = fixture.panel.rows();
-    assert_eq!(header, "SETTINGS — Appearance");
+    assert_eq!(header, "SETTINGS — Appearance (1 / 14)");
     // Root row 0 is the section label; setting rows follow in control order.
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
     let border = names
@@ -1892,6 +1899,60 @@ fn remapped_settings_keys_act_and_the_old_keys_do_not() {
 }
 
 #[test]
+fn settings_panel_defaults_on_and_only_explicit_false_falls_back() {
+    let mut fixture = Fixture::new("");
+    // Overwrite config without settings_panel so the omitted-key default is exercised.
+    std::fs::write(&fixture.panel.path, "tab_strip = \"auto\"\n").unwrap();
+    fixture.panel.refresh();
+    assert_eq!(fixture.panel.config.settings_panel, None);
+
+    // Saving an unrelated setting while settings_panel is omitted must NOT disable Full Settings.
+    fixture.open_key("tab_strip");
+    fixture.press(NamedKey::ArrowRight);
+    fixture.editor_row(|command| matches!(command, Command::Save));
+    fixture.press(NamedKey::Enter);
+    assert!(
+        !fixture.settle_disabled(),
+        "omitted settings_panel must default to true and keep Full Settings open"
+    );
+
+    // Explicitly setting settings_panel = false must request fallback to the compact menu.
+    fixture.open_key("settings_panel");
+    fixture.press(NamedKey::ArrowLeft);
+    fixture.editor_row(|command| matches!(command, Command::Save));
+    fixture.press(NamedKey::Enter);
+    assert!(
+        fixture.settle_disabled(),
+        "explicit settings_panel = false must fall back to the compact menu"
+    );
+}
+
+#[test]
+fn keybindings_section_labels_use_sentence_case() {
+    let mut fixture = Fixture::new("");
+    fixture.panel.section = controls::Section::ALL
+        .iter()
+        .position(|section| *section == controls::Section::Keybindings)
+        .expect("Keybindings section");
+    let (_, rows) = fixture.panel.rows();
+    assert!(rows.len() > 1, "expected keybinding controls");
+    for row in rows.iter().skip(1) {
+        assert!(
+            !row.name.contains('_'),
+            "keybinding label {:?} must not contain underscores",
+            row.name
+        );
+        assert!(
+            row.name.chars().next().is_some_and(char::is_uppercase),
+            "keybinding label {:?} must use Sentence case",
+            row.name
+        );
+    }
+    assert!(rows.iter().any(|row| row.name == "Split right"));
+    assert!(rows.iter().any(|row| row.name == "Check plug-ins"));
+}
+
+#[test]
 fn detail_editor_header_and_footer_are_context_aware_and_plugins_keeps_section_hint() {
     let mut fixture = Fixture::new("font_px = 16.0\n");
 
@@ -2090,7 +2151,7 @@ fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate(
     let (_, layout_rows) = fixture.panel.rows();
     let layout_idx = layout_rows
         .iter()
-        .position(|row| row.name == "Layout" && row.chord_label == "Cycle")
+        .position(|row| row.name == "Layout" && row.chord_label == "bars | sidebar")
         .unwrap();
     assert_eq!(layout_rows[layout_idx].describe, "bars (default)");
     fixture.panel.select(layout_idx);
@@ -2118,14 +2179,14 @@ fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate(
     let (_, key_rows) = fixture.panel.rows();
     let split_right = key_rows
         .iter()
-        .find(|row| row.name == "split right")
+        .find(|row| row.name == "Split right")
         .unwrap();
     let expected_chord =
         crate::keybind::KeyMap::default().label(crate::keybind::Action::SplitRight);
     assert_eq!(split_right.describe, format!("{expected_chord} (default)"));
     let unbound_row = key_rows
         .iter()
-        .find(|row| row.name == "bar color prev")
+        .find(|row| row.name == "Bar color previous")
         .unwrap();
     assert_eq!(unbound_row.describe, "unbound (default)");
 
@@ -2192,4 +2253,1036 @@ fn effective_values_swatches_and_detail_card_cover_defaults_without_boilerplate(
             "swatch pixel for default_fg must be painted (graphite={graphite})"
         );
     }
+}
+
+#[test]
+fn section_tabs_show_all_14_sections_and_jump_in_one_step() {
+    let mut fixture = Fixture::new("");
+    let (chips, active) = fixture.panel.section_chips().expect("section chips");
+    assert_eq!(chips.len(), 14);
+    assert_eq!(active, 0);
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Appearance (1 / 14)");
+
+    // Paint both Classic and Graphite and confirm all 14 tabs are laid out and hit-testable.
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let (header, rows) = fixture.panel.rows();
+    let detail = fixture.panel.detail().unwrap();
+    let sections = [crate::PaletteSection {
+        header: &header,
+        subtitle: "",
+        rows: &rows,
+    }];
+    let frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: fixture.panel.query(),
+        query_focused: fixture.panel.query_focused(),
+        chips: fixture.panel.section_chips(),
+        sections: &sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&detail),
+        footer: fixture.panel.footer(),
+    };
+    let (width, height) = (1280usize, 800usize);
+    for graphite in [false, true] {
+        let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+        let layout = crate::paint_palette_overlay(
+            &font,
+            &theme,
+            crate::mux::ChromeGeom {
+                graphite,
+                scale_milli: 1000,
+            },
+            [0x62, 0xa8, 0xff],
+            &frame,
+            crate::OverlaySurface::default(),
+            &mut pixels,
+            width,
+            height,
+        )
+        .expect("Full Settings with section tabs paints");
+        assert_eq!(
+            layout.filter_chips.len(),
+            14,
+            "all 14 section tabs must be laid out (graphite={graphite})"
+        );
+        for chip in &layout.filter_chips {
+            let hit = crate::raster::palette_pointer_hit(
+                &layout,
+                chip.x + chip.width / 2,
+                chip.y + chip.height / 2,
+            );
+            assert_eq!(
+                hit,
+                Some(crate::raster::PalettePointerTarget::Filter(chip.index)),
+                "tab {} must be clickable (graphite={graphite})",
+                chip.index
+            );
+        }
+        if graphite {
+            crate::overlay_fit_tests::write_png(
+                "after-full-settings-section-tabs",
+                &pixels,
+                width,
+                height,
+            );
+        }
+    }
+
+    // Clicking or selecting section 13 (Advanced) jumps in one step.
+    fixture.panel.select_section(13);
+    assert_eq!(fixture.panel.section_chips().unwrap().1, 13);
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Advanced (14 / 14)");
+}
+
+#[test]
+fn live_search_matches_labels_toml_keys_and_keybindings_across_all_sections() {
+    let mut fixture = Fixture::new("");
+
+    // Type a TOML key from Multiplexer while standing on Appearance (section 0).
+    for ch in "mux.socket".chars() {
+        let s = ch.to_string();
+        assert_eq!(
+            fixture
+                .panel
+                .input_key(&Key::Character(s.into()), ModifiersState::empty(), false),
+            InputResult::Consumed
+        );
+    }
+    assert_eq!(fixture.panel.query(), Some("mux.socket"));
+    let (header, rows) = fixture.panel.rows();
+    assert!(
+        header.contains("SETTINGS SEARCH") && header.contains("across 14 sections"),
+        "header: {header}"
+    );
+    assert!(!rows.is_empty(), "TOML key search must find mux.socket");
+    let detail = fixture.panel.detail().expect("search result detail");
+    assert_eq!(detail.config_key, "mux.socket");
+    assert!(
+        detail
+            .meta_line
+            .as_deref()
+            .is_some_and(|line| line.contains("Multiplexer") && line.contains("mux.socket")),
+        "detail meta should name section and key: {:?}",
+        detail.meta_line
+    );
+
+    // Escape clears search without closing Full Settings.
+    assert_eq!(
+        fixture.panel.input_key(
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty(),
+            false
+        ),
+        InputResult::Consumed
+    );
+    assert_eq!(fixture.panel.query(), Some(""));
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Appearance (1 / 14)");
+
+    // Type a keybinding action name from Keybindings.
+    for ch in "split_right".chars() {
+        let s = ch.to_string();
+        fixture
+            .panel
+            .input_key(&Key::Character(s.into()), ModifiersState::empty(), false);
+    }
+    let (search_header, key_rows) = fixture.panel.rows();
+    assert!(
+        key_rows.iter().any(|row| row.name == "Split right"),
+        "keybinding action search must find split_right"
+    );
+
+    // Paint the live search view in Graphite for screenshot proof.
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let search_detail = fixture.panel.detail();
+    let sections = [crate::PaletteSection {
+        header: &search_header,
+        subtitle: "",
+        rows: &key_rows,
+    }];
+    let frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: fixture.panel.query(),
+        query_focused: fixture.panel.query_focused(),
+        chips: fixture.panel.section_chips(),
+        sections: &sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: search_detail.as_ref(),
+        footer: fixture.panel.footer(),
+    };
+    let (width, height) = (1280usize, 800usize);
+    let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &frame,
+        crate::OverlaySurface::default(),
+        &mut pixels,
+        width,
+        height,
+    )
+    .expect("Full Settings live search paints");
+    crate::overlay_fit_tests::write_png("after-full-settings-live-search", &pixels, width, height);
+
+    // Backspace removes one character cleanly.
+    fixture.panel.input_key(
+        &Key::Named(NamedKey::Backspace),
+        ModifiersState::empty(),
+        false,
+    );
+    assert_eq!(fixture.panel.query(), Some("split_righ"));
+
+    // Selecting a section tab clears search and jumps straight to that section.
+    fixture.panel.select_section(1);
+    assert_eq!(fixture.panel.query(), Some(""));
+    assert_eq!(fixture.panel.rows().0, "SETTINGS — Fonts (2 / 14)");
+}
+
+#[test]
+fn open_config_action_row_appears_in_full_settings_and_dispatches_open_config() {
+    let mut fixture = Fixture::new("");
+    let (_, rows) = fixture.panel.rows();
+    let index = rows
+        .iter()
+        .position(|row| row.name == "Open config.toml in editor")
+        .expect("Open config.toml in editor row in Full Settings");
+    assert_eq!(rows[index].chord_label, "Open");
+
+    fixture.panel.select(index);
+    let detail = fixture.panel.detail().expect("Open config detail card");
+    assert_eq!(detail.name, "Open config.toml in editor");
+    assert_eq!(detail.config_key, "open_config");
+
+    let (header, rows) = fixture.panel.rows();
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let sections = [crate::PaletteSection {
+        header: &header,
+        subtitle: "",
+        rows: &rows,
+    }];
+    let frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&detail),
+        footer: fixture.panel.footer(),
+    };
+    let (width, height) = (1280usize, 800usize);
+    let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    let layout = crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &frame,
+        crate::OverlaySurface::default(),
+        &mut pixels,
+        width,
+        height,
+    )
+    .expect("Full Settings paints Open config row");
+    assert!(layout.detail_y.is_some() && !layout.detail_hidden);
+    crate::overlay_fit_tests::write_png("after-full-settings-open-config", &pixels, width, height);
+
+    let mac_keymap = crate::keybind::KeyMap::from_config_with_platform(None, false, true).unwrap();
+    let mut palette = crate::palette::Palette::default();
+    palette.filter = Some(crate::keybind::ActionGroup::Settings);
+    let view = palette.view(&mac_keymap);
+    assert_eq!(
+        view.matches[0].entry,
+        crate::palette::PaletteEntry::Action(crate::keybind::Action::FullSettings)
+    );
+    assert_eq!(view.matches[0].chord_label, "Su-,");
+    let pal_detail = view.detail(0);
+    let pal_sections = [crate::PaletteSection {
+        header: "SETTINGS",
+        subtitle: "",
+        rows: &view.matches,
+    }];
+    let chips = crate::palette::Palette::chip_labels();
+    let pal_frame = crate::PaletteFrame {
+        layout_mode: crate::raster::PaletteLayoutMode::FixedSize,
+        query: Some(""),
+        query_focused: true,
+        chips: Some((&chips, palette.chip_index())),
+        sections: &pal_sections,
+        selected: 0,
+        scroll: 0,
+        detail: pal_detail.as_ref(),
+        footer: palette.footer(),
+    };
+    let mut pal_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &pal_frame,
+        crate::OverlaySurface::default(),
+        &mut pal_pixels,
+        width,
+        height,
+    )
+    .expect("Settings tab paints with Cmd+, on Full settings");
+    crate::overlay_fit_tests::write_png("after-settings-tab", &pal_pixels, width, height);
+
+    let result =
+        fixture
+            .panel
+            .input_key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    assert_eq!(result, InputResult::OpenConfig);
+
+    // Mouse activation sets the open_config request flag cleanly.
+    let mut mouse_fixture = Fixture::new("");
+    let (_, mouse_rows) = mouse_fixture.panel.rows();
+    let mouse_index = mouse_rows
+        .iter()
+        .position(|row| row.name == "Open config.toml in editor")
+        .expect("Open config.toml in editor row");
+    mouse_fixture.panel.activate(mouse_index);
+    assert!(mouse_fixture.panel.take_open_config_request());
+    assert!(!mouse_fixture.panel.take_open_config_request());
+}
+
+#[test]
+fn settings_panel_lives_in_advanced_and_macos_present_cycles_choices() {
+    let mut fixture = Fixture::new("");
+    // Appearance row 1 is Tab strip, not Settings panel.
+    let (app_header, app_rows) = fixture.panel.rows();
+    assert_eq!(app_header, "SETTINGS — Appearance (1 / 14)");
+    assert_ne!(app_rows[1].name, "Settings panel");
+    assert_eq!(app_rows[1].name, "Tab strip");
+    assert!(
+        !app_rows.iter().any(|row| row.name == "Settings panel"),
+        "settings_panel must not appear in Appearance"
+    );
+
+    // Paint Appearance after relocation for screenshot proof.
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let (width, height) = (1280usize, 800usize);
+    fixture.panel.select(1);
+    let app_detail = fixture.panel.detail().unwrap();
+    let app_sections = [crate::PaletteSection {
+        header: &app_header,
+        subtitle: "",
+        rows: &app_rows,
+    }];
+    let app_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &app_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&app_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut app_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &app_frame,
+        crate::OverlaySurface::default(),
+        &mut app_pixels,
+        width,
+        height,
+    )
+    .expect("Appearance paints without settings_panel");
+    crate::overlay_fit_tests::write_png("after-appearance", &app_pixels, width, height);
+
+    // Switch to Advanced: both Settings panel and Macos present (Cycle) live here.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Advanced)
+        .expect("Advanced section");
+    let (adv_header, adv_rows) = fixture.panel.rows();
+    assert!(
+        adv_rows.iter().any(|row| row.name == "Settings panel"),
+        "settings_panel must appear in Advanced"
+    );
+    let macos_index = adv_rows
+        .iter()
+        .position(|row| row.name == "Macos present")
+        .expect("Macos present row in Advanced");
+    assert_eq!(
+        adv_rows[macos_index].chord_label, "tiles | iosurface",
+        "macos_present must be a segmented choice, not free-form text"
+    );
+
+    // Select Macos present and paint Advanced for screenshot proof.
+    fixture.panel.select(macos_index);
+    let adv_detail = fixture.panel.detail().unwrap();
+    assert_eq!(adv_detail.config_key, "macos_present");
+    let adv_sections = [crate::PaletteSection {
+        header: &adv_header,
+        subtitle: "",
+        rows: &adv_rows,
+    }];
+    let adv_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &adv_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&adv_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut adv_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        [0x62, 0xa8, 0xff],
+        &adv_frame,
+        crate::OverlaySurface::default(),
+        &mut adv_pixels,
+        width,
+        height,
+    )
+    .expect("Advanced paints settings_panel and macos_present");
+    crate::overlay_fit_tests::write_png("after-advanced-macos-present", &adv_pixels, width, height);
+
+    // Pressing Enter cycles macos_present from tiles -> iosurface -> tiles without opening a text editor.
+    fixture
+        .panel
+        .key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    assert_eq!(
+        fixture.panel.config.macos_present.as_deref(),
+        Some("iosurface")
+    );
+    fixture
+        .panel
+        .key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    assert_eq!(fixture.panel.config.macos_present.as_deref(), Some("tiles"));
+}
+
+#[test]
+fn settings_rows_show_toggle_pills_segmented_choices_and_numeric_steppers() {
+    use crate::palette::RowControl;
+
+    let mut fixture = Fixture::new("");
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Layout)
+        .expect("Layout section");
+
+    let (layout_header, layout_rows) = fixture.panel.rows();
+    let layout_idx = layout_rows
+        .iter()
+        .position(|row| row.name == "Layout" && row.control.is_some())
+        .expect("Layout setting row");
+    assert_eq!(layout_rows[layout_idx].chord_label, "bars | sidebar");
+    assert_eq!(
+        layout_rows[layout_idx].control,
+        Some(RowControl::Segmented {
+            options: vec!["bars".into(), "sidebar".into()],
+            active: Some(0),
+        })
+    );
+
+    let width_idx = layout_rows
+        .iter()
+        .position(|row| row.name == "Sidebar width px")
+        .expect("Sidebar width px row");
+    assert_eq!(layout_rows[width_idx].chord_label, "− 256 +");
+    assert_eq!(
+        layout_rows[width_idx].control,
+        Some(RowControl::Stepper {
+            value: "256".into(),
+        })
+    );
+
+    let collapsed_idx = layout_rows
+        .iter()
+        .position(|row| row.name == "Sidebar collapsed")
+        .expect("Sidebar collapsed row");
+    assert_eq!(layout_rows[collapsed_idx].chord_label, "OFF");
+    assert_eq!(
+        layout_rows[collapsed_idx].control,
+        Some(RowControl::Toggle { on: false })
+    );
+
+    let icons_idx = layout_rows
+        .iter()
+        .position(|row| row.name == "Sidebar harness icons")
+        .expect("Sidebar harness icons row");
+    assert_eq!(layout_rows[icons_idx].chord_label, "ON");
+    assert_eq!(
+        layout_rows[icons_idx].control,
+        Some(RowControl::Toggle { on: true })
+    );
+
+    // Paint Layout in both Graphite and Classic and verify active accent pixels appear.
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let (width, height) = (1280usize, 800usize);
+    fixture.panel.select(layout_idx);
+    let layout_detail = fixture.panel.detail().unwrap();
+    let layout_sections = [crate::PaletteSection {
+        header: &layout_header,
+        subtitle: "",
+        rows: &layout_rows,
+    }];
+    let layout_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &layout_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&layout_detail),
+        footer: fixture.panel.footer(),
+    };
+    let focus_rgb = [0x62, 0xa8, 0xff];
+    for graphite in [false, true] {
+        let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+        crate::paint_palette_overlay(
+            &font,
+            &theme,
+            crate::mux::ChromeGeom {
+                graphite,
+                scale_milli: 1000,
+            },
+            focus_rgb,
+            &layout_frame,
+            crate::OverlaySurface::default(),
+            &mut pixels,
+            width,
+            height,
+        )
+        .expect("Layout paints toggle pills, segmented choices, and numeric steppers");
+        if graphite {
+            let accent = crate::graphite::accent(crate::graphite::tokens(theme.variant), focus_rgb);
+            let accent_pixel = crate::raster::pack_argb(255, accent);
+            assert!(
+                pixels.contains(&accent_pixel),
+                "Graphite toggle/segmented controls must paint accent fill pixels"
+            );
+            crate::overlay_fit_tests::write_png("after-layout-controls", &pixels, width, height);
+        }
+    }
+
+    // Mutating each control updates its visual affordance immediately.
+    fixture.panel.select(layout_idx);
+    fixture
+        .panel
+        .key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    let (_, after_layout) = fixture.panel.rows();
+    assert_eq!(
+        after_layout[layout_idx].control,
+        Some(RowControl::Segmented {
+            options: vec!["bars".into(), "sidebar".into()],
+            active: Some(1),
+        })
+    );
+
+    fixture.panel.select(width_idx);
+    fixture.panel.key(
+        &Key::Named(NamedKey::ArrowRight),
+        ModifiersState::empty(),
+        false,
+    );
+    fixture.settle();
+    let (_, after_step) = fixture.panel.rows();
+    assert_eq!(
+        after_step[width_idx].control,
+        Some(RowControl::Stepper {
+            value: "266".into(),
+        })
+    );
+    assert_eq!(after_step[width_idx].chord_label, "− 266 +");
+
+    fixture.panel.select(collapsed_idx);
+    fixture
+        .panel
+        .key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    let (_, after_toggle) = fixture.panel.rows();
+    assert_eq!(
+        after_toggle[collapsed_idx].control,
+        Some(RowControl::Toggle { on: true })
+    );
+    assert_eq!(after_toggle[collapsed_idx].chord_label, "ON");
+
+    // Paint Appearance in Graphite for before/after comparison with bare Cycle/Enter labels.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Appearance)
+        .expect("Appearance section");
+    let (app_header, app_rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let app_detail = fixture.panel.detail().unwrap();
+    let app_sections = [crate::PaletteSection {
+        header: &app_header,
+        subtitle: "",
+        rows: &app_rows,
+    }];
+    let app_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &app_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&app_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut app_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &app_frame,
+        crate::OverlaySurface::default(),
+        &mut app_pixels,
+        width,
+        height,
+    )
+    .expect("Appearance paints with upgraded controls");
+    crate::overlay_fit_tests::write_png("after-appearance-controls", &app_pixels, width, height);
+}
+
+#[test]
+fn graphite_palette_controls_never_panic_with_small_cell_height() {
+    let mut fixture = Fixture::new("");
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Layout)
+        .expect("Layout section");
+    let (header, rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let detail = fixture.panel.detail().unwrap();
+    let sections = [crate::PaletteSection {
+        header: &header,
+        subtitle: "",
+        rows: &rows,
+    }];
+    let theme = fixture.panel.config.loaded_theme();
+    let mut font = crate::FontMetrics::load_with(10.0, None, &[]).unwrap();
+    // Explicitly exercise cell_h = 13 (10px Menlo / SF Mono / Courier New on 1x displays)
+    // where cell_h + 4 = 17 < 18 previously panicked in usize::clamp.
+    font.cell_h = 13;
+    for (width, height) in [(1280usize, 800usize), (520usize, 320usize)] {
+        let frame = crate::PaletteFrame {
+            layout_mode: Panel::layout_mode(),
+            query: None,
+            query_focused: false,
+            chips: None,
+            sections: &sections,
+            selected: fixture.panel.selected(),
+            scroll: 0,
+            detail: Some(&detail),
+            footer: fixture.panel.footer(),
+        };
+        let mut pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+        let layout = crate::paint_palette_overlay(
+            &font,
+            &theme,
+            crate::mux::ChromeGeom {
+                graphite: true,
+                scale_milli: 1000,
+            },
+            [0x62, 0xa8, 0xff],
+            &frame,
+            crate::OverlaySurface::default(),
+            &mut pixels,
+            width,
+            height,
+        );
+        assert!(
+            layout.is_some(),
+            "Graphite palette with cell_h=13 must paint cleanly at {width}x{height}"
+        );
+    }
+}
+
+#[test]
+fn graphite_chips_use_proportional_width_and_long_lists_have_draggable_scrollbar_and_previews() {
+    use crate::palette::PalettePreview;
+
+    let mut fixture = Fixture::new("");
+    let font = crate::FontMetrics::load_with(15.0, None, &[]).unwrap();
+    let theme = fixture.panel.config.loaded_theme();
+    let (width, height) = (1280usize, 800usize);
+    let focus_rgb = [0x62, 0xa8, 0xff];
+
+    // 1. Graphite Command Palette filter chips use proportional Face::Regular width (no extra right-side padding).
+    let keymap = crate::keybind::KeyMap::default();
+    let palette = crate::palette::Palette::default();
+    let view = palette.view(&keymap);
+    let pal_detail = view.detail(0);
+    let pal_sections = [crate::PaletteSection {
+        header: "COMMANDS",
+        subtitle: "",
+        rows: &view.matches,
+    }];
+    let chips = crate::palette::Palette::chip_labels();
+    let pal_frame = crate::PaletteFrame {
+        layout_mode: crate::raster::PaletteLayoutMode::FixedSize,
+        query: Some(""),
+        query_focused: true,
+        chips: Some((&chips, palette.chip_index())),
+        sections: &pal_sections,
+        selected: 0,
+        scroll: 0,
+        detail: pal_detail.as_ref(),
+        footer: palette.footer(),
+    };
+    let mut pal_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    let pal_layout = crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &pal_frame,
+        crate::OverlaySurface::default(),
+        &mut pal_pixels,
+        width,
+        height,
+    )
+    .expect("Graphite palette paints with proportional chips");
+    assert!(!pal_layout.filter_chips.is_empty());
+    for laid in &pal_layout.filter_chips {
+        let label = chips[laid.index];
+        let mono_pill_w = (crate::raster::text_cells(label) + 2) * font.cell_w;
+        assert!(
+            laid.width < mono_pill_w,
+            "Graphite chip {label:?} width ({}) must be narrower than monospace pill width ({mono_pill_w})",
+            laid.width
+        );
+        assert!(
+            laid.width >= 24,
+            "Graphite chip {label:?} width ({}) must include symmetric horizontal padding",
+            laid.width
+        );
+    }
+    crate::overlay_fit_tests::write_png("after-palette-chips", &pal_pixels, width, height);
+
+    // 2. Long scrollable list (Keybindings) paints a scrollbar thumb whose drag math maps across the full range.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Keybindings)
+        .expect("Keybindings section");
+    let (kb_header, kb_rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let kb_detail = fixture.panel.detail().unwrap();
+    let kb_sections = [crate::PaletteSection {
+        header: &kb_header,
+        subtitle: "",
+        rows: &kb_rows,
+    }];
+    let kb_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &kb_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&kb_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut kb_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    let kb_layout = crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &kb_frame,
+        crate::OverlaySurface::default(),
+        &mut kb_pixels,
+        width,
+        height,
+    )
+    .expect("Keybindings paints with scrollbar");
+    let sb = kb_layout
+        .scrollbar
+        .expect("Keybindings list overflows and must expose a draggable scrollbar");
+    assert!(sb.total > sb.shown);
+    assert!(sb.thumb.height >= 20 && sb.thumb.height < sb.track.height);
+    let max_scroll = sb.total - sb.shown;
+    let travel = (sb.track.height - sb.thumb.height) as f64;
+    let dragged_mid = sb.scroll_from_drag(sb.thumb.y as f64, sb.thumb.y as f64 + travel / 2.0, 0);
+    assert!(
+        dragged_mid > 0 && dragged_mid < max_scroll,
+        "midpoint drag must scroll to middle: {dragged_mid} (max {max_scroll})"
+    );
+    let dragged_end = sb.scroll_from_drag(sb.thumb.y as f64, sb.thumb.y as f64 + travel, 0);
+    assert_eq!(dragged_end, max_scroll);
+    assert!(sb.scroll_from_track_y(sb.track.y + sb.track.height) == max_scroll);
+    crate::overlay_fit_tests::write_png("after-keybindings-scrollbar", &kb_pixels, width, height);
+
+    // 3. Short Full Settings section (Fonts) shows live font specimen preview above detail card.
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Fonts)
+        .expect("Fonts section");
+    let (fonts_header, fonts_rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let fonts_detail = fixture.panel.detail().unwrap();
+    match fonts_detail.preview.as_ref() {
+        Some(PalettePreview::FontSpecimen { label, specimen }) => {
+            assert!(label.contains("Live font preview"), "{label}");
+            assert!(specimen.contains("0O 1Il {} [] != ->"), "{specimen}");
+        }
+        other => panic!("Fonts detail must include FontSpecimen preview, got {other:?}"),
+    }
+    let fonts_sections = [crate::PaletteSection {
+        header: &fonts_header,
+        subtitle: "",
+        rows: &fonts_rows,
+    }];
+    let fonts_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &fonts_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&fonts_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut fonts_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &fonts_frame,
+        crate::OverlaySurface::default(),
+        &mut fonts_pixels,
+        width,
+        height,
+    )
+    .expect("Fonts paints with live specimen preview");
+    crate::overlay_fit_tests::write_png("after-fonts-live-preview", &fonts_pixels, width, height);
+
+    // 4. Theme colors section exposes live color swatch preview (including 16 ANSI swatches).
+    fixture.panel.section = Section::ALL
+        .iter()
+        .position(|section| *section == Section::Colors)
+        .expect("Colors section");
+    let (colors_header, colors_rows) = fixture.panel.rows();
+    fixture.panel.select(1);
+    let colors_detail = fixture.panel.detail().unwrap();
+    match colors_detail.preview.as_ref() {
+        Some(PalettePreview::ColorSwatches { label, swatches }) => {
+            assert!(label.contains("Live theme swatches"), "{label}");
+            assert!(swatches.len() >= 6);
+        }
+        other => panic!("Colors detail must include ColorSwatches preview, got {other:?}"),
+    }
+    let ansi_idx = colors_rows
+        .iter()
+        .position(|row| row.name == "Ansi")
+        .expect("Ansi row");
+    fixture.panel.select(ansi_idx);
+    let ansi_detail = fixture.panel.detail().unwrap();
+    match ansi_detail.preview.as_ref() {
+        Some(PalettePreview::ColorSwatches { swatches, .. }) => {
+            assert_eq!(
+                swatches.len(),
+                16,
+                "ANSI preview must include all 16 swatches"
+            );
+        }
+        other => panic!("Ansi detail must include 16 ColorSwatches, got {other:?}"),
+    }
+    let colors_sections = [crate::PaletteSection {
+        header: &colors_header,
+        subtitle: "",
+        rows: &colors_rows,
+    }];
+    let colors_frame = crate::PaletteFrame {
+        layout_mode: Panel::layout_mode(),
+        query: None,
+        query_focused: false,
+        chips: None,
+        sections: &colors_sections,
+        selected: fixture.panel.selected(),
+        scroll: 0,
+        detail: Some(&ansi_detail),
+        footer: fixture.panel.footer(),
+    };
+    let mut colors_pixels = vec![crate::raster::pack_argb(255, theme.default_bg); width * height];
+    let colors_layout = crate::paint_palette_overlay(
+        &font,
+        &theme,
+        crate::mux::ChromeGeom {
+            graphite: true,
+            scale_milli: 1000,
+        },
+        focus_rgb,
+        &colors_frame,
+        crate::OverlaySurface::default(),
+        &mut colors_pixels,
+        width,
+        height,
+    )
+    .expect("Colors paints with live ANSI swatch preview");
+    let ansi_red = crate::raster::pack_argb(255, theme.ansi[1]);
+    let detail_top = colors_layout.detail_y.expect("detail_y");
+    let preview_band = &colors_pixels[..detail_top * width];
+    assert!(
+        preview_band.contains(&ansi_red),
+        "live ANSI swatch preview must paint ANSI color pixels above detail_y"
+    );
+    crate::overlay_fit_tests::write_png("after-colors-live-preview", &colors_pixels, width, height);
+}
+
+#[test]
+fn live_search_accepts_named_space_for_multi_term_queries_and_clears_whitespace_on_escape() {
+    let mut fixture = Fixture::new("");
+    for ch in "focus".chars() {
+        fixture.panel.input_key(
+            &Key::Character(ch.to_string().into()),
+            ModifiersState::empty(),
+            false,
+        );
+    }
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Space), ModifiersState::empty(), false);
+    for ch in "border".chars() {
+        fixture.panel.input_key(
+            &Key::Character(ch.to_string().into()),
+            ModifiersState::empty(),
+            false,
+        );
+    }
+    assert_eq!(fixture.panel.query(), Some("focus border"));
+    let (_, rows) = fixture.panel.rows();
+    assert!(
+        rows.iter().any(|row| row.name == "Focus border"),
+        "multi-word query typed with NamedKey::Space must match Focus border"
+    );
+
+    // Clear with Escape, then type only spaces: Escape must clear the whitespace query
+    // rather than closing Full Settings.
+    assert_eq!(
+        fixture.panel.input_key(
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty(),
+            false
+        ),
+        InputResult::Consumed
+    );
+    assert_eq!(fixture.panel.query(), Some(""));
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Space), ModifiersState::empty(), false);
+    assert_eq!(fixture.panel.query(), Some(" "));
+    assert_eq!(
+        fixture.panel.input_key(
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty(),
+            false
+        ),
+        InputResult::Consumed
+    );
+    assert_eq!(fixture.panel.query(), Some(""));
+}
+
+#[test]
+fn search_focus_stays_on_active_match_after_cycling_and_canceling_editor() {
+    let mut fixture = Fixture::new("reduced_motion = false\n");
+    // Browse deep into Appearance so remembered[0] is larger than a single-match search result.
+    fixture.panel.select(9);
+    assert!(fixture.panel.remembered[0] >= 8);
+
+    // Search for a single boolean setting, then toggle it directly.
+    for ch in "reduced_motion".chars() {
+        fixture.panel.input_key(
+            &Key::Character(ch.to_string().into()),
+            ModifiersState::empty(),
+            false,
+        );
+    }
+    let (_, rows) = fixture.panel.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Reduced motion");
+    assert_eq!(rows[0].control, Some(RowControl::Toggle { on: false }));
+    assert_eq!(rows[0].chord_label, "OFF");
+    assert_eq!(fixture.panel.selected(), 0);
+
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Enter), ModifiersState::empty(), false);
+    fixture.settle();
+    assert_eq!(
+        fixture.panel.selected(),
+        0,
+        "settling a save while searching must keep focus on the active search match"
+    );
+    assert_eq!(fixture.panel.detail().unwrap().config_key, "reduced_motion");
+
+    let (_, rows) = fixture.panel.rows();
+    assert_eq!(rows[0].control, Some(RowControl::Toggle { on: true }));
+    assert_eq!(rows[0].chord_label, "ON");
+
+    // Open the editor with Shift+Enter, then cancel with Escape: focus must stay on row 0.
+    fixture
+        .panel
+        .input_key(&Key::Named(NamedKey::Enter), ModifiersState::SHIFT, false);
+    fixture.panel.input_key(
+        &Key::Named(NamedKey::Escape),
+        ModifiersState::empty(),
+        false,
+    );
+    assert_eq!(
+        fixture.panel.selected(),
+        0,
+        "canceling an editor while searching must keep focus on the active search match"
+    );
+    assert_eq!(fixture.panel.detail().unwrap().config_key, "reduced_motion");
 }

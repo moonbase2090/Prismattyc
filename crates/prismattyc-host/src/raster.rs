@@ -3198,6 +3198,101 @@ pub struct PaletteLayout {
     pub detail_y: Option<usize>,
     /// A window too short for the detail panel leaves it out for list rows.
     pub detail_hidden: bool,
+    /// Scrollbar track and thumb geometry when the list overflows its viewport.
+    pub scrollbar: Option<PaletteScrollbar>,
+}
+
+/// Geometry and drag math for a palette/settings list scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteScrollbar {
+    /// Interactive track bounds (wider than the painted thumb for easy pointer hits).
+    pub track: PaletteListViewport,
+    /// Painted thumb bounds inside the track.
+    pub thumb: PaletteListViewport,
+    /// Total logical lines in the list.
+    pub total: usize,
+    /// Number of visible lines shown in the viewport.
+    pub shown: usize,
+    /// Top visible line index.
+    pub start: usize,
+}
+
+impl PaletteScrollbar {
+    /// Compute the scroll offset when dragging the thumb from `origin_y` (at `origin_start`) to `y`.
+    #[must_use]
+    pub fn scroll_from_drag(self, origin_y: f64, y: f64, origin_start: usize) -> usize {
+        let max_scroll = self.total.saturating_sub(self.shown);
+        let travel = self.track.height.saturating_sub(self.thumb.height);
+        crate::space_rail::thumb_scroll_from_drag(origin_y, y, origin_start, max_scroll, travel)
+    }
+
+    /// Compute the scroll offset when clicking directly on the scrollbar track at `y`.
+    #[must_use]
+    pub fn scroll_from_track_y(self, y: usize) -> usize {
+        let max_scroll = self.total.saturating_sub(self.shown);
+        let travel = self.track.height.saturating_sub(self.thumb.height);
+        if max_scroll == 0 || travel == 0 {
+            return 0;
+        }
+        let rel = y
+            .saturating_sub(self.track.y)
+            .saturating_sub(self.thumb.height / 2)
+            .min(travel);
+        (rel.saturating_mul(max_scroll).saturating_add(travel / 2)) / travel
+    }
+}
+
+fn compute_palette_scrollbar(
+    list_viewport: PaletteListViewport,
+    total: usize,
+    shown: usize,
+    start: usize,
+) -> Option<PaletteScrollbar> {
+    if total <= shown || shown == 0 || list_viewport.height < 16 || list_viewport.width < 20 {
+        return None;
+    }
+    let track_y = list_viewport.y.saturating_add(4);
+    let track_h = list_viewport.height.saturating_sub(8);
+    if track_h < 12 {
+        return None;
+    }
+    let hit_w = 12usize;
+    let thumb_w = 4usize;
+    let track_x = list_viewport
+        .x
+        .saturating_add(list_viewport.width)
+        .saturating_sub(hit_w.saturating_add(2));
+    let thumb_x = list_viewport
+        .x
+        .saturating_add(list_viewport.width)
+        .saturating_sub(thumb_w.saturating_add(5));
+    let max_scroll = total.saturating_sub(shown);
+    let thumb_h = ((track_h.saturating_mul(shown)) / total)
+        .max(20.min(track_h))
+        .min(track_h);
+    let travel = track_h.saturating_sub(thumb_h);
+    let thumb_offset = if max_scroll == 0 || travel == 0 {
+        0
+    } else {
+        (travel.saturating_mul(start.min(max_scroll)) + max_scroll / 2) / max_scroll
+    };
+    Some(PaletteScrollbar {
+        track: PaletteListViewport {
+            x: track_x,
+            y: track_y,
+            width: hit_w,
+            height: track_h,
+        },
+        thumb: PaletteListViewport {
+            x: thumb_x,
+            y: track_y.saturating_add(thumb_offset),
+            width: thumb_w,
+            height: thumb_h,
+        },
+        total,
+        shown,
+        start: start.min(max_scroll),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3732,7 +3827,8 @@ pub fn palette_layout(
     });
     let filter_chips = palette_filter_chips(font, frame, geom, x, width, row_y);
     if frame.chips.is_some() {
-        row_y = row_y.saturating_add(font.cell_h).saturating_add(blank);
+        let chips_h = palette_filter_chips_height(&filter_chips, font.cell_h);
+        row_y = row_y.saturating_add(chips_h).saturating_add(blank);
     }
     let list_y = row_y;
     let mut rows = Vec::new();
@@ -3752,6 +3848,13 @@ pub fn palette_layout(
         }
         row_y = row_y.saturating_add(geom.row_pitch_px);
     }
+    let list_viewport = PaletteListViewport {
+        x,
+        y: list_y,
+        width,
+        height: list_px,
+    };
+    let scrollbar = compute_palette_scrollbar(list_viewport, total, shown, start);
     Some(PaletteLayout {
         geom,
         panel_x: x,
@@ -3763,16 +3866,24 @@ pub fn palette_layout(
         more_line,
         rows,
         filter_chips,
-        list_viewport: PaletteListViewport {
-            x,
-            y: list_y,
-            width,
-            height: list_px,
-        },
+        list_viewport,
         query_bounds,
         detail_y: None,
         detail_hidden: false,
+        scrollbar,
     })
+}
+
+pub(crate) fn palette_filter_chips_height(chips: &[PaletteLaidChip], fallback_h: usize) -> usize {
+    let Some(first) = chips.first() else {
+        return fallback_h;
+    };
+    let bottom = chips
+        .iter()
+        .map(|chip| chip.y.saturating_add(chip.height))
+        .max()
+        .unwrap_or(first.y.saturating_add(fallback_h));
+    bottom.saturating_sub(first.y).max(fallback_h)
 }
 
 fn palette_filter_chips(
@@ -3793,23 +3904,43 @@ fn palette_filter_chips(
         .saturating_sub(font.cell_w.saturating_mul(geom.inset_cells));
     let hint_cells = text_cells("←/→ filter");
     let hint_x = text_right.saturating_sub(hint_cells.saturating_mul(font.cell_w));
-    let mut chip_x = text_x.saturating_add(font.cell_w);
+    let total_chips_w: usize = labels
+        .iter()
+        .map(|label| {
+            text_cells(label)
+                .saturating_add(3)
+                .saturating_mul(font.cell_w)
+        })
+        .sum();
+    let start_x = text_x.saturating_add(font.cell_w);
+    let single_row_with_hint = start_x.saturating_add(total_chips_w) <= hint_x;
+    let limit_x = if single_row_with_hint {
+        hint_x
+    } else {
+        text_right
+    };
+    let row_step = font.cell_h.saturating_add(2);
+    let max_rows = 3usize;
+    let mut row = 0usize;
+    let mut chip_x = start_x;
+    let mut chip_y = y;
     for (index, label) in labels.iter().enumerate() {
         let chip_width = text_cells(label)
             .saturating_add(2)
             .saturating_mul(font.cell_w);
-        if chip_x
-            .saturating_add(chip_width)
-            .saturating_add(font.cell_w)
-            > hint_x
-        {
-            break;
+        if chip_x > start_x && chip_x.saturating_add(chip_width) > limit_x {
+            row += 1;
+            if row >= max_rows {
+                break;
+            }
+            chip_x = start_x;
+            chip_y = chip_y.saturating_add(row_step);
         }
         chips.push(PaletteLaidChip {
             index,
             x: chip_x,
-            y,
-            width: chip_width,
+            y: chip_y,
+            width: chip_width.min(limit_x.saturating_sub(chip_x)),
             height: font.cell_h,
         });
         chip_x = chip_x
@@ -3852,7 +3983,8 @@ fn palette_fixed_layout(
     });
     let filter_chips = palette_filter_chips(font, frame, geom, x, width, list_y);
     if frame.chips.is_some() {
-        list_y = list_y.saturating_add(font.cell_h).saturating_add(blank);
+        let chips_h = palette_filter_chips_height(&filter_chips, font.cell_h);
+        list_y = list_y.saturating_add(chips_h).saturating_add(blank);
     }
 
     let footer_y = bottom.saturating_sub(font.cell_h.saturating_mul(3) / 2);
@@ -3904,6 +4036,13 @@ fn palette_fixed_layout(
         row_y = row_y.saturating_add(geom.row_pitch_px);
     }
 
+    let list_viewport = PaletteListViewport {
+        x,
+        y: list_y,
+        width,
+        height: list_bottom.saturating_sub(list_y),
+    };
+    let scrollbar = compute_palette_scrollbar(list_viewport, total, shown, start);
     Some(PaletteLayout {
         geom,
         panel_x: x,
@@ -3915,15 +4054,11 @@ fn palette_fixed_layout(
         more_line,
         rows,
         filter_chips,
-        list_viewport: PaletteListViewport {
-            x,
-            y: list_y,
-            width,
-            height: list_bottom.saturating_sub(list_y),
-        },
+        list_viewport,
         query_bounds,
         detail_y: Some(detail_y),
         detail_hidden: short,
+        scrollbar,
     })
 }
 
@@ -3982,16 +4117,21 @@ pub(crate) fn palette_label_cells(
             .max()
             .unwrap_or(geom.name_cells),
     };
+    let chord_reserve = match frame.layout_mode {
+        // FixedPanel keeps one label column width across every section even when
+        // individual rows carry wider visual controls; narrow rows drop their
+        // right-hand control via `palette_chord_fits` instead of shifting labels.
+        PaletteLayoutMode::FixedPanel { .. } => 5,
+        _ => regular_rows
+            .iter()
+            .map(|row| text_cells(&row.chord_label))
+            .max()
+            .unwrap_or(0),
+    };
     wanted.min(
         inner_cells
             .saturating_sub(geom.name_x + geom.chord_gap_cells.saturating_mul(2) + 1)
-            .saturating_sub(
-                regular_rows
-                    .iter()
-                    .map(|row| text_cells(&row.chord_label))
-                    .max()
-                    .unwrap_or(0),
-            )
+            .saturating_sub(chord_reserve)
             .max(1),
     )
 }
@@ -4133,13 +4273,23 @@ pub fn rasterize_palette_with_hover(
                 chip.x.saturating_add(font.cell_w),
                 chip.y,
                 ink,
-                hint_x,
+                chip.x.saturating_add(chip.width),
             );
         }
-        draw_theme_text(
-            buffer, stride_px, font, hint, hint_x, row_y, muted, text_right,
-        );
-        row_y = row_y.saturating_add(font.cell_h).saturating_add(blank);
+        let chips_h = palette_filter_chips_height(&layout.filter_chips, font.cell_h);
+        let show_hint = chips_h <= font.cell_h
+            && layout.filter_chips.last().is_none_or(|chip| {
+                chip.x
+                    .saturating_add(chip.width)
+                    .saturating_add(font.cell_w)
+                    <= hint_x
+            });
+        if show_hint {
+            draw_theme_text(
+                buffer, stride_px, font, hint, hint_x, row_y, muted, text_right,
+            );
+        }
+        row_y = row_y.saturating_add(chips_h).saturating_add(blank);
     }
 
     let mut global = 0;
@@ -4208,7 +4358,16 @@ pub fn rasterize_palette_with_hover(
                 } else {
                     theme.chrome_fg
                 };
-                let chord_ink = if is_selected { selected_fg } else { muted };
+                let chord_ink = if is_selected {
+                    selected_fg
+                } else if matches!(
+                    row.control,
+                    Some(crate::palette::RowControl::Toggle { on: true })
+                ) {
+                    focus_rgb
+                } else {
+                    muted
+                };
                 let chord_cells = text_cells(&row.chord_label);
                 let chord_shown = row.full_width
                     || palette_chord_fits(
@@ -4331,6 +4490,17 @@ pub fn rasterize_palette_with_hover(
             text_right,
         );
         row_y = row_y.saturating_add(geom.row_pitch_px);
+    }
+    if let Some(sb) = layout.scrollbar {
+        fill_rect(
+            buffer,
+            stride_px,
+            sb.thumb.x,
+            sb.thumb.y,
+            sb.thumb.width,
+            sb.thumb.height,
+            muted,
+        );
     }
 
     let detail_y = layout
@@ -12097,6 +12267,7 @@ mod tests {
             chords: "C-S-\\ · C-S-E".into(),
             config_key: "split_right".into(),
             meta_line: None,
+            preview: None,
         };
         let frame = PaletteFrame {
             layout_mode: PaletteLayoutMode::FixedHeight,
@@ -12825,12 +12996,17 @@ mod tests {
         assert_eq!(geom.chord_gap_cells, 2);
         let longest = crate::keybind::Action::all()
             .into_iter()
-            .map(|action| action.name().chars().count())
+            .flat_map(|action| {
+                [
+                    action.name().chars().count(),
+                    action.title().chars().count(),
+                ]
+            })
             .max()
             .unwrap_or(0);
         assert!(
             longest <= geom.name_cells,
-            "catalog id is {longest} cells; name column is {}",
+            "catalog id or title is {longest} cells; name column is {}",
             geom.name_cells
         );
     }
@@ -12845,12 +13021,13 @@ mod tests {
         let geom = palette_geom(width / font.cell_w, height / font.cell_h, font.cell_h);
         assert!(!geom.compact);
         for action in crate::keybind::Action::all() {
-            let name = action.name();
-            assert_eq!(
-                ellipsized(&name, geom.name_cells),
-                name,
-                "{name} must not truncate at 1920×1080"
-            );
+            for label in [action.name(), action.title()] {
+                assert_eq!(
+                    ellipsized(&label, geom.name_cells),
+                    label,
+                    "{label} must not truncate at 1920×1080"
+                );
+            }
         }
     }
 
@@ -13043,6 +13220,43 @@ mod tests {
             } else {
                 assert!(first.2 < font.cell_h * PALETTE_FIXED_HEIGHT_CELLS);
             }
+        }
+
+        // Every filter chip (including the dedicated Settings tab) must fit at
+        // both standard desktop widths and 80x24 compact windows.
+        for (cols, rows) in [(80usize, 24usize), (100, 40), (120, 48)] {
+            let width = cols * font.cell_w;
+            let height = rows * font.cell_h;
+            let palette = crate::palette::Palette::default();
+            let view = palette.view(&keymap);
+            let sections = [PaletteSection {
+                header: "MATCHES",
+                subtitle: "",
+                rows: &view.matches,
+            }];
+            let frame = PaletteFrame {
+                layout_mode: PaletteLayoutMode::FixedSize,
+                query: Some(""),
+                query_focused: true,
+                chips: Some((&chips, 0)),
+                sections: &sections,
+                selected: 0,
+                scroll: 0,
+                detail: None,
+                footer: "Enter run · Esc close",
+            };
+            let layout = palette_layout(&font, &frame, width, height)
+                .unwrap_or_else(|| panic!("{cols}x{rows}"));
+            assert_eq!(
+                layout.filter_chips.len(),
+                chips.len(),
+                "every filter chip including Settings must fit at {cols}x{rows}"
+            );
+            let last = layout.filter_chips.last().unwrap();
+            assert!(
+                last.x + last.width <= layout.panel_x + layout.panel_w,
+                "trailing chip must stay inside the panel at {cols}x{rows}"
+            );
         }
 
         let width = 140 * font.cell_w;

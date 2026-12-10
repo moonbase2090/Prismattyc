@@ -176,7 +176,7 @@ fn verify_full_settings_menus(host: &mut HostState) {
     );
     assert_eq!(
         host.settings.as_ref().unwrap().rows().0,
-        "SETTINGS — Spaces",
+        "SETTINGS — Spaces (4 / 14)",
         "space_settings must deep-link directly to the Spaces section"
     );
     assert!(host.space_panel.is_none());
@@ -682,8 +682,14 @@ fn verify_rail(host: &mut HostState) {
 
     let empty = empty_point(&layout, n);
     host.space_panel = None;
+    host.settings = None;
     assert!(click(host, empty, MouseButton::Right));
-    assert_eq!(panel_header(host).as_deref(), Some("SPACES SETTINGS"));
+    assert!(
+        host.settings.is_some(),
+        "right-clicking the space rail opens Full Settings by default"
+    );
+    host.settings = None;
+    host.context_menu = None;
 
     host.space_rail.names = vec!["alpha".into(), "beta".into()];
     host.space_rail.set_current(Some("alpha".into()));
@@ -1315,8 +1321,29 @@ fn verify_dispatch(host: &mut HostState) {
 
     quiet(host);
     assert_eq!(dispatch(host, A::SpaceSettings), Dispatch::Handled);
-    assert_eq!(panel_header(host).as_deref(), Some("SPACES SETTINGS"));
+    assert!(
+        host.settings.is_some(),
+        "SpaceSettings opens Full Settings by default"
+    );
+    assert!(host.space_panel.is_none());
+
     quiet(host);
+    host.settings = None;
+    std::fs::write(config::config_path(), "settings_panel = false\n").unwrap();
+    assert_eq!(dispatch(host, A::SpaceSettings), Dispatch::Handled);
+    assert_eq!(panel_header(host).as_deref(), Some("SPACES SETTINGS"));
+    assert!(host.settings.is_none());
+
+    quiet(host);
+    host.settings = None;
+    assert_eq!(dispatch(host, A::FullSettings), Dispatch::Handled);
+    assert!(
+        host.settings.is_some(),
+        "FullSettings opens Full Settings even when settings_panel is false"
+    );
+    let _ = std::fs::remove_file(config::config_path());
+    quiet(host);
+    host.settings = None;
     assert_eq!(dispatch(host, A::UpdateRestart), Dispatch::Handled);
     assert_eq!(panel_header(host).as_deref(), Some("UPDATE AND RESTART"));
     quiet(host);

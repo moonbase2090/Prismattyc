@@ -13,7 +13,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::config;
 use crate::config_document::{Change, Destination, Edit};
-use crate::palette::{PaletteDetail, PaletteRow, StatusTone};
+use crate::palette::{PaletteDetail, PalettePreview, PaletteRow, RowControl, StatusTone};
 use crate::server_state::{CardAction, ServerState};
 use controls::{Control, Kind, Section};
 
@@ -88,8 +88,11 @@ struct EditorRow {
 pub(super) enum InputResult {
     Consumed,
     Close,
+    OpenConfig,
     Paste,
 }
+
+const OPEN_CONFIG_LABEL: &str = "Open config.toml in editor";
 
 enum StopConfirmation {
     Counting(Receiver<Option<usize>>),
@@ -105,6 +108,8 @@ pub(super) struct Panel {
     config: config::ConfigFile,
     controls: Vec<Control>,
     section: usize,
+    query: String,
+    search_row: usize,
     remembered: Vec<usize>,
     focus: Focus,
     pending: Option<Receiver<std::result::Result<crate::config_document::Receipt, String>>>,
@@ -118,6 +123,7 @@ pub(super) struct Panel {
     server_busy: bool,
     server_socket: Option<PathBuf>,
     server_request: Option<CardAction>,
+    open_config_requested: bool,
     stop_confirmation: Option<StopConfirmation>,
     /// Live (sessions, Spaces) from the host's snapshot cache while the
     /// server runs. `None` hides the counts.
@@ -141,6 +147,8 @@ impl Panel {
             config: config::parse(&raw, path)?,
             controls: controls::catalog(),
             section: 0,
+            query: String::new(),
+            search_row: 0,
             remembered: vec![0; Section::ALL.len()],
             focus: Focus::Sections,
             pending: None,
@@ -154,6 +162,7 @@ impl Panel {
             server_busy: false,
             server_socket: None,
             server_request: None,
+            open_config_requested: false,
             stop_confirmation: None,
             live: None,
             scroll: 0,
@@ -174,6 +183,7 @@ impl Panel {
                         .iter()
                         .map(|section| section.label().to_owned()),
                 )
+                .chain(std::iter::once(OPEN_CONFIG_LABEL.to_owned()))
                 .max_by_key(|label| crate::raster::text_cells(label))
                 .unwrap_or_default()
         })
@@ -185,6 +195,89 @@ impl Panel {
         crate::raster::PaletteLayoutMode::FixedPanel {
             widest_label: Self::widest_label(),
         }
+    }
+
+    /// Live search query for the top query bar (hidden while a sub-editor is open).
+    pub fn query(&self) -> Option<&str> {
+        (!matches!(self.focus, Focus::Editing(_))).then_some(self.query.as_str())
+    }
+
+    /// Whether the top search query bar is active.
+    pub fn query_focused(&self) -> bool {
+        !matches!(self.focus, Focus::Editing(_))
+    }
+
+    /// Persistent section tabs for the top chip bar (hidden while a sub-editor is open).
+    pub fn section_chips(&self) -> Option<(&'static [&'static str], usize)> {
+        (!matches!(self.focus, Focus::Editing(_))).then_some((Section::chip_labels(), self.section))
+    }
+
+    /// Jump directly to a section tab in one step.
+    pub fn select_section(&mut self, section: usize) {
+        self.section = section.min(Section::ALL.len().saturating_sub(1));
+        self.query.clear();
+        self.scroll = 0;
+        self.stop_confirmation = None;
+        self.focus = Focus::Sections;
+        if Section::ALL[self.section] == Section::Plugins {
+            self.plugins.enter();
+        }
+    }
+
+    fn is_searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    fn restore_row_focus(&self) -> Focus {
+        if self.is_searching() {
+            let count = self.row_count();
+            if count == 0 {
+                Focus::Sections
+            } else {
+                Focus::Rows(self.search_row.min(count.saturating_sub(1)))
+            }
+        } else {
+            Focus::Rows(self.remembered[self.section])
+        }
+    }
+
+    fn search_indices(&self) -> Vec<usize> {
+        let terms: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        self.controls
+            .iter()
+            .enumerate()
+            .filter(|(_, control)| {
+                let label = control.label.to_ascii_lowercase();
+                let key = control.key().to_ascii_lowercase();
+                let section = control.section.label().to_ascii_lowercase();
+                let help = control.help.to_ascii_lowercase();
+                let binding = match &control.kind {
+                    Kind::Binding(action) => Some((
+                        action.name().to_ascii_lowercase(),
+                        action.title().to_ascii_lowercase(),
+                        action.describe().to_ascii_lowercase(),
+                    )),
+                    _ => None,
+                };
+                terms.iter().all(|term| {
+                    label.contains(term)
+                        || key.contains(term)
+                        || section.contains(term)
+                        || help.contains(term)
+                        || binding.as_ref().is_some_and(|(name, title, desc)| {
+                            name.contains(term) || title.contains(term) || desc.contains(term)
+                        })
+                })
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     fn indices(&self) -> Vec<usize> {
@@ -220,17 +313,31 @@ impl Panel {
     }
 
     fn control_at(&self, row: usize) -> Option<usize> {
+        if self.is_searching() {
+            return self.search_indices().get(row).copied();
+        }
         self.indices()
             .get(row.checked_sub(self.control_offset())?)
             .copied()
     }
 
+    fn open_config_row(&self) -> Option<usize> {
+        (Section::ALL[self.section] != Section::Plugins)
+            .then(|| self.indices().len() + self.control_offset())
+    }
+
     fn row_count(&self) -> usize {
-        if Section::ALL[self.section] == Section::Plugins {
+        if self.is_searching() {
+            self.search_indices().len()
+        } else if Section::ALL[self.section] == Section::Plugins {
             self.plugins.action_count()
         } else {
-            self.indices().len() + self.control_offset()
+            self.indices().len() + self.control_offset() + 1
         }
+    }
+
+    pub fn take_open_config_request(&mut self) -> bool {
+        std::mem::take(&mut self.open_config_requested)
     }
 
     fn server_rows(&self, rows: &mut Vec<PaletteRow>) {
@@ -557,13 +664,93 @@ impl Panel {
             "Enter opens editor"
         };
         let key = control.key();
-        let meta = format!("{} · {} · key: {}", control.timing, interaction, key);
+        let meta = if self.is_searching() {
+            format!(
+                "{} · {} · {} · key: {}",
+                control.section.label(),
+                control.timing,
+                interaction,
+                key
+            )
+        } else {
+            format!("{} · {} · key: {}", control.timing, interaction, key)
+        };
+        let preview = self.control_preview(control);
         PaletteDetail {
             name: control.label.clone(),
             text,
             chords: String::new(),
             config_key: key,
             meta_line: Some(meta),
+            preview,
+        }
+    }
+
+    fn control_preview(&self, control: &Control) -> Option<PalettePreview> {
+        match control.section {
+            Section::Fonts => {
+                let font_name = self
+                    .config
+                    .font
+                    .as_deref()
+                    .and_then(|path| path.file_name().or(Some(path.as_os_str())))
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        (!self.effective_font.is_empty()).then(|| self.effective_font.clone())
+                    })
+                    .unwrap_or_else(|| "JetBrains Mono NF".into());
+                let px = self
+                    .config
+                    .font_px
+                    .unwrap_or(crate::config_template::DEFAULT_FONT_PX);
+                let ligatures = if self.config.font_ligatures.unwrap_or(false) {
+                    "ligatures on"
+                } else {
+                    "ligatures off"
+                };
+                Some(PalettePreview::FontSpecimen {
+                    label: format!("Live font preview · {font_name} · {px:.1}px · {ligatures}"),
+                    specimen: "0O 1Il {} [] != -> === <= >=  The quick brown fox 0123456789".into(),
+                })
+            }
+            Section::Colors => {
+                let theme = self.config.loaded_theme();
+                if matches!(control.kind, Kind::Ansi) {
+                    let swatches = theme
+                        .ansi
+                        .iter()
+                        .enumerate()
+                        .map(|(i, rgb)| (*rgb, format!("{i}")))
+                        .collect();
+                    Some(PalettePreview::ColorSwatches {
+                        label: format!("Live ANSI 16 preview · {}", theme.id),
+                        swatches,
+                    })
+                } else {
+                    let mut swatches = vec![
+                        (theme.default_fg, "fg".into()),
+                        (theme.default_bg, "bg".into()),
+                        (theme.chrome_fg, "chrome".into()),
+                        (theme.chrome_bg, "bar".into()),
+                        (theme.tab_active_bg, "tab".into()),
+                        (theme.overlay_bg, "overlay".into()),
+                    ];
+                    if let Some(rgb) = theme.cursor_bg.or(theme.cursor_fg) {
+                        swatches.push((rgb, "cursor".into()));
+                    }
+                    if let Some(rgb) = theme.selection_bg {
+                        swatches.push((rgb, "select".into()));
+                    }
+                    swatches.push((theme.active_badge, "active".into()));
+                    swatches.push((theme.attention_badge, "alert".into()));
+                    Some(PalettePreview::ColorSwatches {
+                        label: format!("Live theme swatches · {}", theme.id),
+                        swatches,
+                    })
+                }
+            }
+            _ => None,
         }
     }
 
@@ -591,9 +778,15 @@ impl Panel {
                         self.section + 1,
                         Section::ALL.len(),
                     )),
+                    preview: None,
                 })
             }
             Focus::Rows(row) => {
+                if self.is_searching() {
+                    return self
+                        .control_at(*row)
+                        .map(|index| self.control_detail(&self.controls[index]));
+                }
                 if Section::ALL[self.section] == Section::Plugins {
                     let rows = self.plugins.rows();
                     let selected = rows.get(*row)?;
@@ -603,10 +796,21 @@ impl Panel {
                         chords: String::new(),
                         config_key: String::new(),
                         meta_line: Some(self.plugins.notice().into()),
+                        preview: None,
                     });
                 }
                 if let Some(index) = self.control_at(*row) {
                     return Some(self.control_detail(&self.controls[index]));
+                }
+                if self.open_config_row() == Some(*row) {
+                    return Some(PaletteDetail {
+                        name: OPEN_CONFIG_LABEL.into(),
+                        text: "Open config.toml in $VISUAL or $EDITOR for raw TOML edits.".into(),
+                        chords: String::new(),
+                        config_key: "open_config".into(),
+                        meta_line: Some("Enter opens editor · Esc back · key: open_config".into()),
+                        preview: None,
+                    });
                 }
                 if *row == 0 {
                     if let Some(action) = self.mux_action() {
@@ -627,6 +831,7 @@ impl Panel {
                             chords: String::new(),
                             config_key: String::new(),
                             meta_line: Some("Enter activates · Esc cancels".into()),
+                            preview: None,
                         });
                     }
                 }
@@ -636,6 +841,17 @@ impl Panel {
     }
 
     fn root_rows(&self) -> Vec<PaletteRow> {
+        if self.is_searching() {
+            let matches = self.search_indices();
+            if matches.is_empty() {
+                return vec![PaletteRow::status(
+                    StatusTone::Notice,
+                    "No matches".into(),
+                    format!("No settings match \"{}\"", self.query.trim()),
+                )];
+            }
+            return self.control_rows(matches).collect();
+        }
         if Section::ALL[self.section] == Section::Plugins {
             let notice = self.plugins.notice();
             let detail = if notice.is_empty() {
@@ -659,26 +875,97 @@ impl Panel {
         if Section::ALL[self.section] == Section::Mux {
             self.server_rows(&mut rows);
         }
+        rows.extend(self.control_rows(self.indices()));
+        rows.push(PaletteRow::plain(
+            OPEN_CONFIG_LABEL.into(),
+            "Edit config.toml directly in your editor".into(),
+            "Open".into(),
+        ));
+        rows
+    }
+
+    fn control_rows(&self, indices: Vec<usize>) -> impl Iterator<Item = PaletteRow> + '_ {
         let theme = self.config.loaded_theme();
         let default_keymap = crate::keybind::KeyMap::default();
         let keymap = crate::keybind::KeyMap::from_config(self.config.keys.as_ref())
             .unwrap_or_else(|_| default_keymap.clone());
-        rows.extend(self.indices().into_iter().map(|index| {
+        indices.into_iter().map(move |index| {
             let control = &self.controls[index];
             let (value, swatches) =
                 self.effective_display(control, &theme, &keymap, &default_keymap);
-            PaletteRow::plain(
-                control.label.clone(),
-                value,
+            let (chord_label, affordance) = self.row_control(control);
+            PaletteRow::plain(control.label.clone(), value, chord_label)
+                .with_swatches(swatches)
+                .with_control(affordance)
+        })
+    }
+
+    fn row_control(&self, control: &Control) -> (String, Option<RowControl>) {
+        match &control.kind {
+            Kind::Bool => {
+                let on = self
+                    .configured(control)
+                    .as_ref()
+                    .or(control.default.as_ref())
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    if on { "ON" } else { "OFF" }.into(),
+                    Some(RowControl::Toggle { on }),
+                )
+            }
+            Kind::Choice(choices) => {
+                let active_str = if control.key() == "space_rail" {
+                    Some(self.config.space_rail().as_str().to_owned())
+                } else if let Some(val) =
+                    self.configured(control).or_else(|| control.default.clone())
+                {
+                    val.as_str().map(str::to_owned)
+                } else {
+                    match control.key().as_str() {
+                        "chrome_style" => Some("graphite".into()),
+                        "layout" => Some("bars".into()),
+                        _ => None,
+                    }
+                };
+                let active = active_str
+                    .as_deref()
+                    .and_then(|value| choices.iter().position(|choice| choice == value));
+                let chord = choices.join(" | ");
+                (
+                    chord,
+                    Some(RowControl::Segmented {
+                        options: choices.clone(),
+                        active,
+                    }),
+                )
+            }
+            Kind::Integer { .. } | Kind::Float { .. } => {
+                let value = self
+                    .configured(control)
+                    .or_else(|| control.default.clone())
+                    .map(|v| format_toml_value(&v))
+                    .unwrap_or_else(|| "0".into());
+                let chord = format!("− {value} +");
+                (chord, Some(RowControl::Stepper { value }))
+            }
+            Kind::ChipWidth => {
+                let value = self
+                    .configured(control)
+                    .map(|v| format_toml_value(&v))
+                    .unwrap_or_else(|| "auto".into());
+                let chord = format!("− {value} +");
+                (chord, Some(RowControl::Stepper { value }))
+            }
+            _ => (
                 if control.kind.cycles_on_enter() {
                     "Cycle".into()
                 } else {
                     "Enter".into()
                 },
-            )
-            .with_swatches(swatches)
-        }));
-        rows
+                None,
+            ),
+        }
     }
 
     pub fn rows(&self) -> (String, Vec<PaletteRow>) {
@@ -709,9 +996,24 @@ impl Panel {
                 format!("{} — {}", self.controls[editor.control].label, self.notice)
             };
             (header, rows)
+        } else if self.is_searching() {
+            let matches = self.search_indices().len();
+            let noun = if matches == 1 { "match" } else { "matches" };
+            (
+                format!(
+                    "SETTINGS SEARCH — {matches} {noun} across {} sections",
+                    Section::ALL.len()
+                ),
+                self.root_rows(),
+            )
         } else {
             (
-                format!("SETTINGS — {}", Section::ALL[self.section].label()),
+                format!(
+                    "SETTINGS — {} ({} / {})",
+                    Section::ALL[self.section].label(),
+                    self.section + 1,
+                    Section::ALL.len()
+                ),
                 self.root_rows(),
             )
         }
@@ -720,8 +1022,11 @@ impl Panel {
     /// Context-aware footer hint for the active settings view and input mode.
     #[must_use]
     pub fn footer(&self) -> &'static str {
+        if self.is_searching() && !matches!(self.focus, Focus::Editing(_)) {
+            return "Type to filter · ↑/↓ rows · ←/→ value · Enter edit/cycle · Esc clear search";
+        }
         match &self.focus {
-            Focus::Sections => "←/→ sections · ↓/Enter settings · Escape close",
+            Focus::Sections => "Type to search · ←/→ sections · ↓/Enter settings · Escape close",
             Focus::Rows(_) if Section::ALL[self.section] == Section::Plugins => {
                 "↑/↓ rows · Enter select · Escape back"
             }
@@ -753,6 +1058,7 @@ impl Panel {
     pub fn selected(&self) -> usize {
         match &self.focus {
             Focus::Sections => 0,
+            Focus::Rows(row) if self.is_searching() => *row,
             Focus::Rows(row) => row + 1,
             Focus::Editing(editor) => match &editor.cursor {
                 EditorFocus::Row(row)
@@ -772,9 +1078,18 @@ impl Panel {
         } else {
             0
         };
+        let searching = self.is_searching();
         match &mut self.focus {
             Focus::Editing(editor) => {
                 editor.cursor = EditorFocus::Row(index.min(editor_len.saturating_sub(1)))
+            }
+            _ if searching => {
+                let count = self.row_count();
+                if count > 0 {
+                    let clamped = index.min(count.saturating_sub(1));
+                    self.search_row = clamped;
+                    self.focus = Focus::Rows(clamped);
+                }
             }
             _ => {
                 let row = (index.saturating_sub(1)).min(self.row_count().saturating_sub(1));
@@ -882,7 +1197,11 @@ impl Panel {
         if text_focus && actions.1 == Some("paste") {
             InputResult::Paste
         } else if self.key_resolved(key, mods, repeat, actions) {
-            InputResult::Close
+            if std::mem::take(&mut self.open_config_requested) {
+                InputResult::OpenConfig
+            } else {
+                InputResult::Close
+            }
         } else {
             InputResult::Consumed
         }
@@ -906,6 +1225,94 @@ impl Panel {
         (action, text): (Option<&str>, Option<&str>),
     ) -> bool {
         let focus = std::mem::replace(&mut self.focus, Focus::Sections);
+        if !matches!(focus, Focus::Editing(_)) {
+            if action == Some("cancel") && !self.query.is_empty() {
+                self.query.clear();
+                self.scroll = 0;
+                self.search_row = 0;
+                self.focus = Focus::Sections;
+                return false;
+            }
+            if text == Some("delete_back") && !self.query.is_empty() {
+                self.query.pop();
+                self.scroll = 0;
+                self.search_row = 0;
+                self.focus = if self.is_searching() {
+                    Focus::Rows(0)
+                } else {
+                    Focus::Sections
+                };
+                return false;
+            }
+            if action.is_none() && !mods.control_key() && !mods.super_key() && !mods.alt_key() {
+                let typed: Option<String> = match key {
+                    Key::Character(value) => {
+                        let filtered: String =
+                            value.chars().filter(|ch| !ch.is_control()).collect();
+                        (!filtered.is_empty()).then_some(filtered)
+                    }
+                    Key::Named(NamedKey::Space) => Some(" ".into()),
+                    _ => None,
+                };
+                if let Some(typed) = typed {
+                    if self.query.len() + typed.len() <= 256 {
+                        self.query.push_str(&typed);
+                    }
+                    self.scroll = 0;
+                    self.search_row = 0;
+                    self.focus = if self.is_searching() {
+                        Focus::Rows(0)
+                    } else {
+                        Focus::Sections
+                    };
+                    return false;
+                }
+            }
+            if self.is_searching() {
+                let row = match focus {
+                    Focus::Rows(row) => row,
+                    _ => 0,
+                };
+                let row_count = self.row_count();
+                let clamped = row.min(row_count.saturating_sub(1));
+                self.search_row = clamped;
+                self.focus = Focus::Rows(clamped);
+                match action {
+                    Some("cancel") => {
+                        self.query.clear();
+                        self.scroll = 0;
+                        self.search_row = 0;
+                        self.focus = Focus::Sections;
+                    }
+                    Some("up") => {
+                        let next = clamped.saturating_sub(1);
+                        self.search_row = next;
+                        self.focus = Focus::Rows(next);
+                    }
+                    Some("down") => {
+                        let next = (clamped + 1).min(row_count.saturating_sub(1));
+                        self.search_row = next;
+                        self.focus = Focus::Rows(next);
+                    }
+                    Some(step @ ("left" | "right")) if self.pending.is_none() => {
+                        if let Some(index) = self.control_at(clamped) {
+                            self.step(index, step == "right");
+                        }
+                    }
+                    Some(how @ ("activate" | "edit")) if self.pending.is_none() => {
+                        if let Some(index) = self.control_at(clamped) {
+                            if how == "edit" || !self.controls[index].kind.cycles_on_enter() {
+                                self.edit(index);
+                            } else {
+                                self.cycle(index);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+        }
         match focus {
             Focus::Sections => match action {
                 Some("cancel") => return true,
@@ -972,7 +1379,10 @@ impl Panel {
                         }
                     }
                     Some(how @ ("activate" | "edit")) if self.pending.is_none() => {
-                        if let Some(action) = self.mux_action().filter(|_| row == 0) {
+                        if self.open_config_row() == Some(row) {
+                            self.open_config_requested = true;
+                            return true;
+                        } else if let Some(action) = self.mux_action().filter(|_| row == 0) {
                             self.activate_server(action);
                         } else if let Some(index) = self.control_at(row) {
                             if how == "edit" || !self.controls[index].kind.cycles_on_enter() {
@@ -1281,14 +1691,14 @@ impl Panel {
                         .durability_warning
                         .map(|warning| format!("Saved; durability warning: {warning}"))
                         .unwrap_or_else(|| "Saved. Live options reload automatically.".into());
-                    self.focus = Focus::Rows(self.remembered[self.section]);
+                    self.focus = self.restore_row_focus();
                     if self.refresh_pending {
                         self.refresh_pending = false;
                         self.refresh();
                         self.notice
                             .push_str(" Current file refreshed after a newer reload.");
                     }
-                    return (true, !self.config.settings_panel.unwrap_or(false));
+                    return (true, !self.config.settings_panel.unwrap_or(true));
                 }
                 Err(error) => {
                     self.notice = format!("Could not save: {error}");
@@ -1729,7 +2139,7 @@ impl Panel {
                 editor.cursor = EditorFocus::Row(row);
                 match action {
                     Some("cancel") => {
-                        self.focus = Focus::Rows(self.remembered[self.section]);
+                        self.focus = self.restore_row_focus();
                         self.notice.clear();
                     }
                     Some("up") => editor.cursor = EditorFocus::Row(row.saturating_sub(1)),
@@ -1896,7 +2306,7 @@ impl Panel {
                 self.notice = "Reloaded; draft discarded".into();
             }
             Command::Cancel => {
-                self.focus = Focus::Rows(self.remembered[self.section]);
+                self.focus = self.restore_row_focus();
                 self.notice.clear();
             }
         }
@@ -2167,18 +2577,35 @@ pub(super) fn open_spaces(host: &mut crate::HostState) {
     }
 }
 
-pub(super) fn activate(host: &mut crate::HostState, index: usize) -> bool {
+pub(super) fn select_section(host: &mut crate::HostState, section: usize) {
     let Some(panel) = host.settings.as_mut() else {
-        return false;
+        return;
     };
-    panel.activate(index);
+    panel.select_section(section);
     if let Some(menu) = host.context_menu.as_mut() {
+        menu.selected = panel.selected();
+    }
+    host.dirty = true;
+    host.window.request_redraw();
+}
+
+pub(super) fn activate(host: &mut crate::HostState, index: usize) -> Option<crate::Dispatch> {
+    let panel = host.settings.as_mut()?;
+    panel.activate(index);
+    let open_config = panel.take_open_config_request();
+    if open_config {
+        crate::close_context_menu(host);
+    } else if let Some(menu) = host.context_menu.as_mut() {
         menu.selected = panel.selected();
     }
     follow_up(host);
     host.dirty = true;
     host.window.request_redraw();
-    true
+    Some(if open_config {
+        crate::Dispatch::OpenConfig
+    } else {
+        crate::Dispatch::Handled
+    })
 }
 
 pub(super) fn follow_up(host: &mut crate::HostState) {
@@ -2218,10 +2645,11 @@ fn default_actions(
     )
 }
 
-pub(super) fn handle_key(host: &mut crate::HostState, event: &winit::event::KeyEvent) -> bool {
-    if host.settings.is_none() {
-        return false;
-    }
+pub(super) fn handle_key(
+    host: &mut crate::HostState,
+    event: &winit::event::KeyEvent,
+) -> Option<crate::Dispatch> {
+    host.settings.as_ref()?;
     let logical = crate::palette::typed_character_key(
         &crate::overlay_key(event),
         &event.logical_key,
@@ -2232,21 +2660,21 @@ pub(super) fn handle_key(host: &mut crate::HostState, event: &winit::event::KeyE
         crate::overlay_action(host, crate::keybind::Context::Settings, event),
         crate::text_action(host, event),
     );
-    let Some(panel) = host.settings.as_mut() else {
-        return false;
-    };
-    let close = match panel.input_key_resolved(&logical, host.modifiers, event.repeat, actions) {
-        InputResult::Paste => {
-            if let Ok(text) =
-                arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text())
-            {
-                panel.paste(&text);
+    let panel = host.settings.as_mut()?;
+    let (close, dispatch) =
+        match panel.input_key_resolved(&logical, host.modifiers, event.repeat, actions) {
+            InputResult::Paste => {
+                if let Ok(text) =
+                    crate::clipboard_open::open().and_then(|mut clipboard| clipboard.get_text())
+                {
+                    panel.paste(&text);
+                }
+                (false, crate::Dispatch::Handled)
             }
-            false
-        }
-        InputResult::Close => true,
-        InputResult::Consumed => false,
-    };
+            InputResult::Close => (true, crate::Dispatch::Handled),
+            InputResult::OpenConfig => (true, crate::Dispatch::OpenConfig),
+            InputResult::Consumed => (false, crate::Dispatch::Handled),
+        };
     if close {
         crate::close_context_menu(host);
     } else if let Some(menu) = host.context_menu.as_mut() {
@@ -2255,7 +2683,7 @@ pub(super) fn handle_key(host: &mut crate::HostState, event: &winit::event::KeyE
     follow_up(host);
     host.dirty = true;
     host.window.request_redraw();
-    true
+    Some(dispatch)
 }
 
 pub(super) fn poll(host: &mut crate::HostState) {

@@ -138,6 +138,14 @@ jobs:
           cargo test -p prismattyc-mux --lib --locked fd_budget
           cargo test -p prismattyc-mux --lib --locked open_file_limit
 
+      - name: Guard daemon session reads against transient IPC errors
+        shell: bash
+        run: |
+          cargo test --locked -p prismattyc-mux --bin pmux lifecycle::tests::
+          if [ "$RUNNER_OS" != Windows ]; then
+            cargo test --locked -p prismattyc-mux --test update_record_cli
+          fi
+
       - name: Exercise production archives through native adapters
         run: python scripts/test-plugin-runtime.py --bundle target/native-plugin-bundle --feature production
 
@@ -348,10 +356,18 @@ jobs:
       - name: Check release checksum generation
         run: python3 scripts/release/write_checksums_test.py
 
+      - name: Check the launch limit for release executable checks
+        run: python3 scripts/release/launch_timeout_test.py
+
       - name: Check fixed sleeps and retries in tests
         run: |
           python3 scripts/check-test-rules_test.py
           python3 scripts/check-test-rules.py
+
+      - name: Check busy-server handling on the update path
+        run: |
+          python3 scripts/check-busy-io_test.py
+          python3 scripts/check-busy-io.py
 
       - name: Check graphite-core dependency pin
         run: |
@@ -528,8 +544,10 @@ jobs:
     name: Test (ubuntu-26.04 preview)
     runs-on: ubuntu-26.04
     # Not required: proves the suite on 26.04 before the 24.04 pin is lifted.
+    # The job takes 15 to 20 minutes, so 20 cut off its GPU steps; a cancelled
+    # job still marks a pull request unstable.
     continue-on-error: true
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

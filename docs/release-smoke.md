@@ -86,6 +86,47 @@ In the guest:
 Pass: every command above succeeds, the app opens to a working pane, and
 `smoke.json` says PASS. Record the macOS version and the guest architecture.
 
+### macOS loaded Update and Restart
+
+Run this check before every tag in a clean Tart macOS guest with the
+candidate's `pmux` and `pmuxd`. Copy
+`tests/native/login-restore-e2e.py` from the release commit into the guest.
+
+```sh
+python3 login-restore-e2e.py --bins candidate/Prismattyc.app/Contents/MacOS \
+  --case live-update-load --out smoke/loaded-update > smoke-loaded-update.json
+```
+
+The fixture starts a private daemon with a soft open-file limit of 256
+and fills the scrollback of 60 sessions. It runs the same restart
+coordinator as Update and Restart with all sessions selected. Pass when the
+JSON reports `PASS` and `updated_live` appears in the restart receipt. All
+session IDs, pane IDs and program PIDs must survive, all histories must
+retain their output, and every pane must respond to another command. The
+hand-over must finish in under 30 seconds.
+
+Then run the same load through the app, in the guest's desktop session.
+Copy `tests/native/update-progress-e2e.py` from the release commit too:
+
+```sh
+python3 update-progress-e2e.py --bins candidate/Prismattyc.app/Contents/MacOS \
+  --out smoke/loaded-app-update --save --load 60 > smoke-loaded-app-update.txt
+```
+
+It starts 60 sessions with full histories on a server with a soft
+open-file limit of 256, opens the app, and chooses **Update and restart all
+components**, then **Save and restart**, with keys sent to the app. Keys
+reach the app as Quartz events, which need Accessibility permission for the
+shell running the drive; where the guest forbids that, pass
+`--key-relay DIR` and answer each key request from the VM console. Pass
+when the output ends with `"status": "PASS"`: the app relaunched with its
+receipt done, every loaded session kept its session ID, pane ID, program
+and history byte for byte, every pane answered a command, and the restart
+took under 120 seconds (`restart_seconds` in `result.json`).
+
+Record the candidate SHA, macOS version, both results and the restart
+receipt on the release pull request. Stop the guest when the checks finish.
+
 ## Windows (package)
 
 Use a clean Windows account or VM that has never had Prismattyc installed. Do not use

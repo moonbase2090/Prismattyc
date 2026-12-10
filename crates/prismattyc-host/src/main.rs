@@ -17,6 +17,7 @@ mod border_underlay;
 mod bundled_fonts;
 mod capability;
 mod chrome_inputs;
+mod clipboard_open;
 mod config;
 mod config_document;
 mod config_schema;
@@ -41,6 +42,7 @@ mod icon;
 mod instance;
 mod keybind;
 use keybind::KeyMapExt;
+mod key_trace;
 mod keys;
 mod launch_timing;
 mod link_click;
@@ -106,6 +108,7 @@ mod update_check;
 mod update_flow;
 mod update_meter;
 mod update_notes;
+mod update_reoffer;
 mod warmup;
 // cargo-mutants 27.1 does not recognize nested cfg(all(test, ...)).
 // Keep cfg(test) separate so mutation targets exclude the test fixture.
@@ -1338,6 +1341,8 @@ struct HostState {
     dir_picker: Option<dir_picker::DirPicker>,
     /// Last painted palette / space-picker list geometry.
     palette_layout: Option<PaletteLayout>,
+    /// Active pointer drag on a palette / Full Settings scrollbar thumb `(origin_y, origin_scroll)`.
+    palette_thumb_drag: Option<(f64, usize)>,
     /// RECENT section source, most recent first.
     palette_recent: Vec<keybind::Action>,
     /// `$XDG_DATA_HOME/prismattyc/palette-recent.json`, when resolvable.
@@ -4829,7 +4834,7 @@ impl App {
             &mux,
             tab_strip_visible(tab_strip_mode, mux.tab_count(), mux.active_pane_count() > 1),
         ));
-        let clipboard = match arboard::Clipboard::new() {
+        let clipboard = match crate::clipboard_open::open() {
             Ok(clipboard) => Some(clipboard),
             Err(error) => {
                 eprintln!("prismattyc-host: native clipboard unavailable: {error}");
@@ -4931,6 +4936,7 @@ impl App {
                 palette: None,
                 dir_picker: None,
                 palette_layout: None,
+                palette_thumb_drag: None,
                 palette_recent: palette_recent_path
                     .as_deref()
                     .map(palette::load_recent)
@@ -5206,6 +5212,7 @@ impl App {
     }
 
     fn paint(host: &mut HostState) -> Result<()> {
+        key_trace::frame_started();
         let size = host.window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -5250,7 +5257,16 @@ impl App {
             host.render_frame.present_succeeded = false;
             return Err(error);
         }
+        let present = host.render_frame.present.unwrap_or_default();
+        let parts = key_trace::Parts {
+            raster_us: host.render_frame.timing.raster_us,
+            present_us: host.render_frame.timing.present_us,
+            write_us: present.write_us,
+            commit_us: present.commit_us,
+            dirty_tiles: present.dirty_tiles,
+        };
         Self::finish_paint(host);
+        key_trace::committed(parts);
         Ok(())
     }
 
@@ -5889,8 +5905,8 @@ fn dispatch_overlay_activate(
         apply_transparency_input(host, transparency::Input::Enter);
         return Dispatch::Handled;
     }
-    if settings::activate(host, index) {
-        return Dispatch::Handled;
+    if let Some(dispatch) = settings::activate(host, index) {
+        return dispatch;
     }
     if host.space_panel.is_some() {
         space_panel::activate(host, index);
@@ -9233,6 +9249,7 @@ fn rasterize_frame(
                 },
                 config_key: format!("session {}", entry.session),
                 meta_line: None,
+                preview: None,
             });
         let detail = attach_detail.or_else(|| {
             host.terminal_targets
@@ -9248,6 +9265,7 @@ fn rasterize_frame(
                     chords: String::new(),
                     config_key: String::new(),
                     meta_line: None,
+                    preview: None,
                 })
         });
         let frame = PaletteFrame {
@@ -9386,9 +9404,15 @@ fn rasterize_frame(
             let settings_detail = host.settings.as_ref().and_then(settings::Panel::detail);
             let frame = PaletteFrame {
                 layout_mode,
-                query: None,
-                query_focused: false,
-                chips: None,
+                query: host.settings.as_ref().and_then(settings::Panel::query),
+                query_focused: host
+                    .settings
+                    .as_ref()
+                    .is_some_and(settings::Panel::query_focused),
+                chips: host
+                    .settings
+                    .as_ref()
+                    .and_then(settings::Panel::section_chips),
                 sections: &sections,
                 selected,
                 scroll: host.settings.as_ref().map_or_else(
@@ -9646,6 +9670,9 @@ impl App {
             |session, session_id| remove_exited_session_from_space(host, session, session_id),
         ));
         let (pty_dirty, more) = host.mux.drain_all_until(deadline);
+        if pty_dirty {
+            key_trace::echoed();
+        }
         let exited_attaches = host.mux.take_exited_attach_sessions();
         for (pane, session_id, session) in &exited_attaches {
             host.mux.clear_attach_session(*pane);
@@ -12882,8 +12909,8 @@ fn activate_context_menu(
     program: &str,
     child_args: &[String],
 ) -> Dispatch {
-    if settings::activate(host, index) {
-        return Dispatch::Handled;
+    if let Some(dispatch) = settings::activate(host, index) {
+        return dispatch;
     }
     if host.space_panel.is_some() {
         space_panel::activate(host, index);
@@ -13336,7 +13363,7 @@ fn handle_space_name_key(host: &mut HostState, event: &winit::event::KeyEvent) {
             Some("select_all") => host.space_rail.edit.as_mut().unwrap().selected = true,
             Some("paste") => {
                 if host.clipboard.is_none() {
-                    host.clipboard = arboard::Clipboard::new().ok();
+                    host.clipboard = crate::clipboard_open::open().ok();
                 }
                 if let Some(text) = host.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
                     for ch in text.trim().chars() {
@@ -13462,6 +13489,102 @@ fn paint_palette_overlay_with_hover(
             hovered_filter,
         )
     }
+}
+
+fn apply_palette_scrollbar_scroll(host: &mut HostState, next_scroll: usize, shown: usize) -> bool {
+    let last_visible = next_scroll.saturating_add(shown.saturating_sub(1));
+    if let Some(panel) = host.settings.as_mut() {
+        let mut changed = panel.scroll != next_scroll;
+        panel.scroll = next_scroll;
+        let sel = panel.selected();
+        if sel < next_scroll || sel > last_visible {
+            panel.select(next_scroll);
+            changed = true;
+        }
+        if let Some(menu) = host.context_menu.as_mut() {
+            menu.selected = panel.selected();
+        }
+        return changed;
+    }
+    if let Some(palette) = host.palette.as_mut() {
+        let mut changed = palette.scroll != next_scroll;
+        palette.scroll = next_scroll;
+        if palette.selected < next_scroll || palette.selected > last_visible {
+            palette.selected = next_scroll;
+            changed = true;
+        }
+        return changed;
+    }
+    if let Some(picker) = host.space_picker.as_mut() {
+        let mut changed = picker.scroll != next_scroll;
+        picker.scroll = next_scroll;
+        if picker.selected < next_scroll || picker.selected > last_visible {
+            picker.selected = next_scroll;
+            changed = true;
+        }
+        return changed;
+    }
+    if let Some(picker) = host.dir_picker.as_mut() {
+        let mut changed = picker.scroll != next_scroll;
+        picker.scroll = next_scroll;
+        if picker.selected < next_scroll || picker.selected > last_visible {
+            picker.selected = next_scroll;
+            changed = true;
+        }
+        return changed;
+    }
+    if let Some(panel) = host.space_panel.as_mut() {
+        let changed = panel.scroll != next_scroll;
+        panel.scroll = next_scroll;
+        return changed;
+    }
+    false
+}
+
+fn start_palette_scrollbar_drag(host: &mut HostState, x: usize, y: usize) -> bool {
+    let Some(sb) = host
+        .palette_layout
+        .as_ref()
+        .and_then(|layout| layout.scrollbar)
+    else {
+        return false;
+    };
+    if !sb.track.contains(x, y) {
+        return false;
+    }
+    let origin_scroll = if sb.thumb.contains(x, y) {
+        sb.start
+    } else {
+        let jumped = sb.scroll_from_track_y(y);
+        apply_palette_scrollbar_scroll(host, jumped, sb.shown);
+        jumped
+    };
+    host.palette_thumb_drag = Some((y as f64, origin_scroll));
+    host.dirty = true;
+    host.window.request_redraw();
+    true
+}
+
+fn drag_palette_scrollbar_thumb(host: &mut HostState) -> bool {
+    let Some((origin_y, origin_scroll)) = host.palette_thumb_drag else {
+        return false;
+    };
+    let Some((_, y)) = host.pointer_px else {
+        return true;
+    };
+    let Some(sb) = host
+        .palette_layout
+        .as_ref()
+        .and_then(|layout| layout.scrollbar)
+    else {
+        return true;
+    };
+    let next = sb.scroll_from_drag(origin_y, y, origin_scroll);
+    if apply_palette_scrollbar_scroll(host, next, sb.shown) {
+        host.dirty = true;
+        host.window.request_redraw();
+    }
+    true
 }
 
 fn apply_palette_pointer(host: &mut HostState) {
@@ -13830,9 +13953,10 @@ fn hover_target_at_pointer(host: &HostState) -> Option<HoverTarget> {
             .pointer_px
             .filter(|(x, y)| x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0)?;
         let layout = host.palette_layout.as_ref()?;
-        if let Some(row) = palette_hit(layout, x as usize, y as usize) {
-            return Some(HoverTarget::ContextMenuRow(row));
-        }
+        return match palette_pointer_hit(layout, x as usize, y as usize)? {
+            PalettePointerTarget::Filter(index) => Some(HoverTarget::PaletteFilter(index)),
+            PalettePointerTarget::Row(row) => Some(HoverTarget::ContextMenuRow(row)),
+        };
     }
     if let Some(button) = session_prompt::hover_button(host) {
         return Some(HoverTarget::DialogButton(button));
@@ -19294,6 +19418,7 @@ fn mux_command_for(action: keybind::Action) -> Option<MuxCommand> {
         | Action::BarColorNext
         | Action::BarColorPrev
         | Action::OpenConfig
+        | Action::FullSettings
         | Action::CommandPalette
         | Action::PaletteFilterNext
         | Action::PaletteFilterPrev
@@ -20081,7 +20206,7 @@ fn copy_selection_native(host: &mut HostState) -> bool {
         return false;
     };
     if host.clipboard.is_none() {
-        match arboard::Clipboard::new() {
+        match crate::clipboard_open::open() {
             Ok(clipboard) => host.clipboard = Some(clipboard),
             Err(error) => {
                 eprintln!("prismattyc-host: native clipboard unavailable: {error}");
@@ -20119,7 +20244,7 @@ fn note_copied_announce(host: &mut HostState, text: &str) {
 /// copied from a file manager is pasted by path without copying it.
 fn paste_clipboard_native(host: &mut HostState) -> bool {
     if host.clipboard.is_none() {
-        match arboard::Clipboard::new() {
+        match crate::clipboard_open::open() {
             Ok(clipboard) => host.clipboard = Some(clipboard),
             Err(error) => {
                 eprintln!("prismattyc-host: native clipboard unavailable: {error}");
@@ -21993,6 +22118,7 @@ enum ActionRoute {
     SpaceRailFocus,
     SpaceRailContextMenu,
     SpaceSettings,
+    FullSettings,
     UndoSpaceChange,
     SpaceRailMove(i32),
     SaveSpace,
@@ -22030,6 +22156,7 @@ fn action_route(action: keybind::Action) -> ActionRoute {
         Action::SpaceRailFocus => ActionRoute::SpaceRailFocus,
         Action::SpaceRailContextMenu => ActionRoute::SpaceRailContextMenu,
         Action::SpaceSettings => ActionRoute::SpaceSettings,
+        Action::FullSettings => ActionRoute::FullSettings,
         Action::UndoSpaceChange => ActionRoute::UndoSpaceChange,
         Action::SpaceRailNext => ActionRoute::SpaceRailMove(1),
         Action::SpaceRailPrev => ActionRoute::SpaceRailMove(-1),
@@ -22282,6 +22409,10 @@ fn dispatch_action(
             space_panel::settings(host);
             Dispatch::Handled
         }
+        ActionRoute::FullSettings => {
+            settings::open(host);
+            Dispatch::Handled
+        }
         ActionRoute::UndoSpaceChange => {
             spaces_polish::undo(host);
             Dispatch::Handled
@@ -22351,7 +22482,7 @@ fn handle_editor_clipboard_action(host: &mut HostState, action: keybind::Action)
     }
     let pasted = if action == Action::Paste {
         if host.clipboard.is_none() {
-            host.clipboard = arboard::Clipboard::new().ok();
+            host.clipboard = crate::clipboard_open::open().ok();
         }
         host.clipboard
             .as_mut()
@@ -22380,7 +22511,7 @@ fn handle_editor_clipboard_action(host: &mut HostState, action: keybind::Action)
         Action::Copy if *selected => {
             let text = buffer.clone();
             if host.clipboard.is_none() {
-                host.clipboard = arboard::Clipboard::new().ok();
+                host.clipboard = crate::clipboard_open::open().ok();
             }
             if let Some(clipboard) = host.clipboard.as_mut() {
                 let _ = clipboard.set_text(text);
@@ -23098,7 +23229,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) if check.update_available => {
+                        // A release rolled back twice is offered only when
+                        // the user checks.
+                        let held = automatic
+                            && update_reoffer::held(&update_reoffer::file(), &check.available);
                         if (!automatic || self.automatic_update_checks)
+                            && !held
                             && macos_menu::prompt_update(&check.available, &check.release_notes)
                         {
                             update_flow::action(self, update_flow::Action::StartOneConfirm);
@@ -23122,9 +23258,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) => {
+                        // A release rolled back twice is not announced.
+                        let held = check.update_available
+                            && update_reoffer::held(&update_reoffer::file(), &check.available);
                         if let Some(notice) = self
                             .update_announced
-                            .notice(&check, self.automatic_update_checks)
+                            .notice(&check, self.automatic_update_checks && !held)
                         {
                             for host in self.windows.values_mut() {
                                 update_notice_toast(host, &notice);
@@ -23643,6 +23782,7 @@ mod tests {
             (Action::NewWindow, ActionRoute::OpenWindow),
             (Action::Quit, ActionRoute::Quit),
             (Action::OpenConfig, ActionRoute::OpenConfig),
+            (Action::FullSettings, ActionRoute::FullSettings),
             (Action::ScrollLineUp, ActionRoute::Scroll(1)),
             (Action::ScrollLineDown, ActionRoute::Scroll(-1)),
             (Action::Paste, ActionRoute::Paste),

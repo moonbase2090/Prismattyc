@@ -6,10 +6,55 @@
 
 - OSC 7577 program resume follows revision 0.6: a record reported as another user is discarded on restore, a program that started the reporter keeps the pane's record over the reporter's, and the docs name the revision, say why Windows is not supported, keep the pane token across a live update on purpose, and fix the wrapper (sha256sum fallback) and the PATH description. `docs/program-resume.md` has the details.
 - Native agent CLIs (`claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`, `agy`, `grok`) are resumed after a restart by default, with the OSC 7577 program resume protocol. A command name matches the real executable behind it, such as a versioned file behind a link, and never an interpreter, so a script run through `node` or `python` is not resumed. While the default list is in use, editor arguments that run code (`nvim -c`, `emacs --eval`) are not replayed, and an agent CLI is replayed only as a resume of a session (resume or continue with an id, a model, a working directory), never with a prompt or a permission flag; the record is kept with the reason. A `[mux] resume_trusted` list replaces the defaults and these rules. See `docs/program-resume.md`.
+- Panes can have a label that scripts address them by. `pmux label PANE NAME` and `pmux new --label NAME` set it, `pmux label PANE --clear` removes it, and `pmux ls` and the new `pmux ls --json` show it. A label is 1 to 32 of `A-Z a-z 0-9 . _ -`, not all digits, unique within its session ignoring case, and independent of the pane title. Every PANE argument (including `pmux wait` and `pmux pane inspect`; `pmux pane-write` stays numeric on purpose) now also accepts `SESSION:LABEL` or a bare label, read in the caller's own session first; an ambiguous bare word lists the qualified candidates. Labels persist in space and layout files and through a live update. `layout apply` and `space open` refuse a saved label that clashes with a pane of the session before they create anything.
+- `pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]` waits for the programs in the given panes to exit and returns their status: the exit code, 128 plus the signal number for a program killed by a signal, 124 on timeout, and 1 when the pane is closed or the server stops first. A PANE may be a pane ID, `SESSION:LABEL` or a label. A wait carries on through a live update of the server.
+- Full Settings now shows persistent horizontal section tabs for all 14 sections (plus the current `N / 14` position in the header) so you can jump directly to any section in one click, and a live search bar at the top that filters setting labels, TOML keys, and keybinding actions across all 14 sections.
+
+### Changed
+
+- In Full Settings, boolean, choice, and numeric settings now render compact toggle pills (`ON` / `OFF`), segmented choices (such as `bars | sidebar`), and numeric steppers (`− value +`) in place of bare `Cycle` / `Enter` labels.
+- Graphite Command Palette filter chips now measure their pill width with proportional `Face::Regular` text width and center their labels tightly, long scrollable lists in the Command Palette and Full Settings now show a thin draggable scrollbar thumb, and short Full Settings sections such as **Fonts** and **Theme colors** now display a contextual live preview (font specimen or color swatches) above the detail card.
+- On macOS, `Cmd+,` and **Prismattyc → Settings…** now open Full Settings instead of spawning an external editor on `config.toml`. **Open config.toml in editor** is available inside Full Settings and via `open_config` in the command palette's **Settings** tab.
+- When an update is rolled back because the new release did not start, the app now says why and tries the same release once more after the last session ends, instead of reporting a version mismatch. If that release is rolled back again, the automatic update check stops offering it; **Update and restart** still installs it, and a newer release is offered as usual.
+- In Full Settings, `settings_panel` now lives under **Advanced** instead of row 1 of **Appearance** so pressing Enter on the first Appearance setting cannot disable Full Settings, and `macos_present` is now a Cycle choice (`tiles` or `iosurface`) instead of free-form text.
+
+### Fixed
+
+- After a live update, a running program's screen is now exactly as it was. The new pmux server used to lay its last saved checkpoint over every pane it took over, so the next command typed after an update appeared on the line under the prompt, output written just before the update could be replaced by the older checkpoint, and a long history gained a blank line.
+- When the app cannot get an answer from a pmux server that is busy, for example while it hands its sessions to a new version, Update and Restart now says the server is busy, that nothing was stopped, and to check again in a minute, instead of showing the raw error.
+- When an update's new pmux server stops twice before it is found healthy, for example because the machine stopped during the update, the next start goes back to the previous release and restores the sessions saved before the update. With no previous release to go back to, it starts once more from that workspace and ends the update instead of retrying it.
+- A live update without a standby that loses its new server now goes back to the previous release and restores the sessions, or says that protection was limited when there was no release to go back to.
+- After an update is rolled back, `pmux restart` waits for the previous release to answer before it reports. pmux commands sent to a busy server, such as one taking many sessions back, now wait up to 30 seconds instead of failing with "Resource temporarily unavailable".
+- On Linux under Wayland with no X server running, the desktop app no longer stalls at startup or on paste while trying to reach X11 for the clipboard. It uses the Wayland clipboard when the compositor offers one and otherwise goes without a clipboard right away. X11 sessions, Wayland sessions with XWayland, macOS and Windows are unchanged.
+
+## [0.3.93] - 2026-12-06
+
+This release also carries every change listed under 0.3.92, which was tagged but not published.
+
+### Changed
+
+- A live update of the pmux server now keeps the panes in a standby until the new server proves healthy, and goes back to the previous release when it does not. The new server has 20 seconds to take over every pane, answer on its socket with its own version and save the workspace. If it ends or hangs before then, the previous release is checked again (by digest on Linux, by signature on macOS), put back as the installed release, and its server takes the panes back. Programs in the panes keep running, with their screens, throughout.
+- The command palette's **Layout** tab now features `chrome_layout` (`layout: bars | sidebar`) as its top option so switching between Bars and Sidebar is immediately discoverable.
+- Full Settings is out of preview, enabled by default (`settings_panel = true`), and now has its own **Settings** tab and `full_settings` action in the command palette. Set `settings_panel = false` to opt back into the compact Space settings menu.
+
+### Fixed
+
+- A live update of the pmux server with many sessions now hands them over in seconds. The server used to write each pane's whole output log as JSON numbers, one small write at a time; with about 60 sessions that took tens of minutes, and the server did not answer meanwhile. Pane output now travels compactly, a pane with a saved screen hands over only its recent output, and an update whose preparation takes over 10 seconds is refused with the sessions left running. The running server writes the hand-over, so updates from this release onward are fast; the update to it from an earlier release still runs at the old speed.
+- `pmux restart`, and the update that runs it, now waits up to 20 seconds for a busy server to list its sessions, and says so after 5. If a live update of that server is already under way, it says that instead of reporting that the sessions could not be read.
+- On macOS and Linux, a program in a pane that ignores the hangup no longer keeps running after the pmux server stops. A client still connected at that moment, such as an attached window, used to keep the server from ending its panes. Ending a pane also no longer waits 50 ms when its program exits on the hangup.
+
+## [0.3.92] - 2026-12-06
+
+### Changed
+
+- A live update of the pmux server now keeps a durable record of how far it got, beside the control socket, and every server start reads it. An update cut off during the hand-over, for example by the machine stopping, is no longer forgotten: the new release's first fresh start restores the workspace saved just before the hand-over, and a second failed start is logged for rollback.
+- A live update of the pmux server now starts only when the installation it would go back to checks out. Installs record the digest of each core binary, and before the hand-over the updater checks the installed version the running server came from (on macOS, the app's signature, notarization and version). If that installation is missing or changed, the update is deferred with the reason and the server is left alone. A pmux not installed by the updater still updates live, and the result reports `"protection": "limited"`. While an update is on trial, installing a release or rolling back is refused.
+- The Command Palette now shows Sentence-case human-readable command titles in the left column and leaves the right shortcut column blank for unbound actions; raw `snake_case` action keys stay searchable and visible alongside `unbound` in the bottom detail box. Full Settings `Keybindings` rows now use matching Sentence-case labels.
 
 ### Fixed
 
 - `pmux stop` lets a server with many open panes finish shutting down. It used to kill the server about four seconds after asking it to stop, while its panes were still closing, so the server was recorded as crashed and the next `pmux up` reported that crash as its own failed start. The server now closes its panes together, `pmux stop` waits up to 30 seconds after the server accepts the stop and 15 after TERM, and `pmux up` counts only a crash of a server started for that start. Two `pmux up` calls that overlap both report the failed start; one of them used to wait 30 seconds and say only that the socket was not ready. Once every caller has reported it, the next `pmux up` does not report it again. Past 32 waiting calls, a new `pmux up` is refused instead of dropping one that still waits. If the server exits during the wait and another one takes over the socket, `pmux stop` leaves the new one running and keeps its pidfile.
+- On Linux, a one-finger tap on a touchscreen now acts as a left click where the finger came down, so tapping a tab, button or prompt works, including on phones in the browser try page. A drag, a second finger or a cancelled touch still sends nothing, and other systems keep their own touch handling.
 
 ## [0.3.91] - 2026-12-05
 

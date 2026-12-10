@@ -11,6 +11,8 @@ import sys
 import subprocess
 import tempfile
 
+from launch_timeout import launch_timeout
+
 REPO = Path(__file__).resolve().parents[2]
 CONSUMERS = ('pmux', 'pmuxd', 'pmux-mcp', 'prismattyc-host', 'pmux-activity-monitor')
 
@@ -66,10 +68,13 @@ def verify_binaries(bins, bundle=None):
         probe_env.update(HOME=temporary, USERPROFILE=temporary, APPDATA=temporary, LOCALAPPDATA=temporary,
             XDG_DATA_HOME=temporary, XDG_CONFIG_HOME=temporary, XDG_STATE_HOME=temporary, XDG_RUNTIME_DIR=temporary)
         for name in CONSUMERS:
-            label = subprocess.check_output([str(Path(bins).resolve() / (name + suffix)), '--version'], text=True, encoding="utf-8", timeout=10, env=probe_env)
+            binary = Path(bins).resolve() / (name + suffix)
+            # A foreign-architecture build's first launch is translated first; see launch_timeout.
+            timeout = launch_timeout(binary)
+            label = subprocess.check_output([str(binary), '--version'], text=True, encoding="utf-8", timeout=timeout, env=probe_env)
             if not label.startswith(name + ' '):
                 raise ValueError(f'{name}: executable reports another binary role')
-            data = subprocess.check_output([str(Path(bins).resolve() / (name + suffix)), '--plugin-bundle'], text=True, encoding="utf-8", timeout=10, env=probe_env)
+            data = subprocess.check_output([str(binary), '--plugin-bundle'], text=True, encoding="utf-8", timeout=timeout, env=probe_env)
             identity = json.loads(data)
             if identity.get('core_revision') != revision:
                 raise ValueError(f'{name}: executable source revision differs from this checkout')

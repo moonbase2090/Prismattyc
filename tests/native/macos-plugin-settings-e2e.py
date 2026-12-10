@@ -97,7 +97,7 @@ def run_case(args,desktop,style):
     root=args.out/style;root.mkdir()
     for name in ['home','config','data','state','runtime']: (root/name).mkdir(mode=0o700)
     config=root/'config.toml'
-    config.write_text(f'chrome_style="{style}"\nsplash=false\nstart_at_login=false\nautomatic_update_checks=false\ninstall_agent_skills=false\nspace_startup="restore"\n[a11y]\nos_tree=true\n[keys]\nspace_settings="ctrl+alt+f6"\n')
+    config.write_text(f'chrome_style="{style}"\nsettings_panel=false\nsplash=false\nstart_at_login=false\nautomatic_update_checks=false\ninstall_agent_skills=false\nspace_startup="restore"\n[a11y]\nos_tree=true\n[keys]\nspace_settings="ctrl+alt+f6"\n')
     wrapper=root/'shell';wrapper.write_text('#!/bin/sh\nexport PS1="proof$ "\nexec /bin/sh\n');wrapper.chmod(0o755)
     env={key:value for key,value in os.environ.items() if not key.startswith(('PMUX','PRISMATTYC_','XDG_'))}
     env.update(HOME=str(root/'home'),SHELL=str(wrapper),PATH=f'{args.bins}:/usr/bin:/bin:/usr/sbin:/sbin',PMUX_SOCKET=str(root/'runtime/pmux.sock'),XDG_RUNTIME_DIR=str(root/'runtime'),XDG_CONFIG_HOME=str(root/'config'),XDG_DATA_HOME=str(root/'data'),XDG_STATE_HOME=str(root/'state'),PRISMATTYC_CONFIG=str(config),PRISMATTYC_NO_AGENT_SKILLS='1',PRISMATTYC_DUMP_PRESENT=str(root/'present.png'))
@@ -220,7 +220,7 @@ def run_case(args,desktop,style):
         current=state();assert not current['enabled'] and current['grants']==[] and current['observed']=='stopped',current
         capture('fresh-after-cancellation',True)
         key(53);key(53);wait(lambda:not status().get('context_menu'),'final close')
-        assert 'settings_panel' not in saved(),'Legacy entry changed the full-settings preference'
+        assert saved().get('settings_panel') is False,'Legacy entry changed the full-settings preference'
         assert identities()==before,'Modal input changed session, window, pane, or child PID'
         assert pane_lines()==before_text,'Modal input reached the PTY'
         result.update(status='PASS',sample_pane=sample_pane,identities_before=before,identities_after=identities(),pty_before=before_text,pty_after=pane_lines(),sessions='preserved',pty='preserved',install='disabled-without-grants',enable='exact-version-digest-and-local-grant',disable='stopped-and-grants-revoked',reopen='draft-reset',blocked_rpc=proxy.events,gate='remained-absent')

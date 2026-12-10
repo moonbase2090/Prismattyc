@@ -6,8 +6,18 @@
 //! move, left press and left release a mouse click sends at the point where the finger came down.
 //! A drag, a second finger or a cancelled touch is not a tap and sends nothing.
 //!
-//! The window applies this on Linux, where a touchscreen sends no mouse buttons of its own (Wayland
-//! sends touches only; X11 moves the cursor with the first finger but presses no button).
+//! A finger whose lift or cancel never arrives (focus moved away mid-touch, or the system dropped
+//! the end) would otherwise stay tracked and spoil every later tap as a "second finger". The
+//! window forgets it when it loses focus, and a new finger landing [`STALE_AFTER`] or more after
+//! the tracked one came down replaces it.
+//!
+//! The window applies this on Linux, where a touchscreen sends no mouse buttons of its own. Wayland
+//! sends touches only. On X11, winit (0.30.13) moves the cursor with the first finger and drops
+//! every button event the server flags as pointer-emulated, so a tap is not also a click of the
+//! server's own and cannot become a double click. That path needs a real touch device: a virtual X
+//! display has none, and XTEST cannot send touches, so it is not covered by a headless test.
+
+use std::time::{Duration, Instant};
 
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
@@ -15,10 +25,16 @@ use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
 /// How far a finger may move, in logical pixels, and still tap.
 pub(crate) const TAP_SLOP: f64 = 10.0;
 
+/// A tracked finger this old when another lands is taken as lost (its lift or cancel never came),
+/// and the new finger is tracked in its place. A long press that does lift still taps.
+pub(crate) const STALE_AFTER: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone, Copy)]
 struct Down {
     id: u64,
     at: PhysicalPosition<f64>,
+    /// When the finger came down.
+    since: Instant,
     /// Moved past the slop, or another finger came down: not a tap.
     spoiled: bool,
 }
@@ -33,15 +49,29 @@ impl TouchTap {
     /// Takes a touch event and returns the mouse events a tap stands for (none until a tap ends).
     /// `slop` is [`TAP_SLOP`] in physical pixels (times the window's scale factor).
     pub(crate) fn on_touch(&mut self, touch: &Touch, slop: f64) -> Vec<WindowEvent> {
+        self.on_touch_at(touch, slop, Instant::now())
+    }
+
+    /// Forgets the finger being tracked, whose lift may never arrive (the window lost focus).
+    pub(crate) fn forget(&mut self) {
+        self.down = None;
+    }
+
+    /// [`TouchTap::on_touch`] at a given time.
+    fn on_touch_at(&mut self, touch: &Touch, slop: f64, now: Instant) -> Vec<WindowEvent> {
         match touch.phase {
             TouchPhase::Started => {
                 match self.down.as_mut() {
                     // A second finger: whatever this is, it is not a tap.
-                    Some(down) => down.spoiled = true,
-                    None => {
+                    Some(down) if now.saturating_duration_since(down.since) < STALE_AFTER => {
+                        down.spoiled = true
+                    }
+                    // No finger, or one whose lift never came: this one is tracked.
+                    _ => {
                         self.down = Some(Down {
                             id: touch.id,
                             at: touch.location,
+                            since: now,
                             spoiled: false,
                         })
                     }
@@ -186,6 +216,64 @@ mod tests {
             said(&t.on_touch(&touch(4, TouchPhase::Ended, 30.0, 30.0), 20.0)).len(),
             3
         );
+    }
+
+    const CLICK: [&str; 3] = ["move 70 80", "Left Pressed", "Left Released"];
+
+    #[test]
+    fn a_finger_whose_lift_never_came_gives_way_to_a_later_finger() {
+        let t0 = Instant::now();
+        let mut t = TouchTap::default();
+        // Finger 1 comes down and its lift is lost.
+        t.on_touch_at(&touch(1, TouchPhase::Started, 10.0, 10.0), 20.0, t0);
+        // Finger 2 lands once finger 1 has gone stale, and taps.
+        let later = t0 + STALE_AFTER;
+        t.on_touch_at(&touch(2, TouchPhase::Started, 70.0, 80.0), 20.0, later);
+        let out = t.on_touch_at(&touch(2, TouchPhase::Ended, 70.0, 80.0), 20.0, later);
+        assert_eq!(said(&out), CLICK);
+        // The lost lift arriving late does nothing.
+        assert!(t
+            .on_touch_at(&touch(1, TouchPhase::Ended, 10.0, 10.0), 20.0, later)
+            .is_empty());
+    }
+
+    #[test]
+    fn a_finger_landing_before_the_tracked_one_is_stale_is_still_a_second_finger() {
+        let t0 = Instant::now();
+        let mut t = TouchTap::default();
+        t.on_touch_at(&touch(1, TouchPhase::Started, 10.0, 10.0), 20.0, t0);
+        let soon = t0 + STALE_AFTER - Duration::from_millis(1);
+        t.on_touch_at(&touch(2, TouchPhase::Started, 70.0, 80.0), 20.0, soon);
+        assert!(t
+            .on_touch_at(&touch(2, TouchPhase::Ended, 70.0, 80.0), 20.0, soon)
+            .is_empty());
+        assert!(t
+            .on_touch_at(&touch(1, TouchPhase::Ended, 10.0, 10.0), 20.0, soon)
+            .is_empty());
+    }
+
+    #[test]
+    fn a_long_press_that_lifts_still_taps() {
+        let t0 = Instant::now();
+        let mut t = TouchTap::default();
+        t.on_touch_at(&touch(1, TouchPhase::Started, 70.0, 80.0), 20.0, t0);
+        let out = t.on_touch_at(
+            &touch(1, TouchPhase::Ended, 70.0, 80.0),
+            20.0,
+            t0 + STALE_AFTER * 5,
+        );
+        assert_eq!(said(&out), CLICK);
+    }
+
+    #[test]
+    fn a_forgotten_finger_no_longer_spoils_the_next_tap() {
+        let t0 = Instant::now();
+        let mut t = TouchTap::default();
+        t.on_touch_at(&touch(1, TouchPhase::Started, 10.0, 10.0), 20.0, t0);
+        t.forget();
+        t.on_touch_at(&touch(2, TouchPhase::Started, 70.0, 80.0), 20.0, t0);
+        let out = t.on_touch_at(&touch(2, TouchPhase::Ended, 70.0, 80.0), 20.0, t0);
+        assert_eq!(said(&out), CLICK);
     }
 
     #[test]

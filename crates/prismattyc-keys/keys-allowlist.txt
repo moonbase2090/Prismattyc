@@ -63,6 +63,7 @@ crates/prismattyc-host/src/palette.rs	typed_character_key	permanent	chooses the 
 crates/prismattyc-host/src/render_diagnostics.rs	publish_render_status	permanent	reports modifier state in render status; display only
 crates/prismattyc-host/src/session_prompt.rs	dispatch_resolved	permanent	typed name text and its modifier gate; prompt keys resolve through the prompt context
 crates/prismattyc-host/src/settings/mod.rs	editor_key	permanent	key capture records the raw key (plain Escape always cancels it) and typed text; Settings and text keys resolve through their contexts
+crates/prismattyc-host/src/settings/mod.rs	key_resolved	permanent	typed search query text and its modifier gate; settings keys resolve through the settings and text contexts
 crates/prismattyc-host/src/settings/mod.rs	handle_key	permanent	passes the event and its typed character to the settings and text contexts
 crates/prismattyc-host/src/space_panel.rs	input_key	permanent	passes the event to the space_field context
 crates/prismattyc-host/src/tab_overview.rs	dispatch_key	permanent	global overview toggle lookup and typed filter text; overview keys resolve through the overview context

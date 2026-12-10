@@ -93,6 +93,27 @@ only; record the failed capture command and missing display prerequisite.
 A Windows desktop and a separate Windows driver are required to prove the
 Windows replacement-host path; the CLI fixture above does not provide one.
 
+## Loaded live hand-over
+
+For changes to the hand-over record or restart wait, run the [loaded Update
+and Restart check](../../../../docs/release-smoke.md#macos-loaded-update-and-restart)
+from the exact revision in a clean macOS VM: both the CLI case and the
+app-driven `update-progress-e2e.py --save --load 60`. Keep the elapsed time,
+receipt, and pane identity, history and input checks. The CLI case runs with
+pane-log checkpoints on (`PMUX_PANE_LOG`), as an installed server has them; a
+hand-over change that lays a checkpoint over a running pane fails its history
+check, and `update_record_cli`'s full-screen hand-over test. CI runs the CLI
+case on Linux and macOS (the `update-under-load` job). Run the lifecycle and
+`update_record_cli` tests for transient IPC errors and an older writer with
+no pending-update record.
+
+The app-driven run reads each loaded pane's history while the consent dialog
+is open, after the app has opened and sized its windows, and compares it after
+the relaunch; a failure prints both pane sizes and the last lines. With
+`--key-relay DIR`, a host-side relay answers each key request in
+`DIR/requests` with a VNC key press and a line on `DIR/acks`. A VM run that
+starts the drive right after boot finishes in about a minute.
+
 ## Update progress meter
 
 `tests/native/update-progress-e2e.py` drives Update and restart in a real

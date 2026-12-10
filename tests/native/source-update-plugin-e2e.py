@@ -35,7 +35,7 @@ def main():
             for relative in ['crates/prismattyc-host', 'crates/prismattyc-mux', 'scripts/release', 'tools', 'home']:
                 (repo / relative).mkdir(parents=True)
             scripts = repo / 'scripts/release'
-            for name in ['plugin_bundle_provenance.py', 'prepare-plugin-bundle.py']:
+            for name in ['plugin_bundle_provenance.py', 'launch_timeout.py', 'prepare-plugin-bundle.py']:
                 shutil.copy2(REPO / 'scripts/release' / name, scripts / name)
             examples = repo / 'target/release/examples'
             examples.mkdir(parents=True)

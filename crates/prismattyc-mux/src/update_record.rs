@@ -18,7 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// The record format this build writes and acts on. A start never acts on a
@@ -68,6 +68,18 @@ pub struct Record {
     /// pmux was installed by the updater.
     #[serde(default)]
     pub rollback: Option<crate::release_update::RollbackTarget>,
+    /// The standby the old server started to keep the panes during the
+    /// trial, when it started one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby_pid: Option<u32>,
+    /// The old server is about to exec the new release: from here on, a
+    /// server answering on the socket is the new one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handed_over: bool,
+    /// Why the update was rolled back, once it was, or why a new release
+    /// that failed was kept because there was nothing to go back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl Record {
@@ -84,8 +96,33 @@ impl Record {
             attempts: 0,
             workspace,
             rollback: None,
+            standby_pid: None,
+            handed_over: false,
+            reason: None,
         }
     }
+}
+
+/// How long a new release has, from the hand-over, to be found healthy
+/// before the standby rolls it back.
+pub const TRIAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long after a trial's deadline the restart that started it may still
+/// be waiting to report it. A start keeps a finished record until then.
+pub const REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// [`TRIAL_DEADLINE`], or `PMUX_TEST_TRIAL_DEADLINE_MS` in a debug build, so
+/// tests can prove a hung trial is rolled back without waiting 20 s.
+#[must_use]
+pub fn trial_deadline() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("PMUX_TEST_TRIAL_DEADLINE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    TRIAL_DEADLINE
 }
 
 /// Milliseconds since the Unix epoch, for [`Record::trial_deadline_ms`].
@@ -177,6 +214,38 @@ pub fn live_trial_in(dir: &Path, now_ms: u64) -> Option<Record> {
         })
 }
 
+/// What a start that found the instance lock held does about the update
+/// record it found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhileHeld {
+    /// A trial is running and its standby holds the lock: wait for it.
+    WaitForTrial,
+    /// The trial just ended and a server holds the lock: stand aside once it
+    /// answers, and wait until then.
+    StandAside,
+    /// No update explains the held lock.
+    NoUpdate,
+}
+
+/// What a start that found the lock held does about `found` at `now_ms`.
+/// Both waits end [`REPORT_GRACE`] after the trial's deadline, so a standby
+/// that never finishes cannot keep a start waiting.
+#[must_use]
+pub fn while_held(found: &Loaded, now_ms: u64) -> WhileHeld {
+    let Loaded::Record(record) = found else {
+        return WhileHeld::NoUpdate;
+    };
+    let grace = u64::try_from(REPORT_GRACE.as_millis()).unwrap_or(u64::MAX);
+    let current = record
+        .trial_deadline_ms
+        .is_some_and(|deadline| now_ms <= deadline.saturating_add(grace));
+    match record.phase {
+        Phase::Trial if current => WhileHeld::WaitForTrial,
+        Phase::Committed | Phase::RolledBack if current => WhileHeld::StandAside,
+        _ => WhileHeld::NoUpdate,
+    }
+}
+
 /// Write `record` durably for the server on `socket`.
 pub fn write(socket: &Path, record: &Record) -> Result<()> {
     let path = path(socket);
@@ -240,6 +309,8 @@ pub struct Start<'a> {
     /// Whether it took the running panes over from another server, as a live
     /// update does, rather than starting fresh.
     pub adopted: bool,
+    /// The time of the start, in milliseconds since the Unix epoch.
+    pub now_ms: u64,
 }
 
 /// What a start does with the record it found.
@@ -253,6 +324,9 @@ pub enum Decision {
     /// The update finished (`committed` or `rolled_back`) and the updater did
     /// not get to delete the record: drop it.
     Clear,
+    /// The update finished so recently that the restart which started it may
+    /// still be waiting to report it: leave the record for it.
+    Reporting,
     /// This server is the new release taking over in a trial: it commits when
     /// healthy.
     Trial,
@@ -261,7 +335,8 @@ pub enum Decision {
     /// once more, restoring from the saved workspace.
     Retry,
     /// The new release was already retried, and is starting fresh again: go
-    /// back to the previous release and restore the saved workspace there.
+    /// back to the previous release and restore the saved workspace there
+    /// (see [`roll_back_at_start`]).
     RollBack,
     /// This server is the previous release after a trial: the update was
     /// rolled back.
@@ -281,7 +356,15 @@ pub fn decide(found: &Loaded, start: Start<'_>) -> Decision {
     };
     match record.phase {
         Phase::Installed => Decision::Discard,
-        Phase::Committed | Phase::RolledBack => Decision::Clear,
+        Phase::Committed | Phase::RolledBack => {
+            let grace = u64::try_from(REPORT_GRACE.as_millis()).unwrap_or(u64::MAX);
+            match record.trial_deadline_ms {
+                Some(deadline) if start.now_ms <= deadline.saturating_add(grace) => {
+                    Decision::Reporting
+                }
+                _ => Decision::Clear,
+            }
+        }
         Phase::Trial if start.version == record.to_version => {
             if start.adopted {
                 Decision::Trial
@@ -308,6 +391,10 @@ impl std::fmt::Display for Decision {
                 "an update stopped before the server was touched; its record was dropped"
             ),
             Self::Clear => write!(f, "a finished update's record was dropped"),
+            Self::Reporting => write!(
+                f,
+                "an update just finished; its record is kept for the restart to report"
+            ),
             Self::Trial => write!(f, "this server is the new release in trial"),
             Self::Retry => write!(
                 f,
@@ -315,7 +402,7 @@ impl std::fmt::Display for Decision {
             ),
             Self::RollBack => write!(
                 f,
-                "the new release was already retried; the update is to be rolled back (record kept)"
+                "the new release was already retried; the update is rolled back"
             ),
             Self::RolledBack => write!(f, "the previous release is serving again (record kept)"),
             Self::Keep(why) => write!(f, "the update record was left as it is: {why}"),
@@ -348,12 +435,85 @@ pub fn frozen_workspace(socket: &Path) -> Result<Option<crate::workspace::Worksp
         .with_context(|| format!("read the saved workspace {}", path.display()))
 }
 
+/// What a start of the new release does on [`Decision::RollBack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartRollback {
+    /// Start this `pmuxd` of the previous release in place of this server.
+    /// It was checked again and put back as the installed release, the
+    /// workspace saved before the update is the one it restores, and the
+    /// record says rolled back.
+    Previous(PathBuf),
+    /// There is nothing to go back to: this release starts once more from
+    /// the workspace saved before the update. The record ends with this
+    /// reason, so the start is never retried.
+    KeepThis(String),
+}
+
+/// Go back to the previous release at a start of the new release that
+/// failed its trial and its one retry: put the workspace saved before the
+/// update in place, check the kept installation again and put it back, and
+/// record the rollback. When any of it cannot be done, the record ends with
+/// the reason instead ([`keep_at_start`]).
+pub fn roll_back_at_start(socket: &Path, now_ms: u64) -> Result<StartRollback> {
+    let Loaded::Record(mut record) = load(socket) else {
+        bail!("the update record cannot be read");
+    };
+    let previous = (|| {
+        let target = record.rollback.as_ref().ok_or_else(|| {
+            "this pmux was not installed by pmux update, so no release was kept to go back to"
+                .to_owned()
+        })?;
+        if let Some(saved) = &record.workspace {
+            crate::workspace::put_in_place(socket, saved).map_err(|error| {
+                format!(
+                    "the workspace saved before the update could not be put in place: {error:#}"
+                )
+            })?;
+        }
+        crate::release_update::put_back(target).map(|binary| (binary, target.version.clone()))
+    })();
+    let (binary, version) = match previous {
+        Ok(found) => found,
+        Err(why) => return keep_at_start(socket, &why, now_ms).map(StartRollback::KeepThis),
+    };
+    record.phase = Phase::RolledBack;
+    record.reason = Some(format!(
+        "the new release stopped twice before it was found healthy, so {version} was started again from the workspace saved before the update"
+    ));
+    // A start reports the rollback from now, not from the trial's deadline.
+    record.trial_deadline_ms = Some(now_ms);
+    record.standby_pid = None;
+    write(socket, &record)?;
+    Ok(StartRollback::Previous(binary))
+}
+
+/// End the record of an update whose new release failed its trial and its
+/// one retry and cannot be rolled back, for `why`: the release is kept, and
+/// the reason says it was started once more and is never retried. Returns
+/// the reason.
+pub fn keep_at_start(socket: &Path, why: &str, now_ms: u64) -> Result<String> {
+    let Loaded::Record(mut record) = load(socket) else {
+        bail!("the update record cannot be read");
+    };
+    let reason = format!(
+        "the new release {} stopped twice before it was found healthy and could not be rolled back: {why}. It was started once more from the workspace saved before the update and is not retried again",
+        record.to_version
+    );
+    record.phase = Phase::Committed;
+    record.reason = Some(reason.clone());
+    record.trial_deadline_ms = Some(now_ms);
+    record.standby_pid = None;
+    write(socket, &record)?;
+    Ok(reason)
+}
+
 /// Read the record at a server start, act on what this release acts on, and
 /// return what was decided.
 ///
 /// A start drops the record on [`Decision::Discard`] and [`Decision::Clear`],
 /// and on [`Decision::Retry`] counts the attempt durably before it goes on,
-/// so a second cut-off start rolls back instead of retrying again. Every
+/// so a second cut-off start rolls back instead of retrying again. The retry
+/// is a trial of its own, with no standby, and commits when healthy. Every
 /// other decision leaves the record as it is.
 pub fn on_start(socket: &Path, start: Start<'_>) -> Result<Decision> {
     let found = load(socket);
@@ -362,6 +522,12 @@ pub fn on_start(socket: &Path, start: Start<'_>) -> Result<Decision> {
         (Decision::Discard | Decision::Clear, _) => remove(socket)?,
         (Decision::Retry, Loaded::Record(mut record)) => {
             record.attempts += 1;
+            // The cut-off trial's standby went with it: its pid may belong
+            // to another process now, so it is never signalled. The retry
+            // has a deadline of its own.
+            record.standby_pid = None;
+            let deadline = u64::try_from(trial_deadline().as_millis()).unwrap_or(u64::MAX);
+            record.trial_deadline_ms = Some(start.now_ms.saturating_add(deadline));
             write(socket, &record)?;
         }
         _ => {}
@@ -383,6 +549,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         dir
     }
+
+    /// A start long after the test record's deadline of 1 000 ms.
+    const LATE: u64 = 1_000_000;
 
     fn record(phase: Phase, attempts: u32) -> Record {
         Record {
@@ -444,6 +613,7 @@ mod tests {
         let start = Start {
             version: "0.3.90",
             adopted: false,
+            now_ms: LATE,
         };
         for (bytes, why) in [
             (b"{ not json".to_vec(), "work.update-pending.json"),
@@ -467,22 +637,27 @@ mod tests {
         let new = Start {
             version: "0.3.90",
             adopted: false,
+            now_ms: LATE,
         };
         let new_adopted = Start {
             version: "0.3.90",
             adopted: true,
+            now_ms: LATE,
         };
         let previous = Start {
             version: "0.3.89",
             adopted: false,
+            now_ms: LATE,
         };
         let previous_adopted = Start {
             version: "0.3.89",
             adopted: true,
+            now_ms: LATE,
         };
         let other = Start {
             version: "0.4.0",
             adopted: false,
+            now_ms: LATE,
         };
         let found = |phase, attempts| Loaded::Record(record(phase, attempts));
         let table = [
@@ -530,6 +705,7 @@ mod tests {
         let fresh = Start {
             version: "0.3.90",
             adopted: false,
+            now_ms: LATE,
         };
         for (phase, start, expected, kept) in [
             (Phase::Installed, fresh, Decision::Discard, false),
@@ -540,6 +716,7 @@ mod tests {
                 Start {
                     version: "0.3.90",
                     adopted: true,
+                    now_ms: LATE,
                 },
                 Decision::Trial,
                 true,
@@ -549,6 +726,7 @@ mod tests {
                 Start {
                     version: "0.3.89",
                     adopted: false,
+                    now_ms: LATE,
                 },
                 Decision::RolledBack,
                 true,
@@ -578,10 +756,18 @@ mod tests {
         // it before going on; a second cut-off start rolls back.
         let dir = scratch("cut-off");
         let socket = dir.join("work.sock");
-        write(&socket, &record(Phase::Trial, 0)).unwrap();
+        write(
+            &socket,
+            &Record {
+                standby_pid: Some(4242),
+                ..record(Phase::Trial, 0)
+            },
+        )
+        .unwrap();
         let fresh = Start {
             version: "0.3.90",
             adopted: false,
+            now_ms: LATE,
         };
         assert_eq!(on_start(&socket, fresh).unwrap(), Decision::Retry);
         let Loaded::Record(after_retry) = load(&socket) else {
@@ -589,10 +775,58 @@ mod tests {
         };
         assert_eq!(after_retry.attempts, 1);
         assert_eq!(after_retry.phase, Phase::Trial);
+        // The cut-off trial's standby is not this retry's, and the retry has
+        // its own deadline, counted from this start.
+        assert_eq!(after_retry.standby_pid, None);
+        let deadline = u64::try_from(trial_deadline().as_millis()).unwrap();
+        assert_eq!(after_retry.trial_deadline_ms, Some(LATE + deadline));
         assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
         assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
         // Rolling back is not done here, so the record stays for it.
         assert_eq!(load(&socket), Loaded::Record(after_retry));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rollback_at_start_with_nothing_to_go_back_to_ends_the_update_once() {
+        // The trial and its retry were cut off, and this pmux was not
+        // installed by the updater, so no release was kept to go back to.
+        let dir = scratch("nothing-kept");
+        let socket = dir.join("work.sock");
+        write(
+            &socket,
+            &Record {
+                standby_pid: Some(4242),
+                ..record(Phase::Trial, 1)
+            },
+        )
+        .unwrap();
+        let fresh = Start {
+            version: "0.3.90",
+            adopted: false,
+            now_ms: LATE,
+        };
+        assert_eq!(on_start(&socket, fresh).unwrap(), Decision::RollBack);
+        let StartRollback::KeepThis(reason) = roll_back_at_start(&socket, LATE).unwrap() else {
+            panic!("there was nothing to go back to");
+        };
+        assert!(reason.contains("not installed by pmux update"), "{reason}");
+        assert!(reason.contains("is not retried again"), "{reason}");
+        let Loaded::Record(ended) = load(&socket) else {
+            panic!("the record went away");
+        };
+        assert_eq!(ended.phase, Phase::Committed);
+        assert_eq!(ended.reason.as_deref(), Some(reason.as_str()));
+        assert_eq!(ended.standby_pid, None);
+        // Later starts report the outcome, then drop it: never another retry
+        // or rollback.
+        assert_eq!(on_start(&socket, fresh).unwrap(), Decision::Reporting);
+        let grace = u64::try_from(REPORT_GRACE.as_millis()).unwrap();
+        let later = Start {
+            now_ms: LATE + grace + 1,
+            ..fresh
+        };
+        assert_eq!(on_start(&socket, later).unwrap(), Decision::Clear);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -616,6 +850,93 @@ mod tests {
         // Another instance's record beside it counts too.
         write(&dir.join("pmux-other.sock"), &record(Phase::Trial, 1)).unwrap();
         assert_eq!(live_trial_in(&dir, 500), Some(record(Phase::Trial, 1)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_start_that_finds_the_lock_held_waits_only_for_a_current_update() {
+        // The trial's deadline is at 1 000 ms; both waits end the report
+        // grace after it.
+        let grace = u64::try_from(REPORT_GRACE.as_millis()).unwrap();
+        let found = |phase| Loaded::Record(record(phase, 0));
+        for now in [0, 1_000, 1_000 + grace] {
+            assert_eq!(
+                while_held(&found(Phase::Trial), now),
+                WhileHeld::WaitForTrial,
+                "{now}"
+            );
+            for phase in [Phase::Committed, Phase::RolledBack] {
+                assert_eq!(
+                    while_held(&found(phase), now),
+                    WhileHeld::StandAside,
+                    "{phase:?} at {now}"
+                );
+            }
+        }
+        for phase in [
+            Phase::Trial,
+            Phase::Committed,
+            Phase::RolledBack,
+            Phase::Installed,
+        ] {
+            assert_eq!(
+                while_held(&found(phase), 1_001 + grace),
+                WhileHeld::NoUpdate,
+                "{phase:?}"
+            );
+        }
+        // An installed release has not touched the server holding the lock.
+        assert_eq!(while_held(&found(Phase::Installed), 0), WhileHeld::NoUpdate);
+        // A record with no deadline was never handed over.
+        let undated = Loaded::Record(Record {
+            trial_deadline_ms: None,
+            ..record(Phase::Trial, 0)
+        });
+        assert_eq!(while_held(&undated, 0), WhileHeld::NoUpdate);
+        assert_eq!(while_held(&Loaded::Missing, 0), WhileHeld::NoUpdate);
+        assert_eq!(
+            while_held(&Loaded::Unreadable("format 9".into()), 0),
+            WhileHeld::NoUpdate
+        );
+    }
+
+    #[test]
+    fn a_finished_record_is_kept_while_its_restart_may_still_report_it() {
+        // The trial's deadline is at 1 000 ms; the restart that started it
+        // waits up to the report grace after that for the outcome.
+        let grace = u64::try_from(REPORT_GRACE.as_millis()).unwrap();
+        let at = |now_ms| Start {
+            version: "0.3.89",
+            adopted: true,
+            now_ms,
+        };
+        for phase in [Phase::Committed, Phase::RolledBack] {
+            let found = Loaded::Record(record(phase, 0));
+            assert_eq!(decide(&found, at(900)), Decision::Reporting, "{phase:?}");
+            assert_eq!(
+                decide(&found, at(1_000 + grace)),
+                Decision::Reporting,
+                "{phase:?}"
+            );
+            assert_eq!(
+                decide(&found, at(1_001 + grace)),
+                Decision::Clear,
+                "{phase:?}"
+            );
+        }
+        // A finished record without a deadline has no restart waiting on it.
+        let undated = Loaded::Record(Record {
+            trial_deadline_ms: None,
+            ..record(Phase::RolledBack, 0)
+        });
+        assert_eq!(decide(&undated, at(0)), Decision::Clear);
+        // The start keeps the record it is leaving for the restart.
+        let dir = scratch("reporting");
+        let socket = dir.join("work.sock");
+        let written = record(Phase::RolledBack, 0);
+        write(&socket, &written).unwrap();
+        assert_eq!(on_start(&socket, at(1_500)).unwrap(), Decision::Reporting);
+        assert_eq!(load(&socket), Loaded::Record(written));
         fs::remove_dir_all(dir).unwrap();
     }
 }

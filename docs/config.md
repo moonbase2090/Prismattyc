@@ -78,8 +78,8 @@ event-loop turn.
 # Edit in place. CLI flags and PRISMATTYC_* env vars still win.
 
 # -- appearance / theme --
-# Enable the complete settings panel; opt in from Space settings. true|false.
-settings_panel = false
+# Open Full Settings from Spaces settings; set false for the compact menu. true|false.
+settings_panel = true
 # Named theme: built-in slug, display name, sibling themes/ file, or absolute TOML path. Omit this key to follow the app default (prismattyc-dark). prismattyc follows the OS appearance. theme slug or absolute path.
 # theme = "prismattyc-dark"
 # Render timings and counters. off|osd|log|both.
@@ -393,12 +393,6 @@ terminal_switcher = "ctrl+shift+o"
 # activity_monitor = []
 # focus the next pane that needs your attention.
 jump_needs_you = "ctrl+shift+u"
-# update, restart components, and inspect versions.
-# update_restart = []
-# check for plug-in updates.
-# plugins_check = []
-# update plug-ins; ones you turned off stay off.
-# plugins_update = []
 # show recent status messages, including hidden toasts.
 # recent_messages = []
 # close the active tab.
@@ -445,6 +439,8 @@ move_pane_next_tab = "ctrl+shift+alt+pagedown"
 # move_tab_left = []
 # move the active tab one slot right.
 # move_tab_right = []
+# layout: bars | sidebar — switch between Bars and Sidebar (graphite chrome).
+# chrome_layout = []
 # even 2-column layout.
 layout_2 = ["ctrl+shift+f2", "ctrl+shift+alt+f2", "super+shift+f2", "ctrl+alt+2"]
 # even 3-column layout.
@@ -495,16 +491,26 @@ resize_float_shorter = "ctrl+alt+shift+up"
 new_window = "super+n"
 # quit Prismattyc.
 quit = "super+q"
+# open Full Settings.
+# full_settings = []
+# open theme settings.
+theme_picker = "ctrl+shift+,"
+# open transparency settings (graphite chrome only).
+# transparency = []
 # edit the config file.
 # open_config = []
+# check for plug-in updates.
+# plugins_check = []
+# update plug-ins; ones you turned off stay off.
+# plugins_update = []
+# update, restart components, and inspect versions.
+# update_restart = []
 # open the command palette.
 command_palette = "ctrl+shift+p"
 # next command-palette filter chip.
 # palette_filter_next = []
 # previous command-palette filter chip.
 # palette_filter_prev = []
-# open theme settings.
-theme_picker = "ctrl+shift+,"
 # open a saved space.
 # open_space = []
 # delete a saved space.
@@ -549,10 +555,6 @@ select_all = "ctrl+shift+a"
 scroll_line_up = "ctrl+shift+up"
 # scroll history down one line.
 scroll_line_down = "ctrl+shift+down"
-# open transparency settings (graphite chrome only).
-# transparency = []
-# choose the Bars or Sidebar layout (graphite chrome only).
-# chrome_layout = []
 # collapse or expand the spaces sidebar.
 sidebar_collapse = "ctrl+alt+shift+s"
 
@@ -1521,19 +1523,24 @@ config choices, but the picker lists the curated built-ins.
 
 ### Complete settings editor
 
-Open `space_settings` from the command palette or choose **Spaces settings…**
-from a Space chip menu. Enable **Enable full settings (preview)** to opt into the
-complete editor. The `settings_panel` setting defaults to `false`. Disable
-or reset it in the complete editor to return to the existing settings menu.
+Open the **Settings** tab in the command palette and choose `full_settings`,
+press `Cmd+,` or choose **Prismattyc → Settings…** on macOS, or run
+`space_settings` / choose **Spaces settings…** from a Space chip menu.
+Full Settings is on by default (`settings_panel = true`). Set
+`settings_panel = false` to return to the compact Space settings menu; the
+command palette's `full_settings` action always opens Full Settings directly.
 
-The top row selects a section with plain Left and Right arrows. Down enters
-that section's settings. Up and Down select rows; Up from the first setting
-returns to the section row. Left and Right adjust booleans, numbers, and
-choices. Enter opens an editor with Save, Reset / inherit, Reload from disk,
-and Cancel actions. In a text field, arrows move the caret and Escape cancels
-the text edit. Escape from the editor discards the draft. No Control modifier
-is needed for these navigation actions. In the command palette, plain Left
-and Right select filter chips.
+The top search bar filters setting labels, TOML keys, and keybinding actions
+across all 14 sections as you type; Escape clears the search before closing
+Full Settings. Persistent section tabs show all 14 sections and your current
+`N / 14` position so you can click any section directly, or use plain Left and
+Right arrows on the section row. Down enters that section's settings. Up and
+Down select rows; Up from the first setting returns to the section row. Left
+and Right adjust booleans, numbers, and choices. Enter opens an editor with
+Save, Reset / inherit, Reload from disk, and Cancel actions. In a text field,
+arrows move the caret and Escape cancels the text edit. Escape from the editor
+discards the draft. No Control modifier is needed for these navigation actions.
+In the command palette, plain Left and Right select filter chips.
 
 All accepted settings and keybinding actions have controls, including nested
 accessibility, mux, and theme settings. Lists support adding, editing,
@@ -1560,7 +1567,8 @@ default font remains unchanged. Environment font overrides retain precedence,
 and the picker shows the primary face the host actually loaded. Selecting
 an unreadable path retains the normal fallback chain.
 
-Use the `open_config` palette action to open `config.toml` in `$VISUAL`, then
+Use **Open config.toml in editor** inside Full Settings or the `open_config`
+palette action in the **Settings** tab to open `config.toml` in `$VISUAL`, then
 `$EDITOR`, in a new terminal window. When neither is set, macOS and Linux use
 `nano` in that window, and Windows opens Notepad (`notepad.exe`) in its own
 window with no terminal window. The action creates the default template only when the
@@ -1816,11 +1824,11 @@ shrinking never closes panes, it zooms the focused pane and shows a
 the spaces bar. `sidebar` replaces both with one tree of Spaces and their
 tabs. Graphite and classic both honor `sidebar`.
 
-Open the command palette and run `chrome_layout`, or open
-**Spaces settings…**. Both show **Layout: Bars** and **Layout: Sidebar**, only
-with Graphite chrome. Classic sets `layout` in this file. A choice applies to
-the window at once, with no restart. It is saved to `layout`, so other open
-windows follow it.
+Open the command palette's **Layout** tab and choose `chrome_layout` (the top
+option), or open **Settings → Layout**. With Graphite chrome, `chrome_layout`
+shows **Layout: Bars** and **Layout: Sidebar**; classic sets `layout` in
+Full Settings or this file. A choice applies to the window at once, with no
+restart. It is saved to `layout`, so other open windows follow it.
 
 With `layout = "sidebar"`, drag the inner edge to resize the tree. The pointer
 uses the column-resize cursor in Graphite and the left-right resize cursor in

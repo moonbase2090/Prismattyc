@@ -59,6 +59,9 @@ reply's envelope carries the server's own generation.
 
 A snapshot contains the domain hierarchy, immutable layout tree, stable IDs,
 pane metadata, and authoritative integer-cell geometry at sequence `S`.
+A pane's optional `resume` record appears only for the registered connection
+holding that pane's controller lease. Other readers receive the pane metadata
+without the record. Server-side workspace checkpoints retain the full record.
 Mutations append one event to a domain-wide monotonically increasing sequence.
 
 Clients must take a new snapshot after each connection. They then request event

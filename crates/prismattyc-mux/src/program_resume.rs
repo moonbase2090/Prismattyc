@@ -784,6 +784,15 @@ impl PaneResume {
         }
     }
 
+    /// Apply every authenticated report taken so far: wait for the inspection
+    /// in flight, then inspect the reports still queued and wait for that too.
+    /// It blocks, so only a hand-over or the final save uses it.
+    pub(crate) fn settle(&mut self, root: Option<u32>) {
+        self.collect_sample(true);
+        self.start_sample(root, false);
+        self.collect_sample(true);
+    }
+
     pub(crate) fn collect_sample(&mut self, wait: bool) {
         let Some(sample) = &self.sample else { return };
         let result = if wait {

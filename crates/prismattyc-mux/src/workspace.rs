@@ -695,6 +695,17 @@ pub fn save_now(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize
     Ok(saved.sessions.len())
 }
 
+/// [`save_now`] for the daemon's last save before it stops. It first applies
+/// the program resume reports the panes have taken but not yet checked, which
+/// waits for their inspections; periodic checkpoints never wait for them.
+pub fn save_final(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
+    plane
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .settle_resume_reports();
+    save_now(plane, socket)
+}
+
 /// Snapshots of running planes, counted in the order they were taken.
 static SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The newest snapshot written to each workspace file by this process.

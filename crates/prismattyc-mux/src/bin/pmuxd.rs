@@ -639,7 +639,7 @@ fn main() -> Result<()> {
     if !handing_over {
         let why = ended_by.lock().ok().and_then(|slot| *slot);
         if let Some(why) = why {
-            match prismattyc_mux::workspace::save_now(&server.plane(), &cli.socket) {
+            match prismattyc_mux::workspace::save_final(&server.plane(), &cli.socket) {
                 Ok(count) => eprintln!("pmuxd: {why}: saved {count} sessions before stopping"),
                 Err(error) => eprintln!("pmuxd: {why}: could not save the sessions: {error:#}"),
             }

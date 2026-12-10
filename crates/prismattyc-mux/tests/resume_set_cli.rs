@@ -342,6 +342,101 @@ fn a_report_signed_without_the_pane_token_does_not_replace_the_record() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The resume record of pane 2 in the workspace saved under `root`.
+fn saved_record(root: &Path) -> Option<serde_json::Value> {
+    fn find(dir: &Path) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path) {
+                    return Some(found);
+                }
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "workspace.json")
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let path = find(&root.join("data")).expect("a saved workspace");
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    saved["sessions"]
+        .as_array()?
+        .iter()
+        .flat_map(|session| session["windows"].as_array().cloned().unwrap_or_default())
+        .flat_map(|window| window["panes"].as_array().cloned().unwrap_or_default())
+        .find(|pane| pane["id"] == 2)
+        .and_then(|pane| pane.get("resume_record").cloned())
+        .filter(|record| !record.is_null())
+}
+
+/// SIGTERM is an orderly stop: the server saves the workspace before it
+/// ends. A replacement or a clear the server read just before is in that
+/// save. Periodic checkpoints are on (`start_at_login`), and the file is read
+/// after the server ended, so it is the last one written.
+#[test]
+fn the_save_when_the_system_stops_the_server_keeps_the_last_report() {
+    let pmux_bin = env!("CARGO_BIN_EXE_pmux");
+    for case in ["replace", "clear"] {
+        let root = temp_root(&format!("resume-stop-{case}"));
+        let mut server = start_server(&root);
+        let first = marker_script(&root, "first", &signal(&root, "first-ran"));
+        let replaced = marker_script(&root, "replaced", &signal(&root, "replaced-ran"));
+        start_pane(&server);
+        send_and_check_record(
+            &server,
+            &format!("'{pmux_bin}' resume set -- /bin/bash '{}'", first.display()),
+            "first",
+            &first,
+        );
+        let last = match case {
+            "replace" => format!(
+                "'{pmux_bin}' resume set -- /bin/bash '{}'",
+                replaced.display()
+            ),
+            _ => format!("'{pmux_bin}' resume set --clear --pid $$"),
+        };
+        // The status reply shows the server read the report; the stop follows at once.
+        let line = format!(
+            r#"{last} && printf '\033[5n' && IFS= read -rs -d n reply && kill -TERM {}"#,
+            server.child.id()
+        );
+        ok(&pmux(
+            &server.socket,
+            &server.root,
+            &["send", "2", &line, "--literal", "--enter", "--force"],
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            if server.child.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server did not stop\n{}",
+                diagnostics(&root)
+            );
+            std::thread::yield_now();
+        }
+        let log = std::fs::read_to_string(root.join("state").join("pmuxd.err")).unwrap();
+        assert!(log.contains("sessions before stopping"), "{log}");
+        let record = saved_record(&root);
+        match case {
+            "replace" => assert_eq!(
+                record.as_ref().map(|record| record["argv"].clone()),
+                Some(serde_json::json!(["/bin/bash", replaced.to_str().unwrap()])),
+                "{log}"
+            ),
+            _ => assert_eq!(record, None, "{log}"),
+        }
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[test]
 fn without_a_pane_token_the_verb_says_so_and_reports_nothing() {
     let root = temp_root("resume-no-token");

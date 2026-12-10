@@ -683,7 +683,20 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// the checkpoint setting. Used when the system ends the daemon, and when a
 /// live update commits. Returns the number of sessions saved.
 pub fn save_now(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
-    let (mut saved, generation) = snapshot(plane)?;
+    save_snapshot(plane, socket, false)
+}
+
+/// [`save_now`] for the daemon's last save before it stops. Under the same
+/// plane lock as the snapshot, it first applies the program resume reports
+/// the panes have taken but not yet checked, which waits for their
+/// inspections; nothing can take another report in between. Stop the
+/// periodic checkpointer first, so this is the last snapshot written.
+pub fn save_final(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
+    save_snapshot(plane, socket, true)
+}
+
+fn save_snapshot(plane: &Arc<Mutex<ControlPlane>>, socket: &Path, settle: bool) -> Result<usize> {
+    let (mut saved, generation) = snapshot(plane, settle)?;
     saved.refresh_process_metadata()?;
     saved.view = crate::attach_tabs::load(&crate::attach_tabs::layout_path_from_socket(socket));
     // A newer snapshot already written holds at least this state.
@@ -695,17 +708,6 @@ pub fn save_now(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize
     Ok(saved.sessions.len())
 }
 
-/// [`save_now`] for the daemon's last save before it stops. It first applies
-/// the program resume reports the panes have taken but not yet checked, which
-/// waits for their inspections; periodic checkpoints never wait for them.
-pub fn save_final(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
-    plane
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .settle_resume_reports();
-    save_now(plane, socket)
-}
-
 /// Snapshots of running planes, counted in the order they were taken.
 static SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The newest snapshot written to each workspace file by this process.
@@ -713,11 +715,15 @@ static WRITTEN: Mutex<std::collections::BTreeMap<PathBuf, u64>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 /// The plane's workspace and its generation. The generation is taken under
-/// the plane lock, so a later generation never holds an older state.
-fn snapshot(plane: &Arc<Mutex<ControlPlane>>) -> Result<(Workspace, u64)> {
-    let plane = plane
+/// the plane lock, so a later generation never holds an older state. With
+/// `settle`, pending resume reports are applied under that same lock first.
+fn snapshot(plane: &Arc<Mutex<ControlPlane>>, settle: bool) -> Result<(Workspace, u64)> {
+    let mut plane = plane
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if settle {
+        plane.settle_resume_reports();
+    }
     let saved = plane.saved_workspace()?;
     let generation = SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     Ok((saved, generation))
@@ -872,7 +878,7 @@ impl Checkpointer {
                         if !supervised.checkpoints() && !crate::login::enabled(&socket)? {
                             return Ok(());
                         }
-                        let (mut saved, generation) = snapshot(&plane)?;
+                        let (mut saved, generation) = snapshot(&plane, false)?;
                         saved.refresh_process_metadata()?;
                         saved.view = crate::attach_tabs::load(
                             &crate::attach_tabs::layout_path_from_socket(&socket),

@@ -635,6 +635,9 @@ fn main() -> Result<()> {
     drop(on_notice);
     server.wait_shutdown();
     drop(activity_webhook);
+    // Its last pass runs now, so the final save below is the last snapshot
+    // written and nothing older can replace it.
+    drop(checkpoint);
     let handing_over = server.handoff_pending();
     if !handing_over {
         let why = ended_by.lock().ok().and_then(|slot| *slot);
@@ -648,7 +651,6 @@ fn main() -> Result<()> {
     }
     drop(activity_config);
     drop(space_autosave);
-    drop(checkpoint);
     #[cfg(unix)]
     if handing_over {
         if let Some((prepared, listener)) = server.finish_for_handoff() {

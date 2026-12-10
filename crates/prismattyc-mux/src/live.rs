@@ -3488,6 +3488,53 @@ mod handoff_tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// A live update replays the old server's output tail onto the new
+    /// pane's screen. Status reports in that tail are stale: the restored
+    /// pane starts with none, a report cut off at the hand-over stays
+    /// dropped when its end arrives, and the next whole report counts.
+    #[test]
+    fn a_live_update_restore_forgets_program_status_from_the_tail() {
+        let record = crate::handoff::PaneHandoff {
+            pane_id: 1,
+            fd: -1,
+            pid: None,
+            exited: false,
+            last_exit: None,
+            cols: 20,
+            rows: 4,
+            outer_rows: 4,
+            cell_px: (8, 16),
+            revision: 1,
+            hive_cell: None,
+            snapshot: None,
+            snapshot_seq: 0,
+            tail: vec![crate::pane_log::PaneLogFrame {
+                seq: 1,
+                event: PaneEvent::Output {
+                    bytes: b"old\x1b]7501;state=blocked\x07\x1b]7501;state=work".to_vec(),
+                },
+            }],
+            compact_tail: None,
+            logged_cwd: None,
+            size_owner: None,
+            resume_token: None,
+            resume_record: None,
+            resume_times: BTreeMap::new(),
+            resume_distrust: None,
+            resume_distrust_noted: false,
+        };
+        let (mut emulator, ..) = restored_screen(&record);
+        assert_eq!(emulator.screen().history_line_text(0).trim_end(), "old");
+        assert!(emulator.program_status().get("").is_none());
+        emulator.feed(b"ing\x07");
+        assert!(emulator.program_status().get("").is_none());
+        emulator.feed(b"\x1b]7501;state=idle\x07");
+        assert_eq!(
+            emulator.program_status().get("").unwrap().state,
+            prismattyc_emulator::program_status::ProgramState::Idle
+        );
+    }
+
     fn sh(script: &str) -> SpawnSpec {
         SpawnSpec {
             program: "/bin/sh".into(),

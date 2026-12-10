@@ -156,10 +156,10 @@ these hold:
   resume that failed, or crashed the server, is not tried again.
 
 Otherwise it falls back to what it restored before: the command it finds by
-inspecting the pane's processes. A record it skips is kept, logged with the
-reason, and shows the reason as `not_resumed` in the pane snapshot. A record
-whose command never matched its program says "reported command does not
-match the running program".
+inspecting the pane's processes. A record it skips (except one reported as
+another user) is kept, logged with the reason, and shows the reason as
+`not_resumed` in the pane snapshot. A record whose command never matched its
+program says "reported command does not match the running program".
 
 To resume, the server types `pmux resume-run ID` into the restored pane's
 shell, after the shell has read its startup files. That command fetches the

@@ -15253,7 +15253,7 @@ function Read-Exact([int]$Count) {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn an_accepted_or_cleared_record_changes_the_saved_workspace_at_once() {
+    fn an_accepted_or_cleared_record_changes_the_captured_workspace() {
         use std::os::unix::fs::PermissionsExt;
         let domain = Domain::bootstrap("resume-save").unwrap();
         let session = domain.sessions().next().unwrap();

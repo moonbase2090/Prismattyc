@@ -2041,6 +2041,66 @@ mod tests {
         assert_eq!(boxed.authority_when_ready(), Err(SANDBOXED));
     }
 
+    /// The ancestor rule through the snapshot production uses: a real shell
+    /// and the `sleep` it started, read by `SystemLookup` into
+    /// `InspectedOwners`. The child's report is ignored, and the shell's own
+    /// later report still replaces its record.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_descendant_is_ignored_and_the_owner_itself_is_not() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        struct Tree(std::process::Child, u32);
+        impl Drop for Tree {
+            fn drop(&mut self) {
+                for pid in [self.1, self.0.id()] {
+                    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                    }
+                }
+                let _ = self.0.wait();
+            }
+        }
+        let mut shell = prismattyc_process::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 30 & echo $!; wait"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let sh = shell.id();
+        let sleeper: u32 = line.trim().parse().expect("the shell names its child");
+        let _tree = Tree(shell, sleeper);
+        let owners = InspectedOwners::read(
+            &SystemLookup { root: Some(sh) },
+            [sh, sleeper].into_iter(),
+            || Some(vec![sh, sleeper]),
+            |_| Ok(()),
+        );
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let mut report = |pid, time, program| {
+            pane.apply(
+                check(&set_report(pid, time, program), TOKEN, time, |_| None),
+                &owners,
+            )
+        };
+        assert_eq!(report(sh, NOW, "outer"), Outcome::Recorded);
+        assert!(matches!(
+            report(sleeper, NOW + 1, "inner"),
+            Outcome::Ignored(_)
+        ));
+        assert_eq!(report(sh, NOW + 2, "outer2"), Outcome::Recorded);
+        assert_eq!(
+            pane.record().map(|record| record.argv.clone()),
+            Some(vec!["outer2".to_string()])
+        );
+    }
+
     #[test]
     fn reports_from_an_untrusted_pane_change_nothing_and_are_logged_once() {
         let lookup = FakeLookup::new(&[7]);

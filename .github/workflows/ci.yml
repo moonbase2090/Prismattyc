@@ -446,8 +446,9 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-24.04
-    # A normal run takes 13-17 minutes; the rest covers one slow install retry.
-    timeout-minutes: 30
+    # A normal run takes 22-29 minutes; the rest covers a slow runner and one
+    # slow install retry.
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

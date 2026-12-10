@@ -47,11 +47,28 @@ impl DaemonLock {
         self.0.as_raw_fd()
     }
 
-    /// The lock a previous server kept across a live update. Its flock is
-    /// already held by this process.
+    /// Record this process as the owner of the instance lock on `socket`,
+    /// which it already holds through a descriptor it inherited, as the
+    /// standby does when it rolls an update back: the process recorded
+    /// before it (the new server that failed) is gone, and a dead owner
+    /// makes a server that is taking its panes back look stopped. The lock
+    /// is a `flock`, so this second handle does not release it.
     #[cfg(unix)]
-    pub(crate) fn inherited(fd: std::os::fd::OwnedFd) -> Self {
-        Self(File::from(fd))
+    pub(crate) fn record_holder(socket: &Path) -> io::Result<()> {
+        let path = socket.with_extension("lock");
+        let mut file = File::options().read(true).write(true).open(&path)?;
+        crate::process_lock::record_owner(&mut file, &path)
+    }
+
+    /// The lock a previous server kept across a live update. Its flock is
+    /// already held by this process. This process is recorded as its owner:
+    /// a rollback serves from the standby's process, not the one that took
+    /// the lock, and a dead owner makes the server look stopped.
+    #[cfg(unix)]
+    pub(crate) fn inherited(fd: std::os::fd::OwnedFd, socket: &Path) -> io::Result<Self> {
+        let mut file = File::from(fd);
+        crate::process_lock::record_owner(&mut file, &socket.with_extension("lock"))?;
+        Ok(Self(file))
     }
 
     pub fn is_held(socket: &Path) -> io::Result<bool> {
@@ -92,6 +109,16 @@ impl DaemonLock {
         crate::process_lock::recorded_pid(&socket.with_extension("lock"))
     }
 
+    /// Older servers leave no trial record. The lock holder's open private
+    /// hand-over file is evidence that it is transferring its live panes.
+    pub fn legacy_handoff_in_progress(socket: &Path) -> bool {
+        let Some(pid) = Self::recorded_holder_pid(socket) else {
+            return false;
+        };
+        let dir = socket.parent().filter(|dir| !dir.as_os_str().is_empty());
+        crate::procinfo::has_handoff_file(pid, dir.unwrap_or_else(|| Path::new(".")))
+    }
+
     pub fn holder_description(socket: &Path) -> String {
         crate::process_lock::holder(&socket.with_extension("lock"))
     }
@@ -109,6 +136,7 @@ fn repair_runtime_files(socket: &Path) -> io::Result<()> {
     for extension in [
         "log",
         "pid",
+        "fd-budget",
         "restart.log",
         "host.pid",
         "host.pid.lock",
@@ -120,4 +148,35 @@ fn repair_runtime_files(socket: &Path) -> io::Result<()> {
         crate::private_fs::repair_if_exists(&socket.with_extension(extension))?;
     }
     crate::private_fs::repair_if_exists(&crate::spaces_daemon_identity_path(socket))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_holder_records_itself_as_owner_and_keeps_the_lock() {
+        let dir = std::env::temp_dir().join(format!("pmux-lock-holder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let socket = dir.join("pmux.sock");
+        let lock = DaemonLock::acquire(&socket).unwrap();
+        // A failed new server recorded itself, then went away.
+        let path = socket.with_extension("lock");
+        let mut file = File::options().write(true).open(&path).unwrap();
+        file.set_len(0).unwrap();
+        std::io::Write::write_all(&mut file, b"999999999\n").unwrap();
+        std::fs::write(crate::process_lock::owner_path(&path), "999999999\n").unwrap();
+        assert_eq!(crate::process_lock::recorded_pid(&path), Some(999_999_999));
+
+        DaemonLock::record_holder(&socket).unwrap();
+        assert_eq!(
+            crate::process_lock::recorded_pid(&path),
+            Some(std::process::id())
+        );
+        // The second handle closed without releasing the lock.
+        assert!(DaemonLock::is_held(&socket).unwrap());
+        drop(lock);
+        assert!(!DaemonLock::is_held(&socket).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

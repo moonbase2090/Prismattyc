@@ -471,8 +471,8 @@ fn interactive_full_width_row_keeps_last_column() {
 
 /// The styled-row test runs three server + attach + PTY round trips in a
 /// row; under CI CPU contention (act in Docker) one of them took longer than
-/// the usual 3 s and the assertion fired on a frame that had not arrived yet
-/// (PT-134). The budget only matters on a failing run.
+/// the usual 3 s and the assertion fired on a frame that had not arrived yet.
+/// The budget only matters on a failing run.
 const STYLED_ROW_BUDGET: Duration = Duration::from_secs(10);
 
 #[test]
@@ -526,7 +526,7 @@ fn interactive_full_width_styled_row_keeps_last_column() {
     }
 }
 
-/// PT-140: `pmux send --force` against a REAL interactive attach that holds
+/// `pmux send --force` against a REAL interactive attach that holds
 /// the lease mid-line. The forced bytes land WITHOUT a CR, so the ledger
 /// stays dirty and the attach's next key — still carrying the stale
 /// `controller` flag from before the takeover — must re-acquire instead of
@@ -847,6 +847,69 @@ fn live_pane_attention_reaches_interactive_attach() {
     let status = child.wait().expect("wait attach");
     assert!(status.success(), "attach exit {status:?}");
 }
+
+fn write_osc_fixture(writer: &mut dyn Write, bytes: &[u8]) {
+    // The shell fixture decodes one line into child PTY output.
+    for byte in bytes {
+        write!(writer, "\\0{byte:03o}").expect("write fixture byte");
+    }
+    writer.write_all(b"\r").expect("submit fixture");
+    writer.flush().expect("flush fixture");
+}
+
+#[test]
+fn osc_conformance_reaches_live_attach_and_reattach() {
+    let socket = socket_path();
+    let _server = start_server_shell(
+        &socket,
+        "stty -echo; printf 'OSC_READY\\n'; IFS= read -r bytes; printf '%b' \"$bytes\"; exec /bin/cat",
+    );
+    let (pair, mut first, transcript) = spawn_attach_pty(&socket, 24, 80);
+    drop(pair.slave);
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    wait_transcript(&transcript, "OSC_READY", Duration::from_secs(3));
+
+    write_osc_fixture(
+        &mut writer,
+        b"\x1b]99;i=1;Conformance event\x9cOSC_VISIBLE\n",
+    );
+    let attention = "\x1b]9;Conformance event\x07";
+    for marker in [attention, "OSC_VISIBLE"] {
+        wait_transcript(&transcript, marker, Duration::from_secs(3));
+    }
+
+    let mut ctl = TestClient::connect(&socket);
+    let (client_id, pane_id) = register_and_snapshot(&mut ctl);
+    let ControlResponseData::Snapshot { snapshot } =
+        ctl.request(|request_id| ControlRequest::Snapshot {
+            version: PROTOCOL_VERSION,
+            request_id,
+        })
+    else {
+        panic!("expected Snapshot");
+    };
+    let pane = &snapshot.sessions[0].windows[0].panes[0];
+    assert_eq!(pane.attention.as_deref(), Some("Conformance event"));
+    let painted = wait_pane_text(&mut ctl, client_id, pane_id, "OSC_VISIBLE");
+    assert!(!painted.contains("Conformance"));
+
+    writer.write_all(&[0x1c, b'd']).expect("detach");
+    writer.flush().expect("flush");
+    wait_transcript(&transcript, "[detached]", Duration::from_secs(3));
+    assert!(first.wait().expect("wait first attach").success());
+
+    let (pair, mut second, replay) = spawn_attach_pty(&socket, 24, 80);
+    drop(pair.slave);
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    for marker in [attention, "OSC_VISIBLE"] {
+        wait_transcript(&replay, marker, Duration::from_secs(3));
+    }
+    writer.write_all(&[0x1c, b'd']).expect("detach");
+    writer.flush().expect("flush");
+    wait_transcript(&replay, "[detached]", Duration::from_secs(3));
+    assert!(second.wait().expect("wait second attach").success());
+}
+
 fn sh_spawn() -> SpawnSpec {
     SpawnSpec {
         program: "/bin/sh".into(),
@@ -1234,7 +1297,7 @@ fn attach_ctrl_backslash_n_switches_session_chrome() {
     assert!(status.success(), "attach exit {status:?}");
 }
 
-/// PT-113: TTY attach must not issue a 50 ms ReadPaneStyled cadence while
+/// TTY attach must not issue a 50 ms ReadPaneStyled cadence while
 /// the pane is idle. The count file is written on detach.
 #[test]
 fn interactive_idle_does_not_poll_readpane_styled() {
@@ -1482,7 +1545,7 @@ fn resize_transport_failure_logs_request_error() {
     );
 }
 
-/// PT-200: a smaller TTY attach shrinks the pane; detach restores host size.
+/// A smaller TTY attach shrinks the pane; detach restores host size.
 #[test]
 fn attach_then_detach_restores_host_geometry() {
     let socket = socket_path();
@@ -1572,7 +1635,7 @@ fn geometry_changed_after(client: &mut TestClient, after: u64) -> (u64, usize) {
     }
 }
 
-/// PT-200 review: two real TTY attaches — latest wins, keystrokes do not storm.
+/// Two real TTY attaches — latest wins, keystrokes do not storm.
 #[test]
 fn two_tty_latest_wins_without_resize_storm() {
     let socket = socket_path();

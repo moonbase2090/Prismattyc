@@ -49,7 +49,7 @@ pub const PROTOCOL_VERSION: u16 = if cfg!(feature = "test-next-generation") {
 } else {
     1
 };
-const DEFAULT_EVENT_CAPACITY: usize = 256;
+const DEFAULT_EVENT_CAPACITY: usize = 1024;
 const MAX_EVENT_CAPACITY: usize = 4096;
 const MAX_EVENT_BATCH: usize = 256;
 pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -62,8 +62,11 @@ const _: () = assert!(
 /// Pane-state recovery is streamed in bounded response frames.
 const PANE_STATE_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_PANE_STATE_BYTES: usize = 256 * 1024 * 1024;
+mod event_stream;
 mod pane_stream;
 mod pane_write;
+pub use event_stream::{EventFilter, PaneInspection};
+use event_stream::{EventHistoryEntry, EventWatch, HistoryEvent};
 pub use pane_write::PaneWriteSubmit;
 
 const MAX_SPAWN_BYTES: usize = 64 * 1024;
@@ -99,7 +102,7 @@ impl From<Axis> for AxisWire {
     }
 }
 
-/// Wire-safe named arrangement (PT-132).
+/// Wire-safe named arrangement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArrangementWire {
     #[serde(rename = "main-vertical")]
@@ -370,7 +373,7 @@ pub const MAIL_INJECT_HIDE_MS: u64 = 60_000;
 pub const MAIL_INJECT_VERIFY_MS: u64 = 8_000;
 /// Delay before a lit, unread mail attention retries its doorbell.
 pub const MAIL_INJECT_NUDGE_DELAY_MS: u64 = 3_000;
-/// Defer inject while a controller write landed inside this window (PT-85).
+/// Defer inject while a controller write landed inside this window.
 pub const MAIL_INJECT_INPUT_IDLE_MS: u64 = 10_000;
 /// Clear a leftover dirty composer after this long with no write and no output.
 pub const MAIL_INJECT_DIRTY_IDLE_MS: u64 = 60_000;
@@ -442,16 +445,19 @@ pub enum MailInjectOutcome {
     DeferredTyping,
     /// The pane's foreground is not a known agent CLI (a plain shell):
     /// nothing was written. Attention stays lit. The nudge does not retry
-    /// until an agent CLI is the foreground (PT-94).
+    /// until an agent CLI is the foreground.
     DeferredNoAgent,
     DeferredHide,
     SkippedNoMail,
     SkippedExhausted,
     SkippedStuck,
+    /// A verification found that the notice has left the composer.
+    Submitted,
 }
 
 #[derive(Clone, Copy)]
 struct MailInjectRecord {
+    staged_notice: bool,
     queue_rev: u64,
     stuck: bool,
     hide_until_ms: u64,
@@ -463,7 +469,7 @@ struct MailInjectRecord {
 struct MailNudge {
     queue_rev: u64,
     due_at_ms: u64,
-    /// A post-write verification retry. It is bounded to one extra write.
+    /// A post-write check. Only the current queue revision may retry.
     verification: bool,
 }
 
@@ -571,7 +577,7 @@ pub struct PaneInputLedger {
     pub last_input_at_ms: Option<u64>,
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -649,7 +655,28 @@ pub enum ControlRequest {
         after_sequence: u64,
         limit: Option<usize>,
     },
-    /// Stream pane-log frames on this connection (PT-77). Served on the
+    SubscribeEvents {
+        version: u16,
+        request_id: u64,
+        stream_version: u16,
+        #[serde(default)]
+        after_sequence: Option<u64>,
+        #[serde(default)]
+        filters: EventFilter,
+        #[serde(default)]
+        timeout_ms: u32,
+    },
+    InspectPane {
+        version: u16,
+        request_id: u64,
+        pane_id: u64,
+    },
+    ListPanes {
+        version: u16,
+        request_id: u64,
+        session_id: Option<u64>,
+    },
+    /// Stream pane-log frames on this connection. Served on the
     /// client thread like `MailWait`. `from_seq` is "I have through this
     /// seq". Older than the ring yields a snapshot then new events.
     SubscribePane {
@@ -719,10 +746,10 @@ pub enum ControlRequest {
         #[serde(default)]
         client_id: Option<u64>,
         /// Apply this size even when the caller does not hold the lease
-        /// (PT-100 `C-\ z` / `pmux attach --fit`).
+        /// (`C-\ z` / `pmux attach --fit`).
         #[serde(default)]
         fit: bool,
-        /// True when this size is the desktop host window (PT-200).
+        /// True when this size is the desktop host window.
         #[serde(default)]
         host: bool,
     },
@@ -1127,7 +1154,7 @@ pub enum ControlRequest {
         #[serde(default)]
         client_id: Option<u64>,
     },
-    /// Rebuild the window split tree from a named arrangement (PT-132).
+    /// Rebuild the window split tree from a named arrangement.
     /// Does not spawn or close panes.
     ApplyArrangement {
         version: u16,
@@ -1167,7 +1194,7 @@ pub enum ControlRequest {
         pane_id: u64,
         text: Option<String>,
     },
-    /// Set a pane's title; an empty title clears it (PT-128). No lease:
+    /// Set a pane's title; an empty title clears it. No lease:
     /// any registered client may rename. Shown by `pmux ls`, the attach
     /// chrome, and saved into space files.
     RenamePane {
@@ -1175,6 +1202,15 @@ pub enum ControlRequest {
         request_id: u64,
         pane_id: u64,
         title: String,
+    },
+    /// Set a pane's label, or clear it with `None`. No lease: any registered
+    /// client may label. A bad or taken label is `InvalidRequest` and names
+    /// the holder; nothing is taken over.
+    SetPaneLabel {
+        version: u16,
+        request_id: u64,
+        pane_id: u64,
+        label: Option<String>,
     },
     /// `pmux resume-run`: the one-time handoff the server typed into a
     /// restored pane asks for the program to resume. `pid` must be a process
@@ -1233,6 +1269,21 @@ impl ControlRequest {
                 request_id,
             }
             | Self::Events {
+                version,
+                request_id,
+                ..
+            }
+            | Self::SubscribeEvents {
+                version,
+                request_id,
+                ..
+            }
+            | Self::InspectPane {
+                version,
+                request_id,
+                ..
+            }
+            | Self::ListPanes {
                 version,
                 request_id,
                 ..
@@ -1406,6 +1457,11 @@ impl ControlRequest {
                 ..
             }
             | Self::RenamePane {
+                version,
+                request_id,
+                ..
+            }
+            | Self::SetPaneLabel {
                 version,
                 request_id,
                 ..
@@ -1587,6 +1643,9 @@ impl ControlRequest {
             | Self::Ping { .. }
             | Self::Snapshot { .. }
             | Self::Events { .. }
+            | Self::SubscribeEvents { .. }
+            | Self::ListPanes { .. }
+            | Self::InspectPane { .. }
             | Self::SuggestFocus { .. }
             | Self::RegisterClient { .. }
             | Self::SessionNames { .. }
@@ -1602,7 +1661,8 @@ impl ControlRequest {
             | Self::SetPaneStatus { .. }
             | Self::ResumeStart { .. }
             | Self::ResumeFailed { .. }
-            | Self::RenamePane { .. } => None,
+            | Self::RenamePane { .. }
+            | Self::SetPaneLabel { .. } => None,
         }
     }
 }
@@ -1616,8 +1676,8 @@ pub struct ControlResponse {
     pub body: ControlResponseBody,
 }
 
-/// How a queued control reply relates to the request we are waiting for
-/// (PT-286). A stale id is an earlier reply that was never consumed.
+/// How a queued control reply relates to the request we are waiting for.
+/// A stale id is an earlier reply that was never consumed.
 /// An ahead id skipped the awaited one and is a protocol error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlIdMatch {
@@ -1674,6 +1734,16 @@ pub struct MailPeer {
 // variant was larger still until it lost its rich fields.
 #[allow(clippy::large_enum_variant)]
 pub enum ControlResponseData {
+    EventStream {
+        frames: Vec<serde_json::Value>,
+        done: bool,
+    },
+    PaneInspection {
+        pane: PaneInspection,
+    },
+    PaneList {
+        panes: Vec<PaneInspection>,
+    },
     Plugin {
         reply: crate::plugins::Reply,
     },
@@ -1919,7 +1989,7 @@ pub enum ControlErrorCode {
     NotController,
     /// Lease-free write refused: the pane holds unsubmitted input (a partial
     /// line, `ledger.dirty_input`). Take the lease — `pmux send --force` —
-    /// to write over it (PT-140).
+    /// to write over it.
     InputDirty,
     /// Intentional text refused while typing or streaming output.
     InputBusy,
@@ -2036,9 +2106,12 @@ pub struct PaneSnapshot {
     pub pane_write: Option<PaneWriteReceipt>,
     pub id: u64,
     pub title: String,
-    /// True after `pmux rename-pane` with a non-empty title (PT-230).
+    /// True after `pmux rename-pane` with a non-empty title.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_pinned: bool,
+    /// Script address, unique per session ignoring case. Additive; old clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub controller_id: Option<u64>,
     pub geometry: PaneGeometry,
     pub spawn: Option<SpawnSpec>,
@@ -2056,7 +2129,7 @@ pub struct PaneSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail_inject: Option<MailInjectDiagnostic>,
     pub ledger: PaneInputLedger,
-    /// Client that last set this window's size (PT-202). Shared by every
+    /// Client that last set this window's size. Shared by every
     /// pane in the window. Old clients ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_owner: Option<SizeOwner>,
@@ -2346,7 +2419,7 @@ pub enum Event {
         bounds: WindowBounds,
         geometry: Vec<PaneGeometry>,
     },
-    /// Who owns the window size (PT-202). Not a geometry change.
+    /// Who owns the window size. Not a geometry change.
     SizeOwnerChanged {
         window_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2461,10 +2534,15 @@ pub enum Event {
         pane_id: u64,
         status: Option<String>,
     },
-    /// A pane title changed (PT-128); empty means cleared.
+    /// A pane title changed; empty means cleared.
     PaneRenamed {
         pane_id: u64,
         title: String,
+    },
+    /// A pane label was set or cleared (`None`).
+    PaneLabelChanged {
+        pane_id: u64,
+        label: Option<String>,
     },
     SyncInputChanged {
         window_id: u64,
@@ -2483,7 +2561,7 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventBatch {
     pub after_sequence: u64,
-    /// Last sequence included in this batch (or `after_sequence` when empty).
+    /// Last sequence examined, including lifecycle records omitted from this protocol.
     pub through_sequence: u64,
     pub current_sequence: u64,
     pub has_more: bool,
@@ -2534,7 +2612,9 @@ pub struct ControlPlane {
     bounds: HashMap<u64, WindowBounds>,
     spawn: HashMap<u64, SpawnSpec>,
     sequence: u64,
-    events: VecDeque<EventEnvelope>,
+    events: VecDeque<EventHistoryEntry>,
+    event_watch: Arc<EventWatch>,
+    event_epoch: String,
     event_capacity: usize,
     live: Option<LiveRuntime>,
     /// Wakes SubscribePane waiters. Shared with `LiveRuntime`.
@@ -2585,7 +2665,7 @@ pub struct ControlPlane {
     /// Applied bounds live in `bounds`; do not overwrite this with a
     /// remote-applied echo.
     host_viewports: HashMap<u64, ClientViewport>,
-    /// Most recently active client per window (PT-200).
+    /// Most recently active client per window.
     latest_client: HashMap<u64, ClientId>,
     /// Clients that sent `Resize { host: true }`.
     host_clients: HashSet<ClientId>,
@@ -2628,6 +2708,10 @@ pub struct ControlPlane {
     pane_log_pending_mark: Option<u64>,
     pane_log_captured: std::collections::HashMap<u64, (u64, String, usize)>,
     pane_log_capture: Option<CheckpointCapture>,
+    /// Panes this server took over live, with their programs and screens.
+    /// The pane-log restore is for programs started again, so it leaves
+    /// these alone.
+    taken_over_panes: HashSet<u64>,
 }
 
 impl ControlPlane {
@@ -2698,6 +2782,8 @@ impl ControlPlane {
             spawn: HashMap::new(),
             sequence: 0,
             events: VecDeque::with_capacity(event_capacity),
+            event_watch: Arc::default(),
+            event_epoch: event_stream::new_epoch()?,
             event_capacity,
             live: None,
             pane_log_watch: PaneLogWatch::new(),
@@ -2749,6 +2835,7 @@ impl ControlPlane {
             pane_log_pending_mark: None,
             pane_log_captured: std::collections::HashMap::new(),
             pane_log_capture: None,
+            taken_over_panes: HashSet::new(),
         })
     }
 
@@ -3057,6 +3144,7 @@ impl ControlPlane {
         let mut respawned = Vec::new();
         for pane in plane.all_geometry()? {
             if live.has_pane(pane.pane_id) {
+                plane.taken_over_panes.insert(pane.pane_id);
                 continue;
             }
             let spawn = spawns
@@ -3270,6 +3358,12 @@ impl ControlPlane {
             }
         }
         for tick in activity {
+            if let Some(exit) = tick.child_exit {
+                self.record_event(HistoryEvent::ChildExited {
+                    pane_id: tick.pane_id,
+                    exit,
+                });
+            }
             if let Some(message) = tick.attention {
                 self.attention.insert(tick.pane_id, message.clone());
                 let _ = self.emit(Event::PaneAttention {
@@ -3515,7 +3609,6 @@ impl ControlPlane {
 
     /// End every live pane at daemon shutdown. Call after `flush_pane_logs`,
     /// which records the scrollback the next daemon restores.
-    #[cfg(windows)]
     pub(crate) fn close_live_panes(&mut self) {
         if let Some(live) = self.live.as_mut() {
             live.close_all();
@@ -3641,7 +3734,16 @@ impl ControlPlane {
         if !path.exists() {
             return;
         }
-        let keys = self.persist_keys();
+        // A pane taken over live brought its screen, newer than the last
+        // checkpoint, and its program is still running: restoring the
+        // checkpoint over it would drop that output and start the program's
+        // screen on a new line, as if the program had been started again.
+        let taken_over = std::mem::take(&mut self.taken_over_panes);
+        let keys: Vec<_> = self
+            .persist_keys()
+            .into_iter()
+            .filter(|(pane, _, _)| !taken_over.contains(pane))
+            .collect();
         let Some(live) = self.live.as_mut() else {
             return;
         };
@@ -3652,9 +3754,12 @@ impl ControlPlane {
                     ScreenCodec::id(&EmulatorStateCodec),
                 ) {
                     Ok(()) => live.restore_persist(&file.panes, &keys, &EmulatorStateCodec),
+                    // The reset notice replaces a screen: never a live one.
+                    Err(_) if !taken_over.is_empty() => {}
                     Err(fail) => live.reset_first_pane_log(fail.log_reason()),
                 }
             }
+            Err(_) if !taken_over.is_empty() => {}
             Err(_) => live.reset_first_pane_log("corrupt persist"),
         }
     }
@@ -4021,7 +4126,7 @@ impl ControlPlane {
 
     /// After a session is created and bound to `agent`, fire the
     /// doorbell for mail that queued while no live pane existed
-    /// (PT-68 placeholder recreate). No-op when depth is zero or
+    /// (gone-pane placeholder recreate). No-op when depth is zero or
     /// the session is headless.
     fn rearm_queued_mail_for_agent(&mut self, agent: &str) {
         let Ok((open, _)) = self.mail_depth_for(agent) else {
@@ -4249,6 +4354,12 @@ impl ControlPlane {
                 0,
             ));
         }
+        let agent = self.foreground_agent_for(pane_raw);
+        let guarded = agent == crate::InjectAgent::Codex;
+        if guarded {
+            // Include queued repaints before inspecting the cursor, draft and busy state.
+            self.drain_live();
+        }
         let ledger = self.pane_ledger(pane_raw);
         if ledger.dirty_input {
             return Ok(self.mail_inject_response(
@@ -4292,26 +4403,6 @@ impl ControlPlane {
                 ));
             }
         }
-        // A normal client-triggered inject remains one-shot. The only second
-        // write is the bounded verification nudge scheduled after Wrote.
-        if prior.is_some_and(|r| {
-            r.queue_rev == queue_rev
-                && r.writes > 0
-                && !r.stuck
-                && !(verification_retry && r.writes == 1)
-        }) {
-            return Ok(self.mail_inject_response(
-                pane_raw,
-                queue_rev,
-                MailInjectOutcome::SkippedExhausted,
-                0,
-            ));
-        }
-
-        // A plain shell has no composer to ring: keep the letter lit and let
-        // the nudge retry once an agent CLI is the terminal foreground. A
-        // background job is not the foreground (PT-94).
-        let agent = self.foreground_agent_for(pane_raw);
         if agent == crate::InjectAgent::Unknown {
             return Ok(self.mail_inject_response(
                 pane_raw,
@@ -4320,6 +4411,48 @@ impl ControlPlane {
                 0,
             ));
         }
+        let previous_writes = prior
+            .filter(|r| r.queue_rev == queue_rev)
+            .map_or(0, |r| r.writes);
+        let max_writes = if guarded { 3 } else { 2 };
+        if previous_writes > 0 && (!verification_retry || previous_writes >= max_writes) {
+            return Ok(self.mail_inject_response(
+                pane_raw,
+                queue_rev,
+                MailInjectOutcome::SkippedExhausted,
+                0,
+            ));
+        }
+        let chunks = if guarded {
+            use crate::inject_submit::{mail_composer, MailComposer};
+            let composer = self
+                .live
+                .as_ref()
+                .and_then(|live| live.content(pane_raw))
+                .map(|content| mail_composer(&content))
+                .unwrap_or(MailComposer::Draft);
+            let input = match composer {
+                MailComposer::Notices => Ok(&b"\r"[..]),
+                MailComposer::Empty if !verification_retry => Ok(PMUX_MAIL_NOTIFICATION.as_bytes()),
+                MailComposer::Empty if prior.is_some_and(|record| record.staged_notice) => {
+                    Err(MailInjectOutcome::DeferredHide)
+                }
+                MailComposer::Empty => Err(MailInjectOutcome::Submitted),
+                MailComposer::Busy => Err(MailInjectOutcome::DeferredBusy),
+                MailComposer::Draft => Err(MailInjectOutcome::DeferredDirty),
+            };
+            match input {
+                Ok(bytes) => vec![bytes.to_vec()],
+                Err(outcome) => {
+                    return Ok(self.mail_inject_response(pane_raw, queue_rev, outcome, 0))
+                }
+            }
+        } else {
+            crate::inject_submit::inject_writes_for_mode(
+                agent,
+                self.guest_keyboard_flags_for(pane_raw),
+            )
+        };
 
         let held = self.domain.controller(pane).ok() == Some(Some(client));
         match self.domain.acquire_controller(pane, client) {
@@ -4337,11 +4470,6 @@ impl ControlPlane {
         let acquired_now = !held;
 
         let before = self.pane_revision(pane_raw);
-        // The same foreground agent picks the submit chord (PT-94).
-        let chunks = crate::inject_submit::inject_writes_for_mode(
-            agent,
-            self.guest_keyboard_flags_for(pane_raw),
-        );
         let nbytes = match self.write_inject_chunks(pane_raw, &chunks) {
             Ok(n) => n,
             Err(LiveWriteError::Backpressure) => {
@@ -4363,8 +4491,10 @@ impl ControlPlane {
                 ));
             }
         };
-        // Submit consumed the line; do not leave dirty_input set.
-        self.write_ledger.insert(pane_raw, (now_unix_ms(), true));
+        let staged_notice = guarded && chunks[0] == PMUX_MAIL_NOTIFICATION.as_bytes();
+        if !staged_notice {
+            self.write_ledger.insert(pane_raw, (now_unix_ms(), true));
+        }
 
         let deadline = Instant::now() + Duration::from_millis(MAIL_INJECT_EPOCH_WAIT_MS);
         let mut bumped = false;
@@ -4385,18 +4515,21 @@ impl ControlPlane {
             let _ = self.domain.release_controller(pane, client);
         }
 
-        let writes = self
-            .mail_inject
-            .get(&pane_raw)
-            .map(|r| r.writes)
-            .unwrap_or(0)
-            + 1;
+        // Staging and submit share a budget for this queue revision. Other
+        // guests retain their existing per-pane write count.
+        let writes = if guarded {
+            previous_writes
+        } else {
+            prior.map_or(0, |record| record.writes)
+        }
+        .saturating_add(1);
         let after = self.pane_revision(pane_raw).unwrap_or(0);
-        if bumped {
+        if bumped || guarded {
             let hide_until_ms = now_unix_ms().saturating_add(MAIL_INJECT_HIDE_MS);
             self.mail_inject.insert(
                 pane_raw,
                 MailInjectRecord {
+                    staged_notice,
                     queue_rev,
                     stuck: false,
                     hide_until_ms,
@@ -4404,12 +4537,17 @@ impl ControlPlane {
                     writes,
                 },
             );
-            if writes == 1 {
+            if writes < max_writes {
+                let delay = if guarded && writes == 1 {
+                    MAIL_INJECT_NUDGE_DELAY_MS
+                } else {
+                    MAIL_INJECT_VERIFY_MS
+                };
                 self.mail_nudges.insert(
                     pane_raw,
                     MailNudge {
                         queue_rev,
-                        due_at_ms: now_unix_ms().saturating_add(MAIL_INJECT_VERIFY_MS),
+                        due_at_ms: now_unix_ms().saturating_add(delay),
                         verification: true,
                     },
                 );
@@ -4419,6 +4557,7 @@ impl ControlPlane {
             self.mail_inject.insert(
                 pane_raw,
                 MailInjectRecord {
+                    staged_notice,
                     queue_rev,
                     stuck: true,
                     hide_until_ms: 0,
@@ -4467,7 +4606,7 @@ impl ControlPlane {
             live.write(pane_raw, chunk.clone())?;
             n = n.saturating_add(chunk.len());
             if i + 1 < chunks.len() {
-                // Codex inserts on the first CR and submits on a later CR.
+                // Let the guest process a paste before sending its submit chord.
                 thread::sleep(Duration::from_millis(80));
             }
         }
@@ -4529,6 +4668,19 @@ impl ControlPlane {
         self.emit_mail_attention_changed(Some(&next), pane_raw, None);
         self.mail_awaiting_agent.remove(&pane_raw);
         if next.wake == Some(MailWake::Armed) {
+            // A second letter can arrive before the first notice is painted.
+            // Keep its pending verification instead of staging another token.
+            if let (Some(record), Some(nudge)) = (
+                self.mail_inject.get_mut(&pane_raw),
+                self.mail_nudges.get_mut(&pane_raw),
+            ) {
+                if record.staged_notice && nudge.verification && record.queue_rev == nudge.queue_rev
+                {
+                    record.queue_rev = queue_rev;
+                    nudge.queue_rev = queue_rev;
+                    return Ok(self.mail_attention_response(pane_raw));
+                }
+            }
             self.mail_nudges.insert(
                 pane_raw,
                 MailNudge {
@@ -4677,6 +4829,7 @@ impl ControlPlane {
                         id: pane_id.get(),
                         title: pane.title.clone(),
                         title_pinned: pane.title_pinned,
+                        label: pane.label.clone(),
                         controller_id: pane.controller.map(|id| id.get()),
                         geometry: *geometry_by_pane
                             .get(&pane_id.get())
@@ -4823,21 +4976,29 @@ impl ControlPlane {
     /// failure the panes keep running here and the error says why.
     #[cfg(any(unix, windows))]
     fn prepare_handoff(&mut self, binary: &Path) -> Result<(), ControlError> {
+        self.prepare_handoff_within(binary, crate::handoff::ENCODE_LIMIT)
+    }
+
+    /// [`Self::prepare_handoff`], refused once encoding the panes for the
+    /// record takes longer than `encode_limit`.
+    #[cfg(any(unix, windows))]
+    fn prepare_handoff_within(
+        &mut self,
+        binary: &Path,
+        encode_limit: Duration,
+    ) -> Result<(), ControlError> {
         let refuse = |message: String| ControlError::new(ControlErrorCode::InvalidRequest, message);
         if self.live.is_none() {
             return Err(refuse("this server has no live panes to hand over".into()));
         }
         let probe = crate::handoff::probe(binary)
             .map_err(|error| refuse(format!("live update refused: {error}")))?;
-        if !probe
-            .handoff_formats
-            .contains(&crate::handoff::HANDOFF_FORMAT)
-        {
+        let Some(format) = crate::handoff::record_format(&probe.handoff_formats) else {
             return Err(refuse(format!(
                 "live update refused: pmuxd {} cannot read this server's record",
                 probe.package_version
             )));
-        }
+        };
         let live = self.live.as_mut().expect("checked above");
         if let Err(error) = live.quiesce_for_handoff(crate::handoff::QUIESCE_TIMEOUT) {
             let resumed = live.resume_after_handoff();
@@ -4861,8 +5022,13 @@ impl ControlPlane {
         // this scrollback.
         self.flush_pane_logs();
         let live = self.live.as_mut().expect("checked above");
-        let panes = match live.export_handoff() {
-            Ok(panes) => panes,
+        // Encoded before any pane is given up: if that is too slow, the
+        // update is refused and the panes carry on here.
+        let exported = live.export_handoff(|panes| {
+            crate::handoff::encode_panes(panes, format, encode_limit).map_err(anyhow::Error::from)
+        });
+        let (panes, encoded) = match exported {
+            Ok(exported) => exported,
             Err(error) => {
                 let _ = live.resume_after_handoff();
                 // The flush above stopped the checkpoint worker; the panes stay
@@ -4884,6 +5050,8 @@ impl ControlPlane {
             binary: binary.to_owned(),
             workspace,
             panes,
+            format,
+            encoded,
         });
         Ok(())
     }
@@ -4977,7 +5145,13 @@ impl ControlPlane {
                 pid: std::process::id(),
             }),
             ControlRequest::Hello { .. } => Ok(crate::compat::hello()),
-            ControlRequest::Ping { .. } => Ok(ControlResponseData::Pong),
+            ControlRequest::Ping { .. } => {
+                // Status asks with a ping. Sampling here is not on the input path.
+                if let Some(socket) = &self.mux_socket {
+                    crate::fd_budget::note(socket);
+                }
+                Ok(ControlResponseData::Pong)
+            }
             ControlRequest::PaneDirectory { pane_id, .. } => {
                 let directory = self
                     .live
@@ -4997,6 +5171,12 @@ impl ControlPlane {
             } => Ok(ControlResponseData::Events {
                 batch: self.events_after(after_sequence, limit)?,
             }),
+            ControlRequest::SubscribeEvents { .. }
+            | ControlRequest::InspectPane { .. }
+            | ControlRequest::ListPanes { .. } => Err(ControlError::new(
+                ControlErrorCode::InvalidRequest,
+                "request requires a control connection",
+            )),
             ControlRequest::SubscribePane { .. } => Err(ControlError::new(
                 ControlErrorCode::Internal,
                 "SubscribePane is served on the client thread, never under the plane lock",
@@ -5010,8 +5190,12 @@ impl ControlPlane {
                 "a pane stream is served on the client thread, never under the plane lock",
             )),
             ControlRequest::RegisterClient { .. } => {
+                self.ensure_sequence_capacity()?;
                 let client = self.domain.mint_client().map_err(control_domain_error)?;
                 self.active_clients.insert(client);
+                self.record_event(HistoryEvent::ClientConnected {
+                    client_id: client.get(),
+                });
                 if let Some(session) = self.domain.sessions().next() {
                     self.client_views.insert(client, session.id);
                 }
@@ -5103,47 +5287,7 @@ impl ControlPlane {
             ControlRequest::DisconnectClient {
                 client_id: client_raw,
                 ..
-            } => {
-                self.ensure_sequence_capacity()?;
-                let client = self.require_active_client(client_raw)?;
-                let released = self.domain.release_all_controller_leases(client);
-                for pane in &released {
-                    let _ = self.emit(Event::LeaseChanged {
-                        pane_id: pane.get(),
-                        controller_id: None,
-                        previous_controller_id: Some(client_raw),
-                    });
-                }
-                let viewport_windows: Vec<u64> = self
-                    .client_viewports
-                    .get(&client)
-                    .map(|views| views.keys().copied().collect())
-                    .unwrap_or_default();
-                self.active_clients.remove(&client);
-                self.client_spaces.remove(&client);
-                self.client_views.remove(&client);
-                self.client_window_views.remove(&client);
-                self.client_pane_focus.remove(&client);
-                self.client_viewports.remove(&client);
-                self.client_agents.remove(&client);
-                self.host_clients.remove(&client);
-                self.stream_clients.retain(|stream| *stream != client);
-                for window_raw in viewport_windows {
-                    let owner_before = self.size_owner_for(window_raw);
-                    if self.latest_client.get(&window_raw) == Some(&client) {
-                        self.latest_client.remove(&window_raw);
-                        if let Some(host) = self.host_clients.iter().copied().next() {
-                            self.latest_client.insert(window_raw, host);
-                        }
-                    }
-                    let _ = self.apply_disconnect_viewport(window_raw);
-                    self.publish_size_owner(window_raw, owner_before);
-                }
-                Ok(ControlResponseData::LeasesReleased {
-                    client_id: client_raw,
-                    pane_ids: released.iter().map(|id| id.get()).collect(),
-                })
-            }
+            } => self.disconnect_registered(client_raw, "explicit"),
             ControlRequest::PaneWrite {
                 client_id,
                 pane_id,
@@ -5802,6 +5946,9 @@ impl ControlPlane {
                 self.set_pane_status(pane_id, text)
             }
             ControlRequest::RenamePane { pane_id, title, .. } => self.rename_pane(pane_id, title),
+            ControlRequest::SetPaneLabel { pane_id, label, .. } => {
+                self.set_pane_label(pane_id, label)
+            }
             ControlRequest::ResumeStart { handoff, pid, .. } => self.resume_start(&handoff, pid),
             ControlRequest::ResumeFailed { handoff, .. } => self.resume_failed(&handoff),
             ControlRequest::MailHello {
@@ -6169,7 +6316,7 @@ impl ControlPlane {
     fn destroy_session(&mut self, session_raw: u64) -> Result<ControlResponseData, ControlError> {
         self.ensure_sequence_capacity()?;
         let session = session_id(session_raw)?;
-        let (name, windows, panes) = {
+        let (name, windows, panes, former_space) = {
             let sess = self
                 .domain
                 .session(session)
@@ -6184,7 +6331,7 @@ impl ControlPlane {
                     .layout;
                 panes.extend(layout.panes());
             }
-            (sess.name.clone(), windows, panes)
+            (sess.name.clone(), windows, panes, sess.space_id.clone())
         };
         crate::mailbox::agents::unbind(&name);
         self.domain
@@ -6203,10 +6350,13 @@ impl ControlPlane {
             self.forget_pane_mail(pane.get());
         }
         self.client_views.retain(|_, selected| *selected != session);
-        let sequence = self.emit(Event::SessionDestroyed {
-            session_id: session_raw,
-            name,
-        });
+        let sequence = self.record_event_from_space(
+            HistoryEvent::Legacy(Event::SessionDestroyed {
+                session_id: session_raw,
+                name,
+            }),
+            former_space,
+        );
         Ok(ControlResponseData::Mutation {
             ack: MutationAck { sequence },
         })
@@ -6316,11 +6466,11 @@ impl ControlPlane {
             .layout
             .clone();
         let panes = layout.panes();
-        let session_raw = self
+        let (session_raw, former_space) = self
             .domain
             .sessions()
             .find(|session| session.windows.contains(&window))
-            .map(|session| session.id.get())
+            .map(|session| (session.id.get(), session.space_id.clone()))
             .ok_or_else(|| stale_id("window session", window_raw))?;
         self.domain
             .destroy_window(window)
@@ -6336,11 +6486,14 @@ impl ControlPlane {
         self.client_window_views
             .retain(|_, selected| *selected != window);
         let session_destroyed = self.domain.session(session_id(session_raw)?).is_none();
-        let sequence = self.emit(Event::WindowDestroyed {
-            session_id: session_raw,
-            window_id: window_raw,
-            session_destroyed,
-        });
+        let sequence = self.record_event_from_space(
+            HistoryEvent::Legacy(Event::WindowDestroyed {
+                session_id: session_raw,
+                window_id: window_raw,
+                session_destroyed,
+            }),
+            former_space,
+        );
         Ok(ControlResponseData::Mutation {
             ack: MutationAck { sequence },
         })
@@ -6798,6 +6951,28 @@ impl ControlPlane {
         })
     }
 
+    fn set_pane_label(
+        &mut self,
+        pane_raw: u64,
+        label: Option<String>,
+    ) -> Result<ControlResponseData, ControlError> {
+        self.ensure_sequence_capacity()?;
+        let pane = pane_id(pane_raw)?;
+        if self.domain.pane(pane).is_none() {
+            return Err(stale_id("pane", pane_raw));
+        }
+        self.domain
+            .set_pane_label(pane, label.as_deref())
+            .map_err(control_domain_error)?;
+        let sequence = self.emit(Event::PaneLabelChanged {
+            pane_id: pane_raw,
+            label,
+        });
+        Ok(ControlResponseData::Mutation {
+            ack: MutationAck { sequence },
+        })
+    }
+
     fn sync_siblings(&self, pane: PaneId, pane_raw: u64) -> Vec<u64> {
         let Some(owner) = self.domain.pane_owner(pane) else {
             return Vec::new();
@@ -7045,6 +7220,56 @@ impl ControlPlane {
         Ok(geometry)
     }
 
+    fn disconnect_registered(
+        &mut self,
+        client_raw: u64,
+        reason: &'static str,
+    ) -> Result<ControlResponseData, ControlError> {
+        self.ensure_sequence_capacity()?;
+        let client = self.require_active_client(client_raw)?;
+        let released = self.domain.release_all_controller_leases(client);
+        for pane in &released {
+            let _ = self.emit(Event::LeaseChanged {
+                pane_id: pane.get(),
+                controller_id: None,
+                previous_controller_id: Some(client_raw),
+            });
+        }
+        let viewport_windows: Vec<u64> = self
+            .client_viewports
+            .get(&client)
+            .map(|views| views.keys().copied().collect())
+            .unwrap_or_default();
+        self.active_clients.remove(&client);
+        self.record_event(HistoryEvent::ClientDisconnected {
+            client_id: client_raw,
+            reason,
+        });
+        self.client_spaces.remove(&client);
+        self.client_views.remove(&client);
+        self.client_window_views.remove(&client);
+        self.client_pane_focus.remove(&client);
+        self.client_viewports.remove(&client);
+        self.client_agents.remove(&client);
+        self.host_clients.remove(&client);
+        self.stream_clients.retain(|stream| *stream != client);
+        for window_raw in viewport_windows {
+            let owner_before = self.size_owner_for(window_raw);
+            if self.latest_client.get(&window_raw) == Some(&client) {
+                self.latest_client.remove(&window_raw);
+                if let Some(host) = self.host_clients.iter().copied().next() {
+                    self.latest_client.insert(window_raw, host);
+                }
+            }
+            let _ = self.apply_disconnect_viewport(window_raw);
+            self.publish_size_owner(window_raw, owner_before);
+        }
+        Ok(ControlResponseData::LeasesReleased {
+            client_id: client_raw,
+            pane_ids: released.iter().map(|id| id.get()).collect(),
+        })
+    }
+
     fn events_after(
         &self,
         after_sequence: u64,
@@ -7077,14 +7302,17 @@ impl ControlPlane {
                 self.sequence,
             ));
         }
+        let mut through_sequence = after_sequence;
         let events: Vec<_> = self
             .events
             .iter()
-            .filter(|event| event.sequence > after_sequence)
+            .filter(|entry| entry.sequence > after_sequence)
+            .filter_map(|entry| {
+                through_sequence = entry.sequence;
+                entry.legacy()
+            })
             .take(limit)
-            .cloned()
             .collect();
-        let through_sequence = events.last().map_or(after_sequence, |event| event.sequence);
         Ok(EventBatch {
             after_sequence,
             through_sequence,
@@ -7113,7 +7341,7 @@ impl ControlPlane {
         self.domain
             .allow_write(pane, client)
             .map_err(control_domain_error)?;
-        // Authoritative dirty gate (PT-140): a lease-free writer must
+        // Authoritative dirty gate: a lease-free writer must
         // not land bytes in a partial line someone else is typing.
         // The holder is exempt — its own keystrokes are the dirt.
         let controller = self.domain.controller(pane).map_err(control_domain_error)?;
@@ -7322,14 +7550,29 @@ impl ControlPlane {
     }
 
     fn emit(&mut self, event: Event) -> u64 {
+        self.record_event(HistoryEvent::Legacy(event))
+    }
+
+    fn record_event(&mut self, event: HistoryEvent) -> u64 {
+        self.record_event_from_space(event, None)
+    }
+
+    fn record_event_from_space(
+        &mut self,
+        event: HistoryEvent,
+        former_space: Option<String>,
+    ) -> u64 {
         self.sequence += 1;
         if self.events.len() == self.event_capacity {
             self.events.pop_front();
         }
-        self.events.push_back(EventEnvelope {
-            sequence: self.sequence,
+        self.events.push_back(EventHistoryEntry::new(
+            self.sequence,
             event,
-        });
+            &self.domain,
+            former_space,
+        ));
+        self.event_watch.publish(self.sequence);
         self.sequence
     }
 
@@ -7364,7 +7607,7 @@ impl ControlPlane {
         total
     }
 
-    /// Keep at most one `OutputActivity` per pane in the ring. Busy PTYs must not
+    /// Coalesce `OutputActivity` while the pane keeps its session and Space. Busy PTYs must not
     /// evict topology events (control protocol sequence is for mutations; activity is
     /// a coalesced rising-edge hint — use `ReadPane` for content).
     fn emit_output_activity(
@@ -7379,20 +7622,26 @@ impl ControlPlane {
         // New output ends the quiet episode: re-arm the idle trigger.
         self.pane_idle_fired.remove(&pane_id);
         self.note_output_bytes(pane_id, nbytes, now);
-        if let Some(existing) = self.events.iter_mut().rev().find(|envelope| {
-            matches!(
-                &envelope.event,
-                Event::OutputActivity {
-                    pane_id: id,
-                    ..
-                } if *id == pane_id
-            )
-        }) {
-            if let Event::OutputActivity {
+        if let Some(existing) = self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|envelope| {
+                matches!(
+                    &envelope.event,
+                    HistoryEvent::Legacy(Event::OutputActivity {
+                        pane_id: id,
+                        ..
+                    }) if *id == pane_id
+                )
+            })
+            .filter(|entry| entry.still_owns_pane(&self.domain, PaneId::from_raw(pane_id)))
+        {
+            if let HistoryEvent::Legacy(Event::OutputActivity {
                 revision: last_revision,
                 child_alive: last_alive,
                 ..
-            } = &mut existing.event
+            }) = &mut existing.event
             {
                 *last_revision = revision;
                 *last_alive = child_alive;
@@ -7597,6 +7846,8 @@ fn control_domain_error(error: DomainError) -> ControlError {
         }
         DomainError::EmptyName
         | DomainError::InvalidName
+        | DomainError::InvalidLabel
+        | DomainError::LabelTaken { .. }
         | DomainError::DuplicatePane(_)
         | DomainError::PaneOwnedElsewhere { .. } => {
             ControlError::new(ControlErrorCode::InvalidRequest, error.to_string())
@@ -8016,6 +8267,7 @@ impl ControlServer {
         let thread_plane = Arc::clone(&plane);
         let thread_shutdown = Arc::clone(&shutdown);
         let clients = Arc::new(AtomicUsize::new(0));
+        let accept_socket = path.clone();
         #[cfg(unix)]
         let (accept_wake_read, accept_wake_write) = match UnixStream::pair() {
             Ok(pair) => pair,
@@ -8029,13 +8281,20 @@ impl ControlServer {
             .spawn(move || {
                 accept_loop(
                     listener,
-                    thread_plane,
-                    thread_stop,
-                    thread_shutdown,
-                    clients,
-                    thread_plugins,
+                    &thread_stop,
                     #[cfg(unix)]
                     accept_wake_read,
+                    |stream| {
+                        spawn_client(
+                            stream,
+                            &thread_plane,
+                            &thread_stop,
+                            &thread_shutdown,
+                            &clients,
+                            &thread_plugins,
+                            &accept_socket,
+                        )
+                    },
                 )
             }) {
             Ok(thread) => thread,
@@ -8237,9 +8496,9 @@ impl Drop for ControlServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         plane.flush_pane_logs();
         // A connection thread can still hold the plane after this drop, and
-        // the process exit that follows skips its destructors. On Windows a
-        // pane's console host then outlives the daemon, so close them here.
-        #[cfg(windows)]
+        // the process exit that follows skips its destructors. A program
+        // that ignores the hangup would then outlive the daemon, and on
+        // Windows so would a pane's console host, so end the panes here.
         plane.close_live_panes();
         drop(plane);
         if !self.keep_socket {
@@ -8273,12 +8532,9 @@ fn remove_owned_socket(path: &Path) {
 
 fn accept_loop(
     listener: UnixListener,
-    plane: Arc<Mutex<ControlPlane>>,
-    stop: Arc<AtomicBool>,
-    shutdown: Arc<ShutdownGate>,
-    clients: Arc<AtomicUsize>,
-    plugins: Arc<crate::plugins::Service>,
+    stop: &AtomicBool,
     #[cfg(unix)] wake: UnixStream,
+    accept: impl Fn(UnixStream),
 ) {
     #[cfg(unix)]
     {
@@ -8302,9 +8558,7 @@ fn accept_loop(
             }
             loop {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        spawn_client(stream, &plane, &stop, &shutdown, &clients, &plugins)
-                    }
+                    Ok((stream, _)) => accept(stream),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => return,
@@ -8321,7 +8575,7 @@ fn accept_loop(
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    spawn_client(stream, &plane, &stop, &shutdown, &clients, &plugins);
+                    accept(stream);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
@@ -8337,6 +8591,7 @@ fn spawn_client(
     shutdown: &Arc<ShutdownGate>,
     clients: &Arc<AtomicUsize>,
     plugins: &Arc<crate::plugins::Service>,
+    socket: &Path,
 ) {
     let limit = control_client_limit();
     if clients.fetch_add(1, Ordering::AcqRel) >= limit {
@@ -8349,10 +8604,12 @@ fn spawn_client(
     let client_shutdown = Arc::clone(shutdown);
     let client_count = Arc::clone(clients);
     let client_plugins = plugins.clone();
+    let socket = socket.to_owned();
     if thread::Builder::new()
         .name("prism-control-client".into())
         .spawn(move || {
             let _guard = ClientCountGuard(client_count);
+            crate::fd_budget::note(&socket);
             let _ = handle_client(
                 stream,
                 client_plane,
@@ -8360,6 +8617,7 @@ fn spawn_client(
                 client_shutdown,
                 client_plugins,
             );
+            crate::fd_budget::note(&socket);
         })
         .is_err()
     {
@@ -8474,11 +8732,7 @@ fn handle_client(
     }
     if let Some(client_raw) = state.connection_client {
         if let Ok(mut guard) = plane.lock() {
-            let _ = guard.handle(ControlRequest::DisconnectClient {
-                version: PROTOCOL_VERSION,
-                request_id: state.last_request_id.saturating_add(1).max(1),
-                client_id: client_raw,
-            });
+            let _ = guard.disconnect_registered(client_raw, "eof");
         }
     }
     result
@@ -8879,7 +9133,7 @@ fn handle_client_loop(
                 // single read and lets server shutdown be observed; it is not
                 // an inactivity lease and must not clear controller identity.
                 // EINTR (a signal landed on this thread mid-read) is not a
-                // client error either: retry, do not drop the client (PT-134).
+                // client error either: retry, do not drop the client.
                 continue;
             }
             Err(error) => return Err(error),
@@ -8999,6 +9253,18 @@ fn handle_client_loop(
                     ),
                 }
             }
+        } else if version == PROTOCOL_VERSION
+            && request_id != 0
+            && matches!(
+                &request,
+                ControlRequest::SubscribeEvents { .. }
+                    | ControlRequest::InspectPane { .. }
+                    | ControlRequest::ListPanes { .. }
+            )
+        {
+            state.last_request_id = request_id;
+            event_stream::serve(plane, request, writer, stop, state.connection_client)?;
+            continue;
         } else if is_mail_wait {
             if request_id != 0 {
                 state.last_request_id = request_id;
@@ -9240,7 +9506,7 @@ fn read_frame(reader: &mut BufReader<UnixStream>, frame: &mut Vec<u8>) -> io::Re
             // `frame.clear()` would discard the bytes already consumed here,
             // corrupting the framing. Only surface the timeout when nothing is
             // buffered yet, so server shutdown can still be observed between
-            // frames. EINTR mid-frame is the same hole (PT-134): the caller
+            // frames. EINTR mid-frame is the same hole: the caller
             // retries on `Interrupted` too, so it must not see it while bytes
             // sit in `frame`.
             Err(error)
@@ -9600,6 +9866,77 @@ mod tests {
         (plane, window.get(), pane.get())
     }
 
+    #[test]
+    fn event_stream_recovers_after_eviction_and_bounds_replay() {
+        let (mut plane, _, pane) = fixture(150);
+        for _ in 0..170 {
+            plane.emit(Event::PaneAttentionCleared { pane_id: pane });
+        }
+        let mut cursor = 1;
+        let filter = EventFilter::default();
+        let lag = plane.stream_batch(&mut cursor, &filter, None);
+        assert_eq!(lag.len(), 1);
+        assert_eq!(lag[0]["kind"], "lagged");
+        assert_eq!(lag[0]["resnapshot_required"], true);
+        assert_eq!(lag[0]["oldest_available"], 21);
+        assert_eq!(lag[0]["missed_from"], 2);
+        assert_eq!(cursor, 170);
+
+        plane.emit(Event::PaneAttention {
+            pane_id: pane,
+            message: "private marker".into(),
+        });
+        let next = plane.stream_batch(&mut cursor, &filter, None);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["sequence"], 171);
+        assert_eq!(next[0]["kind"], "pane_attention");
+        assert!(!next[0].to_string().contains("private marker"));
+        cursor = 21;
+        assert_eq!(plane.stream_batch(&mut cursor, &filter, None).len(), 128);
+        assert_eq!(cursor, 149);
+        assert_eq!(plane.stream_batch(&mut cursor, &filter, None).len(), 22);
+    }
+
+    #[test]
+    fn event_stream_restarts_activity_accounting_when_space_changes() {
+        let (mut plane, _, pane) = fixture(32);
+        let session = plane.domain.sessions().next().unwrap().id;
+        let first = "a".repeat(32);
+        let second = "b".repeat(32);
+        plane
+            .domain
+            .transfer_space_sessions(&[session], None, Some(&first))
+            .unwrap();
+        plane.emit_output_activity(pane, 10, true, 1);
+        plane
+            .domain
+            .transfer_space_sessions(&[session], Some(&first), Some(&second))
+            .unwrap();
+        plane.emit_output_activity(pane, 11, true, 1);
+        plane.emit_output_activity(pane, 12, true, 1);
+        let filter = EventFilter::default();
+        let frames = plane.stream_batch(&mut 0, &filter, Some(&second));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["revision"], 12);
+        assert!(plane.stream_batch(&mut 0, &filter, Some(&first)).is_empty());
+        let frames = plane.stream_batch(&mut 0, &filter, None);
+        assert_eq!(
+            frames
+                .iter()
+                .map(|f| f["revision"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [10, 12]
+        );
+
+        plane.destroy_session(session.get()).unwrap();
+        let filter = EventFilter {
+            kinds: ["session_destroyed".to_owned()].into(),
+            ..Default::default()
+        };
+        assert_eq!(plane.stream_batch(&mut 0, &filter, Some(&second)).len(), 1);
+        assert!(plane.stream_batch(&mut 0, &filter, Some(&first)).is_empty());
+    }
+
     fn socket_path() -> PathBuf {
         let serial = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
         let mut nonce = [0_u8; 8];
@@ -9661,7 +9998,7 @@ mod tests {
         let started = Instant::now();
         // A signal (SIGCHLD from a sibling test, a profiler tick) can land on
         // this thread mid-read and surface as EINTR; that is neither the spin
-        // nor the timeout under test, so read again (PT-134). Cap the retries
+        // nor the timeout under test, so read again. Cap the retries
         // so a signal storm fails the test instead of hanging it.
         let mut interrupted = 0;
         let result = loop {
@@ -10104,6 +10441,57 @@ function Read-Exact([int]$Count) {
                $stdout.Flush()\n\
              }\n",
         )
+    }
+
+    fn published_fd_used(path: &Path) -> u64 {
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{error} reading {}", path.display()));
+        text.split_whitespace()
+            .next()
+            .unwrap_or_else(|| panic!("empty open-file count {text:?}"))
+            .parse()
+            .unwrap_or_else(|error| panic!("{error} in {text:?}"))
+    }
+
+    #[test]
+    fn fd_budget_client_refreshes_the_count_without_a_new_pane() {
+        let (plane, _, _) = fixture(8);
+        let path = socket_path();
+        let server = ControlServer::bind(&path, plane).unwrap();
+        let budget = crate::fd_budget::budget_path(server.path());
+        let ping = ControlRequest::Ping {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        };
+        let pong = |stream: &mut UnixStream| {
+            assert!(matches!(
+                request(stream, &ping).body,
+                ControlResponseBody::Ok {
+                    response: ControlResponseData::Pong
+                }
+            ));
+        };
+
+        let mut first = UnixStream::connect(server.path()).unwrap();
+        pong(&mut first);
+        assert!(published_fd_used(&budget) > 0);
+
+        // The count covers the whole process, and other tests in this binary
+        // open and close files at the same time, so two samples cannot be
+        // compared. A stale marker can: nothing but this server writes this
+        // file, and the next client must replace the marker before its pong.
+        fs::write(&budget, "0 0\n").unwrap();
+        let mut second = UnixStream::connect(server.path()).unwrap();
+        pong(&mut second);
+        let refreshed = published_fd_used(&budget);
+        // Both ends of both connections were open when it was sampled.
+        assert!(
+            refreshed >= 4,
+            "the second client left the count at {refreshed}"
+        );
+        drop(second);
+        drop(first);
+        drop(server);
     }
 
     #[test]
@@ -11652,7 +12040,7 @@ function Read-Exact([int]$Count) {
         });
         std::thread::sleep(Duration::from_millis(50));
         stop.store(true, Ordering::Release);
-        // Drop the plane guard before ringing (PT-272). Chaining
+        // Drop the plane guard before ringing. Chaining
         // `lock().pane_log_watch().ring()` inverts waiter order and deadlocks.
         let watch = plane.lock().unwrap().pane_log_watch();
         watch.ring();
@@ -12511,6 +12899,8 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 2,
         }));
+
+        let registered = plane.sequence();
         let accepted = plane.handle(ControlRequest::ShutdownServer {
             version: PROTOCOL_VERSION,
             request_id: 3,
@@ -12522,7 +12912,11 @@ function Read-Exact([int]$Count) {
                 response: ControlResponseData::ShutdownAccepted
             }
         ));
-        assert_eq!(plane.sequence(), 0, "shutdown must not emit an event");
+        assert_eq!(
+            plane.sequence(),
+            registered,
+            "shutdown must not emit an event"
+        );
     }
 
     #[test]
@@ -13812,6 +14206,7 @@ function Read-Exact([int]$Count) {
             other => panic!("register c2: {other:?}"),
         };
 
+        let registered = plane.sequence();
         let acquire = plane.handle(ControlRequest::AcquireLease {
             version: PROTOCOL_VERSION,
             request_id: 3,
@@ -13860,7 +14255,7 @@ function Read-Exact([int]$Count) {
             error_code(&controller_write),
             ControlErrorCode::InputRouteUnavailable
         );
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
 
         let takeover = plane.handle(ControlRequest::TakeoverLease {
             version: PROTOCOL_VERSION,
@@ -15594,7 +15989,7 @@ function Read-Exact([int]$Count) {
                 .pane(pane_id(pane).unwrap())
                 .unwrap()
                 .title_pinned,
-            "rename pins OSC 0/2 (PT-230)"
+            "rename pins OSC 0/2"
         );
         assert!(plane.sequence() > before, "rename is sequenced");
         let snapshot = plane.handle(ControlRequest::Snapshot {
@@ -15645,6 +16040,76 @@ function Read-Exact([int]$Count) {
         });
         assert_eq!(error_code(&stale), ControlErrorCode::StaleId);
         assert_eq!(plane.sequence(), mid, "rejections are unsequenced");
+    }
+
+    #[test]
+    fn set_pane_label_sets_clears_reports_and_names_the_holder_of_a_taken_label() {
+        let (mut plane, _, pane) = fixture(8);
+        let first = pane_id(pane).unwrap();
+        let window = plane.domain.pane_owner(first).unwrap();
+        let second = plane
+            .domain
+            .split_pane(
+                window,
+                first,
+                crate::layout::Axis::Horizontal,
+                0.5,
+                Some((80, 24, 2, 1)),
+            )
+            .unwrap();
+        let before = plane.sequence();
+        let set = |plane: &mut ControlPlane, id: u64, pane_id: u64, label: Option<&str>| {
+            plane.handle(ControlRequest::SetPaneLabel {
+                version: PROTOCOL_VERSION,
+                request_id: id,
+                pane_id,
+                label: label.map(str::to_string),
+            })
+        };
+        let ok = set(&mut plane, 1, pane, Some("Build"));
+        assert!(matches!(ok.body, ControlResponseBody::Ok { .. }), "{ok:?}");
+        assert_eq!(
+            plane.domain.pane(first).unwrap().label.as_deref(),
+            Some("Build")
+        );
+        assert!(plane.sequence() > before, "a label change is sequenced");
+        let snapshot = plane.handle(ControlRequest::Snapshot {
+            version: PROTOCOL_VERSION,
+            request_id: 2,
+        });
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(text.contains("\"label\":\"Build\""), "{text}");
+
+        let mid = plane.sequence();
+        let taken = set(&mut plane, 3, second.get(), Some("build"));
+        assert_eq!(error_code(&taken), ControlErrorCode::InvalidRequest);
+        let ControlResponseBody::Error { error } = &taken.body else {
+            panic!("{taken:?}");
+        };
+        assert!(
+            error.message.contains(&format!("pane {pane}")),
+            "names the holder: {}",
+            error.message
+        );
+        let bad = set(&mut plane, 4, second.get(), Some("12"));
+        assert_eq!(error_code(&bad), ControlErrorCode::InvalidRequest);
+        let stale = set(&mut plane, 5, 999_999, Some("ghost"));
+        assert_eq!(error_code(&stale), ControlErrorCode::StaleId);
+        assert_eq!(plane.sequence(), mid, "rejections are unsequenced");
+        assert_eq!(plane.domain.pane(second).unwrap().label, None);
+
+        let cleared = set(&mut plane, 6, pane, None);
+        assert!(matches!(cleared.body, ControlResponseBody::Ok { .. }));
+        assert_eq!(plane.domain.pane(first).unwrap().label, None);
+        let reused = set(&mut plane, 7, second.get(), Some("build"));
+        assert!(matches!(reused.body, ControlResponseBody::Ok { .. }));
+        let snapshot = plane.handle(ControlRequest::Snapshot {
+            version: PROTOCOL_VERSION,
+            request_id: 8,
+        });
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(!text.contains("\"label\":\"Build\""), "{text}");
+        assert!(text.contains("\"label\":\"build\""), "{text}");
     }
 
     #[test]
@@ -15769,6 +16234,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let encoded = serde_json::to_string(&ControlRequest::SetSyncInput {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -15787,7 +16253,7 @@ function Read-Exact([int]$Count) {
             }
         ));
         assert!(plane.snapshot().unwrap().sessions[0].windows[0].sync_input);
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
 
         let off = plane.handle(ControlRequest::SetSyncInput {
             version: PROTOCOL_VERSION,
@@ -15798,7 +16264,7 @@ function Read-Exact([int]$Count) {
         });
         assert!(matches!(off.body, ControlResponseBody::Ok { .. }));
         assert!(!plane.snapshot().unwrap().sessions[0].windows[0].sync_input);
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let stale = plane.handle(ControlRequest::SetSyncInput {
             version: PROTOCOL_VERSION,
@@ -15808,7 +16274,7 @@ function Read-Exact([int]$Count) {
             enabled: true,
         });
         assert_eq!(error_code(&stale), ControlErrorCode::StaleId);
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
     }
 
     fn wait_live_echo(plane: &mut ControlPlane, pane: u64, needle: &str) {
@@ -16858,6 +17324,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let first = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -16879,9 +17346,9 @@ function Read-Exact([int]$Count) {
         assert_eq!(attention.bound_pid, Some(4242));
         assert!(!ledger.focused);
         assert!(!ledger.dirty_input);
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
         assert!(matches!(
-            &mail_events(&plane, 0)[0],
+            &mail_events(&plane, registered)[0],
             Event::MailAttentionChanged {
                 pane_id: id,
                 depth: 2,
@@ -16908,7 +17375,11 @@ function Read-Exact([int]$Count) {
                 response: ControlResponseData::MailAttention { .. }
             }
         ));
-        assert_eq!(plane.sequence(), 1, "identical set must not emit");
+        assert_eq!(
+            plane.sequence(),
+            registered + 1,
+            "identical set must not emit"
+        );
 
         let mismatch = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -16929,7 +17400,7 @@ function Read-Exact([int]$Count) {
         assert_eq!(attention.bound_pid, Some(4242));
         assert_eq!(
             plane.sequence(),
-            1,
+            registered + 1,
             "same-rev payload mismatch must not emit"
         );
     }
@@ -16941,6 +17412,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let _ = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -16972,7 +17444,7 @@ function Read-Exact([int]$Count) {
                 .depth,
             1
         );
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
 
         let cleared = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -16988,8 +17460,8 @@ function Read-Exact([int]$Count) {
         });
         let (_, attention, _) = mail_attention(cleared);
         assert!(attention.is_none());
-        assert_eq!(plane.sequence(), 2);
-        let last = mail_events(&plane, 1);
+        assert_eq!(plane.sequence(), registered + 2);
+        let last = mail_events(&plane, registered + 1);
         assert!(matches!(
             last.last(),
             Some(Event::MailAttentionChanged {
@@ -17007,7 +17479,11 @@ function Read-Exact([int]$Count) {
             queue_rev: 2,
         });
         assert!(mail_attention(again).1.is_none());
-        assert_eq!(plane.sequence(), 2, "equal-rev clear of empty is silent");
+        assert_eq!(
+            plane.sequence(),
+            registered + 2,
+            "equal-rev clear of empty is silent"
+        );
     }
 
     #[test]
@@ -17017,6 +17493,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let _ = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -17042,7 +17519,7 @@ function Read-Exact([int]$Count) {
             bound_pid: None,
         });
         assert_eq!(mail_attention(newer).1.expect("rev 9").queue_rev, 9);
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let stale_set = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -17061,7 +17538,7 @@ function Read-Exact([int]$Count) {
             attention.expect("stale depth-0 must not clear").queue_rev,
             9
         );
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let stale_clear = plane.handle(ControlRequest::MailAttentionClear {
             version: PROTOCOL_VERSION,
@@ -17077,7 +17554,7 @@ function Read-Exact([int]$Count) {
                 .queue_rev,
             9
         );
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
     }
 
     #[test]
@@ -17087,6 +17564,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let _ = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -17107,7 +17585,7 @@ function Read-Exact([int]$Count) {
             queue_rev: 51,
         });
         assert!(mail_attention(cleared).1.is_none());
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let resurrect = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -17125,7 +17603,7 @@ function Read-Exact([int]$Count) {
             mail_attention(resurrect).1.is_none(),
             "older Set after newer Clear must not resurrect"
         );
-        assert_eq!(plane.sequence(), 2);
+        assert_eq!(plane.sequence(), registered + 2);
 
         let same_as_clear = plane.handle(ControlRequest::MailAttentionSet {
             version: PROTOCOL_VERSION,
@@ -17150,6 +17628,7 @@ function Read-Exact([int]$Count) {
                 version: PROTOCOL_VERSION,
                 request_id: 1,
             }));
+            let registered = plane.sequence();
             let _ = plane.handle(ControlRequest::MailAttentionClear {
                 version: PROTOCOL_VERSION,
                 request_id: 2,
@@ -17157,7 +17636,11 @@ function Read-Exact([int]$Count) {
                 pane_id: pane,
                 queue_rev: 51,
             });
-            assert_eq!(plane.sequence(), 0, "empty-pane Clear only sets watermark");
+            assert_eq!(
+                plane.sequence(),
+                registered,
+                "empty-pane Clear only sets watermark"
+            );
             let stale = plane.handle(ControlRequest::MailAttentionSet {
                 version: PROTOCOL_VERSION,
                 request_id: 3,
@@ -17196,6 +17679,8 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 2,
         }));
+
+        let registered = plane.sequence();
         let missing_pane = plane.handle(ControlRequest::MailAttentionClear {
             version: PROTOCOL_VERSION,
             request_id: 3,
@@ -17204,7 +17689,7 @@ function Read-Exact([int]$Count) {
             queue_rev: 1,
         });
         assert_eq!(error_code(&missing_pane), ControlErrorCode::StaleId);
-        assert_eq!(plane.sequence(), 0);
+        assert_eq!(plane.sequence(), registered);
     }
 
     #[test]
@@ -17238,6 +17723,7 @@ function Read-Exact([int]$Count) {
             version: PROTOCOL_VERSION,
             request_id: 1,
         }));
+        let registered = plane.sequence();
         let reported = plane.handle(ControlRequest::ReportFocus {
             version: PROTOCOL_VERSION,
             request_id: 2,
@@ -17247,7 +17733,7 @@ function Read-Exact([int]$Count) {
         });
         let (_, _, ledger) = mail_attention(reported);
         assert!(ledger.focused);
-        assert_eq!(plane.sequence(), 1);
+        assert_eq!(plane.sequence(), registered + 1);
         let again = plane.handle(ControlRequest::ReportFocus {
             version: PROTOCOL_VERSION,
             request_id: 3,
@@ -17256,7 +17742,11 @@ function Read-Exact([int]$Count) {
             pane_id: pane,
         });
         assert!(mail_attention(again).2.focused);
-        assert_eq!(plane.sequence(), 1, "same focus report is idempotent");
+        assert_eq!(
+            plane.sequence(),
+            registered + 1,
+            "same focus report is idempotent"
+        );
     }
 
     #[test]
@@ -18414,6 +18904,85 @@ function Read-Exact([int]$Count) {
         live_inject_plane(sh_c(script))
     }
 
+    /// A stand-in for the new pmuxd that only answers the live-update probe
+    /// as this build does.
+    #[cfg(unix)]
+    fn probe_only_pmuxd(tag: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pmuxd-probe-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("pmuxd");
+        let reply = serde_json::to_string(&crate::handoff::ProbeReply::current()).unwrap();
+        fs::write(&binary, format!("#!/bin/sh\nprintf '%s' '{reply}'\n")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, binary)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_too_slow_to_prepare_refuses_the_update_and_the_panes_keep_running() {
+        let (mut plane, pane) = live_inject_fixture(
+            "printf 'BEFORE\\n'; while read -r line; do printf 'got-%s\\n' \"$line\"; done",
+        );
+        wait_spawn_then_quiet(&mut plane, pane, "BEFORE");
+        let child = plane.live.as_ref().unwrap().child_pid(pane);
+        let (dir, binary) = probe_only_pmuxd("slow");
+
+        let error = plane
+            .prepare_handoff_within(&binary, Duration::ZERO)
+            .unwrap_err();
+        assert!(
+            error.message.contains("took longer than"),
+            "{}",
+            error.message
+        );
+        assert!(!plane.handed_over, "a refused update hands nothing over");
+        assert!(plane.take_handoff().is_none());
+
+        // The same program still runs in the pane and still answers.
+        let live = plane.live.as_ref().unwrap();
+        assert_eq!(live.child_pid(pane), child);
+        live.write(pane, b"after\r".to_vec()).unwrap();
+        wait_spawn_then_quiet(&mut plane, pane, "got-after");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prepared_update_writes_the_compact_format_for_a_binary_that_reads_it() {
+        let (mut plane, pane) = live_inject_fixture("printf 'READY\\n'; exec sleep 999");
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        let (dir, binary) = probe_only_pmuxd("compact");
+        plane.prepare_handoff(&binary).unwrap();
+        let prepared = plane.take_handoff().unwrap();
+        assert_eq!(prepared.format, crate::handoff::HANDOFF_FORMAT);
+        let encoded = prepared.encoded[0].get();
+        assert!(encoded.contains("\"compact_tail\""), "{encoded}");
+        assert!(encoded.contains("\"tail\":[]"), "{encoded}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_server_ends_panes_while_a_connection_still_holds_the_plane() {
+        let (mut plane, pane) =
+            live_inject_fixture("trap '' HUP; printf 'READY\\n'; exec sleep 999");
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        let child = plane.live.as_ref().unwrap().child_pid(pane).unwrap() as libc::pid_t;
+        let server = ControlServer::bind(socket_path(), plane).unwrap();
+        // What a connection thread that has not yet seen the stop holds.
+        let held = server.plane();
+        drop(server);
+        // SAFETY: signal 0 only checks that the pid exists.
+        let survived = unsafe { libc::kill(child, 0) } == 0;
+        if survived {
+            // SAFETY: the pane's program is this test's child.
+            unsafe { libc::kill(child, libc::SIGKILL) };
+        }
+        drop(held);
+        assert!(!survived, "the pane's program outlived the server");
+    }
+
     #[test]
     fn inject_mail_quiet_unattended_writes_exact_bytes_once() {
         let (mut plane, pane) = live_inject_fixture(
@@ -18525,6 +19094,124 @@ function Read-Exact([int]$Count) {
             .as_ref()
             .expect("last mail inject diagnostic");
         assert_eq!(diagnostic.outcome, MailInjectOutcome::Stuck);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_mail_composer_receives_only_enter() {
+        let rule = "─".repeat(80);
+        let script = format!(
+            "stty raw -echo; printf '\\033[2J\\033[H{rule}\\r\\n› PMUX_MAIL\\r\\n\\r\\n  PMUX_MAIL\\r\\n{rule}\\033[4;12H'; \
+             byte=$(dd bs=1 count=1 2>/dev/null | od -An -tu1); printf '\\r\\nRECEIVED=%s' \"$((byte))\"; exec sleep 30"
+        );
+        let (mut plane, pane) = live_inject_fixture(&script);
+        plane.set_inject_agent_override(Some(crate::InjectAgent::Codex));
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        wait_spawn_then_quiet(&mut plane, pane, "PMUX_MAIL");
+        arm_mail(&mut plane, client, pane, 2);
+        let (outcome, nbytes) = mail_inject(inject_mail(&mut plane, client, pane, 3));
+        assert_eq!((outcome, nbytes), (MailInjectOutcome::Wrote, 1));
+        wait_spawn_then_quiet(&mut plane, pane, "RECEIVED=13");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_mail_composer_verifies_the_painted_notice_across_arrivals() {
+        let rule = "─".repeat(80);
+        let script = format!(
+            r#"
+            stty raw -echo
+            draw() {{ printf '\033[2J\033[H%s\r\n{rule}\r\n› %s\r\n{rule}\033[3;%sH' "$1" "$2" "$3"; }}
+            draw READY '' 3
+            notice=$(dd bs=1 count=9 2>/dev/null)
+            draw STAGED "$notice" 12
+            byte=$(dd bs=1 count=1 2>/dev/null | od -An -tu1)
+            draw "RECEIVED=$((byte))" '' 3
+            exec sleep 30
+        "#
+        );
+        let (mut plane, pane) = live_inject_fixture(&script);
+        plane.set_inject_agent_override(Some(crate::InjectAgent::Codex));
+        let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+        }));
+        wait_spawn_then_quiet(&mut plane, pane, "READY");
+        arm_mail(&mut plane, client, pane, 2);
+        let (outcome, bytes) = mail_inject(inject_mail(&mut plane, client, pane, 3));
+        assert_eq!((outcome, bytes), (MailInjectOutcome::Wrote, 9));
+        // A second arrival supersedes the revision while verification is pending.
+        plane
+            .arm_mail_attention(
+                pane,
+                MAIL_ATTENTION_CELL.into(),
+                0,
+                2,
+                2,
+                Some(MailWake::Armed),
+                None,
+            )
+            .unwrap();
+        wait_spawn_then_quiet(&mut plane, pane, "STAGED");
+        plane.mail_nudges.get_mut(&pane).unwrap().due_at_ms = 0;
+        plane.retry_mail_nudges();
+        wait_spawn_then_quiet(&mut plane, pane, "RECEIVED=13");
+        plane.mail_nudges.get_mut(&pane).unwrap().due_at_ms = 0;
+        plane.retry_mail_nudges();
+        assert_eq!(
+            plane.mail_inject_last[&pane].outcome,
+            MailInjectOutcome::Submitted
+        );
+        assert!(!plane.mail_nudges.contains_key(&pane));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_mail_composer_defers_busy_and_user_text() {
+        let rule = "─".repeat(80);
+        for (status, draft, footer, expected) in [
+            (
+                "",
+                "PMUX_MAIL",
+                "tab to queue message",
+                MailInjectOutcome::DeferredBusy,
+            ),
+            (
+                "• Working (2s • esc to interrupt)",
+                "PMUX_MAIL",
+                "",
+                MailInjectOutcome::DeferredBusy,
+            ),
+            (
+                "",
+                "PMUX_MAIL\\r\\n  finish this draft",
+                "",
+                MailInjectOutcome::DeferredDirty,
+            ),
+            (
+                "PMUX_MAIL",
+                "unsent text",
+                "",
+                MailInjectOutcome::DeferredDirty,
+            ),
+        ] {
+            let script = format!("stty raw -echo; printf '\\033[2J\\033[HREADY\\r\\n{status}\\r\\n{rule}\\r\\n› {draft}\\r\\n{rule}\\r\\n{footer}\\033[4;12H'; exec sleep 30");
+            let (mut plane, pane) = live_inject_fixture(&script);
+            plane.set_inject_agent_override(Some(crate::InjectAgent::Codex));
+            let client = registered_client(plane.handle(ControlRequest::RegisterClient {
+                version: PROTOCOL_VERSION,
+                request_id: 1,
+            }));
+            wait_spawn_then_quiet(&mut plane, pane, "READY");
+            arm_mail(&mut plane, client, pane, 2);
+            assert_eq!(
+                mail_inject(inject_mail(&mut plane, client, pane, 3)),
+                (expected, 0)
+            );
+        }
     }
 
     #[test]
@@ -19428,7 +20115,7 @@ function Read-Exact([int]$Count) {
         let live = plane.live.as_mut().unwrap();
         live.quiesce_for_handoff(crate::handoff::QUIESCE_TIMEOUT)
             .unwrap();
-        let panes = live.export_handoff().unwrap();
+        let (panes, ()) = live.export_handoff(|_| Ok(())).unwrap();
         let record = crate::handoff::HandoffRecord {
             format: crate::handoff::HANDOFF_FORMAT,
             from_version: env!("CARGO_PKG_VERSION").into(),

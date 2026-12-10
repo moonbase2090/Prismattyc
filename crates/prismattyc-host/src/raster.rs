@@ -26,7 +26,7 @@ use crate::theme::default_theme;
 use crate::theme::Theme;
 use crate::title_row::title_row_decision;
 
-/// Extra title-row inputs for [`rasterize_tab_strip_with_theme`] (PT-190).
+/// Extra title-row inputs for [`rasterize_tab_strip_with_theme`].
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TitleRowStyle<'a> {
     pub mode: PaneTitlesMode,
@@ -45,7 +45,7 @@ const CHROME_FG: [u8; 3] = [0xe5, 0xe9, 0xf0];
 const TAB_MARKER_H: usize = 1;
 const TAB_MARKER_OPACITY: f32 = 0.7;
 pub(crate) const TAB_LABEL_INSET: usize = 4;
-/// Suffix on a tab label whose pane is zoomed (PT-57), like tmux `Z`.
+/// Suffix on a tab label whose pane is zoomed, like tmux `Z`.
 const TAB_ZOOM_MARK: &str = "[Z]";
 
 /// Chip label for a tab. A zoomed tab holding more than one pane reads
@@ -195,7 +195,7 @@ pub(crate) fn resolve_style_colors_with_theme(theme: &Theme, style: &Style) -> (
     (fg, bg)
 }
 
-fn resolve_underline_color_with_theme(
+pub(crate) fn resolve_underline_color_with_theme(
     theme: &Theme,
     style: &Style,
     effective_fg: [u8; 3],
@@ -206,7 +206,7 @@ fn resolve_underline_color_with_theme(
     }
 }
 
-fn underline_style(style: &Style) -> UnderlineStyle {
+pub(crate) fn underline_style(style: &Style) -> UnderlineStyle {
     if style.underline_style == UnderlineStyle::None && style.underline {
         UnderlineStyle::Single
     } else {
@@ -1550,8 +1550,8 @@ pub struct ScreenPaint {
     /// Blend weight of the cell background over the existing buffer.
     /// `256` is opaque. `0` leaves the backdrop. Glyphs stay opaque.
     pub bg_weight: u16,
-    /// Straight alpha written for a *default-background* cell (PT-87
-    /// `window_opacity` scaled by this pane's opacity). Cells with an explicit
+    /// Straight alpha written for a *default-background* cell
+    /// (`window_opacity` scaled by this pane's opacity). Cells with an explicit
     /// SGR background, inverse, or selection stay opaque, as in Ghostty.
     pub default_bg_alpha: u8,
 }
@@ -1908,7 +1908,7 @@ fn rasterize_unshaped_cell(
     col: usize,
 ) {
     let cell = screen.view_cell(scroll, row, col);
-    let covered = direct_image_covers_view_cell(images, scrolled_lines, scroll, row, col);
+    let covered = image_covers_cell(images, scrolled_lines, scroll, row, col);
     let (mut fg, mut bg) = resolve_style_colors_with_theme(theme, &cell.style);
     // Host selection is paint-only: never mutate the child grid/style.
     if selection.is_some_and(|range| screen.selection_covers_abs_at_view(scroll, range, row, col)) {
@@ -1957,7 +1957,7 @@ fn rasterize_unshaped_cell(
         cell.style.background == Color::Default && !cell.style.inverse && !selected;
     // The envelope keeps its theme pad over a background image
     // (never skipped) but carries the window alpha like every
-    // other default-bg cell, so it is not an opaque square (PT-206).
+    // other default-bg cell, so it is not an opaque square.
     let skip_bg = paint.skip_default_bg && default_bg_cell && ch_draw != MAIL_LETTER_GLYPH;
     paint_cell_background(
         buffer,
@@ -2042,7 +2042,7 @@ fn paint_live_caret(
     let (cr, cc) = (cursor.row, cursor.column);
     if cr >= screen.rows()
         || cc >= screen.columns()
-        || direct_image_covers_view_cell(images, scrolled_lines, scroll, cr, cc)
+        || image_covers_cell(images, scrolled_lines, scroll, cr, cc)
     {
         return;
     }
@@ -2101,21 +2101,25 @@ pub(crate) struct Run {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RunCell {
-    style: Style,
-    selected: bool,
-    cursor: bool,
-    wide_cont: bool,
-    special: bool,
-    multi_scalar: bool,
-    sprite: bool,
-    primary_covered: bool,
+pub(crate) struct RunCell {
+    pub(crate) style: Style,
+    pub(crate) selected: bool,
+    pub(crate) cursor: bool,
+    pub(crate) wide_cont: bool,
+    pub(crate) special: bool,
+    pub(crate) multi_scalar: bool,
+    pub(crate) sprite: bool,
+    pub(crate) primary_covered: bool,
 }
 
 /// Split one screen row into eligible, style-consistent shaping runs.
 ///
 /// The input is precomputed from terminal cells. Keeping this function free
 /// of screen and renderer state makes semantic boundaries easy to test.
+pub(crate) fn split_row_runs(cells: &[RunCell]) -> Vec<Run> {
+    split_runs(cells)
+}
+
 fn split_runs(cells: &[RunCell]) -> Vec<Run> {
     let eligible = |cell: &RunCell| {
         !cell.selected
@@ -2180,7 +2184,7 @@ fn rasterize_ligature_rows(
         let mut metadata = Vec::with_capacity(cols);
         let mut graphemes = Vec::with_capacity(cols);
         for col in 0..cols {
-            let covered = direct_image_covers_view_cell(images, scrolled_lines, scroll, row, col);
+            let covered = image_covers_cell(images, scrolled_lines, scroll, row, col);
             let cell = screen.view_cell(scroll, row, col);
             let selected = selection
                 .is_some_and(|range| screen.selection_covers_abs_at_view(scroll, range, row, col));
@@ -2221,7 +2225,7 @@ fn rasterize_ligature_rows(
                         wide_cont: cell.wide_cont,
                         special: true,
                         multi_scalar: grapheme.chars().count() != 1,
-                        sprite: is_sprite(ch_draw),
+                        sprite: is_sprite_char(ch_draw),
                         primary_covered: font.primary_covers(ch_draw),
                     });
                     graphemes.push(grapheme);
@@ -2238,7 +2242,7 @@ fn rasterize_ligature_rows(
                     cell.style.background == Color::Default && !cell.style.inverse && !selected;
                 // The envelope keeps its theme pad over a background image
                 // (never skipped) but carries the window alpha like every
-                // other default-bg cell, so it is not an opaque square (PT-206).
+                // other default-bg cell, so it is not an opaque square.
                 let skip_bg =
                     paint.skip_default_bg && default_bg_cell && ch_draw != MAIL_LETTER_GLYPH;
                 paint_cell_background(
@@ -2285,13 +2289,13 @@ fn rasterize_ligature_rows(
                     || ch_draw == '\0'
                     || covered,
                 multi_scalar: grapheme.chars().count() != 1,
-                sprite: is_sprite(ch_draw),
+                sprite: is_sprite_char(ch_draw),
                 primary_covered: font.primary_covers(ch_draw),
             });
             graphemes.push(grapheme);
         }
 
-        let runs = split_runs(&metadata);
+        let runs = split_row_runs(&metadata);
         let mut run_index = 0;
         let mut col = 0;
         while col < cols {
@@ -2323,9 +2327,7 @@ fn rasterize_ligature_rows(
                 run_index += 1;
             }
             let cell = screen.view_cell(scroll, row, col);
-            if !cell.wide_cont
-                && !direct_image_covers_view_cell(images, scrolled_lines, scroll, row, col)
-            {
+            if !cell.wide_cont && !image_covers_cell(images, scrolled_lines, scroll, row, col) {
                 let (mut fg, mut bg) = resolve_style_colors_with_theme(theme, &cell.style);
                 if metadata[col].selected {
                     if let (Some(selection_fg), Some(selection_bg)) =
@@ -2373,66 +2375,22 @@ fn paint_shaped_run(
     clip_y1: usize,
     feature_tags: &[String],
 ) -> bool {
-    let Some(face) = font.primary_face() else {
-        return false;
-    };
-    let parsed: Vec<rustybuzz::Feature> = feature_tags
-        .iter()
-        .filter_map(|tag| tag.parse().ok())
-        .collect();
-    let mut buffer_in = rustybuzz::UnicodeBuffer::new();
-    buffer_in.push_str(text);
-    buffer_in.guess_segment_properties();
-    let shaped = rustybuzz::shape(&face, &parsed, buffer_in);
-    let infos = shaped.glyph_infos();
-    let positions = shaped.glyph_positions();
-    if infos.is_empty() {
-        return false;
-    }
-    let run_x0 = origin_x + run.start * font.cell_w;
+    let run_origin = origin_x + run.start * font.cell_w;
     let run_x1 = origin_x
         .saturating_add((run.start + run.len) * font.cell_w)
         .min(clip_x1);
-    for (info, position) in infos.iter().zip(positions.iter()) {
-        let _ = position;
-        let glyph_id = usize::try_from(info.glyph_id).unwrap_or(0);
-        if glyph_id == 0 {
-            continue;
-        }
-        let (metrics, bitmap) = font.rasterize_primary_indexed(glyph_id, font.px);
-        if metrics.width == 0 || metrics.height == 0 || bitmap.is_empty() {
-            continue;
-        }
-        let cluster = (info.cluster as usize).min(text.len());
-        let local_cell = text[..cluster]
-            .chars()
-            .count()
-            .min(run.len.saturating_sub(1));
+    let clip = [
+        0,
+        0,
+        run_x1 as i32 - run_origin as i32,
+        clip_y1 as i32 - y0 as i32,
+    ];
+    let Some(inks) = shape_run_inks(font, text, run.len, feature_tags, clip) else {
+        return false;
+    };
+    for (local_cell, ink) in inks {
         let cell_x = origin_x + (run.start + local_cell) * font.cell_w;
-        let mut ox = cell_x as i32 + metrics.xmin;
-        let mut oy =
-            y0 as i32 + font.baseline.round() as i32 - metrics.ymin - metrics.height as i32;
-        (ox, oy) = shift_ink_into_clip(
-            ox,
-            oy,
-            metrics.width as i32,
-            metrics.height as i32,
-            [run_x0 as i32, y0 as i32, run_x1 as i32, clip_y1 as i32],
-        );
-        blit_coverage(
-            buffer,
-            stride,
-            &bitmap,
-            metrics.width,
-            metrics.height,
-            ox,
-            oy,
-            fg,
-            run_x0 as i32,
-            y0 as i32,
-            run_x1 as i32,
-            clip_y1 as i32,
-        );
+        blit_ink(buffer, stride, &ink, cell_x, y0, fg);
     }
     true
 }
@@ -2647,7 +2605,7 @@ pub fn rasterize_footer(
     }
 }
 
-/// Overlay width of the host scrollback scrollbar (PT-40).
+/// Overlay width of the host scrollback scrollbar.
 pub const SCROLLBAR_WIDTH_PX: usize = 8;
 /// Minimum thumb height so the grip stays hittable.
 pub const SCROLLBAR_MIN_THUMB_PX: usize = 16;
@@ -2813,7 +2771,7 @@ pub fn rasterize_scroll_chip(
     }
 }
 
-/// Top-right bell toast (PT-39), mirroring the pmux-attach viewport HUD:
+/// Top-right bell toast, mirroring the pmux-attach viewport HUD:
 /// one row, focus-border fill, contrast ink text.
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_bell_toast(
@@ -2885,7 +2843,7 @@ pub fn rasterize_find_prompt(
     }
 }
 
-/// Subtitle-style walkthrough caption (PT-193). Alpha-blended band; text
+/// Subtitle-style walkthrough caption. Alpha-blended band; text
 /// has a 1-px shadow. Does not change pane geometry.
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_walkthrough_caption(
@@ -3005,7 +2963,7 @@ pub fn palette_chord_fits(
             .saturating_add(chord_cells)
             <= inner_cells
 }
-/// Inner inset on each side when the panel is not compact (PT-201).
+/// Inner inset on each side when the panel is not compact.
 pub const PALETTE_INSET_CELLS: usize = 2;
 /// Extra pixels between list rows when the panel is not compact.
 pub const PALETTE_ROW_GAP_PX: usize = 6;
@@ -3240,6 +3198,101 @@ pub struct PaletteLayout {
     pub detail_y: Option<usize>,
     /// A window too short for the detail panel leaves it out for list rows.
     pub detail_hidden: bool,
+    /// Scrollbar track and thumb geometry when the list overflows its viewport.
+    pub scrollbar: Option<PaletteScrollbar>,
+}
+
+/// Geometry and drag math for a palette/settings list scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteScrollbar {
+    /// Interactive track bounds (wider than the painted thumb for easy pointer hits).
+    pub track: PaletteListViewport,
+    /// Painted thumb bounds inside the track.
+    pub thumb: PaletteListViewport,
+    /// Total logical lines in the list.
+    pub total: usize,
+    /// Number of visible lines shown in the viewport.
+    pub shown: usize,
+    /// Top visible line index.
+    pub start: usize,
+}
+
+impl PaletteScrollbar {
+    /// Compute the scroll offset when dragging the thumb from `origin_y` (at `origin_start`) to `y`.
+    #[must_use]
+    pub fn scroll_from_drag(self, origin_y: f64, y: f64, origin_start: usize) -> usize {
+        let max_scroll = self.total.saturating_sub(self.shown);
+        let travel = self.track.height.saturating_sub(self.thumb.height);
+        crate::space_rail::thumb_scroll_from_drag(origin_y, y, origin_start, max_scroll, travel)
+    }
+
+    /// Compute the scroll offset when clicking directly on the scrollbar track at `y`.
+    #[must_use]
+    pub fn scroll_from_track_y(self, y: usize) -> usize {
+        let max_scroll = self.total.saturating_sub(self.shown);
+        let travel = self.track.height.saturating_sub(self.thumb.height);
+        if max_scroll == 0 || travel == 0 {
+            return 0;
+        }
+        let rel = y
+            .saturating_sub(self.track.y)
+            .saturating_sub(self.thumb.height / 2)
+            .min(travel);
+        (rel.saturating_mul(max_scroll).saturating_add(travel / 2)) / travel
+    }
+}
+
+fn compute_palette_scrollbar(
+    list_viewport: PaletteListViewport,
+    total: usize,
+    shown: usize,
+    start: usize,
+) -> Option<PaletteScrollbar> {
+    if total <= shown || shown == 0 || list_viewport.height < 16 || list_viewport.width < 20 {
+        return None;
+    }
+    let track_y = list_viewport.y.saturating_add(4);
+    let track_h = list_viewport.height.saturating_sub(8);
+    if track_h < 12 {
+        return None;
+    }
+    let hit_w = 12usize;
+    let thumb_w = 4usize;
+    let track_x = list_viewport
+        .x
+        .saturating_add(list_viewport.width)
+        .saturating_sub(hit_w.saturating_add(2));
+    let thumb_x = list_viewport
+        .x
+        .saturating_add(list_viewport.width)
+        .saturating_sub(thumb_w.saturating_add(5));
+    let max_scroll = total.saturating_sub(shown);
+    let thumb_h = ((track_h.saturating_mul(shown)) / total)
+        .max(20.min(track_h))
+        .min(track_h);
+    let travel = track_h.saturating_sub(thumb_h);
+    let thumb_offset = if max_scroll == 0 || travel == 0 {
+        0
+    } else {
+        (travel.saturating_mul(start.min(max_scroll)) + max_scroll / 2) / max_scroll
+    };
+    Some(PaletteScrollbar {
+        track: PaletteListViewport {
+            x: track_x,
+            y: track_y,
+            width: hit_w,
+            height: track_h,
+        },
+        thumb: PaletteListViewport {
+            x: thumb_x,
+            y: track_y.saturating_add(thumb_offset),
+            width: thumb_w,
+            height: thumb_h,
+        },
+        total,
+        shown,
+        start: start.min(max_scroll),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3774,7 +3827,8 @@ pub fn palette_layout(
     });
     let filter_chips = palette_filter_chips(font, frame, geom, x, width, row_y);
     if frame.chips.is_some() {
-        row_y = row_y.saturating_add(font.cell_h).saturating_add(blank);
+        let chips_h = palette_filter_chips_height(&filter_chips, font.cell_h);
+        row_y = row_y.saturating_add(chips_h).saturating_add(blank);
     }
     let list_y = row_y;
     let mut rows = Vec::new();
@@ -3794,6 +3848,13 @@ pub fn palette_layout(
         }
         row_y = row_y.saturating_add(geom.row_pitch_px);
     }
+    let list_viewport = PaletteListViewport {
+        x,
+        y: list_y,
+        width,
+        height: list_px,
+    };
+    let scrollbar = compute_palette_scrollbar(list_viewport, total, shown, start);
     Some(PaletteLayout {
         geom,
         panel_x: x,
@@ -3805,16 +3866,24 @@ pub fn palette_layout(
         more_line,
         rows,
         filter_chips,
-        list_viewport: PaletteListViewport {
-            x,
-            y: list_y,
-            width,
-            height: list_px,
-        },
+        list_viewport,
         query_bounds,
         detail_y: None,
         detail_hidden: false,
+        scrollbar,
     })
+}
+
+pub(crate) fn palette_filter_chips_height(chips: &[PaletteLaidChip], fallback_h: usize) -> usize {
+    let Some(first) = chips.first() else {
+        return fallback_h;
+    };
+    let bottom = chips
+        .iter()
+        .map(|chip| chip.y.saturating_add(chip.height))
+        .max()
+        .unwrap_or(first.y.saturating_add(fallback_h));
+    bottom.saturating_sub(first.y).max(fallback_h)
 }
 
 fn palette_filter_chips(
@@ -3835,23 +3904,43 @@ fn palette_filter_chips(
         .saturating_sub(font.cell_w.saturating_mul(geom.inset_cells));
     let hint_cells = text_cells("←/→ filter");
     let hint_x = text_right.saturating_sub(hint_cells.saturating_mul(font.cell_w));
-    let mut chip_x = text_x.saturating_add(font.cell_w);
+    let total_chips_w: usize = labels
+        .iter()
+        .map(|label| {
+            text_cells(label)
+                .saturating_add(3)
+                .saturating_mul(font.cell_w)
+        })
+        .sum();
+    let start_x = text_x.saturating_add(font.cell_w);
+    let single_row_with_hint = start_x.saturating_add(total_chips_w) <= hint_x;
+    let limit_x = if single_row_with_hint {
+        hint_x
+    } else {
+        text_right
+    };
+    let row_step = font.cell_h.saturating_add(2);
+    let max_rows = 3usize;
+    let mut row = 0usize;
+    let mut chip_x = start_x;
+    let mut chip_y = y;
     for (index, label) in labels.iter().enumerate() {
         let chip_width = text_cells(label)
             .saturating_add(2)
             .saturating_mul(font.cell_w);
-        if chip_x
-            .saturating_add(chip_width)
-            .saturating_add(font.cell_w)
-            > hint_x
-        {
-            break;
+        if chip_x > start_x && chip_x.saturating_add(chip_width) > limit_x {
+            row += 1;
+            if row >= max_rows {
+                break;
+            }
+            chip_x = start_x;
+            chip_y = chip_y.saturating_add(row_step);
         }
         chips.push(PaletteLaidChip {
             index,
             x: chip_x,
-            y,
-            width: chip_width,
+            y: chip_y,
+            width: chip_width.min(limit_x.saturating_sub(chip_x)),
             height: font.cell_h,
         });
         chip_x = chip_x
@@ -3894,7 +3983,8 @@ fn palette_fixed_layout(
     });
     let filter_chips = palette_filter_chips(font, frame, geom, x, width, list_y);
     if frame.chips.is_some() {
-        list_y = list_y.saturating_add(font.cell_h).saturating_add(blank);
+        let chips_h = palette_filter_chips_height(&filter_chips, font.cell_h);
+        list_y = list_y.saturating_add(chips_h).saturating_add(blank);
     }
 
     let footer_y = bottom.saturating_sub(font.cell_h.saturating_mul(3) / 2);
@@ -3946,6 +4036,13 @@ fn palette_fixed_layout(
         row_y = row_y.saturating_add(geom.row_pitch_px);
     }
 
+    let list_viewport = PaletteListViewport {
+        x,
+        y: list_y,
+        width,
+        height: list_bottom.saturating_sub(list_y),
+    };
+    let scrollbar = compute_palette_scrollbar(list_viewport, total, shown, start);
     Some(PaletteLayout {
         geom,
         panel_x: x,
@@ -3957,15 +4054,11 @@ fn palette_fixed_layout(
         more_line,
         rows,
         filter_chips,
-        list_viewport: PaletteListViewport {
-            x,
-            y: list_y,
-            width,
-            height: list_bottom.saturating_sub(list_y),
-        },
+        list_viewport,
         query_bounds,
         detail_y: Some(detail_y),
         detail_hidden: short,
+        scrollbar,
     })
 }
 
@@ -3975,7 +4068,7 @@ fn palette_fixed_layout(
 /// rule, then its rows (name column, ellipsized description, right-aligned
 /// chords); a `▾ N more` / `▴ N more` line when the list scrolls; a blank
 /// row; the detail box (`overlay_bg`, 3 rows); the footer in the focus
-/// colour. Roomy windows add pitch, inset, and blank lines (PT-201).
+/// colour. Roomy windows add pitch, inset, and blank lines.
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_palette(
     font: &FontMetrics,
@@ -4024,16 +4117,21 @@ pub(crate) fn palette_label_cells(
             .max()
             .unwrap_or(geom.name_cells),
     };
+    let chord_reserve = match frame.layout_mode {
+        // FixedPanel keeps one label column width across every section even when
+        // individual rows carry wider visual controls; narrow rows drop their
+        // right-hand control via `palette_chord_fits` instead of shifting labels.
+        PaletteLayoutMode::FixedPanel { .. } => 5,
+        _ => regular_rows
+            .iter()
+            .map(|row| text_cells(&row.chord_label))
+            .max()
+            .unwrap_or(0),
+    };
     wanted.min(
         inner_cells
             .saturating_sub(geom.name_x + geom.chord_gap_cells.saturating_mul(2) + 1)
-            .saturating_sub(
-                regular_rows
-                    .iter()
-                    .map(|row| text_cells(&row.chord_label))
-                    .max()
-                    .unwrap_or(0),
-            )
+            .saturating_sub(chord_reserve)
             .max(1),
     )
 }
@@ -4175,13 +4273,23 @@ pub fn rasterize_palette_with_hover(
                 chip.x.saturating_add(font.cell_w),
                 chip.y,
                 ink,
-                hint_x,
+                chip.x.saturating_add(chip.width),
             );
         }
-        draw_theme_text(
-            buffer, stride_px, font, hint, hint_x, row_y, muted, text_right,
-        );
-        row_y = row_y.saturating_add(font.cell_h).saturating_add(blank);
+        let chips_h = palette_filter_chips_height(&layout.filter_chips, font.cell_h);
+        let show_hint = chips_h <= font.cell_h
+            && layout.filter_chips.last().is_none_or(|chip| {
+                chip.x
+                    .saturating_add(chip.width)
+                    .saturating_add(font.cell_w)
+                    <= hint_x
+            });
+        if show_hint {
+            draw_theme_text(
+                buffer, stride_px, font, hint, hint_x, row_y, muted, text_right,
+            );
+        }
+        row_y = row_y.saturating_add(chips_h).saturating_add(blank);
     }
 
     let mut global = 0;
@@ -4250,7 +4358,16 @@ pub fn rasterize_palette_with_hover(
                 } else {
                     theme.chrome_fg
                 };
-                let chord_ink = if is_selected { selected_fg } else { muted };
+                let chord_ink = if is_selected {
+                    selected_fg
+                } else if matches!(
+                    row.control,
+                    Some(crate::palette::RowControl::Toggle { on: true })
+                ) {
+                    focus_rgb
+                } else {
+                    muted
+                };
                 let chord_cells = text_cells(&row.chord_label);
                 let chord_shown = row.full_width
                     || palette_chord_fits(
@@ -4288,16 +4405,38 @@ pub fn rasterize_palette_with_hover(
                     ink,
                     text_right,
                 );
-                let describe = ellipsized(&row.describe, desc_max);
+                let mut desc_x = text_x.saturating_add(font.cell_w.saturating_mul(desc_c));
+                let mut desc_limit = desc_max;
+                let swatch_count = row.swatches.iter().filter(|s| s.is_some()).count();
+                if swatch_count > 0 && desc_limit > 2 {
+                    let size = font.cell_h.saturating_sub(4).clamp(6, 14);
+                    let swatch_y = text_y.saturating_add(font.cell_h.saturating_sub(size) / 2);
+                    let gap = (font.cell_w / 2).max(3);
+                    let start_x = desc_x;
+                    for rgb in row.swatches.into_iter().flatten() {
+                        if desc_x.saturating_add(size) > text_right {
+                            break;
+                        }
+                        fill_rect(buffer, stride_px, desc_x, swatch_y, size, size, muted);
+                        if size > 2 {
+                            fill_rect(
+                                buffer,
+                                stride_px,
+                                desc_x + 1,
+                                swatch_y + 1,
+                                size - 2,
+                                size - 2,
+                                rgb,
+                            );
+                        }
+                        desc_x = desc_x.saturating_add(size).saturating_add(gap);
+                    }
+                    let used_cells = desc_x.saturating_sub(start_x).div_ceil(font.cell_w.max(1));
+                    desc_limit = desc_limit.saturating_sub(used_cells);
+                }
+                let describe = ellipsized(&row.describe, desc_limit);
                 draw_theme_text(
-                    buffer,
-                    stride_px,
-                    font,
-                    &describe,
-                    text_x.saturating_add(font.cell_w.saturating_mul(desc_c)),
-                    text_y,
-                    ink,
-                    text_right,
+                    buffer, stride_px, font, &describe, desc_x, text_y, ink, text_right,
                 );
                 draw_theme_text(
                     buffer,
@@ -4352,6 +4491,17 @@ pub fn rasterize_palette_with_hover(
         );
         row_y = row_y.saturating_add(geom.row_pitch_px);
     }
+    if let Some(sb) = layout.scrollbar {
+        fill_rect(
+            buffer,
+            stride_px,
+            sb.thumb.x,
+            sb.thumb.y,
+            sb.thumb.width,
+            sb.thumb.height,
+            muted,
+        );
+    }
 
     let detail_y = layout
         .detail_y
@@ -4402,7 +4552,22 @@ pub fn rasterize_palette_with_hover(
                 }
                 line_y = line_y.saturating_add(font.cell_h);
             }
-            if !detail.chords.is_empty() || !detail.config_key.is_empty() {
+            if let Some(meta) = detail.meta_line.as_deref() {
+                if !meta.is_empty() {
+                    let meta_y = detail_y.saturating_add(font.cell_h.saturating_mul(2));
+                    let lx = text_x.saturating_add(font.cell_w);
+                    draw_theme_text(
+                        buffer,
+                        stride_px,
+                        font,
+                        &ellipsized(meta, inner),
+                        lx,
+                        meta_y,
+                        muted,
+                        text_right,
+                    );
+                }
+            } else if !detail.chords.is_empty() || !detail.config_key.is_empty() {
                 let meta_y = detail_y.saturating_add(font.cell_h.saturating_mul(2));
                 let lx = text_x.saturating_add(font.cell_w);
                 let lead = "chords: ";
@@ -5012,7 +5177,7 @@ impl RayClip {
     /// allows none. Blocked samples near the centre do not end the walk:
     /// the lower-right star's centre sits inside the art box, and its arms
     /// that leave the box keep their full length while `draw_ray`'s
-    /// per-pixel clip hides the stretch inside it (PT-88). Arms that never
+    /// per-pixel clip hides the stretch inside it. Arms that never
     /// leave the box get no room and draw nothing.
     fn room(&self, center: (f32, f32), dx: f32, dy: f32, start: f32, max: f32) -> f32 {
         let mut last = 0.0_f32;
@@ -5268,7 +5433,7 @@ pub fn rasterize_tab_strip_with_theme(
     if tabs.is_empty() || stride_px == 0 || bar_h == 0 {
         return;
     }
-    // PT-87: the bar itself carries `chrome_opacity`; pills, markers, text and
+    // The bar itself carries `chrome_opacity`; pills, markers, text and
     // badges painted on top stay opaque. The bar ground is `pane_backdrop`,
     // matching the window frame, so the strip and the frame read as one band.
     fill_rect_argb(
@@ -5746,7 +5911,7 @@ pub fn rasterize_space_reorder_chip(
     }
 }
 
-/// Spaces rail (PT-91): label-sized chips on one window edge, the same
+/// Spaces rail: label-sized chips on one window edge, the same
 /// visual family as the tab strip. `views` is rail order with the `+` chip
 /// last; `layout` says where every chip sits. Chips that do not fit are
 /// not painted (the layout returns no box for them).
@@ -5799,7 +5964,7 @@ pub fn rasterize_space_rail(
         let slot_end = x0.saturating_add(width);
         let editing = view.editing.is_some();
         // The current chip sits on `tab_active_bg`, the same subtle lift
-        // the active tab gets (PT-95 / PT-123).
+        // the active tab gets.
         let (mut fill, ink) = if editing {
             (Some(focus_rgb), contrast_ink(focus_rgb))
         } else if view.confirm {
@@ -6106,7 +6271,7 @@ pub fn rasterize_rail_destinations(
 }
 
 /// The active tab's bottom border: a white line at half alpha over the
-/// chip colour beneath it (owner order, PT-143). The rail's current chip
+/// chip colour beneath it (owner order). The rail's current chip
 /// keeps the focus-colour marker.
 pub(crate) fn active_tab_marker_rgb(under: [u8; 3]) -> [u8; 3] {
     mix_rgb(under, [0xff, 0xff, 0xff], ACTIVE_TAB_MARKER_ALPHA)
@@ -6140,8 +6305,8 @@ pub(crate) fn tab_marker_rgb(focus_rgb: [u8; 3]) -> [u8; 3] {
     active_tab_marker_rgb(active_chip_bg(default_theme(), focus_rgb))
 }
 
-/// How much of the focus colour the active chip carries over `chrome_bg`
-/// (PT-136): enough to read as "selected" at a glance, toned so the chip
+/// How much of the focus colour the active chip carries over `chrome_bg`:
+/// Enough to read as "selected" at a glance, toned so the chip
 /// stays chrome rather than a solid swatch.
 /// Far end of the active-tab gradient: the chip colour mixed toward
 /// [`ACTIVE_TAB_GRADIENT_TOWARD`] by this weight out of 256 on the top row.
@@ -6179,8 +6344,8 @@ pub(crate) fn active_tab_gradient_rgb(base: [u8; 3], depth: u16, y: usize, h: us
 /// Background of the active tab chip and the current space chip:
 /// `chrome_bg` lifted by [`ACTIVE_CHIP_LIFT`], unless the theme file pins
 /// `tab_active_bg`. Ink is chosen for contrast — light on dark, dark on
-/// light — by [`contrast_ink`]. (PT-136 tinted this toward the focus
-/// colour; PT-143 made it neutral on the owner's order.)
+/// light — by [`contrast_ink`]. (An earlier version tinted this toward the
+/// focus colour; it is neutral on the owner's order.)
 pub fn active_chip_bg(theme: &Theme, _focus_rgb: [u8; 3]) -> [u8; 3] {
     if theme.tab_active_bg_explicit {
         return theme.tab_active_bg;
@@ -6194,7 +6359,7 @@ pub fn active_chip_bg(theme: &Theme, _focus_rgb: [u8; 3]) -> [u8; 3] {
 
 /// How far the active chip lifts off `chrome_bg` (toward white on dark
 /// themes, black on light), out of 256: 26 = 10 %. The owner dropped the
-/// PT-136 focus-colour blend (55 %) as too dark and muddy; the white bottom
+/// earlier focus-colour blend (55 %) as too dark and muddy; the white bottom
 /// line and the lift carry the selection now.
 const ACTIVE_CHIP_LIFT: u16 = 26;
 
@@ -6220,7 +6385,7 @@ pub(crate) fn blend_rgb(fg: [u8; 3], bg: [u8; 3], opacity: f32) -> [u8; 3] {
 }
 
 /// Light text on dark swatches, dark text on bright focus colors. Also the
-/// bell toast ink (PT-39) — same rule the pmux-attach toast applies.
+/// bell toast ink — same rule the pmux-attach toast applies.
 fn readable_ink(preferred: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     if contrast_ratio(preferred, background) >= 4.5 {
         preferred
@@ -6670,6 +6835,218 @@ fn blit_glyph(
     );
 }
 
+/// Bitmap the CPU blitter and the GPU atlas both sample.
+#[derive(Clone)]
+pub(crate) struct GlyphInk {
+    pub color: bool,
+    pub pixels: std::sync::Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+    /// Origin relative to the cell's top-left.
+    pub ox: i32,
+    pub oy: i32,
+    /// Half-open clip relative to the cell's top-left.
+    pub clip: [i32; 4],
+}
+
+pub(crate) fn unshaped_cell_ink(
+    font: &FontMetrics,
+    cluster: &str,
+    ch_draw: char,
+    is_placeholder: bool,
+    covered: bool,
+    pane_left: i32,
+    pane_right: i32,
+) -> Option<GlyphInk> {
+    if covered || is_placeholder || ch_draw == ' ' || ch_draw == '\0' {
+        return None;
+    }
+    cluster_ink(
+        font,
+        cluster,
+        ch_draw == MAIL_LETTER_GLYPH,
+        pane_left,
+        pane_right,
+    )
+}
+
+fn cluster_ink(
+    font: &FontMetrics,
+    cluster: &str,
+    pin_nw: bool,
+    pane_left: i32,
+    pane_right: i32,
+) -> Option<GlyphInk> {
+    let wide = cluster_occupies_two_cells(cluster);
+    let cell_w = font.cell_w as i32 * if wide { 2 } else { 1 };
+    let clip_x0 = pane_left.max(0);
+    let clip_x1 = cell_w.min(pane_right);
+    let clip_y1 = font.cell_h as i32 + 1;
+    let clip = [clip_x0, 0, clip_x1, clip_y1];
+    if let Some(glyph) = font.cached_emoji_cluster(cluster) {
+        return Some(GlyphInk {
+            color: true,
+            width: glyph.width as u32,
+            height: glyph.height as u32,
+            ox: (cell_w - glyph.width as i32) / 2,
+            oy: glyph.oy,
+            clip,
+            pixels: std::sync::Arc::from(glyph.rgba.as_slice()),
+        });
+    }
+    let ch = cluster.chars().next().unwrap_or('\0');
+    glyph_ink(font, ch, pin_nw, clip)
+}
+
+fn glyph_ink(font: &FontMetrics, ch: char, pin_nw: bool, clip: [i32; 4]) -> Option<GlyphInk> {
+    let wide = prismattyc_core::char_display_width(ch) >= 2;
+    let cell_w = font.cell_w as i32 * if wide { 2 } else { 1 };
+    if let Some(coverage) = sprite_coverage(ch, font.cell_w, font.cell_h) {
+        return Some(GlyphInk {
+            color: false,
+            width: font.cell_w as u32,
+            height: font.cell_h as u32,
+            ox: 0,
+            oy: 0,
+            clip,
+            pixels: std::sync::Arc::from(coverage),
+        });
+    }
+    let paint = font.cached_glyph_fitting(ch, cell_w, font.cell_h as i32);
+    match &*paint {
+        GlyphPaint::Empty => None,
+        GlyphPaint::Coverage(glyph) => {
+            let mut ox = glyph.xmin;
+            let mut oy = font.coverage_origin_y(glyph);
+            if pin_nw {
+                ox = clip[0];
+                oy = clip[1];
+            }
+            (ox, oy) = shift_ink_into_clip(ox, oy, glyph.width as i32, glyph.height as i32, clip);
+            Some(GlyphInk {
+                color: false,
+                width: glyph.width as u32,
+                height: glyph.height as u32,
+                ox,
+                oy,
+                clip,
+                pixels: std::sync::Arc::from(glyph.bitmap.as_slice()),
+            })
+        }
+        GlyphPaint::Color(glyph) => Some(GlyphInk {
+            color: true,
+            width: glyph.width as u32,
+            height: glyph.height as u32,
+            ox: glyph.ox,
+            oy: glyph.oy,
+            clip,
+            pixels: std::sync::Arc::from(glyph.rgba.as_slice()),
+        }),
+    }
+}
+
+/// Shaped glyphs for one run, in coordinates relative to each glyph's cell.
+pub(crate) fn shape_run_inks(
+    font: &FontMetrics,
+    text: &str,
+    run_len: usize,
+    features: &[String],
+    clip: [i32; 4],
+) -> Option<Vec<(usize, GlyphInk)>> {
+    let face = font.primary_face()?;
+    let parsed: Vec<rustybuzz::Feature> =
+        features.iter().filter_map(|tag| tag.parse().ok()).collect();
+    let mut buffer_in = rustybuzz::UnicodeBuffer::new();
+    buffer_in.push_str(text);
+    buffer_in.guess_segment_properties();
+    let shaped = rustybuzz::shape(&face, &parsed, buffer_in);
+    let infos = shaped.glyph_infos();
+    if infos.is_empty() {
+        return None;
+    }
+    let positions = shaped.glyph_positions();
+    let mut inks = Vec::new();
+    for (info, position) in infos.iter().zip(positions.iter()) {
+        let _ = position;
+        let glyph_id = usize::try_from(info.glyph_id).unwrap_or(0);
+        if glyph_id == 0 {
+            continue;
+        }
+        let (metrics, bitmap) = font.rasterize_primary_indexed(glyph_id, font.px);
+        if metrics.width == 0 || metrics.height == 0 || bitmap.is_empty() {
+            continue;
+        }
+        let cluster = (info.cluster as usize).min(text.len());
+        let local_cell = text[..cluster]
+            .chars()
+            .count()
+            .min(run_len.saturating_sub(1));
+        let cell_x = local_cell as i32 * font.cell_w as i32;
+        let mut ox = cell_x + metrics.xmin;
+        let mut oy = font.baseline.round() as i32 - metrics.ymin - metrics.height as i32;
+        (ox, oy) = shift_ink_into_clip(ox, oy, metrics.width as i32, metrics.height as i32, clip);
+        inks.push((
+            local_cell,
+            GlyphInk {
+                color: false,
+                width: metrics.width as u32,
+                height: metrics.height as u32,
+                ox: ox - cell_x,
+                oy,
+                clip: [clip[0] - cell_x, clip[1], clip[2] - cell_x, clip[3]],
+                pixels: std::sync::Arc::from(bitmap),
+            },
+        ));
+    }
+    Some(inks)
+}
+
+fn blit_ink(
+    buffer: &mut [u32],
+    stride: usize,
+    ink: &GlyphInk,
+    cell_x: usize,
+    cell_y: usize,
+    fg: [u8; 3],
+) {
+    let ox = cell_x as i32 + ink.ox;
+    let oy = cell_y as i32 + ink.oy;
+    let clip_x0 = cell_x as i32 + ink.clip[0];
+    let clip_y0 = cell_y as i32 + ink.clip[1];
+    let clip_x1 = cell_x as i32 + ink.clip[2];
+    let clip_y1 = cell_y as i32 + ink.clip[3];
+    if ink.color {
+        blit_rgba(
+            buffer,
+            stride,
+            &ink.pixels,
+            ink.width as usize,
+            ink.height as usize,
+            ox,
+            oy,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+        );
+    } else {
+        blit_coverage(
+            buffer,
+            stride,
+            &ink.pixels,
+            ink.width as usize,
+            ink.height as usize,
+            ox,
+            oy,
+            fg,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blit_cluster_in(
     buffer: &mut [u32],
@@ -6683,28 +7060,12 @@ fn blit_cluster_in(
     clip_max_x: usize,
     pin_nw: bool,
 ) {
-    if let Some(g) = font.cached_emoji_cluster(cluster) {
-        // RI flag pairs are two width-1 scalars that occupy one width-2 cell.
-        // Measuring only the first scalar clips the flag glyph in half.
-        let wide = cluster_occupies_two_cells(cluster);
-        let clip_min = i32::try_from(clip_min_x).unwrap_or(0);
-        let clip_max = i32::try_from(clip_max_x).unwrap_or(i32::MAX);
-        let clip_x0 = (cell_x as i32).max(clip_min);
-        let clip_y0 = cell_y as i32;
-        let cell_w = font.cell_w as i32 * if wide { 2 } else { 1 };
-        let clip_x1 = (cell_x as i32 + cell_w).min(clip_max);
-        let clip_y1 = clip_y0 + font.cell_h as i32 + 1;
-        let ox = cell_x as i32 + (cell_w - g.width as i32) / 2;
-        let oy = cell_y as i32 + g.oy;
-        blit_rgba(
-            buffer, stride, &g.rgba, g.width, g.height, ox, oy, clip_x0, clip_y0, clip_x1, clip_y1,
-        );
+    let pane_left = i32::try_from(clip_min_x).unwrap_or(0) - cell_x as i32;
+    let pane_right = i32::try_from(clip_max_x).unwrap_or(i32::MAX) - cell_x as i32;
+    let Some(ink) = cluster_ink(font, cluster, pin_nw, pane_left, pane_right) else {
         return;
-    }
-    let ch = cluster.chars().next().unwrap_or('\0');
-    blit_glyph_in(
-        buffer, stride, font, ch, cell_x, cell_y, fg, clip_min_x, clip_max_x, pin_nw,
-    );
+    };
+    blit_ink(buffer, stride, &ink, cell_x, cell_y, fg);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6720,72 +7081,17 @@ fn blit_glyph_in(
     clip_max_x: usize,
     pin_nw: bool,
 ) {
-    // Wide emoji may spill one cell to the right (continuation half is skipped by caller).
     let wide = prismattyc_core::char_display_width(ch) >= 2;
-    let clip_min = i32::try_from(clip_min_x).unwrap_or(0);
-    let clip_max = i32::try_from(clip_max_x).unwrap_or(i32::MAX);
-    let clip_x0 = (cell_x as i32).max(clip_min);
-    let clip_y0 = cell_y as i32;
     let cell_w = font.cell_w as i32 * if wide { 2 } else { 1 };
-    let cell_end = cell_x as i32 + cell_w;
-    let clip_x1 = cell_end.min(clip_max);
-    let clip_y1 = clip_y0 + font.cell_h as i32 + 1;
-
-    // Procedural sprites for box, block, braille, powerline triangles,
-    // sextants, and corner triangles. Font outlines leave seams (Kiro
-    // braille banner, Claude ─ composer, powerline prompts).
-    if let Some(cov) = sprite_coverage(ch, font.cell_w, font.cell_h) {
-        blit_coverage(
-            buffer,
-            stride,
-            &cov,
-            font.cell_w,
-            font.cell_h,
-            cell_x as i32,
-            cell_y as i32,
-            fg,
-            clip_x0,
-            clip_y0,
-            clip_x1,
-            clip_y1,
-        );
+    let pane_left = i32::try_from(clip_min_x).unwrap_or(0) - cell_x as i32;
+    let pane_right = i32::try_from(clip_max_x).unwrap_or(i32::MAX) - cell_x as i32;
+    let clip_x0 = pane_left.max(0);
+    let clip_x1 = cell_w.min(pane_right);
+    let clip = [clip_x0, 0, clip_x1, font.cell_h as i32 + 1];
+    let Some(ink) = glyph_ink(font, ch, pin_nw, clip) else {
         return;
-    }
-
-    // Scale + shift any outline that would clip the cell. Nerd title
-    // spinners and Grok Working frames (⸬ / ⁙) otherwise lose ink.
-    let paint = font.cached_glyph_fitting(ch, cell_w, font.cell_h as i32);
-    match &*paint {
-        GlyphPaint::Empty => {}
-        GlyphPaint::Coverage(g) => {
-            let mut ox = cell_x as i32 + g.xmin;
-            let mut oy = cell_y as i32 + font.coverage_origin_y(g);
-            if pin_nw {
-                // Ignore baseline / xmin so the letter sits in the cell corner.
-                ox = clip_x0;
-                oy = clip_y0;
-            }
-            (ox, oy) = shift_ink_into_clip(
-                ox,
-                oy,
-                g.width as i32,
-                g.height as i32,
-                [clip_x0, clip_y0, clip_x1, clip_y1],
-            );
-            blit_coverage(
-                buffer, stride, &g.bitmap, g.width, g.height, ox, oy, fg, clip_x0, clip_y0,
-                clip_x1, clip_y1,
-            );
-        }
-        GlyphPaint::Color(g) => {
-            let ox = cell_x as i32 + g.ox;
-            let oy = cell_y as i32 + g.oy;
-            blit_rgba(
-                buffer, stride, &g.rgba, g.width, g.height, ox, oy, clip_x0, clip_y0, clip_x1,
-                clip_y1,
-            );
-        }
-    }
+    };
+    blit_ink(buffer, stride, &ink, cell_x, cell_y, fg);
 }
 
 /// Slide a bitmap so its ink stays inside the clip box. If it is taller
@@ -7269,7 +7575,7 @@ fn is_box_dashed(cp: u32) -> bool {
 /// Keep this predicate dimension-free so ligature metadata can classify a
 /// cell without allocating a coverage bitmap. It must stay in sync with the
 /// dispatch order in `sprite_coverage`.
-fn is_sprite(ch: char) -> bool {
+pub(crate) fn is_sprite_char(ch: char) -> bool {
     let cp = ch as u32;
     (0x2580..=0x259F).contains(&cp)
         || (0x2500..=0x257F).contains(&cp)
@@ -7495,7 +7801,7 @@ fn blit_coverage(
                 (fg[2] as f32 * a + dest[2] as f32 * (1.0 - a)) as u8,
             ];
             // Ink is opaque: raise the pixel's alpha by the same coverage so
-            // glyphs stay readable over a translucent ground (PT-87).
+            // glyphs stay readable over a translucent ground.
             buffer[idx] = pack_argb(raise_alpha(alpha_of(buffer[idx]), cover), blended);
         }
     }
@@ -7752,7 +8058,7 @@ pub(crate) fn blit_kitty_placeholders(
 ///
 /// Same geometry as [`blit_direct_kitty_images`]: the placement's top view
 /// row is `anchor_abs_line - scrolled_lines + scroll_offset`.
-fn direct_image_covers_view_cell(
+pub(crate) fn image_covers_cell(
     images: &[PlacedImage],
     scrolled_lines: u64,
     scroll_offset: usize,
@@ -8199,7 +8505,7 @@ pub fn set_rect_alpha(
 
 /// Every frame pixel is `0xAARRGGBB` with straight (not premultiplied) RGB.
 /// Alpha is `0xff` unless a translucent ground, chrome bar, or default-bg cell
-/// wrote a lower value (PT-87). [`premultiply_in_place`] converts the finished
+/// wrote a lower value. [`premultiply_in_place`] converts the finished
 /// frame for a present path that carries alpha.
 pub const OPAQUE_ALPHA: u8 = 0xff;
 
@@ -9234,7 +9540,7 @@ mod tests {
         assert_eq!(opacity_to_weight(0.0), 0);
     }
 
-    /// PT-98: with no background image the ground behind a pane is
+    /// With no background image the ground behind a pane is
     /// `pane_backdrop`, so a dimmed pane visibly recedes even on cells that
     /// carry no SGR background.
     #[test]
@@ -9281,7 +9587,7 @@ mod tests {
         }
     }
 
-    /// PT-87: a default-background cell carries the window alpha; a cell with
+    /// A default-background cell carries the window alpha; a cell with
     /// an explicit SGR background stays opaque, as Ghostty does.
     #[test]
     fn window_alpha_reaches_default_bg_cells_only() {
@@ -9328,7 +9634,7 @@ mod tests {
         );
     }
 
-    /// PT-206: the mail envelope cell is a default-bg cell too. Under
+    /// The mail envelope cell is a default-bg cell too. Under
     /// `window_opacity < 1` it carries the window alpha instead of printing
     /// an opaque theme-bg square; over a background image it still paints
     /// its pad instead of being skipped.
@@ -9404,7 +9710,7 @@ mod tests {
         );
     }
 
-    /// PT-87: ink is opaque, so glyphs stay readable over a translucent ground.
+    /// Ink is opaque, so glyphs stay readable over a translucent ground.
     #[test]
     fn glyph_coverage_raises_alpha_to_opaque() {
         let (w, h) = (4usize, 1usize);
@@ -9464,7 +9770,7 @@ mod tests {
         assert_eq!(buffer[7], pack_argb(255, [10, 20, 30]));
     }
 
-    /// PT-87: the chrome bar carries `chrome_opacity`; its text does not.
+    /// The chrome bar carries `chrome_opacity`; its text does not.
     #[test]
     fn tab_strip_bar_carries_chrome_alpha_and_text_stays_opaque() {
         let Ok(font) = FontMetrics::load(16.0) else {
@@ -10561,14 +10867,14 @@ mod tests {
     #[test]
     fn sprite_predicate_matches_procedural_character_sets() {
         for ch in ['─', '╭', '┄', '█', '⠿', '', '\u{1FB00}', '◢'] {
-            assert!(is_sprite(ch), "{ch} must be classified as a sprite");
+            assert!(is_sprite_char(ch), "{ch} must be classified as a sprite");
             assert!(
                 sprite_coverage(ch, 13, 16).is_some(),
                 "{ch} must have coverage"
             );
         }
         for ch in ['A', '╳'] {
-            assert!(!is_sprite(ch), "{ch} must stay font-drawn");
+            assert!(!is_sprite_char(ch), "{ch} must stay font-drawn");
             assert!(sprite_coverage(ch, 13, 16).is_none());
         }
     }
@@ -11525,7 +11831,7 @@ mod tests {
 
     #[test]
     fn splash_ray_leaves_a_star_centred_inside_the_art_box() {
-        // The lower-right star's centre lies inside the art box (PT-88):
+        // The lower-right star's centre lies inside the art box:
         // an arm that exits the box keeps its room past the edge, an arm
         // that stays inside gets none.
         let (stride, height) = (32_usize, 24_usize);
@@ -11960,6 +12266,8 @@ mod tests {
             text: "split the focused pane to the right. New pane inherits the cwd.".into(),
             chords: "C-S-\\ · C-S-E".into(),
             config_key: "split_right".into(),
+            meta_line: None,
+            preview: None,
         };
         let frame = PaletteFrame {
             layout_mode: PaletteLayoutMode::FixedHeight,
@@ -12688,12 +12996,17 @@ mod tests {
         assert_eq!(geom.chord_gap_cells, 2);
         let longest = crate::keybind::Action::all()
             .into_iter()
-            .map(|action| action.name().chars().count())
+            .flat_map(|action| {
+                [
+                    action.name().chars().count(),
+                    action.title().chars().count(),
+                ]
+            })
             .max()
             .unwrap_or(0);
         assert!(
             longest <= geom.name_cells,
-            "catalog id is {longest} cells; name column is {}",
+            "catalog id or title is {longest} cells; name column is {}",
             geom.name_cells
         );
     }
@@ -12708,12 +13021,13 @@ mod tests {
         let geom = palette_geom(width / font.cell_w, height / font.cell_h, font.cell_h);
         assert!(!geom.compact);
         for action in crate::keybind::Action::all() {
-            let name = action.name();
-            assert_eq!(
-                ellipsized(&name, geom.name_cells),
-                name,
-                "{name} must not truncate at 1920×1080"
-            );
+            for label in [action.name(), action.title()] {
+                assert_eq!(
+                    ellipsized(&label, geom.name_cells),
+                    label,
+                    "{label} must not truncate at 1920×1080"
+                );
+            }
         }
     }
 
@@ -12906,6 +13220,43 @@ mod tests {
             } else {
                 assert!(first.2 < font.cell_h * PALETTE_FIXED_HEIGHT_CELLS);
             }
+        }
+
+        // Every filter chip (including the dedicated Settings tab) must fit at
+        // both standard desktop widths and 80x24 compact windows.
+        for (cols, rows) in [(80usize, 24usize), (100, 40), (120, 48)] {
+            let width = cols * font.cell_w;
+            let height = rows * font.cell_h;
+            let palette = crate::palette::Palette::default();
+            let view = palette.view(&keymap);
+            let sections = [PaletteSection {
+                header: "MATCHES",
+                subtitle: "",
+                rows: &view.matches,
+            }];
+            let frame = PaletteFrame {
+                layout_mode: PaletteLayoutMode::FixedSize,
+                query: Some(""),
+                query_focused: true,
+                chips: Some((&chips, 0)),
+                sections: &sections,
+                selected: 0,
+                scroll: 0,
+                detail: None,
+                footer: "Enter run · Esc close",
+            };
+            let layout = palette_layout(&font, &frame, width, height)
+                .unwrap_or_else(|| panic!("{cols}x{rows}"));
+            assert_eq!(
+                layout.filter_chips.len(),
+                chips.len(),
+                "every filter chip including Settings must fit at {cols}x{rows}"
+            );
+            let last = layout.filter_chips.last().unwrap();
+            assert!(
+                last.x + last.width <= layout.panel_x + layout.panel_w,
+                "trailing chip must stay inside the panel at {cols}x{rows}"
+            );
         }
 
         let width = 140 * font.cell_w;
@@ -15026,7 +15377,7 @@ mod tests {
         let inactive_x = width / 2 + 4;
         assert_ne!(buffer[marker_y * width + inactive_x], pack_rgb(marker));
         let title_band = bar_h.saturating_sub(1);
-        // The active chip is chrome_bg lifted 10 % (PT-143) and its title
+        // The active chip is chrome_bg lifted 10 % and its title
         // paints in the contrast ink for that chip.
         let active_ink = contrast_ink(active_chip_bg(default_theme(), focus));
         let title_has_ink = (0..title_band).any(|y| {

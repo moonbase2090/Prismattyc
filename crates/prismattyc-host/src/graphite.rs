@@ -669,7 +669,8 @@ pub(crate) fn legend_pack(
     )
 }
 
-/// Lay out the tabs bar using the renderer-independent core model.
+/// Lay out the tabs bar using the renderer-independent core model, shifting
+/// `Run a command` left when there is room for the Settings gear button beside it.
 pub(crate) fn bar_layout(
     chrome: ChromeGeom,
     width: usize,
@@ -679,7 +680,7 @@ pub(crate) fn bar_layout(
     chord: &str,
 ) -> BarLayout {
     let metrics = ChromeMetrics;
-    graphite_core::bar_layout(
+    let mut layout = graphite_core::bar_layout(
         &metrics,
         chrome.scale_milli,
         width,
@@ -687,7 +688,35 @@ pub(crate) fn bar_layout(
         space_label,
         tabs,
         chord,
-    )
+    );
+    if let Some(field) = layout.command {
+        let gear_w = field.h;
+        let gap = (field.h / 5).max(4);
+        let shift = gear_w.saturating_add(gap);
+        if field.x
+            >= layout
+                .plus
+                .right()
+                .saturating_add(shift)
+                .saturating_add(gap)
+        {
+            layout.command = Some(Rect::new(field.x - shift, field.y, field.w, field.h));
+        }
+    }
+    layout
+}
+
+/// Bounds of the Graphite top-bar Settings gear button beside `Run a command`.
+pub(crate) fn bar_settings_rect(layout: &BarLayout) -> Option<Rect> {
+    let field = layout.command?;
+    let gear_w = field.h;
+    let gap = (field.h / 5).max(4);
+    let x = field.right().saturating_add(gap);
+    if x.saturating_add(gear_w) <= layout.bar.right() {
+        Some(Rect::new(x, field.y, gear_w, field.h))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn shift_bar(layout: BarLayout, dx: usize) -> BarLayout {
@@ -700,6 +729,9 @@ pub(crate) fn bar_hit(
     py: usize,
     reserve_end: bool,
 ) -> Option<StripHit> {
+    if bar_settings_rect(layout).is_some_and(|gear| gear.contains(px, py)) {
+        return Some(StripHit::Settings);
+    }
     graphite_core::bar_hit(layout, px, py, reserve_end).map(|hit| match hit {
         graphite_core::BarHit::SpaceMenu => StripHit::SpaceMenu,
         graphite_core::BarHit::Tab { index, close } => StripHit::Tab { index, close },
@@ -889,6 +921,23 @@ pub(crate) fn paint_tabs_bar(buffer: &mut [u32], stride: usize, paint: &BarPaint
                 key.right(),
             );
         }
+    }
+
+    // Settings gear button beside `Run a command`.
+    if let Some(gear) = bar_settings_rect(layout) {
+        let hovered = paint.hover == Some(StripHit::Settings);
+        let fill = if hovered { tok.tab_hover } else { tok.field };
+        outlined_round_rect(buffer, stride, gear, s(CHIP_RADIUS), tok.field_line, fill);
+        let ink = if hovered { tok.tab_text } else { tok.muted };
+        settings_gear_icon(
+            buffer,
+            stride,
+            gear.x as f32 + gear.w as f32 / 2.0,
+            gear.center_y(),
+            s(14.0),
+            s(1.5),
+            ink,
+        );
     }
 
     // Drop highlight for a pane-header drag (issue #109): a dashed
@@ -1237,6 +1286,38 @@ fn search_icon(
         width,
         ink,
     );
+}
+
+fn settings_gear_icon(
+    buffer: &mut [u32],
+    stride: usize,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    width: f32,
+    ink: Rgb,
+) {
+    let outer_r = size * 0.34;
+    let inner_r = size * 0.14;
+    stroke_circle(buffer, stride, cx, cy, outer_r, width, ink);
+    stroke_circle(buffer, stride, cx, cy, inner_r, width * 0.85, ink);
+    let tooth_start = size * 0.36;
+    let tooth_end = size * 0.52;
+    let tooth_w = (width * 1.15).max(1.25);
+    for i in 0..8 {
+        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = angle.sin_cos();
+        stroke_line(
+            buffer,
+            stride,
+            cx + cos * tooth_start,
+            cy + sin * tooth_start,
+            cx + cos * tooth_end,
+            cy + sin * tooth_end,
+            tooth_w,
+            ink,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5162,13 +5243,18 @@ mod tests {
         assert_eq!(bar_hit(&layout, x, y, false), Some(StripHit::NewTab));
         let (x, y) = mid(layout.command.unwrap());
         assert_eq!(bar_hit(&layout, x, y, false), Some(StripHit::Command));
+        let gear = bar_settings_rect(&layout).expect("wide bar keeps the settings gear");
+        let (x, y) = mid(gear);
+        assert_eq!(bar_hit(&layout, x, y, false), Some(StripHit::Settings));
         assert_eq!(bar_hit(&layout, 5, 60, false), None, "below the bar");
-        // Chips never overlap and stay left of the command field.
+        // Chips never overlap and stay left of the command field; gear sits right of it.
         let field = layout.command.unwrap();
         for pair in layout.tabs.windows(2) {
             assert!(pair[0].chip.right() <= pair[1].chip.x);
         }
         assert!(layout.plus.right() <= field.x);
+        assert!(field.right() < gear.x);
+        assert!(gear.right() <= layout.bar.right());
     }
 
     #[test]

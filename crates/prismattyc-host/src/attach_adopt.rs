@@ -1,4 +1,4 @@
-//! Adopt nested TTY attaches (PT-210).
+//! Adopt nested TTY attaches.
 //!
 //! `pmux new NAME` or `pmux attach` typed into a host pane runs a
 //! `pmux-attach` child under that pane's shell. The host never spawned it,
@@ -8,7 +8,7 @@
 //! tree once a second, matches a `pmux-attach` on its own socket, and marks
 //! the pane with that session. When the host can open that session's
 //! pane log, it promotes the pane to a log replica and kills the nested
-//! attach (PT-306). Otherwise the mark is dropped when the attach exits.
+//! attach. Otherwise the mark is dropped when the attach exits.
 
 use std::collections::HashMap;
 #[cfg(not(windows))]
@@ -149,7 +149,7 @@ pub(crate) fn assign<P: Copy>(
 }
 
 /// True when promote replaced the nested PTY with a log replica, so the
-/// PT-210 adopted mark must drop.
+/// adopted mark must drop.
 fn adopt_clears_nested_mark(promoted: bool, log_backed: bool) -> bool {
     promoted && log_backed
 }

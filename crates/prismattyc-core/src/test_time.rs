@@ -1,4 +1,4 @@
-//! Wall-clock scale for test duration budgets (PT-254).
+//! Wall-clock scale for test duration budgets.
 
 use std::time::Duration;
 

@@ -1,6 +1,6 @@
 //! Pixel-space damage retained by presentation backends.
 //!
-//! The compositor passes the returned [`FrameDamage`] to the PT-244 aged
+//! The compositor passes the returned [`FrameDamage`] to the aged
 //! buffer repair layer. The layer unions this frame with every newer frame
 //! that the selected wl_shm slot missed (including age 2 and age 3 slots)
 //! before copying pixels. A pixel that is outside that union keeps the value
@@ -143,7 +143,7 @@ pub(crate) struct PaneDamageSnapshot {
     pub(crate) cell_spans: Vec<CellSpan>,
 }
 
-/// Fixed chrome damage budget for the PT-289 four-pane box.
+/// Fixed chrome damage budget for the four-pane box.
 ///
 /// The value covers the measured active chip, pane handle, and divider area
 /// in the four-pane reference layout. A mapper that falls back to the whole

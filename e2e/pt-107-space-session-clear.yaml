@@ -1,4 +1,4 @@
-# PT-107: pmux space --help lists clear next to rm.
+# pmux space --help lists clear next to rm.
 session:
   command: pmux
   args: ["space", "--help"]

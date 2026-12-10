@@ -646,7 +646,7 @@ fn cells_equal(a: &[Cell], b: &[Cell], a_store: &ClusterStore, b_store: &Cluster
 /// A bounded primary terminal grid, optional alternate buffer, and scrollback.
 ///
 /// [`PartialEq`] ignores [`GridDamage`]: damage is transient paint state, not
-/// snapshot state (PT-242). [`ScreenStateV1`] also omits it. Import starts from
+/// snapshot state. [`ScreenStateV1`] also omits it. Import starts from
 /// [`GridDamage::full`].
 #[derive(Debug, Clone)]
 pub struct Screen {
@@ -697,7 +697,7 @@ pub struct Screen {
     active_hyperlink: Option<HyperlinkId>,
     /// Bounded, append-only table. Handles remain valid while cells are in history.
     hyperlinks: Vec<Hyperlink>,
-    /// Per-frame cell/row dirty bits and scroll events (PT-242).
+    /// Per-frame cell/row dirty bits and scroll events.
     damage: GridDamage,
     /// While set, cursor motions do not mark cells. `Emulator::feed` marks
     /// the net move once so a rewrite that returns home leaves no damage.
@@ -1138,7 +1138,7 @@ impl Screen {
         self.content_epoch = self.content_epoch.saturating_add(1);
     }
 
-    /// Damage since the last take. PT-243 reads dirty rows + scroll list.
+    /// Damage since the last take. The partial raster reads dirty rows + scroll list.
     pub fn damage(&self) -> &GridDamage {
         &self.damage
     }
@@ -1148,7 +1148,7 @@ impl Screen {
         self.damage.take()
     }
 
-    /// Rebuild this screen from `src` using only `damage` (PT-242/PT-243).
+    /// Rebuild this screen from `src` using only `damage`.
     ///
     /// Apply scroll events as row moves first, then copy dirty cells.
     pub fn apply_damage(&mut self, src: &Screen, damage: &GridDamage) {
@@ -4241,7 +4241,7 @@ mod tests {
             .collect()
     }
 
-    /// PT-122: a line that ended because autowrap ran out of columns is one
+    /// A line that ended because autowrap ran out of columns is one
     /// logical line. Copy must not put a newline at the wrap point.
     #[test]
     fn copy_joins_soft_wrapped_rows_and_keeps_hard_newlines() {

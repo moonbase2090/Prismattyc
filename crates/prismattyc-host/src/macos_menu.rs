@@ -221,7 +221,7 @@ const MENU_HOST_ACTIONS: &[(&str, Action)] = &[
     ("Close Tab", Action::CloseTab),
     ("New Session", Action::NewSessionTab),
     ("Open Space…", Action::OpenSpace),
-    ("Settings…", Action::OpenConfig),
+    ("Settings…", Action::FullSettings),
     ("Quit Prismattyc", Action::Quit),
 ];
 
@@ -993,5 +993,24 @@ mod tests {
     #[test]
     fn dock_menu_offers_new_window() {
         assert!(crate::macos_menu::dock_menu_titles().contains(&"New Window"));
+    }
+
+    #[test]
+    fn settings_menu_item_routes_to_full_settings_with_cmd_comma() {
+        use super::*;
+        let settings_action = MENU_HOST_ACTIONS
+            .iter()
+            .find_map(|(title, action)| (*title == "Settings…").then_some(*action));
+        assert_eq!(settings_action, Some(Action::FullSettings));
+        let mac = KeyMap::from_config_with_platform(None, false, true).unwrap();
+        let chord = mac
+            .chords(Action::FullSettings)
+            .first()
+            .copied()
+            .expect("macOS Cmd+, chord for FullSettings");
+        assert_eq!(
+            key_equivalent(chord),
+            Some((",".to_string(), NSEventModifierFlags::Command))
+        );
     }
 }

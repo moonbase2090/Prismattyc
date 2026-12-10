@@ -1,4 +1,4 @@
-//! Log-backed attach pane (PT-111).
+//! Log-backed attach pane.
 //!
 //! The windowed host used to attach a pmuxd session by spawning
 //! `pmux attach --session-id ID` as a PTY child and running a second
@@ -205,7 +205,7 @@ impl Drop for HostReservationPart {
     }
 }
 
-/// `PRISMATTYC_ATTACH_PTY=1` keeps the pre-PT-111 nested `pmux attach` child.
+/// `PRISMATTYC_ATTACH_PTY=1` keeps the older nested `pmux attach` child.
 pub(crate) fn pty_fallback_requested() -> bool {
     matches!(
         std::env::var("PRISMATTYC_ATTACH_PTY").as_deref(),
@@ -233,7 +233,7 @@ fn async_connect_from(value: Option<&str>) -> bool {
     )
 }
 
-/// Session key of a host attach spawn (PT-111 / PT-306).
+/// Session key of a host attach spawn.
 ///
 /// Matches `pmux attach --session-id ID`, `pmux attach --session NAME`,
 /// `pmux attach NAME`, and the same selectors on `pmux-attach`. Dump,
@@ -313,7 +313,7 @@ pub(crate) fn mux_socket() -> Result<PathBuf> {
 
 /// Live session id → stable name, from a fresh daemon snapshot. Regroup
 /// matches sessions by name, not by the ephemeral id a pane attached under
-/// (PT-108 open-side mirror). Any failure yields an empty map, so regroup
+/// (open-side mirror). Any failure yields an empty map, so regroup
 /// falls back to id matching — no worse than before.
 pub(crate) fn session_names() -> HashMap<String, String> {
     live_snapshot()
@@ -327,8 +327,8 @@ pub(crate) fn session_names() -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
-/// Live sessions with their pane ids, for adopting nested attaches
-/// (PT-210). Empty on any failure.
+/// Live sessions with their pane ids, for adopting nested attaches.
+/// Empty on any failure.
 pub(crate) fn session_directory() -> Vec<crate::attach_adopt::SessionEntry> {
     live_snapshot()
         .as_ref()
@@ -929,7 +929,7 @@ pub(crate) enum LogMessage {
     },
     /// StaleSequence: drop replica history before replaying from seq 1.
     Reset,
-    /// The server pane is gone or the stream died. Drives PT-68 placeholder.
+    /// The server pane is gone or the stream died. Drives the gone-pane placeholder.
     Ended { reason: Option<String> },
     /// Writer `WritePane` failed. Pane stays read-only; toast the host.
     WriteFailed { reason: String },
@@ -954,7 +954,7 @@ impl std::fmt::Debug for LogMessage {
 }
 
 /// Toast chip after [`LogMessage::WriteFailed`]. Not a BEL; not gated on
-/// `bell_toaster` (PT-119). Spaces match other chips.
+/// `bell_toaster`. Spaces match other chips.
 pub(crate) const WRITE_FAILED_TOAST: &str = " input disconnected — reopen the pane ";
 
 /// Toast chip after [`LogMessage::InputDropped`]: typing still works, but the
@@ -980,7 +980,7 @@ pub(crate) struct LogConnection {
     space_id: Option<String>,
     pane_id: u64,
     window_id: u64,
-    /// Server pane title and pin at open (PT-230). Applied before log drain.
+    /// Server pane title and pin at open. Applied before log drain.
     pub(crate) pane_title: String,
     pub(crate) title_pinned: bool,
 }
@@ -1227,7 +1227,7 @@ fn session_pane(snapshot: &Snapshot, key: &str) -> Result<SessionPaneRef> {
     })
 }
 
-/// Server title and pin for a session key (PT-230).
+/// Server title and pin for a session key.
 pub(crate) fn session_title_pin(snapshot: &Snapshot, key: &str) -> Option<(String, bool)> {
     session_pane(snapshot, key)
         .ok()
@@ -1370,7 +1370,7 @@ fn reader_loop(
                         replay_through = start.replay_through;
                         continue 'subscribe;
                     }
-                    // The pane is gone. PT-68 placeholder takes over.
+                    // The pane is gone. Its placeholder takes over.
                     Some(ControlErrorCode::StaleId) => return None,
                     _ if transient_read_error(&error) && retries < SUBSCRIBE_RETRIES => {
                         // A timed-out read may have left a partial frame in
@@ -1780,8 +1780,8 @@ fn writer_loop(
                     {
                         // A `pmux send --force` took and released the lease
                         // while this writer slept: the flag is stale and the
-                        // write went lease-free into the forced partial line
-                        // (PT-140). Re-acquire and retry once.
+                        // write went lease-free into the forced partial line.
+                        // Re-acquire and retry once.
                         controller = acquire_lease(&mut client, client_id, pane_id);
                         if !controller {
                             pending.clear();
@@ -1955,7 +1955,7 @@ fn reconnect_writer(
 #[cfg(test)]
 static REQUEST_ERRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Log line for a failed host attach control request (PT-288).
+/// Log line for a failed host attach control request.
 /// `session` is `-` when the writer has no session key (tests that
 /// exercise the helper in isolation).
 fn request_err_line(
@@ -1971,7 +1971,7 @@ fn request_err_line(
 }
 
 /// Keep the `Ok` payload. Log `Err` and return `None` so the writer does
-/// not treat a timed-out request as success (PT-288).
+/// not treat a timed-out request as success.
 fn keep_request_ok<T>(
     op: &str,
     pane_id: u64,
@@ -2551,7 +2551,7 @@ mod tests {
                 PaneEvent::Output { bytes } => {
                     let _ = replica.feed(bytes);
                     // Dropped, never sent: DSR/CPR answers belong to the
-                    // PTY owner (PT-72 §2, rule 1).
+                    // PTY owner.
                     let _ = replica.take_pending_replies();
                 }
                 PaneEvent::Resize { cols, rows, .. } => {
@@ -2737,6 +2737,7 @@ mod tests {
                         id: pane_id,
                         title: title.into(),
                         title_pinned,
+                        label: None,
                         controller_id: None,
                         geometry: PaneGeometry {
                             pane_id,

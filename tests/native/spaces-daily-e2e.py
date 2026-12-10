@@ -51,7 +51,7 @@ def main():
             spec=importlib.util.spec_from_file_location('ux',Path(__file__).with_name('host-ux-e2e.py'));ux=importlib.util.module_from_spec(spec);spec.loader.exec_module(ux)
             display=subprocess.Popen(['Xvfb','-displayfd','1','-screen','0','1920x1080x24','-nolisten','tcp','-noreset'],stdout=subprocess.PIPE,stderr=(out/'xvfb.log').open('w'))
             os.environ['DISPLAY']=':'+display.stdout.readline().decode().strip()
-            config='font_px = 16.0\nspace_rail = "left"\nwindow_opacity = 1.0\nspace_startup = "restore"\n[keys]\nspace_settings = "ctrl+alt+p"\n'
+            config='settings_panel = false\nfont_px = 16.0\nspace_rail = "left"\nwindow_opacity = 1.0\nspace_startup = "restore"\n[keys]\nspace_settings = "ctrl+alt+p"\n'
             host=ux.Host('daily',['--attach-session',str(sessions()['alpha-1'][0])],config)
             wait(lambda:host.status()['space']=='alpha','initial Space')
             def capture(name):

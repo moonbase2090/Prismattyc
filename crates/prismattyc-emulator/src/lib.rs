@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "pty")]
 use anyhow::anyhow;
 use anyhow::Result;
+pub use osc::MAX_RESUME_REPORT_BYTES;
+#[cfg(test)]
+use osc::{validated_attention, MAX_ATTENTION_BYTES};
 #[cfg(feature = "pty")]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use prismattyc_core::{
-    Color, Screen, ScreenStateV1, Style, UnderlineStyle, MAX_HYPERLINK_URI_BYTES,
-};
+use prismattyc_core::{Color, Screen, ScreenStateV1, Style, UnderlineStyle};
 pub use prismattyc_core::{GridDamage, ScrollDamage};
 use prismattyc_protocol::{ApcCollector, CollectedApc};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,7 @@ use stream_parser::StreamParser as Parser;
 use vte::{Params, Perform};
 
 mod graphics;
+mod osc;
 mod stream_parser;
 #[cfg(test)]
 mod utf8_chunk_tests;
@@ -207,9 +209,6 @@ impl KeyboardModeStack {
 /// CAN cancels an unfinished control sequence before the mode reset is parsed.
 pub const RESET_INPUT_REPORTING: &[u8] = b"\x18\x1b[?1000;1002;1003;1004;1006;2004;7700l";
 
-const MAX_ATTENTION_BYTES: usize = 512;
-const MAX_TITLE_BYTES: usize = 1024;
-
 const MAX_STATE_KEYBOARD_STACK: usize = 16;
 
 /// Emulator snapshot format version. Independent from protocol and package versions.
@@ -302,8 +301,6 @@ enum ParserBoundary {
     Ground,
     Escape,
     Csi,
-    Osc,
-    OscEscape,
     String,
     StringEscape,
     Utf8(u8),
@@ -337,7 +334,6 @@ impl ParserBoundary {
             Self::Ground => match byte {
                 0x1b => *self = Self::Escape,
                 0x9b => *self = Self::Csi,
-                0x9d => *self = Self::Osc,
                 0x90 | 0x98 | 0x9e | 0x9f => *self = Self::String,
                 0xc2..=0xdf => *self = Self::Utf8(1),
                 0xe0..=0xef => *self = Self::Utf8(2),
@@ -347,7 +343,6 @@ impl ParserBoundary {
             Self::Escape => match byte {
                 0x1b => {}
                 b'[' => *self = Self::Csi,
-                b']' => *self = Self::Osc,
                 b'P' | b'X' | b'^' | b'_' => *self = Self::String,
                 0x20..=0x2f => {}
                 0x30..=0x7e | 0x9c => *self = Self::Ground,
@@ -358,16 +353,6 @@ impl ParserBoundary {
                 0x9c => *self = Self::Ground,
                 0x40..=0x7e => *self = Self::Ground,
                 _ => {}
-            },
-            Self::Osc => match byte {
-                0x07 | 0x9c => *self = Self::Ground,
-                0x1b => *self = Self::OscEscape,
-                _ => {}
-            },
-            Self::OscEscape => match byte {
-                b'\\' | 0x9c => *self = Self::Ground,
-                0x1b => {}
-                _ => *self = Self::Osc,
             },
             Self::String => match byte {
                 0x1b => *self = Self::StringEscape,
@@ -386,7 +371,6 @@ impl ParserBoundary {
 /// Stateful decoder for the conservative VT subset supported by the MVP.
 pub struct Emulator {
     parser: Parser,
-    parser_boundary: ParserBoundary,
     screen: Screen,
     /// Present only when experimental APC collection is enabled.
     apc: Option<ApcCollector>,
@@ -444,7 +428,6 @@ impl Emulator {
     pub fn new(columns: usize, rows: usize, max_scrollback: usize) -> Self {
         Self {
             parser: Parser::new(),
-            parser_boundary: ParserBoundary::default(),
             screen: Screen::new(columns, rows, max_scrollback),
             apc: None,
             bracketed_paste: false,
@@ -475,7 +458,6 @@ impl Emulator {
     pub fn new_experimental(columns: usize, rows: usize, max_scrollback: usize) -> Self {
         Self {
             parser: Parser::new(),
-            parser_boundary: ParserBoundary::default(),
             screen: Screen::new(columns, rows, max_scrollback),
             apc: Some(ApcCollector::new()),
             bracketed_paste: false,
@@ -513,7 +495,7 @@ impl Emulator {
     /// Export stable emulator state. Call this only between complete parser
     /// sequences; split CSI/OSC/DCS/APC and UTF-8 input is rejected.
     pub fn export_state(&self) -> Result<EmulatorStateV1, StateError> {
-        if !self.parser_boundary.is_ground() || self.apc_pending() {
+        if !self.parser.is_at_boundary() || self.apc_pending() {
             return Err(StateError::ParserNotAtBoundary);
         }
         let graphics = self
@@ -575,7 +557,6 @@ impl Emulator {
             graphics::GraphicsState::import_state(state.graphics).map_err(StateError::Invalid)?;
         Ok(Self {
             parser: Parser::new(),
-            parser_boundary: ParserBoundary::default(),
             screen,
             apc: state.collects_apc.then(ApcCollector::new),
             bracketed_paste: state.bracketed_paste,
@@ -734,6 +715,11 @@ impl Emulator {
         &self.screen
     }
 
+    /// Limit allocated scrollback bytes and evict the oldest rows that exceed the limit.
+    pub fn set_scrollback_byte_budget(&mut self, bytes: usize) {
+        self.screen.set_scrollback_byte_budget(bytes);
+    }
+
     /// Consume this frame's grid damage. The host calls this each paint.
     pub fn take_damage(&mut self) -> GridDamage {
         self.screen.take_damage()
@@ -813,7 +799,6 @@ impl Emulator {
     ) -> Vec<CollectedApc> {
         let cursor_before = self.screen.cursor();
         self.screen.begin_deferred_cursor_damage();
-        self.parser_boundary.push(bytes);
         let graphics_events = self.graphics_apc.push_with_offsets(bytes);
         let events = match self.apc.as_mut() {
             Some(apc) => apc.push(bytes),
@@ -984,128 +969,6 @@ impl Perform for ScreenPerformer<'_, '_> {
     fn put(&mut self, _: u8) {}
 
     fn unhook(&mut self) {}
-
-    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
-        // OSC 7577 ; body — program resume report. Kept whole for the mux to
-        // verify; a report over the protocol's size limit is ignored.
-        if params.first().is_some_and(|p| *p == b"7577") {
-            if let Some(body) = resume_report_body(params, bell_terminated) {
-                if let Some(handler) = self.resume_handler {
-                    handler(body);
-                } else {
-                    let queue = &mut self.pending_resume_reports;
-                    if queue.len() == MAX_PENDING_RESUME_REPORTS && looks_like_resume_report(&body)
-                    {
-                        if let Some(index) = queue
-                            .iter()
-                            .position(|candidate| !looks_like_resume_report(candidate))
-                        {
-                            queue.remove(index);
-                        }
-                    }
-                    if queue.len() < MAX_PENDING_RESUME_REPORTS {
-                        queue.push(body);
-                    }
-                }
-            }
-            return;
-        }
-        // OSC 9 ; body — agent attention (iTerm2-compatible producer path).
-        if params.first().is_some_and(|p| *p == b"9") {
-            if let Some(message) = join_attention_parts(params.get(1..).unwrap_or_default()) {
-                *self.pending_attention = Some(message);
-            }
-            return;
-        }
-        // OSC 777 ; notify ; title ; body — common notification protocol.
-        if params.first().is_some_and(|p| *p == b"777") {
-            if params.get(1).is_some_and(|p| *p == b"notify") {
-                if let (Some(title), Some(body_parts)) = (params.get(2), params.get(3..)) {
-                    let title = validated_attention(title);
-                    let body = join_attention_parts(body_parts);
-                    if let (Some(title), Some(body)) = (title, body) {
-                        let message = format!("{title}: {body}");
-                        if let Some(message) = validated_attention(message.as_bytes()) {
-                            *self.pending_attention = Some(message);
-                        }
-                    }
-                }
-            }
-            return;
-        }
-        // OSC 99 ; metadata ; body — only consume completed notifications.
-        // A preceding m=1 marker means more chunks are still pending.
-        if params.first().is_some_and(|p| *p == b"99") {
-            let Some(body) = params.last() else {
-                return;
-            };
-            let more = params
-                .get(1..params.len().saturating_sub(1))
-                .unwrap_or_default()
-                .iter()
-                .any(|param| *param == b"m=1");
-            if !more {
-                if let Some(message) = validated_attention(body) {
-                    *self.pending_attention = Some(message);
-                }
-            }
-            return;
-        }
-        // OSC 8 ; params ; URI — hyperlink cells until OSC 8 ;; closes it.
-        if params.first().is_some_and(|p| *p == b"8") {
-            let Some(link_params) = params.get(1) else {
-                self.screen.clear_hyperlink();
-                return;
-            };
-            let uri_parts = params.get(2..).unwrap_or_default();
-            let uri_len = uri_parts
-                .iter()
-                .enumerate()
-                .try_fold(0usize, |total, (index, part)| {
-                    total
-                        .checked_add(part.len())?
-                        .checked_add(usize::from(index > 0))
-                });
-            let Some(uri_len) = uri_len.filter(|len| *len <= MAX_HYPERLINK_URI_BYTES) else {
-                self.screen.clear_hyperlink();
-                return;
-            };
-            if uri_len == 0 {
-                self.screen.clear_hyperlink();
-                return;
-            }
-            let mut uri_bytes = Vec::with_capacity(uri_len);
-            for (index, part) in uri_parts.iter().enumerate() {
-                if index > 0 {
-                    uri_bytes.push(b';');
-                }
-                uri_bytes.extend_from_slice(part);
-            }
-            let Some(uri) = std::str::from_utf8(&uri_bytes).ok() else {
-                self.screen.clear_hyperlink();
-                return;
-            };
-            let id = osc8_id(link_params);
-            self.screen.set_hyperlink(id, uri);
-            return;
-        }
-        // OSC 7 ; file://host/path — shell working directory (VTE / many prompts).
-        if params.first().is_some_and(|p| *p == b"7") {
-            if let Some(uri) = params.get(1) {
-                if let Some((host, path)) = parse_osc7_location(uri) {
-                    *self.cwd = Some(path);
-                    *self.cwd_host = host;
-                }
-            }
-            return;
-        }
-        // OSC 0/2 ; title — window title (OSC 0 also sets the icon name).
-        if params.first().is_some_and(|p| *p == b"0" || *p == b"2") {
-            if let Some(text) = parse_osc_title(params) {
-                *self.pending_title = Some(text);
-            }
-        }
-    }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         if ignore {
@@ -1389,87 +1252,6 @@ impl Perform for ScreenPerformer<'_, '_> {
             _ => {}
         }
     }
-}
-
-fn validated_attention(bytes: &[u8]) -> Option<String> {
-    if bytes.len() > MAX_ATTENTION_BYTES {
-        return None;
-    }
-    let text = std::str::from_utf8(bytes).ok()?;
-    (!text.chars().any(char::is_control)).then(|| text.to_string())
-}
-
-fn join_attention_parts(parts: &[&[u8]]) -> Option<String> {
-    let size = parts
-        .iter()
-        .enumerate()
-        .try_fold(0usize, |total, (index, part)| {
-            total
-                .checked_add(part.len())?
-                .checked_add(usize::from(index > 0))
-        })?;
-    if size > MAX_ATTENTION_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(size);
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
-            bytes.push(b';');
-        }
-        bytes.extend_from_slice(part);
-    }
-    validated_attention(&bytes)
-}
-
-/// Largest whole OSC 7577 report, counting `ESC ]`, `7577`, `;` and the
-/// terminator, that the program resume protocol requires a terminal to take.
-pub const MAX_RESUME_REPORT_BYTES: usize = 2048;
-/// Capacity for callers collecting raw reports without a receiver.
-const MAX_PENDING_RESUME_REPORTS: usize = 8;
-/// The parser splits OSC text into at most this many `;` fields and drops
-/// the rest, so a report that reaches it may have lost bytes.
-const MAX_OSC_FIELDS: usize = 16;
-
-fn looks_like_resume_report(body: &[u8]) -> bool {
-    const MAC_PREFIX: &[u8] = b":mac=";
-    let Some(offset) = body.len().checked_sub(MAC_PREFIX.len() + 64) else {
-        return false;
-    };
-    let (message, signature) = body.split_at(offset);
-    signature
-        .strip_prefix(MAC_PREFIX)
-        .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-        && message.split(|byte| *byte == b':').any(|field| {
-            field
-                .strip_prefix(b"pid=")
-                .is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit))
-        })
-}
-
-/// The exact body bytes of an OSC 7577 report, or `None` when it is over the
-/// size limit or may have been cut short. The value alphabet has no `;`, so
-/// a valid body is one field; the fields are rejoined so the MAC still sees
-/// the bytes as sent and the mux rejects such a body itself.
-fn resume_report_body(params: &[&[u8]], bell_terminated: bool) -> Option<Vec<u8>> {
-    let fields = params.get(1..).filter(|fields| !fields.is_empty())?;
-    if params.len() >= MAX_OSC_FIELDS {
-        return None;
-    }
-    let body_len = fields.iter().map(|field| field.len()).sum::<usize>() + fields.len() - 1;
-    // ESC ] + "7577" + ";" + body + BEL or ESC \.
-    let total = 2 + 4 + 1 + body_len + if bell_terminated { 1 } else { 2 };
-    if total > MAX_RESUME_REPORT_BYTES {
-        return None;
-    }
-    Some(fields.join(&b';'))
-}
-
-fn osc8_id(params: &[u8]) -> Option<&str> {
-    params
-        .split(|byte| *byte == b':')
-        .find_map(|param| param.strip_prefix(b"id="))
-        .and_then(|id| std::str::from_utf8(id).ok())
-        .filter(|id| !id.is_empty())
 }
 
 fn params_vec(params: &Params) -> Vec<u16> {
@@ -2213,26 +1995,11 @@ pub struct PtySession {
     reaped: bool,
     /// The program was given to another process. Distinct from `reaped`.
     handed_off: bool,
-}
-
-/// Parse OSC 0/2 title params. Semicolons in the title are rejoined.
-fn parse_osc_title(params: &[&[u8]]) -> Option<String> {
-    let parts = params.get(1..).unwrap_or_default();
-    let mut bytes = Vec::new();
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
-            bytes.push(b';');
-        }
-        bytes.extend_from_slice(part);
-        if bytes.len() > MAX_TITLE_BYTES {
-            return None;
-        }
-    }
-    let text = std::str::from_utf8(&bytes).ok()?;
-    if text.chars().any(|c| c.is_control() && c != '\t') {
-        return None;
-    }
-    Some(text.to_string())
+    /// The program is a child of this process, so it may be signalled by
+    /// pid. False for a program that lives elsewhere ([`Self::from_parts`]),
+    /// whose pid means nothing here.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    own_child: bool,
 }
 
 /// Parse OSC 7 payload into a local path.
@@ -2431,6 +2198,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: false,
             handed_off: false,
+            own_child: true,
         })
     }
 
@@ -2449,6 +2217,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: false,
             handed_off: false,
+            own_child: false,
         })
     }
 
@@ -2470,6 +2239,7 @@ impl PtySession {
             reader: Some(reader),
             reaped: exited,
             handed_off: false,
+            own_child: true,
         })
     }
 
@@ -2656,11 +2426,64 @@ impl PtySession {
             self.reaped = true;
             return;
         }
+        #[cfg(unix)]
+        if self.own_child && self.hang_up_then_kill() {
+            self.reaped = true;
+            return;
+        }
+        #[cfg(unix)]
+        if !self.own_child {
+            let _ = self.child.kill();
+        }
+        #[cfg(not(unix))]
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.reaped = true;
     }
+
+    /// Hang up on the child, give it [`HANGUP_GRACE`] to exit, then kill it.
+    /// True when it exited within the grace and has been reaped. Only for a
+    /// program that is a child of this process.
+    ///
+    /// The PTY library's own kill checks only every 50 ms, so even a shell
+    /// that exits on the hangup held a shutdown for 50 ms. These checks start
+    /// a tenth of a millisecond apart and back off.
+    #[cfg(unix)]
+    fn hang_up_then_kill(&mut self) -> bool {
+        let Some(pid) = self
+            .child
+            .process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        else {
+            let _ = self.child.kill();
+            return false;
+        };
+        // SAFETY: plain signal sends. The child is not reaped yet, so the pid
+        // is still this process's child.
+        unsafe { libc::kill(pid, libc::SIGHUP) };
+        let deadline = std::time::Instant::now() + HANGUP_GRACE;
+        let mut pause = std::time::Duration::from_micros(100);
+        loop {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: as above; the child is still unreaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        false
+    }
 }
+
+/// How long a hung-up child may take to exit before it is killed: the grace
+/// the PTY library's kill gave it.
+#[cfg(all(unix, feature = "pty"))]
+const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Drop a PTY input writer without its end-of-file.
 ///
@@ -2841,6 +2664,8 @@ mod from_parts_tests {
         input: Vec<u8>,
         size: Option<PtySize>,
         kills: u32,
+        /// The pid the program reports; 4242 when unset.
+        pid: Option<u32>,
     }
 
     struct FakeMaster(Arc<Mutex<Shared>>);
@@ -2911,7 +2736,7 @@ mod from_parts_tests {
             Ok(ExitStatus::with_exit_code(1))
         }
         fn process_id(&self) -> Option<u32> {
-            Some(4242)
+            Some(self.0.lock().unwrap().pid.unwrap_or(4242))
         }
         #[cfg(windows)]
         fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
@@ -2948,6 +2773,30 @@ mod from_parts_tests {
         pty.resize(size).unwrap();
         assert_eq!(shared.lock().unwrap().size, Some(size));
         assert_eq!(pty.process_id(), Some(4242));
+    }
+
+    /// The pid of a program that lives elsewhere means nothing here and may be
+    /// any local process. Ending the session must go through the program's own
+    /// kill, never a signal to that pid.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_session_from_parts_never_signals_the_pid_it_reports() {
+        let mut bystander =
+            prismattyc_process::spawn(std::process::Command::new("sleep").arg("30"))
+                .expect("start a bystander");
+        let shared = Arc::new(Mutex::new(Shared {
+            pid: Some(bystander.id()),
+            ..Shared::default()
+        }));
+        drop(session(&shared));
+        let survived = bystander.try_wait().unwrap().is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(
+            survived,
+            "the session signalled the pid its program reported"
+        );
+        assert_eq!(shared.lock().unwrap().kills, 1);
     }
 
     #[test]
@@ -4904,6 +4753,100 @@ mod tests {
     }
 
     #[test]
+    fn osc_st_and_abort_preserve_following_text() {
+        let cases: [(&[u8], Option<&str>); 8] = [
+            (b"\x1b]2;title\x07z", Some("title")),
+            (b"\x1b]2;title\x1b\\z", Some("title")),
+            ("\x1b]2;Ü\x07z".as_bytes(), Some("Ü")),
+            (b"\x1b]2;title\x9cz", Some("title")),
+            (b"\x1b]2;discard\x18z", None),
+            (b"\x1b]2;discard\x1az", None),
+            (b"\x1b]2;discard\x1b[1mz", None),
+            (
+                b"\x1b]2;discard\x1b]2;replacement\x07z",
+                Some("replacement"),
+            ),
+        ];
+        for (bytes, title) in cases {
+            for split in 0..=bytes.len() {
+                let mut emulator = Emulator::new(20, 2, 0);
+                emulator.feed(&bytes[..split]);
+                emulator.feed(&bytes[split..]);
+                assert_eq!(
+                    emulator.take_pending_title().as_deref(),
+                    title,
+                    "{bytes:?} at {split}"
+                );
+                assert_eq!(row_text(&emulator, 0).trim_end(), "z");
+                assert!(emulator.export_state().is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn osc_handlers_accept_all_read_boundaries() {
+        type Verify = fn(&mut Emulator);
+        let cases: [(&[u8], Verify); 9] = [
+            (b"0;icon", |emulator| {
+                assert_eq!(emulator.take_pending_title().as_deref(), Some("icon"));
+            }),
+            (b"2;title", |emulator| {
+                assert_eq!(emulator.take_pending_title().as_deref(), Some("title"));
+            }),
+            (b"7;file:///tmp", |emulator| {
+                assert_eq!(emulator.cwd(), Some(Path::new("/tmp")));
+            }),
+            (b"8;;https://example.com/", |emulator| {
+                assert_eq!(
+                    emulator.screen().hyperlink_uri_at_view(0, 0, 0),
+                    Some("https://example.com/")
+                );
+            }),
+            (b"9;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17", |emulator| {
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    Some("1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17")
+                );
+            }),
+            (b"99;i=1;notice", |emulator| {
+                assert_eq!(emulator.take_pending_attention().as_deref(), Some("notice"));
+            }),
+            (b"777;notify;subject;body", |emulator| {
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    Some("subject: body")
+                );
+            }),
+            (b"7577;x;y", |emulator| {
+                assert_eq!(emulator.take_resume_reports(), [b"x;y".to_vec()]);
+            }),
+            (b"9876;unknown", |emulator| {
+                assert_eq!(emulator.take_pending_title(), None);
+                assert_eq!(emulator.take_pending_attention(), None);
+                assert!(emulator.take_resume_reports().is_empty());
+            }),
+        ];
+        for (payload, verify) in cases {
+            for terminator in [&b"\x07"[..], b"\x1b\\", b"\x9c"] {
+                let bytes = [b"\x1b]", payload, terminator, b"z"].concat();
+                let check = |chunks: &mut dyn Iterator<Item = &[u8]>| {
+                    let mut emulator = Emulator::new(20, 2, 0);
+                    for chunk in chunks {
+                        emulator.feed(chunk);
+                    }
+                    verify(&mut emulator);
+                    assert!(!emulator.take_pending_bell());
+                    assert_eq!(row_text(&emulator, 0).trim_end(), "z");
+                };
+                for split in 0..=bytes.len() {
+                    check(&mut [&bytes[..split], &bytes[split..]].into_iter());
+                }
+                check(&mut bytes.chunks(1));
+            }
+        }
+    }
+
+    #[test]
     fn feed_osc_attention_protocols_and_latest_wins() {
         let mut emulator = Emulator::new(40, 10, 100);
         let _ = emulator.feed(b"\x1b]9;permission needed\x07");
@@ -4956,6 +4899,105 @@ mod tests {
         let _ = emulator.feed(b"\x07");
         assert!(emulator.take_pending_attention().is_none());
         assert!(emulator.take_pending_bell());
+    }
+
+    /// Progress reports share OSC 9 with attention messages. None of them,
+    /// well formed or not, becomes attention or reaches the screen.
+    #[test]
+    fn osc9_progress_is_neither_attention_nor_painted() {
+        let bodies: [&[u8]; 14] = [
+            b"4;1;50",
+            b"4;0",
+            b"4;0;0",
+            b"4;2;10",
+            b"4;3",
+            b"4;4;75",
+            b"4",
+            b"4;",
+            b"4;1",
+            b"4;1;99999999999999999999",
+            b"4;-1;-5",
+            b"4;x;y;z",
+            b"4;\xff;\x01",
+            b"4;1;50;extra",
+        ];
+        for body in bodies {
+            for terminator in [&b"\x07"[..], b"\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                let mut bytes = b"a\x1b]9;".to_vec();
+                bytes.extend_from_slice(body);
+                bytes.extend_from_slice(terminator);
+                bytes.push(b'b');
+                emulator.feed(&bytes);
+                let case = String::from_utf8_lossy(&bytes).into_owned();
+                assert_eq!(emulator.take_pending_attention(), None, "{case:?}");
+                assert!(!emulator.take_pending_bell(), "{case:?}");
+                assert_eq!(row_text(&emulator, 0).trim_end(), "ab", "{case:?}");
+            }
+        }
+        let long = format!("\x1b]9;4;1;{}\x07", "9".repeat(MAX_ATTENTION_BYTES * 2));
+        let mut emulator = Emulator::new(20, 2, 10);
+        emulator.feed(long.as_bytes());
+        assert_eq!(emulator.take_pending_attention(), None);
+    }
+
+    /// Only a first field of exactly `4` is progress. A message that starts
+    /// with 4, or any other OSC 9 text, is still attention.
+    #[test]
+    fn osc9_messages_that_start_with_4_are_still_attention() {
+        for (body, message) in [
+            ("4 files changed", "4 files changed"),
+            ("42", "42"),
+            ("4x;1;50", "4x;1;50"),
+            (" 4;1;50", " 4;1;50"),
+            ("needs input", "needs input"),
+        ] {
+            for terminator in ["\x07", "\x1b\\"] {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(format!("\x1b]9;{body}{terminator}").as_bytes());
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    Some(message),
+                    "{body:?}"
+                );
+            }
+        }
+    }
+
+    /// The same holds when the sequence arrives over several reads.
+    #[test]
+    fn osc9_progress_and_messages_split_across_reads() {
+        let cases: [(&[u8], Option<&str>); 4] = [
+            (b"\x1b]9;4;1;50\x07", None),
+            (b"\x1b]9;4;3\x1b\\", None),
+            (b"\x1b]9;4 files changed\x1b\\", Some("4 files changed")),
+            (b"\x1b]9;needs input\x07", Some("needs input")),
+        ];
+        for (sequence, message) in cases {
+            for split in 1..sequence.len() {
+                let mut emulator = Emulator::new(20, 2, 10);
+                emulator.feed(&sequence[..split]);
+                emulator.feed(&sequence[split..]);
+                emulator.feed(b"z");
+                let case = String::from_utf8_lossy(sequence).into_owned();
+                assert_eq!(
+                    emulator.take_pending_attention().as_deref(),
+                    message,
+                    "{case:?} split at {split}"
+                );
+                assert_eq!(
+                    row_text(&emulator, 0).trim_end(),
+                    "z",
+                    "{case:?} split at {split}"
+                );
+            }
+            // One byte at a time.
+            let mut emulator = Emulator::new(20, 2, 10);
+            for byte in sequence {
+                emulator.feed(std::slice::from_ref(byte));
+            }
+            assert_eq!(emulator.take_pending_attention().as_deref(), message);
+        }
     }
 
     #[test]
@@ -5033,21 +5075,6 @@ mod tests {
                         assert!(reports.is_empty());
                     }
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn osc7577_discards_potentially_truncated_fields() {
-        for fields in [14, 15, 16, 20] {
-            let body = vec!["field"; fields].join(";");
-            let mut em = Emulator::new(10, 2, 0);
-            em.feed(format!("\x1b]7577;{body}\x07").as_bytes());
-            let reports = em.take_resume_reports();
-            if fields == 14 {
-                assert_eq!(reports, [body.as_bytes()]);
-            } else {
-                assert!(reports.is_empty(), "{fields} fields");
             }
         }
     }

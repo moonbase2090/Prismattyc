@@ -1,5 +1,5 @@
 schema_version = 1
-# Intro clip for PT-197. Not a catalog step. The voice script reads this.
+# Intro clip. Not a catalog step. The voice script reads this.
 # A step may set `spoken` to override the narration text (for example, to
 # voice "pmux" as "P Mucks"). The caption keeps the written spelling.
 intro = "Welcome to the Prismattyc walkthrough."

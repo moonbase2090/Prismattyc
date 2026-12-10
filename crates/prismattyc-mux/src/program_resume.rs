@@ -1522,6 +1522,19 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_owned_by_another_user_than_the_server_is_untrusted() {
+        assert_eq!(
+            pane_authority(
+                Some(10),
+                |root| (root == 10).then(|| vec![10, 11, 12]),
+                |_| Ok(Some(facts(501))),
+                Ok(facts(1000)),
+            ),
+            Err(OTHER_USER)
+        );
+    }
+
+    #[test]
     fn a_descendant_of_another_user_makes_the_pane_untrusted() {
         assert_eq!(authority_with(|p| p.uid = 0), Err(OTHER_USER));
     }

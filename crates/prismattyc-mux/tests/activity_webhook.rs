@@ -337,10 +337,17 @@ fn webhook_keeps_hook_failure_ahead_of_runtime_until_the_run_ends() {
         "waiting-2",
         ActivityKind::Waiting,
     );
+    // The new hook run posts its own status after the debounce. The runtime
+    // report must neither replace it nor follow it.
+    let started = String::from_utf8_lossy(&receive_request(&listener)).to_string();
+    assert!(
+        started.contains("\"state\":\"working\""),
+        "active hook status was overwritten: {started}"
+    );
     std::thread::sleep(Duration::from_millis(1_000));
     assert!(
         listener.accept().is_err(),
-        "active hook status was overwritten"
+        "runtime state followed the active hook status"
     );
     publish(
         27,

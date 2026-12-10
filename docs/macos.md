@@ -294,8 +294,29 @@ and prints p50, p95 and max per stage. The host prints one line per key when
 `frame_to_commit_us` splits further into `raster_us` and `present_us`;
 `present_us` is `write_us` (copy and premultiply the dirty tiles, build the
 images) plus `commit_us` (the Core Animation transaction). `total_us` ends when
-the commit returns. The panel scans the frame out after that, so it is a lower
-bound on key-to-photon time by up to one refresh.
+the commit returns. A second line, `key-visible`, follows it with
+`commit_to_visible_us` and `input_to_visible_us`: the host arms a display link
+at commit and stamps the target time of the first refresh after it. That is
+the earliest refresh that can show the frame, so the figure is a lower bound:
+a commit close to the refresh deadline can land one refresh later (8.3 ms at
+120 Hz). Panel scan-out adds a little after it. The display link needs macOS 14;
+on older systems the stamp is skipped and the `key-trace` line still prints.
+The summary prints how many samples had a `key-visible` line.
 
 The script measures the main display's refresh rate with a display link and
 prints it first. Treat 120 Hz numbers as valid only when it reports 120.
+
+## Frame pacing and republished tiles
+
+The tile presenter keeps a copy of what the layers show and republishes only
+the damaged tiles whose pixels changed. The pane border ring is repainted on
+every frame, so one typed character used to damage about twenty tiles; it now
+republishes one or two. `changed_tiles` in the key trace is the republished
+count and `dirty_tiles` is what the rasterizer damaged.
+
+On macOS the host paints at most once per refresh interval while output keeps
+arriving: 8.3 ms on a 120 Hz display, 16.7 ms on 60 Hz, read from the display
+the window is on. A frame that follows idle time, including an animation frame
+a moment earlier, paints at once, so a typed key never waits for a frame
+boundary. The throttle starts only when the last two paints were less than two
+intervals apart.

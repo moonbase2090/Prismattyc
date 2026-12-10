@@ -14,7 +14,10 @@ STAGES = (
     "write_us",
     "commit_us",
     "dirty_tiles",
+    "changed_tiles",
     "total_us",
+    "commit_to_visible_us",
+    "input_to_visible_us",
 )
 
 
@@ -23,6 +26,8 @@ def parse(lines):
     for line in lines:
         if "key-trace" in line:
             rows.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
+        elif "key-visible" in line and rows:
+            rows[-1].update({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
     return rows
 
 
@@ -50,6 +55,8 @@ def main(argv):
         print("no key-trace lines", file=sys.stderr)
         return 1
     print(f"samples {len(rows)}")
+    visible = sum("input_to_visible_us" in r for r in rows)
+    print(f"samples with a visible line {visible}")
     for stage, (p50, p95, high) in summarize(rows).items():
         print(f"{stage:20s} p50={p50:7d} p95={p95:7d} max={high:7d}")
     return 0

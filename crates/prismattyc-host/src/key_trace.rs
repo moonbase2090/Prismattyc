@@ -26,6 +26,7 @@ pub(crate) struct Parts {
     pub(crate) write_us: u64,
     pub(crate) commit_us: u64,
     pub(crate) dirty_tiles: usize,
+    pub(crate) changed_tiles: usize,
 }
 
 /// Stage durations in microseconds for one finished keystroke.
@@ -63,6 +64,7 @@ fn enabled() -> bool {
 }
 
 thread_local! {
+    static AWAITING_VISIBLE: Cell<Option<(Instant, Instant)>> = const { Cell::new(None) };
     static OUTSTANDING: Cell<Stamps> = const { Cell::new(Stamps { input: None, written: None, echoed: None, frame: None }) };
 }
 
@@ -119,16 +121,29 @@ pub(crate) fn frame_started() {
     }
 }
 
+/// The first screen refresh after the committed frame. Prints the visible line.
+#[cfg(target_os = "macos")]
+pub(crate) fn visible(at: Instant) {
+    if let Some((input, committed)) = AWAITING_VISIBLE.with(Cell::take) {
+        eprintln!(
+            "prismattyc-host: key-visible commit_to_visible_us={} input_to_visible_us={}",
+            us(committed, at),
+            us(input, at)
+        );
+    }
+}
+
 /// The frame was committed to the window. Prints the line and resets.
-pub(crate) fn committed(parts: Parts) {
+/// Returns true when a traced key now waits for its visible refresh.
+pub(crate) fn committed(parts: Parts) -> bool {
     if !enabled() {
-        return;
+        return false;
     }
     let done = Instant::now();
     let stamps = OUTSTANDING.with(Cell::take);
     if let Some(stages) = stamps.stages(done) {
         eprintln!(
-            "prismattyc-host: key-trace input_to_write_us={} write_to_echo_us={} echo_to_frame_us={} frame_to_commit_us={} raster_us={} present_us={} write_us={} commit_us={} dirty_tiles={} total_us={}",
+            "prismattyc-host: key-trace input_to_write_us={} write_to_echo_us={} echo_to_frame_us={} frame_to_commit_us={} raster_us={} present_us={} write_us={} commit_us={} dirty_tiles={} changed_tiles={} total_us={}",
             stages.input_to_write_us,
             stages.write_to_echo_us,
             stages.echo_to_frame_us,
@@ -138,9 +153,13 @@ pub(crate) fn committed(parts: Parts) {
             parts.write_us,
             parts.commit_us,
             parts.dirty_tiles,
+            parts.changed_tiles,
             stages.total_us
         );
+        AWAITING_VISIBLE.with(|cell| cell.set(stamps.input.map(|input| (input, done))));
+        return true;
     }
+    false
 }
 
 /// Wait that a 60 Hz and a 120 Hz frame add on average, for the report.
@@ -174,5 +193,16 @@ mod tests {
             ..stamps
         };
         assert_eq!(partial.stages(at(9_000)), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visible_prints_once_and_only_after_a_commit_armed_it() {
+        let now = Instant::now();
+        visible(now);
+        assert_eq!(AWAITING_VISIBLE.with(Cell::get), None);
+        AWAITING_VISIBLE.with(|cell| cell.set(Some((now, now))));
+        visible(now + Duration::from_micros(4_000));
+        assert_eq!(AWAITING_VISIBLE.with(Cell::get), None);
     }
 }

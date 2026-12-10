@@ -241,7 +241,7 @@ impl MacPresent {
         if self.iosurface_requested {
             return self.present_iosurface(damage, measure, scale);
         }
-        self.present_tiles(damage, measure)
+        self.present_tiles(damage)
     }
 
     fn present_iosurface(
@@ -259,7 +259,7 @@ impl MacPresent {
                 }
                 Err(error) => {
                     self.fallback_to_tiles(&error);
-                    return self.present_tiles(FrameDamage::Full, measure);
+                    return self.present_tiles(FrameDamage::Full);
                 }
             }
         } else if let Err(error) = self
@@ -270,7 +270,7 @@ impl MacPresent {
             .map(|changed| reallocated = changed)
         {
             self.fallback_to_tiles(&error);
-            return self.present_tiles(FrameDamage::Full, measure);
+            return self.present_tiles(FrameDamage::Full);
         }
 
         let damage = if reallocated || self.rebuild_layers {
@@ -315,18 +315,31 @@ impl MacPresent {
         self.rebuild_layers = true;
     }
 
-    fn present_tiles(
-        &mut self,
-        damage: FrameDamage,
-        measure_changed_tiles: bool,
-    ) -> Result<PresentTiming> {
+    fn present_tiles(&mut self, damage: FrameDamage) -> Result<PresentTiming> {
         let damage = if self.rebuild_layers {
             FrameDamage::Full
         } else {
             damage
         };
-        let dirty = damaged_tiles(&self.tile_rects, &damage);
-        let dirty_tiles = dirty.len();
+        let full = matches!(damage, FrameDamage::Full);
+        let damaged = damaged_tiles(&self.tile_rects, &damage);
+        let dirty_tiles = damaged.len();
+        // Damage names the rectangles the rasterizer touched. Repainting a
+        // border ring or a cursor writes the same pixels again, so a tile
+        // whose pixels equal what the layer already shows is not republished.
+        // New layers hold nothing yet, so a rebuild publishes every tile.
+        let dirty = match self.previous_pixels.as_ref() {
+            Some(previous) if !self.rebuild_layers && previous.len() == self.pixels.len() => {
+                changed_tiles_of(
+                    &damaged,
+                    &self.tile_rects,
+                    &self.pixels,
+                    previous,
+                    self.width,
+                )
+            }
+            _ => damaged,
+        };
         let write_bytes = dirty
             .iter()
             .map(|&index| {
@@ -337,21 +350,7 @@ impl MacPresent {
             })
             .fold(0usize, usize::saturating_add);
         let write_started = Instant::now();
-        let changed_tiles = if measure_changed_tiles {
-            self.previous_pixels
-                .as_ref()
-                .filter(|previous| previous.len() == self.pixels.len())
-                .map(|previous| {
-                    dirty
-                        .iter()
-                        .filter(|&&index| {
-                            tile_differs(&self.pixels, previous, self.width, self.tile_rects[index])
-                        })
-                        .count()
-                })
-        } else {
-            None
-        };
+        let changed_tiles = Some(dirty.len());
         // Prepare every replacement before changing the layer tree. Images own
         // immutable data, so reuse of scratch never races the compositor.
         let mut images = Vec::with_capacity(dirty.len());
@@ -411,7 +410,7 @@ impl MacPresent {
         }
         CATransaction::commit();
         let commit_us = elapsed_us(commit_started);
-        self.update_previous_pixels(&dirty, measure_changed_tiles);
+        self.update_previous_pixels(&dirty, full);
         self.scale = scale;
         self.rebuild_layers = false;
         self.retained = true;
@@ -426,17 +425,15 @@ impl MacPresent {
         })
     }
 
-    fn update_previous_pixels(&mut self, dirty: &[usize], measure_changed_tiles: bool) {
-        if !measure_changed_tiles {
-            self.previous_pixels = None;
-            return;
-        }
+    /// Keep a copy of what the layers show. It is only trustworthy once a
+    /// full frame has published every tile.
+    fn update_previous_pixels(&mut self, dirty: &[usize], full: bool) {
         if self
             .previous_pixels
             .as_ref()
             .is_none_or(|previous| previous.len() != self.pixels.len())
         {
-            self.previous_pixels = Some(self.pixels.clone());
+            self.previous_pixels = full.then(|| self.pixels.clone());
             return;
         }
         let width = self.width;
@@ -499,6 +496,21 @@ fn alpha_image(
     .context("create alpha-capable Core Graphics image")
 }
 
+/// The damaged tiles whose pixels differ from the last published frame.
+fn changed_tiles_of(
+    damaged: &[usize],
+    tile_rects: &[PixelRect],
+    current: &[u32],
+    previous: &[u32],
+    width: usize,
+) -> Vec<usize> {
+    damaged
+        .iter()
+        .copied()
+        .filter(|&index| tile_differs(current, previous, width, tile_rects[index]))
+        .collect()
+}
+
 fn tile_differs(current: &[u32], previous: &[u32], width: usize, tile: PixelRect) -> bool {
     (tile.y..tile.y + tile.height).any(|y| {
         let row = y * width + tile.x..y * width + tile.x + tile.width;
@@ -533,6 +545,28 @@ mod tests {
         let mut changed_outside = previous;
         changed_outside[0] = 6;
         assert!(!tile_differs(&changed_outside, &previous, 3, tile));
+    }
+
+    #[test]
+    fn a_damaged_tile_with_the_same_pixels_is_not_republished() {
+        let tile = |x| PixelRect {
+            x,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        let tiles = [tile(0), tile(2), tile(4)];
+        let previous = [1, 2, 3, 4, 5, 6];
+        let mut current = previous;
+        current[3] = 9;
+        assert_eq!(
+            changed_tiles_of(&[0, 1, 2], &tiles, &current, &previous, 6),
+            [1]
+        );
+        assert_eq!(
+            changed_tiles_of(&[0, 2], &tiles, &current, &previous, 6),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]

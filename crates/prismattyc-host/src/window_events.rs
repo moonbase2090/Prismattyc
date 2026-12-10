@@ -39,7 +39,15 @@ impl App {
             host.arm_pace_callback = false;
             let dirty = host.dirty;
             let skip = pacing && !dirty;
-            if !skip {
+            let deferred = if cfg!(target_os = "macos") && dirty && !skip {
+                pace_deferral(host, Instant::now())
+            } else {
+                None
+            };
+            if let Some(due) = deferred {
+                wake_no_later_than(event_loop, due);
+            } else if !skip {
+                host.frame_pacer.painted(Instant::now());
                 if let Err(e) = Self::paint(host) {
                     eprintln!("prismattyc-host: paint error: {e:#}");
                 } else if dirty && host.a11y.is_some() {

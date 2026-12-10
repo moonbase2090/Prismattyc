@@ -94,6 +94,8 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         window_alpha,
         chrome_alpha,
         alpha_visual,
+        #[cfg(feature = "gpu")]
+        capture_gpu_panes,
         #[cfg(target_os = "macos")]
         window_blur_active,
         // output: what the last frame recorded: hit boxes, caches, counters
@@ -101,6 +103,10 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         render_timer: _,
         render_timer_log_every_frame: _,
         render_frame: _,
+        #[cfg(feature = "gpu")]
+            gpu_chrome_retained: _,
+        #[cfg(feature = "gpu")]
+            gpu_panes: _,
         render_window: _,
         render_osd: _,
         pane_damage: _,
@@ -130,6 +136,7 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         sidebar_icons: _,
         server_card_buttons: _,
         palette_layout: _,
+        palette_thumb_drag: _,
         dump_present: _,
         dump_present_seq: _,
         last_pulse_step: _,
@@ -161,6 +168,7 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         pane_bells: _,
         bell_flash: _,
         pointer_px: _,
+        touch_tap: _,
         hover_target: _,
         hyperlink_hover: _,
         hover_blend: _,
@@ -210,6 +218,8 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
         #[cfg(target_os = "macos")]
             _clipboard_responder: _,
         present: _,
+        #[cfg(feature = "gpu")]
+            cpu_use_iosurface: _,
         font_loader: _,
         pending_session_focus: _,
         sidebar_drag_at: _,
@@ -339,6 +349,8 @@ pub(super) fn fingerprint(host: &HostState) -> u64 {
 
     // Surface alpha, blur and the background image.
     fp.word((*window_alpha, *chrome_alpha, *alpha_visual));
+    #[cfg(feature = "gpu")]
+    fp.word(*capture_gpu_panes);
     fp.word((
         background_opacity.to_bits(),
         background_blur_px,

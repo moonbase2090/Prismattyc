@@ -2,7 +2,7 @@
 
 Read this index before selecting proof. Each feature file names the user entry points, prerequisites, observable results, and limitations. This map covers six feature groups; it is not a claim that every application action has a recipe.
 
-- [Sessions and mail](sessions-mail.md): real shell output, mailbox claim/commit, live process preservation, and `pmux dir list` directory listings.
+- [Sessions and mail](sessions-mail.md): real shell output, pane inspection, lifecycle events and `pmux wait`, mailbox claim/commit, live process preservation, and `pmux dir list` directory listings.
 - [Saved spaces](spaces.md): create, save, open, rename, and delete saved definitions while sessions remain alive.
 - [Desktop UI](desktop.md): native rail deletion, session naming, restart rendering, settings and plug-in management, complete updates with session restoration, and macOS Dock restoration.
 - [Native terminal sessions](native.md): direct local activation, grid and uploaded images, source recovery, retained endpoints, image budgets and animation.

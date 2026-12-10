@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-core"
-version = "0.3.90"
+version = "0.3.93"
 dependencies = [
  "prismattyc-process",
  "serde",
@@ -271,12 +271,13 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-emulator"
-version = "0.3.90"
+version = "0.3.93"
 dependencies = [
  "anyhow",
  "base64",
  "flate2",
  "libc",
+ "log",
  "memchr",
  "nix",
  "png",
@@ -289,14 +290,14 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-process"
-version = "0.3.90"
+version = "0.3.93"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "prismattyc-protocol"
-version = "0.3.90"
+version = "0.3.93"
 
 [[package]]
 name = "proc-macro2"

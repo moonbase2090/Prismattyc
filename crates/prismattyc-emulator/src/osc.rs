@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MIT
+use prismattyc_core::MAX_HYPERLINK_URI_BYTES;
+
+use super::{parse_osc7_location, ScreenPerformer};
+
+pub(super) const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_ATTENTION_BYTES: usize = 512;
+const MAX_TITLE_BYTES: usize = 1024;
+/// Largest whole OSC 7577 report, including introducer and terminator.
+pub const MAX_RESUME_REPORT_BYTES: usize = 2048;
+const MAX_PENDING_RESUME_REPORTS: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(super) enum Terminator {
+    Bell,
+    EscapeSt,
+    C1St,
+}
+
+impl Terminator {
+    fn len(self) -> usize {
+        match self {
+            Self::Bell | Self::C1St => 1,
+            Self::EscapeSt => 2,
+        }
+    }
+}
+
+pub(super) trait Perform: vte::Perform {
+    fn osc(&mut self, payload: &[u8], terminator: Terminator);
+}
+
+impl Perform for ScreenPerformer<'_> {
+    fn osc(&mut self, payload: &[u8], terminator: Terminator) {
+        let mut fields = payload.splitn(2, |byte| *byte == b';');
+        let number = fields.next().unwrap_or_default();
+        let body_field = fields.next();
+        let body = body_field.unwrap_or_default();
+        match number {
+            b"0" | b"2" => self.osc_title(body),
+            b"7" => self.osc7(body),
+            // A shell prompt starts: whatever command was running has ended.
+            b"133" if body.split(|byte| *byte == b';').next() == Some(b"A") => {
+                self.program_status.end_command();
+            }
+            b"8" => self.osc8(body),
+            b"9" => self.osc9(body),
+            b"99" => self.osc99(body),
+            b"777" => self.osc777(body),
+            b"7577" => {
+                if let Some(body) = body_field {
+                    self.osc7577(body, terminator);
+                }
+            }
+            _ => log::debug!("ignoring unknown OSC {}", escaped_preview(number)),
+        }
+    }
+}
+
+impl ScreenPerformer<'_> {
+    fn osc_title(&mut self, body: &[u8]) {
+        if let Some(title) = limited_utf8(body, MAX_TITLE_BYTES) {
+            if !title.chars().any(|c| c.is_control() && c != '\t') {
+                *self.pending_title = Some(title.to_owned());
+            }
+        }
+    }
+
+    fn osc7(&mut self, body: &[u8]) {
+        let uri = body.split(|byte| *byte == b';').next().unwrap_or_default();
+        if let Some((host, path)) = parse_osc7_location(uri) {
+            *self.cwd = Some(path);
+            *self.cwd_host = host;
+        }
+    }
+
+    fn osc8(&mut self, body: &[u8]) {
+        let mut fields = body.splitn(2, |byte| *byte == b';');
+        let params = fields.next().unwrap_or_default();
+        let uri = fields.next().unwrap_or_default();
+        match limited_utf8(uri, MAX_HYPERLINK_URI_BYTES) {
+            Some(uri) if !uri.is_empty() => {
+                let id = params
+                    .split(|byte| *byte == b':')
+                    .find_map(|param| param.strip_prefix(b"id="))
+                    .and_then(|id| std::str::from_utf8(id).ok())
+                    .filter(|id| !id.is_empty());
+                self.screen.set_hyperlink(id, uri);
+            }
+            _ => self.screen.clear_hyperlink(),
+        }
+    }
+
+    fn osc9(&mut self, body: &[u8]) {
+        // ConEmu progress reports have a first field of exactly 4.
+        if body == b"4" || body.starts_with(b"4;") {
+            return;
+        }
+        if let Some(message) = validated_attention(body) {
+            *self.pending_attention = Some(message);
+        }
+    }
+
+    fn osc99(&mut self, body: &[u8]) {
+        let mut fields = body.rsplitn(2, |byte| *byte == b';');
+        let message = fields.next().unwrap_or_default();
+        let Some(metadata) = fields.next() else {
+            return;
+        };
+        if !metadata
+            .split(|byte| *byte == b';')
+            .any(|field| field == b"m=1")
+        {
+            if let Some(message) = validated_attention(message) {
+                *self.pending_attention = Some(message);
+            }
+        }
+    }
+
+    fn osc777(&mut self, body: &[u8]) {
+        let Some(notification) = body.strip_prefix(b"notify;") else {
+            return;
+        };
+        let mut fields = notification.splitn(2, |byte| *byte == b';');
+        let Some(title) = fields.next().and_then(validated_attention) else {
+            return;
+        };
+        let Some(message) = fields.next().and_then(validated_attention) else {
+            return;
+        };
+        if title.len() + 2 + message.len() <= MAX_ATTENTION_BYTES {
+            *self.pending_attention = Some(format!("{title}: {message}"));
+        }
+    }
+
+    fn osc7577(&mut self, body: &[u8], terminator: Terminator) {
+        if body.len() + b"\x1b]7577;".len() + terminator.len() > MAX_RESUME_REPORT_BYTES {
+            return;
+        }
+        // The mux verifies the exact report bytes, including any semicolons.
+        if self.pending_resume_reports.len() >= MAX_PENDING_RESUME_REPORTS {
+            self.pending_resume_reports.remove(0);
+        }
+        self.pending_resume_reports.push(body.to_vec());
+    }
+}
+
+fn limited_utf8(bytes: &[u8], limit: usize) -> Option<&str> {
+    if bytes.len() > limit {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+pub(super) fn validated_attention(bytes: &[u8]) -> Option<String> {
+    let text = limited_utf8(bytes, MAX_ATTENTION_BYTES)?;
+    (!text.chars().any(char::is_control)).then(|| text.to_owned())
+}
+
+fn escaped_preview(bytes: &[u8]) -> String {
+    const PREVIEW_BYTES: usize = 24;
+    let mut preview = bytes[..bytes.len().min(PREVIEW_BYTES)]
+        .escape_ascii()
+        .to_string();
+    if bytes.len() > PREVIEW_BYTES {
+        preview.push_str("...");
+    }
+    preview
+}

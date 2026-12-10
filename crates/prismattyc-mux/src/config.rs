@@ -31,9 +31,9 @@ pub struct MuxSection {
     /// When true (default), `pmux new` attaches in a TTY after create.
     /// Set false to keep the old create-and-print behavior.
     pub attach_on_new: Option<bool>,
-    /// Which saved pane commands `pmux space open` re-runs (PT-93).
+    /// Which saved pane commands `pmux space open` re-runs.
     pub space_open_runs_commands: Option<SpaceOpenRunsCommands>,
-    /// Who sets pane size when a TTY attach and the host share a window (PT-200).
+    /// Who sets pane size when a TTY attach and the host share a window.
     pub remote_size: Option<RemoteSizePolicy>,
     /// Pane program. Empty uses the platform default.
     pub shell: Option<String>,
@@ -204,7 +204,7 @@ pub fn mux_unknown_key_warnings(raw: &str) -> Result<Vec<String>> {
 ///
 /// A CLI `--instance` names the socket by itself: it drops the `PMUX_SOCKET`
 /// / `[mux] socket` override, which every pmux pane exports for its own
-/// server (PT-61). Only an explicit `--socket` still wins over it.
+/// server. Only an explicit `--socket` still wins over it.
 pub fn resolve_mux_target(
     cli_instance: Option<String>,
     cli_socket: Option<PathBuf>,
@@ -303,7 +303,7 @@ fn parse_bool_env(key: &str, raw: &str) -> Result<bool> {
     }
 }
 
-/// One `[mux]` key for the shared config template (PT-84).
+/// One `[mux]` key for the shared config template.
 #[derive(Debug, Clone, Copy)]
 pub struct MuxKeySpec {
     pub name: &'static str,

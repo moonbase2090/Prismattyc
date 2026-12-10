@@ -3,15 +3,12 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use prismattyc_mux::{
-    ControlRequest, ControlResponse, ControlResponseBody, ControlResponseData, PROTOCOL_VERSION,
-};
+use prismattyc_mux::{space_team::TeamClient, ControlRequest, PROTOCOL_VERSION};
 
 mod support;
 use support::clear_command_env;
@@ -227,24 +224,15 @@ fn start_pane(server: &Server) {
 fn pane_record(
     socket: &Path,
 ) -> anyhow::Result<Option<prismattyc_mux::program_resume::ResumeRecord>> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let request = ControlRequest::Snapshot {
+    let mut client = TeamClient::connect(socket)?;
+    client.call(|request_id, client_id| ControlRequest::AcquireLease {
         version: PROTOCOL_VERSION,
-        request_id: 1,
-    };
-    serde_json::to_writer(&mut stream, &request)?;
-    stream.write_all(b"\n")?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    let response: ControlResponse = serde_json::from_str(&line)?;
-    let ControlResponseBody::Ok {
-        response: ControlResponseData::Snapshot { snapshot },
-    } = response.body
-    else {
-        anyhow::bail!("expected pane snapshot");
-    };
-    let pane = snapshot
+        request_id,
+        client_id,
+        pane_id: 2,
+    })?;
+    let pane = client
+        .snapshot()?
         .sessions
         .into_iter()
         .flat_map(|s| s.windows)

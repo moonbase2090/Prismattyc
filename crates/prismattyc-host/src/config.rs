@@ -30,15 +30,15 @@ pub const BACKGROUND_OPACITY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
 pub const DEFAULT_BACKGROUND_BLUR_PX: u32 = 0;
 pub const BACKGROUND_BLUR_PX_RANGE: std::ops::RangeInclusive<u32> = 0..=64;
 pub const DEFAULT_PANE_OPACITY: f32 = 1.0;
-/// Fully opaque window. Below 1.0 the window ground carries alpha (PT-87).
+/// Fully opaque window. Below 1.0 the window ground carries alpha.
 pub const DEFAULT_WINDOW_OPACITY: f32 = 1.0;
 pub const DEFAULT_WINDOW_BLUR: bool = false;
 /// Immediate chrome-hover blend. Dark themes brighten; light themes darken.
 pub const DEFAULT_HOVER_BLEND: f32 = 0.10;
 pub const HOVER_BLEND_RANGE: std::ops::RangeInclusive<f32> = 0.0..=0.3;
-/// Spaces rail edge (PT-91).
+/// Spaces rail edge.
 pub const DEFAULT_SPACE_RAIL: &str = "bottom";
-/// Widest spaces-rail chip in cells; chips fit their labels (PT-123).
+/// Widest spaces-rail chip in cells; chips fit their labels.
 /// `0` means the built-in cap of 28.
 pub const DEFAULT_SPACE_RAIL_CHIP_COLS: usize = 0;
 pub const SPACE_RAIL_CHIP_COLS_RANGE: std::ops::RangeInclusive<usize> = 6..=40;
@@ -123,8 +123,8 @@ pub enum BarColor {
     Plum,
 }
 
-/// Multi-pane title row (PT-190). `focused` shows the focused pane's OSC
-/// title; `hover` keeps the PT-148 handle-hover preview only.
+/// Multi-pane title row. `focused` shows the focused pane's OSC
+/// title; `hover` keeps the preview shown while hovering a pane handle only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[derive(schemars::JsonSchema, serde::Serialize)]
@@ -199,6 +199,16 @@ macro_rules! config_choice {
         }
     };
 }
+/// How terminal panes are drawn. Absent means `cpu`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+pub enum RendererMode {
+    Gpu,
+    #[default]
+    Cpu,
+}
+
 config_choice!(FocusBorderAnimation { None => "none", LightCycle => "light-cycle" });
 config_choice!(SessionNaming { Ask => "ask", Auto => "auto", Blank => "blank" });
 config_choice!(SpaceStartup { Ask => "ask", Restore => "restore", Fresh => "fresh" });
@@ -209,7 +219,8 @@ config_choice!(SpaceStartup { Ask => "ask", Restore => "restore", Fresh => "fres
 pub struct ConfigFile {
     /// Tab strip visibility: `auto`, `always`, or `multi` (default `auto`).
     pub tab_strip: Option<TabStripMode>,
-    /// Enable the complete settings editor. Off by default during rollout.
+    /// Open Full Settings from Spaces settings. On by default; set false for
+    /// the compact menu.
     pub settings_panel: Option<bool>,
     /// Open links with a plain click (default) or require Cmd/Ctrl-click.
     pub link_click: Option<crate::link_click::Mode>,
@@ -241,6 +252,8 @@ pub struct ConfigFile {
     pub render_timer: Option<RenderTimer>,
     /// macOS present path: `tiles` (default) or `iosurface`. Startup only.
     pub macos_present: Option<String>,
+    /// Pane renderer. Opaque windows may opt into GPU drawing at startup.
+    pub renderer: Option<RendererMode>,
     /// Maximum PTY parsing time per event-loop pump in milliseconds. Default 8; hot-reloaded.
     pub pty_drain_budget_ms: Option<u64>,
     /// Log every rendered frame when `render_timer` includes `log`. Default false.
@@ -349,7 +362,7 @@ pub struct ConfigFile {
     /// Bell toast linger in milliseconds (500–60000). Default 10000.
     pub bell_toaster_ms: Option<u64>,
     /// Show "Moving tab NAME → …" while a tab chip or pane handle is being
-    /// dragged (PT-79). Default true.
+    /// dragged. Default true.
     pub drag_toaster: Option<bool>,
     /// Status toasts: `all` (default), `errors`, or `off` (#171). Hot-reloaded.
     pub toasts: Option<ToastLevel>,
@@ -424,7 +437,7 @@ pub struct ConfigFile {
     /// `[spaces]` arrangement autosave. See [`ConfigFile::space_autosave_enabled`].
     #[serde(default)]
     pub spaces: SpacesSection,
-    /// `[theme_overrides]` (PT-207). Recolours keys of the named theme;
+    /// `[theme_overrides]`. Recolours keys of the named theme;
     /// applied by [`load`] so hot reload and the picker both keep them.
     #[serde(default)]
     pub theme_overrides: Option<crate::theme::ThemeOverrides>,
@@ -437,7 +450,7 @@ pub struct ConfigFile {
     pub(crate) unknown_warnings: Vec<String>,
 }
 
-/// Host accessibility switches (PT-173 / PT-175).
+/// Host accessibility switches.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(schemars::JsonSchema, serde::Serialize)]
@@ -1876,7 +1889,7 @@ future_remote = { values = [3, 4] }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// PT-207: `[theme_overrides]` recolours the named theme and rejects
+    /// `[theme_overrides]` recolours the named theme and rejects
     /// bad values the way a bad theme file does.
     #[test]
     fn theme_overrides_recolour_and_validate() {

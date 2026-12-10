@@ -55,7 +55,7 @@ pub struct SavedWindow {
 }
 
 /// Layout tree node. Leaves carry cwd and optional spawn program (not re-run).
-/// Space files also store the live foreground `command` (PT-93).
+/// Space files also store the live foreground `command`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedNode {
@@ -67,10 +67,14 @@ pub enum SavedNode {
         /// at save time. `space open` may re-run it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
-        /// Pane title set with `pmux rename-pane` (PT-128). Absent when the
+        /// Pane title set with `pmux rename-pane`. Absent when the
         /// pane had no title at save time; `space open` restores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// Pane label set with `pmux label`. Applying a layout refuses a label
+        /// that another pane of the session already has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     Split {
         axis: AxisWire,
@@ -105,7 +109,7 @@ pub struct LayoutListEntry {
     pub panes: usize,
 }
 
-/// Named collection of sessions (PT-56). Not the runtime Space from PT-54.
+/// Named collection of sessions. Not the runtime Space.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedSpace {
     pub version: u32,
@@ -118,14 +122,14 @@ pub struct SavedSpace {
     pub saved_at_unix: u64,
     pub sessions: Vec<SavedSpaceSession>,
     /// Host tab arrangement: which sessions share a tab as panes, in tab
-    /// and pane order (PT-60). Empty means one tab per session.
+    /// and pane order. Empty means one tab per session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tabs: Vec<SavedSpaceTab>,
-    /// Index into `tabs`. Missing or 0 means the first tab (PT-66).
+    /// Index into `tabs`. Missing or 0 means the first tab.
     #[serde(default, skip_serializing_if = "crate::attach_tabs::is_zero")]
     pub active_tab: usize,
     /// Session name of the focused host pane. Missing means the first
-    /// session of the active tab (PT-66).
+    /// session of the active tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_session: Option<String>,
 }
@@ -183,6 +187,7 @@ pub fn stub_space_session(name: impl Into<String>) -> SavedSpaceSession {
                 program: None,
                 command: None,
                 title: None,
+                label: None,
             },
         }],
     }
@@ -288,9 +293,9 @@ pub struct SpaceListEntry {
 /// How to pick a leaf cwd when snapshotting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CwdSource {
-    /// `PaneSnapshot.spawn.cwd` (PT-49 layout files).
+    /// `PaneSnapshot.spawn.cwd` (layout files).
     Spawn,
-    /// Live `/proc/<pid>/cwd` when readable, else spawn cwd (PT-56 space files).
+    /// Live `/proc/<pid>/cwd` when readable, else spawn cwd (space files).
     Live,
 }
 
@@ -327,6 +332,23 @@ impl SavedNode {
         let mut out = Vec::new();
         self.collect_leaf_titles(&mut out);
         out
+    }
+
+    /// Pane labels per leaf in apply order (same walk as [`Self::leaf_titles`]).
+    pub fn leaf_labels(&self) -> Vec<Option<&str>> {
+        let mut out = Vec::new();
+        self.collect_leaf_labels(&mut out);
+        out
+    }
+
+    fn collect_leaf_labels<'a>(&'a self, out: &mut Vec<Option<&'a str>>) {
+        match self {
+            Self::Leaf { label, .. } => out.push(label.as_deref()),
+            Self::Split { first, second, .. } => {
+                first.collect_leaf_labels(out);
+                second.collect_leaf_labels(out);
+            }
+        }
     }
 
     fn collect_leaf_titles<'a>(&'a self, out: &mut Vec<Option<&'a str>>) {
@@ -425,10 +447,12 @@ struct LeafMeta {
     program: Option<String>,
     command: Option<String>,
     title: Option<String>,
+    label: Option<String>,
 }
 
 fn leaf_meta(pane: &PaneSnapshot, cwd_source: CwdSource) -> LeafMeta {
     LeafMeta {
+        label: pane.label.clone(),
         title: Some(pane.title.clone()).filter(|title| !title.is_empty()),
         cwd: pane_cwd(pane, cwd_source),
         program: pane
@@ -477,6 +501,7 @@ fn convert_layout(layout: &LayoutSnapshot, meta_by_pane: &HashMap<u64, LeafMeta>
                 program: meta.program,
                 command: meta.command,
                 title: meta.title,
+                label: meta.label,
             }
         }
         LayoutSnapshot::Split {
@@ -1188,6 +1213,7 @@ mod tests {
             id,
             title: format!("p{id}"),
             title_pinned: false,
+            label: None,
             controller_id: None,
             geometry: PaneGeometry {
                 pane_id: id,
@@ -1320,12 +1346,14 @@ mod tests {
             axis: AxisWire::Horizontal,
             ratio: 1.0,
             first: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
                 title: None,
             }),
             second: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
@@ -1339,12 +1367,14 @@ mod tests {
             axis: AxisWire::Horizontal,
             ratio: 0.0,
             first: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
                 title: None,
             }),
             second: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
@@ -1357,12 +1387,14 @@ mod tests {
             axis: AxisWire::Horizontal,
             ratio: f64::NAN,
             first: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
                 title: None,
             }),
             second: Box::new(SavedNode::Leaf {
+                label: None,
                 cwd: None,
                 program: None,
                 command: None,
@@ -1437,6 +1469,7 @@ mod tests {
                 program,
                 command,
                 title: _,
+                label: _,
             } => {
                 assert_eq!(cwd.as_deref(), Some(Path::new("/a")));
                 assert_eq!(program, None);
@@ -1457,6 +1490,7 @@ mod tests {
                         program,
                         command,
                         title: _,
+                        label: _,
                     } => {
                         assert_eq!(cwd.as_deref(), Some(Path::new("/a")));
                         assert_eq!(program.as_deref(), Some("/bin/sh"));
@@ -1998,6 +2032,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     root: SavedNode::Leaf {
+                        label: None,
                         cwd: None,
                         program: None,
                         command: None,

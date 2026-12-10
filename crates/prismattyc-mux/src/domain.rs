@@ -38,6 +38,13 @@ pub enum DomainError {
         holder: Option<ClientId>,
     },
     Geometry(crate::geometry::GeometryError),
+    /// A pane label broke the label rules (see [`validate_label`]).
+    InvalidLabel,
+    /// Another pane of the same session already has this label.
+    LabelTaken {
+        label: String,
+        holder: PaneId,
+    },
     /// Another live session already holds this agent_id.
     AgentIdInUse {
         agent_id: String,
@@ -71,6 +78,17 @@ impl std::fmt::Display for DomainError {
                 None => write!(f, "not controller (lease free)"),
             },
             Self::Geometry(e) => write!(f, "geometry: {e}"),
+            Self::InvalidLabel => write!(
+                f,
+                "label must be 1..=32 of A-Z a-z 0-9 . _ -, start with a letter or digit, and contain a non-digit"
+            ),
+            Self::LabelTaken { label, holder } => {
+                write!(
+                    f,
+                    "label {label:?} is already used by pane {} in this session",
+                    holder.get()
+                )
+            }
             Self::AgentIdInUse { agent_id } => {
                 write!(f, "agent_id {agent_id:?} already bound to a session")
             }
@@ -91,9 +109,12 @@ impl std::error::Error for DomainError {}
 pub struct Pane {
     pub id: PaneId,
     pub title: String,
-    /// `pmux rename-pane` pin (PT-230). While true, child OSC 0/2 does not
+    /// `pmux rename-pane` pin. While true, child OSC 0/2 does not
     /// change `title` (tmux `allow-rename off`). An empty rename clears it.
     pub title_pinned: bool,
+    /// Address for scripts, unique per session ignoring case. Independent of
+    /// `title`; set with `pmux label`, moves with the pane, ends with it.
+    pub label: Option<String>,
     /// Writable controller lease (PRD §2.8.4 — at most one per pane).
     pub controller: Option<ClientId>,
 }
@@ -207,6 +228,25 @@ fn validated_window_title(title: &str) -> Result<String, DomainError> {
     Ok(title.to_string())
 }
 
+/// Longest pane label, in bytes.
+pub const LABEL_MAX: usize = 32;
+
+/// The label rules: 1..=32 of `[A-Za-z0-9._-]`, starting with a letter or
+/// digit, with at least one non-digit (so a label never reads as a pane id).
+/// No `:`, which separates a session from a label in a pane address.
+pub fn validate_label(label: &str) -> Result<(), DomainError> {
+    let mut chars = label.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let rest_ok = label
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if label.len() > LABEL_MAX || !first_ok || !rest_ok || label.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(DomainError::InvalidLabel);
+    }
+    Ok(())
+}
+
 fn validate_agent_id(agent_id: &str) -> Result<String, DomainError> {
     let agent_id = agent_id.trim();
     if agent_id.is_empty() {
@@ -294,6 +334,18 @@ impl Domain {
             domain.session_order.push(sid);
             domain.set_agent_id(sid, session.agent_id.clone())?;
             domain.transfer_space_sessions(&[sid], None, session.space_id.as_deref())?;
+            let mut labels = HashSet::new();
+            for label in session
+                .windows
+                .iter()
+                .flat_map(|window| &window.panes)
+                .filter_map(|pane| pane.label.as_deref())
+            {
+                ensure!(
+                    labels.insert(label.to_ascii_lowercase()),
+                    "duplicate saved pane label"
+                );
+            }
             for window in &session.windows {
                 check_id(window.id, domain.next_window)?;
                 validated_window_title(&window.title)?;
@@ -326,10 +378,14 @@ impl Domain {
                             id: pid,
                             title: pane.title.clone(),
                             title_pinned: pane.title_pinned,
+                            label: pane.label.clone(),
                             controller: None,
                         },
                     );
                     ensure!(inserted.is_none(), "duplicate saved pane ID");
+                    if let Some(label) = pane.label.as_deref() {
+                        ensure!(validate_label(label).is_ok(), "invalid saved pane label");
+                    }
                     domain.pane_owner.insert(pid, wid);
                 }
                 let inserted = domain.windows.insert(
@@ -539,6 +595,7 @@ impl Domain {
                 id: pane_id,
                 title: String::new(),
                 title_pinned: false,
+                label: None,
                 controller: None,
             },
         );
@@ -612,6 +669,9 @@ impl Domain {
         if !self.sessions.contains_key(&session) {
             return Err(DomainError::UnknownSession(session));
         }
+        if Some(session) != self.session_of_pane(pane) {
+            self.check_label_fits(pane, Some(session))?;
+        }
         let src = *self
             .pane_owner
             .get(&pane)
@@ -660,8 +720,8 @@ impl Domain {
         Ok(window_id)
     }
 
-    /// Set a pane's title (PT-128). Empty clears it back to the default
-    /// and unpins OSC 0/2 (PT-230). A non-empty rename pins the title.
+    /// Set a pane's title. Empty clears it back to the default
+    /// and unpins OSC 0/2. A non-empty rename pins the title.
     pub fn rename_pane(&mut self, pane: PaneId, title: &str) -> Result<(), DomainError> {
         let entry = self
             .panes
@@ -670,6 +730,75 @@ impl Domain {
         entry.title = title.to_string();
         entry.title_pinned = !title.is_empty();
         Ok(())
+    }
+
+    /// Session that owns the window `pane` is a leaf of.
+    pub fn session_of_pane(&self, pane: PaneId) -> Option<SessionId> {
+        let window = self.pane_owner(pane)?;
+        self.sessions
+            .values()
+            .find(|session| session.windows.contains(&window))
+            .map(|session| session.id)
+    }
+
+    /// The pane of `session` whose label equals `label` ignoring ASCII case,
+    /// leaving out `except`.
+    pub fn label_holder(
+        &self,
+        session: SessionId,
+        label: &str,
+        except: Option<PaneId>,
+    ) -> Option<PaneId> {
+        let session = self.sessions.get(&session)?;
+        session
+            .windows
+            .iter()
+            .filter_map(|window| self.windows.get(window))
+            .flat_map(|window| window.layout.panes())
+            .filter(|pane| Some(*pane) != except)
+            .find(|pane| {
+                self.panes
+                    .get(pane)
+                    .and_then(|entry| entry.label.as_deref())
+                    .is_some_and(|held| held.eq_ignore_ascii_case(label))
+            })
+    }
+
+    /// Set or clear (`None`) a pane's label. A taken label fails and names
+    /// the holder; nothing is taken over.
+    pub fn set_pane_label(&mut self, pane: PaneId, label: Option<&str>) -> Result<(), DomainError> {
+        if !self.panes.contains_key(&pane) {
+            return Err(DomainError::UnknownPane(pane));
+        }
+        if let Some(label) = label {
+            validate_label(label)?;
+            let holder = self
+                .session_of_pane(pane)
+                .and_then(|session| self.label_holder(session, label, Some(pane)));
+            if let Some(holder) = holder {
+                return Err(DomainError::LabelTaken {
+                    label: label.to_string(),
+                    holder,
+                });
+            }
+        }
+        self.panes.get_mut(&pane).expect("checked").label = label.map(str::to_string);
+        Ok(())
+    }
+
+    /// Refuse a move of `pane` into `dst` when another pane there already has
+    /// its label.
+    fn check_label_fits(&self, pane: PaneId, dst: Option<SessionId>) -> Result<(), DomainError> {
+        let (Some(dst), Some(label)) = (
+            dst,
+            self.panes.get(&pane).and_then(|entry| entry.label.clone()),
+        ) else {
+            return Ok(());
+        };
+        match self.label_holder(dst, &label, Some(pane)) {
+            Some(holder) => Err(DomainError::LabelTaken { label, holder }),
+            None => Ok(()),
+        }
     }
 
     /// Set a window title. Same rules as [`Self::create_window`].
@@ -938,6 +1067,7 @@ impl Domain {
                 id,
                 title: title.to_string(),
                 title_pinned: false,
+                label: None,
                 controller: None,
             },
         );
@@ -1048,6 +1178,14 @@ impl Domain {
         }
         if !(ratio > 0.0 && ratio < 1.0) {
             return Err(DomainError::Geometry(geometry::GeometryError::InvalidRatio));
+        }
+        let dst_session = self
+            .sessions
+            .values()
+            .find(|session| session.windows.contains(&dst_window))
+            .map(|session| session.id);
+        if dst_session != self.session_of_pane(pane) {
+            self.check_label_fits(pane, dst_session)?;
         }
 
         let src_layout = self
@@ -1984,5 +2122,176 @@ mod tests {
         assert!(d.window(src).is_none());
         assert_eq!(d.pane_owner(p0), Some(last));
         assert_eq!(d.session(sid).unwrap().windows, vec![new, last]);
+    }
+
+    fn two_panes() -> (Domain, SessionId, WindowId, PaneId, PaneId) {
+        let mut d = Domain::bootstrap("s").unwrap();
+        let sid = d.sessions().next().unwrap().id;
+        let win = d.session(sid).unwrap().windows[0];
+        let p0 = d.window(win).unwrap().layout.panes()[0];
+        let p1 = d
+            .split_pane(win, p0, Axis::Horizontal, 0.5, Some((80, 24, 2, 1)))
+            .unwrap();
+        (d, sid, win, p0, p1)
+    }
+
+    #[test]
+    fn label_rules_accept_and_refuse() {
+        for good in ["build", "Build2", "a.b_c-1", "1a", "x", &"a".repeat(32)] {
+            assert!(validate_label(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "123",
+            "-x",
+            ".x",
+            "_x",
+            "a:b",
+            "a b",
+            "caf\u{e9}",
+            &"a".repeat(33),
+        ] {
+            assert_eq!(
+                validate_label(bad),
+                Err(DomainError::InvalidLabel),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_label_is_unique_per_session_ignoring_case_and_names_its_holder() {
+        let (mut d, _sid, _win, p0, p1) = two_panes();
+        d.set_pane_label(p0, Some("Build")).unwrap();
+        assert_eq!(d.pane(p0).unwrap().label.as_deref(), Some("Build"));
+        assert_eq!(
+            d.set_pane_label(p1, Some("build")),
+            Err(DomainError::LabelTaken {
+                label: "build".into(),
+                holder: p0
+            })
+        );
+        assert_eq!(d.pane(p1).unwrap().label, None);
+        d.set_pane_label(p0, Some("Build")).unwrap();
+        d.set_pane_label(p0, Some("BUILD")).unwrap();
+        d.set_pane_label(p0, None).unwrap();
+        d.set_pane_label(p1, Some("build")).unwrap();
+        assert_eq!(
+            d.set_pane_label(p0, Some("12")),
+            Err(DomainError::InvalidLabel)
+        );
+        assert_eq!(
+            d.set_pane_label(PaneId::from_raw(999), Some("x")),
+            Err(DomainError::UnknownPane(PaneId::from_raw(999)))
+        );
+    }
+
+    #[test]
+    fn the_same_label_may_exist_in_two_sessions() {
+        let (mut d, _sid, _win, p0, _p1) = two_panes();
+        let other = d.create_session("other").unwrap();
+        let (_, q0) = d.create_window(other, "w").unwrap();
+        d.set_pane_label(p0, Some("build")).unwrap();
+        d.set_pane_label(q0, Some("build")).unwrap();
+    }
+
+    #[test]
+    fn a_label_moves_with_its_pane_and_a_clash_in_the_target_session_refuses_the_move() {
+        let (mut d, sid, win, p0, p1) = two_panes();
+        let other = d.create_session("other").unwrap();
+        let (dst, q0) = d.create_window(other, "w").unwrap();
+        d.set_pane_label(p1, Some("x")).unwrap();
+        d.set_pane_label(q0, Some("X")).unwrap();
+        let before = (
+            d.window(win).unwrap().clone(),
+            d.window(dst).unwrap().clone(),
+        );
+
+        let refused = d.move_pane(
+            win,
+            dst,
+            p1,
+            q0,
+            Axis::Vertical,
+            0.5,
+            Some((80, 24, 2, 1)),
+            Some((80, 24, 2, 1)),
+        );
+        assert_eq!(
+            refused,
+            Err(DomainError::LabelTaken {
+                label: "x".into(),
+                holder: q0
+            })
+        );
+        assert_eq!(
+            (
+                d.window(win).unwrap().clone(),
+                d.window(dst).unwrap().clone()
+            ),
+            before
+        );
+        assert_eq!(d.pane(p1).unwrap().label.as_deref(), Some("x"));
+
+        d.set_pane_label(q0, None).unwrap();
+        d.move_pane(
+            win,
+            dst,
+            p1,
+            q0,
+            Axis::Vertical,
+            0.5,
+            Some((80, 24, 2, 1)),
+            Some((80, 24, 2, 1)),
+        )
+        .unwrap();
+        assert_eq!(d.pane(p1).unwrap().label.as_deref(), Some("x"));
+        assert_eq!(d.session_of_pane(p1), Some(other));
+        assert_eq!(d.label_holder(sid, "x", None), None);
+        assert_eq!(d.label_holder(other, "X", None), Some(p1));
+        assert!(d.window(win).unwrap().layout.contains_pane(p0));
+    }
+
+    #[test]
+    fn moving_within_a_session_never_clashes_with_itself() {
+        let (mut d, sid, win, _p0, p1) = two_panes();
+        let (dst, target) = d.create_window(sid, "w2").unwrap();
+        d.set_pane_label(p1, Some("keep")).unwrap();
+        d.move_pane(
+            win,
+            dst,
+            p1,
+            target,
+            Axis::Vertical,
+            0.5,
+            Some((80, 24, 2, 1)),
+            Some((80, 24, 2, 1)),
+        )
+        .unwrap();
+        assert_eq!(d.pane(p1).unwrap().label.as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn breaking_a_pane_into_another_session_refuses_a_clashing_label() {
+        let (mut d, _sid, _win, _p0, p1) = two_panes();
+        let other = d.create_session("other").unwrap();
+        let (_, q0) = d.create_window(other, "w").unwrap();
+        d.set_pane_label(p1, Some("dup")).unwrap();
+        d.set_pane_label(q0, Some("dup")).unwrap();
+        assert!(matches!(
+            d.open_window_with_pane(other, "moved", p1),
+            Err(DomainError::LabelTaken { .. })
+        ));
+        assert_eq!(d.pane_owner(p1).map(|_| ()), Some(()));
+        assert_eq!(d.pane(p1).unwrap().label.as_deref(), Some("dup"));
+    }
+
+    #[test]
+    fn a_closed_pane_frees_its_label() {
+        let (mut d, _sid, win, p0, p1) = two_panes();
+        d.set_pane_label(p1, Some("tmp")).unwrap();
+        d.close_pane(win, p1, p0).unwrap();
+        assert!(d.pane(p1).is_none());
+        d.set_pane_label(p0, Some("tmp")).unwrap();
     }
 }

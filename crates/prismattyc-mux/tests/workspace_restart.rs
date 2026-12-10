@@ -80,6 +80,13 @@ fn quick_crashes_stop_after_five_and_up_and_restart_print_the_cause() {
 }
 
 #[test]
+fn overlapping_ups_both_report_the_failed_start() {
+    let proof = run("up-overlap-crash");
+    assert_eq!(proof["callers"], 2);
+    assert_eq!(proof["both_told"], true);
+}
+
+#[test]
 fn sigterm_mid_output_keeps_the_layout_and_the_scrollback_tail() {
     let proof = run("sigterm-save");
     assert_eq!(proof["exit"], 0);

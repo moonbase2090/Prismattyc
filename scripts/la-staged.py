@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Staged Local Actions for the 32 GiB dogfood host (PT-305).
+"""Staged Local Actions for the 32 GiB dogfood host.
 
 A single `local-actions run --event pull_request` fires the full CI
 matrix and leaves zram full. Run stages in order. Reclaim after each
@@ -247,7 +247,7 @@ def build_run_plan(
 
 
 def headroom_refuse_message() -> str:
-    return f"error: {HEADROOM_REFUSE} (PT-305)"
+    return f"error: {HEADROOM_REFUSE}"
 
 
 def _id_from_mapping(data: object) -> str | None:

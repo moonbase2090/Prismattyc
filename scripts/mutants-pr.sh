@@ -5,12 +5,12 @@
 # Writes origin/<base>...HEAD to build/git.diff, runs cargo mutants
 # with render routing and remainder shards per touched crate, then
 # scripts/mutants-gate.py (60% caught per crate when scored >= 5, reported only).
-# Two crates in one invocation hit the 8g job cap (PT-286). Do not
+# Two crates in one invocation hit the 8g job cap. Do not
 # raise MUTANTS_MEMORY to combine them. Refuse to start when host
-# RAM or swap is below the PT-305 floor.
+# RAM or swap is below the headroom floor.
 # Skips (exit 0) when the diff is empty, has no mutatable Rust, or
 # cargo-mutants exits 0 with "No mutants to filter" and no outcomes.json
-# (test-only change in a touched crate; PT-266).
+# (test-only change in a touched crate).
 # Missing git metadata is a failure, not a skip. Act copies a worktree
 # overlay whose .git gitdir is on the host; the fallback runs git in a
 # sidecar that bind-mounts that gitdir.
@@ -31,8 +31,7 @@ export PATH="${HOME}/.cargo/bin:${PATH}"
 
 # cargo-mutants copies the tree under TMPDIR. Host /tmp is tmpfs
 # (Nexus) and fills with multi-GiB leftovers. Prefer the durable SSD
-# cache. Refuse /tmp and any tmpfs mount, not only the path /tmp
-# (PT-305).
+# cache. Refuse /tmp and any tmpfs mount, not only the path /tmp.
 MUTANTS_TMPDIR="${MUTANTS_TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/prismattyc/mutants}"
 mkdir -p "${MUTANTS_TMPDIR}"
 export TMPDIR="${MUTANTS_TMPDIR}"
@@ -168,9 +167,9 @@ fi
 echo "touched crates: ${crates[*]}"
 echo "one crate at a time; render first pass, remainder shards, full-suite fallback"
 
-# --jobs 1: parallel mutants OOM the host crate (PT-255). Exit 137 is
-# only one OOM signal; the kernel usually kills rustc, not cargo-mutants
-# (PT-261). Sample cgroup oom_kill before and after each crate.
+# --jobs 1: parallel mutants OOM the host crate. Exit 137 is
+# only one OOM signal; the kernel usually kills rustc, not cargo-mutants.
+# Sample cgroup oom_kill before and after each crate.
 if [ "${MUTANTS_JOBS:-1}" != 1 ]; then
   echo "error: PR mutation routing requires MUTANTS_JOBS=1" >&2
   exit 1
@@ -180,7 +179,7 @@ failed=0
 # cargo-mutants forwards args after `--` to `cargo test`. A second `--`
 # sends `--test-threads=1` to the test harness. One `--` makes cargo
 # reject the flag. Serialize tests: the mux suite flakes under parallel
-# load (oversized_frame ConnectionReset, PT-249).
+# load (oversized_frame ConnectionReset).
 for crate in "${crates[@]}"; do
   echo "== mutants PR: ${crate} =="
   out="${OUT_PARENT}/build/mutants-pr/${crate}"

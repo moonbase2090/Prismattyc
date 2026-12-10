@@ -1,4 +1,4 @@
-# PT-130 documentation sketch. Not coverage: the default Termwright
+# Copy-mode search documentation sketch. Not coverage: the default Termwright
 # runner rewrites `command` to the nested `prismattyc` binary, which has
 # no mux copy mode. Real coverage is
 # crates/prismattyc-mux/src/bin/pmux-attach.rs

@@ -7,7 +7,8 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use update_meter::Meter;
+use std::time::Duration;
+use update_meter::{Meter, Sessions};
 
 /// How often a step without a fraction moves its bar.
 const TICK: std::time::Duration = std::time::Duration::from_millis(150);
@@ -81,9 +82,18 @@ pub(super) enum Event {
         down: Vec<DownServer>,
         live_only: bool,
     },
+    /// The update learned what the restart does with the running sessions.
+    Sessions(Sessions),
     /// A restart that skipped the dialog could not hand the sessions to the
     /// new pmux server, so it stopped nothing. Says why.
     HandOffDeferred(String),
+    /// The new release did not start, and the restart put the previous one
+    /// back with the sessions kept. The text says why and what follows.
+    RolledBack {
+        text: String,
+        /// The release is tried once more when the last session ends.
+        try_again: bool,
+    },
     Installed(Result<Box<Resume>, String>),
     Restored(Result<String, String>),
 }
@@ -314,6 +324,104 @@ fn hand_off_deferred(report: &str) -> Option<String> {
         })
 }
 
+/// The restart rolled the update back: the new release did not start, and
+/// the previous one serves the same sessions.
+#[derive(Debug)]
+struct UpdateRolledBack {
+    /// The release that did not start.
+    release: String,
+    /// The restart's one-line notice, with the reason.
+    notice: String,
+    /// The restart was installing `release` as a new release. A restart of
+    /// the installed release has no release to offer again, only the
+    /// restart itself.
+    installs: bool,
+}
+
+impl std::fmt::Display for UpdateRolledBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.notice)
+    }
+}
+
+impl std::error::Error for UpdateRolledBack {}
+
+/// The rollback a `pmux restart --json` report names, if the restart put
+/// the previous release back.
+fn update_rolled_back(report: &str, release: &str, installs: bool) -> Option<UpdateRolledBack> {
+    let report: Value = serde_json::from_str(report).ok()?;
+    report["components"]
+        .as_array()?
+        .iter()
+        .find(|component| {
+            component["component"] == "daemon" && component["status"] == "rolled_back"
+        })
+        .map(|component| UpdateRolledBack {
+            release: component["attempted"]
+                .as_str()
+                .unwrap_or(release)
+                .to_string(),
+            notice: component["detail"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("The update to {release} did not start and was rolled back.")
+                }),
+            installs,
+        })
+}
+
+/// Remember the rollback, and on the first one ask for the release once
+/// more at the next idle restart. Returns the text to show and whether the
+/// idle restart was set.
+fn after_rollback(
+    rolled_back: &UpdateRolledBack,
+    record: &Path,
+    idle: &Path,
+    plugins: impl FnOnce() -> Result<Vec<String>>,
+) -> (String, bool) {
+    let notice = &rolled_back.notice;
+    let next = match crate::update_reoffer::note_rollback(record, &rolled_back.release) {
+        Ok(next) => next,
+        Err(error) => {
+            return (
+                format!("{notice}\nIt is not tried again automatically: the rollback could not be recorded ({error})."),
+                false,
+            )
+        }
+    };
+    if next == crate::update_reoffer::AfterRollback::Hold {
+        let how = if rolled_back.installs {
+            "it is not offered again automatically. Update and restart still installs it."
+        } else {
+            "it is not tried again automatically. Restart now still tries it."
+        };
+        return (
+            format!("{notice}\nIt was rolled back before, so {how}"),
+            false,
+        );
+    }
+    // The consent the idle restart compares with its fresh check: the new
+    // release when there is one, none for a restart of the installed one.
+    let armed = plugins().and_then(|plugins| {
+        let consent = IdleConsent {
+            release: rolled_back.installs.then(|| rolled_back.release.clone()),
+            plugins,
+        };
+        remember_idle_restart(idle, &consent).map_err(anyhow::Error::from)
+    });
+    match armed {
+        Ok(()) => (
+            format!("{notice}\nIt is tried once more after the last session ends."),
+            true,
+        ),
+        Err(error) => (
+            format!("{notice}\nIt could not be set to try again later: {error:#}"),
+            false,
+        ),
+    }
+}
+
 /// A session server the update would save, and why it cannot be saved yet.
 #[derive(Clone, Debug)]
 pub(super) struct DownServer {
@@ -328,6 +436,24 @@ fn show(app: &mut App, text: &str, actions: &[(&str, Action)]) {
 }
 
 /// Redraw the meter after it changed, while the install is still running.
+/// Apply an event that changes the progress meter. Returns whether the
+/// meter changed.
+fn meter_event(meter: &mut Meter, event: &Event) -> bool {
+    match event {
+        Event::Progress(progress) => {
+            meter.apply(progress);
+            true
+        }
+        Event::Doing(text) => {
+            meter.doing(text);
+            true
+        }
+        Event::Tick => meter.tick(),
+        Event::Sessions(sessions) => meter.set_sessions(*sessions),
+        _ => false,
+    }
+}
+
 fn refresh_meter(app: &mut App, change: impl FnOnce(&mut Meter) -> bool) {
     let Flow::Installing(meter, _) = &mut app.full_update else {
         return;
@@ -365,6 +491,81 @@ fn hands_off_expected() -> bool {
             .unwrap_or(true)
 }
 
+/// What the progress note says the restart does with the running sessions.
+/// It takes the choices that build the `pmux restart` command
+/// ([`restart_daemon_args`]), plus what the saved file turned out to be
+/// (`saved`, `None` when nothing was saved) and whether live updates are on.
+/// The update that continues after a choice in the preflight dialog.
+struct AfterPreflight {
+    plan: Plan,
+    save: bool,
+    views: Vec<restart::WindowState>,
+    live_only: bool,
+}
+
+/// What Start and retry or Skip and continue go on with, from the preflight
+/// `flow`. `None` when the dialog is no longer open.
+///
+/// Skip never stops the server: a server that came back while the dialog was
+/// open is only handed over (`live_only`) and, if it refuses, left running
+/// with the update deferred. Restart without saving (`save` false) already
+/// consents to ending the sessions, so it keeps its choice.
+fn after_preflight(flow: Flow, action: Action) -> Option<AfterPreflight> {
+    let Flow::Preflight {
+        plan,
+        save,
+        views,
+        live_only,
+    } = flow
+    else {
+        return None;
+    };
+    let live_only = live_only || (matches!(action, Action::SkipAndContinue) && save);
+    Some(AfterPreflight {
+        plan,
+        save,
+        views,
+        live_only,
+    })
+}
+
+fn restart_sessions(
+    saved: Option<&SavedFile>,
+    delete_consent: bool,
+    restore_saved: bool,
+    live_only: bool,
+    hands_off: bool,
+) -> Sessions {
+    let Some(saved) = saved else {
+        // No snapshot: a down server starts from its saved workspace.
+        return if restore_saved {
+            Sessions::FromWorkspace
+        } else {
+            Sessions::Stop
+        };
+    };
+    if let SavedFile::Unreadable(_) = saved {
+        // `pmux restart` reads the consented list again before it stops or
+        // deletes anything. If that read fails too it stops nothing; if it
+        // works the restart goes ahead as chosen, so the note promises
+        // neither.
+        return Sessions::Unread;
+    }
+    if delete_consent {
+        // Restart without saving: the consented sessions are ended.
+        return Sessions::Discard;
+    }
+    // A server one protocol generation behind keeps its sessions only by a
+    // live update; when it refuses, nothing is stopped.
+    let only_hand_over = live_only || *saved == SavedFile::ConsentOnly;
+    match (hands_off, only_hand_over) {
+        (true, true) => Sessions::HandOverOnly,
+        (true, false) => Sessions::HandOver,
+        (false, true) => Sessions::Kept,
+        (false, false) => Sessions::Stop,
+    }
+}
+
 /// What the dialog says after a restart that skipped it could not hand the
 /// sessions over.
 fn hand_off_question(reason: &str) -> String {
@@ -395,7 +596,7 @@ fn start_prepare(app: &mut App) {
     show(app, text, &[]);
     let proxy = app.event_proxy.clone();
     std::thread::spawn(move || {
-        let result = prepare().map_err(|e| format!("{e:#}"));
+        let result = prepare().map_err(|error| prepare_failure(&error));
         let _ = proxy.send_event(UserAction::FullUpdate(Event::Prepared(result)));
     });
 }
@@ -497,16 +698,12 @@ pub(super) fn action(app: &mut App, action: Action) {
             // saved. One that is still down is restored from its workspace
             // by the new binary, after the release is installed. The binary
             // that just ran out of files is not started again first.
-            let Flow::Preflight {
-                plan,
-                save,
-                views,
-                live_only,
-            } = std::mem::replace(&mut app.full_update, Flow::Idle)
+            let Some(next) =
+                after_preflight(std::mem::replace(&mut app.full_update, Flow::Idle), action)
             else {
                 return;
             };
-            begin_install(app, plan, save, views, true, live_only);
+            begin_install(app, next.plan, next.save, next.views, true, next.live_only);
         }
         Action::Restore => {
             let Flow::Restore(resume) = &app.full_update else {
@@ -632,15 +829,9 @@ pub(super) fn event(app: &mut App, event: Event) {
                 show(app, &hand_off_question(&reason), &[]);
             }
         }
-        Event::Progress(progress) => refresh_meter(app, |meter| {
-            meter.apply(&progress);
-            true
-        }),
-        Event::Doing(text) => refresh_meter(app, |meter| {
-            meter.doing(text);
-            true
-        }),
-        Event::Tick => refresh_meter(app, Meter::tick),
+        event @ (Event::Progress(_) | Event::Doing(_) | Event::Tick | Event::Sessions(_)) => {
+            refresh_meter(app, |meter| meter_event(meter, &event));
+        }
         Event::SessionServersDown {
             plan,
             save,
@@ -676,6 +867,18 @@ pub(super) fn event(app: &mut App, event: Event) {
             app.full_update = Flow::Idle;
             app.hand_off_refused = Some(reason);
             action(app, Action::StartOneConfirm);
+        }
+        Event::RolledBack { text, try_again } => {
+            if let Flow::Installing(meter, stop) = std::mem::take(&mut app.full_update) {
+                stop.store(true, Ordering::Relaxed);
+                eprintln!("prismattyc-host: update progress: {}", meter.step_line());
+            }
+            eprintln!("prismattyc-host: {text}");
+            restart_modal::close(app);
+            show(app, &text, &[]);
+            if try_again {
+                ensure_idle_watch(app);
+            }
         }
         Event::Installed(Err(error)) => {
             let text = format!("The operation could not finish.\n{error}");
@@ -748,9 +951,37 @@ fn reopen_views(app: &mut App) {
     }
 }
 
+/// What the dialog says when the check before an update fails. A server
+/// that does not answer in time is busy, for example while it hands a large
+/// set of sessions to a new version; it has not failed, and nothing stopped.
+fn prepare_failure(error: &anyhow::Error) -> String {
+    let busy = error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                // busy-io: the probe's own deadline; a signal does not end it.
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        })
+    });
+    if busy {
+        format!(
+            "The pmux server is busy and did not answer in {} s. It may be handing its \
+             sessions to a new version. Nothing was stopped and your sessions are still \
+             running. Check again in a minute.",
+            PROBE_LIMIT.as_secs()
+        )
+    } else {
+        format!("{error:#}")
+    }
+}
+
 fn prepare() -> Result<Plan> {
-    let check: Value =
-        serde_json::from_str(&run(&find_mux_bin(), &["update", "--check", "--json"])?)?;
+    let check: Value = serde_json::from_str(&probe(
+        &find_mux_bin(),
+        &["update", "--check", "--json"],
+        CHECK_LIMIT,
+    )?)?;
     Ok(Plan {
         installed: check["installed"]
             .as_str()
@@ -768,7 +999,8 @@ fn prepare() -> Result<Plan> {
 }
 
 fn sessions(pmux: &Path) -> Result<Vec<(u64, String)>> {
-    let value: Value = serde_json::from_str(&run(pmux, &["restart", "--plan", "--json"])?)?;
+    let value: Value =
+        serde_json::from_str(&probe(pmux, &["restart", "--plan", "--json"], PROBE_LIMIT)?)?;
     serde_json::from_value(value["sessions"].clone()).context("read running sessions")
 }
 
@@ -905,6 +1137,20 @@ fn unreachable_servers(main: &Path, skipped: &[PathBuf]) -> Vec<DownServer> {
     down
 }
 
+/// The meter an install opens with. Until the install checks the server, it
+/// expects this generation's server to be saved; [`prepare_restart`]
+/// corrects the note when the server is down or older, or the saved list
+/// cannot be read back.
+fn install_meter(plan: &Plan, save: bool, live_only: bool) -> Meter {
+    Meter::new(plan.update_available).with_sessions(restart_sessions(
+        Some(&SavedFile::Restorable),
+        !save,
+        false,
+        live_only,
+        hands_off_expected(),
+    ))
+}
+
 /// How the main session server is restarted.
 enum MainRestart {
     /// A snapshot was just written, so stopping its sessions is allowed.
@@ -921,7 +1167,7 @@ fn begin_install(
     after_preflight: bool,
     live_only: bool,
 ) {
-    let meter = Meter::new(plan.update_available);
+    let meter = install_meter(&plan, save, live_only);
     let stop = Arc::new(AtomicBool::new(false));
     // The dialog turns into the update's progress.
     restart_modal::show_progress(app, &meter);
@@ -972,6 +1218,22 @@ fn begin_install(
             MainRestart::Snapshot
         };
         let result = install(plan, save, views, mode, live_only, &report);
+        if let Some(rolled_back) = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<UpdateRolledBack>())
+        {
+            let (text, try_again) = after_rollback(
+                rolled_back,
+                &crate::update_reoffer::file(),
+                &idle_restart_file(),
+                || pending_plugins(&find_mux_bin()),
+            );
+            if !cancel.load(Ordering::Relaxed) {
+                report(Event::RolledBack { text, try_again });
+            }
+            return;
+        }
         if let Some(HandOffDeferred(reason)) =
             result.as_ref().err().and_then(|error| error.downcast_ref())
         {
@@ -1004,24 +1266,20 @@ fn install(
     report: &dyn Fn(Event),
 ) -> Result<Resume> {
     let pmux = find_mux_bin();
-    let (file, delete_consent, restore_saved) = match mode {
-        MainRestart::RestoreSaved => {
-            report(Event::Doing("Checking the session servers"));
-            (None, true, true)
-        }
-        MainRestart::Snapshot => {
-            require_same_sessions(&plan, &pmux)?;
-            let file = snapshot_path("update")?;
-            report(Event::Doing("Saving the session configuration"));
-            run(&pmux, &["session-config", "save", &file.to_string_lossy()])?;
-            (Some(file), !save, false)
-        }
-    };
-    // A server one protocol generation behind gets a consent-only file: the
-    // sessions a live update may keep, with no layouts. It is not a backup,
-    // so nothing offers to restore it or says it is saved. Neither is a file
-    // that cannot be read back.
-    let saved = file.as_deref().map(SavedFile::read);
+    let Prepared {
+        file,
+        saved,
+        delete_consent,
+        restore_saved,
+    } = prepare_restart(
+        &plan,
+        &pmux,
+        mode,
+        save,
+        live_only,
+        || snapshot_path("update"),
+        report,
+    )?;
     let consent_only = matches!(saved, Some(SavedFile::ConsentOnly));
     let backup = restorable_backup(file.clone(), save, restore_saved, saved.as_ref());
     let result = complete_install(
@@ -1035,6 +1293,9 @@ fn install(
     );
     match result {
         Ok((notice, restored, steps)) => {
+            if plan.update_available {
+                crate::update_reoffer::clear(&crate::update_reoffer::file());
+            }
             // The consent served its update; nothing restores it later.
             if consent_only {
                 if let Some(path) = &file {
@@ -1067,6 +1328,61 @@ fn install(
             Err(error).context(failure_context(backup.as_deref(), saved.as_ref()))
         }
     }
+}
+
+/// What [`prepare_restart`] saved for the restart.
+struct Prepared {
+    /// The snapshot just written; `None` for a down server.
+    file: Option<PathBuf>,
+    /// What the snapshot turned out to be when read back.
+    saved: Option<SavedFile>,
+    delete_consent: bool,
+    restore_saved: bool,
+}
+
+/// Save the sessions the restart may stop (a running server), read the file
+/// back and tell the meter what the restart does with the sessions.
+/// `snapshot` names the file to save to.
+fn prepare_restart(
+    plan: &Plan,
+    pmux: &Path,
+    mode: MainRestart,
+    save: bool,
+    live_only: bool,
+    snapshot: impl FnOnce() -> Result<PathBuf>,
+    report: &dyn Fn(Event),
+) -> Result<Prepared> {
+    let (file, delete_consent, restore_saved) = match mode {
+        MainRestart::RestoreSaved => {
+            report(Event::Doing("Checking the session servers"));
+            (None, true, true)
+        }
+        MainRestart::Snapshot => {
+            require_same_sessions(plan, pmux)?;
+            let file = snapshot()?;
+            report(Event::Doing("Saving the session configuration"));
+            run(pmux, &["session-config", "save", &file.to_string_lossy()])?;
+            (Some(file), !save, false)
+        }
+    };
+    // A server one protocol generation behind gets a consent-only file: the
+    // sessions a live update may keep, with no layouts. It is not a backup,
+    // so nothing offers to restore it or says it is saved. Neither is a file
+    // that cannot be read back.
+    let saved = file.as_deref().map(SavedFile::read);
+    report(Event::Sessions(restart_sessions(
+        saved.as_ref(),
+        delete_consent,
+        restore_saved,
+        live_only,
+        hands_off_expected(),
+    )));
+    Ok(Prepared {
+        file,
+        saved,
+        delete_consent,
+        restore_saved,
+    })
 }
 
 /// What a saved session configuration turned out to be when read back.
@@ -1188,7 +1504,8 @@ fn complete_install(
         .unwrap_or_else(|| pmux.to_path_buf());
     let launcher = monitor_launcher(&installed, plan, report);
     report(Event::Doing("Checking the installed versions"));
-    let installed_versions: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
+    let installed_versions: Value =
+        serde_json::from_str(&probe(&installed, &["versions"], PROBE_LIMIT)?)?;
     verify_installed_versions(&installed_versions, plan.target())?;
     if consent.is_some() {
         report(Event::Doing("Checking the sessions"));
@@ -1199,7 +1516,8 @@ fn complete_install(
     // their sessions still exist: a window whose sessions were already stopped
     // cannot save its view and would defer.
     let own = std::process::id();
-    let others_before: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
+    let others_before: Value =
+        serde_json::from_str(&probe(&installed, &["versions"], PROBE_LIMIT)?)?;
     let others = other_host_pids(&others_before, own);
     let host_restart = if others.is_empty() {
         None
@@ -1214,8 +1532,27 @@ fn complete_install(
     let mut restart = restart_daemon_args(consent, delete_consent, restore_saved, live_only);
     restart.extend(["--worker".to_string(), "--json".to_string()]);
     let restart_args = restart.iter().map(String::as_str).collect::<Vec<_>>();
-    let (restarted, steps) = restart_daemon(&installed, &restart_args, report)
-        .context("The files are installed, but the daemon restart failed")?;
+    let (restarted, steps) = match restart_daemon(
+        &installed,
+        &restart_args,
+        plan.target(),
+        plan.update_available,
+        report,
+    ) {
+        Err(error) if error.is::<UpdateRolledBack>() => {
+            // The previous release is back in place. App windows restarted
+            // above run the new one, so they restart again onto it.
+            if host_restart.is_some() {
+                let own = own.to_string();
+                let args = ["restart", "--host", "--except-pid", own.as_str(), "--json"];
+                if let Err(error) = run(&installed, &args) {
+                    eprintln!("prismattyc-host: the other app windows did not restart after the rollback: {error:#}");
+                }
+            }
+            return Err(error);
+        }
+        result => result.context("The files are installed, but the daemon restart failed")?,
+    };
     let live = updated_live(&restarted);
     let restored = (consent.is_some() && !delete_consent)
         .then(|| Restored::from_report(&restarted))
@@ -1224,7 +1561,8 @@ fn complete_install(
     let mcp = run(&installed, &["restart", "--mcp", "--json"])
         .context("The daemon restarted, but the MCP restart failed")?;
     report(Event::Doing("Checking the running versions"));
-    let mut versions: Value = serde_json::from_str(&run(&installed, &["versions"])?)?;
+    let mut versions: Value =
+        serde_json::from_str(&probe(&installed, &["versions"], PROBE_LIMIT)?)?;
     verify_installed_versions(&versions, plan.target())?;
     // This host is replaced next; do not present its old heartbeat as the
     // final running version in the replacement's result view.
@@ -1305,10 +1643,21 @@ fn restart_step(item: &str, index: usize, daemon_steps: usize) -> Event {
 /// progress rejects the option before it stops anything, so the restart
 /// then runs without it, as one step. A `--live-only` restart that stopped
 /// nothing is a [`HandOffDeferred`] error, so nothing after it runs.
-fn restart_daemon(pmux: &Path, args: &[&str], report: &dyn Fn(Event)) -> Result<(String, usize)> {
+/// Restart the daemon onto `release`. A hand-over it deferred, or an update
+/// it rolled back, is an error of its own type.
+fn restart_daemon(
+    pmux: &Path,
+    args: &[&str],
+    release: &str,
+    installs: bool,
+    report: &dyn Fn(Event),
+) -> Result<(String, usize)> {
     let (restarted, steps) = restart_daemon_steps(pmux, args, report)?;
     if let Some(reason) = hand_off_deferred(&restarted) {
         return Err(HandOffDeferred(reason).into());
+    }
+    if let Some(rolled_back) = update_rolled_back(&restarted, release, installs) {
+        return Err(rolled_back.into());
     }
     Ok((restarted, steps))
 }
@@ -1505,14 +1854,46 @@ fn read_progress(input: impl BufRead, on_progress: &mut dyn FnMut(Progress)) -> 
 /// inherit every inheritable handle), and then the end of output never comes,
 /// so waiting on a pipe could block until that daemon exits.
 pub(super) fn run(pmux: &Path, args: &[&str]) -> Result<String> {
+    run_limited(pmux, args, None)
+}
+
+/// The longest an update probe may run. `pmux versions` and
+/// `pmux restart --plan` answer from the local server. Tests use a short
+/// limit so a hung probe fails them quickly.
+const PROBE_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(30)
+};
+/// `pmux update --check` and `pmux plugin pending` may also reach the
+/// network.
+const CHECK_LIMIT: Duration = Duration::from_secs(120);
+
+/// Run an update probe, stopping it at `limit` so a hung probe cannot hang
+/// the update or its dialog.
+fn probe(pmux: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    run_limited(pmux, args, Some(limit))
+}
+
+fn run_limited(pmux: &Path, args: &[&str], limit: Option<Duration>) -> Result<String> {
     let capture = Capture::new()?;
-    let status = prismattyc_process::status(
-        command(pmux)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(capture.create("stdout")?)
-            .stderr(capture.create("stderr")?),
-    )
+    let mut command = command(pmux);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(capture.create("stdout")?)
+        .stderr(capture.create("stderr")?);
+    let status = match limit {
+        // A probe runs with its whole process tree under the deadline, so a
+        // transfer it started cannot outlive it.
+        Some(limit) => {
+            let what = format!("pmux {}", args.join(" "));
+            let mut running = prismattyc_mux::child_deadline::spawn(&mut command)
+                .context("run update command")?;
+            prismattyc_mux::child_deadline::wait(&mut running, limit, &what)
+        }
+        None => prismattyc_process::status(&mut command),
+    }
     .context("run update command")?;
     let stdout = capture.read("stdout")?;
     anyhow::ensure!(status.success(), "{stdout}{}", capture.read("stderr")?);
@@ -1691,7 +2072,7 @@ fn idle_consent_for(plan: &Plan) -> Result<IdleConsent> {
 }
 
 fn pending_plugins(pmux: &Path) -> Result<Vec<String>> {
-    let value: Value = serde_json::from_str(&run(pmux, &["plugin", "pending"])?)
+    let value: Value = serde_json::from_str(&probe(pmux, &["plugin", "pending"], CHECK_LIMIT)?)
         .context("the pending official plug-ins were not readable")?;
     if let Some(reason) = value["unchecked"].as_str() {
         anyhow::bail!("the pending official plug-ins could not be checked: {reason}");
@@ -2107,6 +2488,64 @@ echo note >&2"#,
 
     #[cfg(unix)]
     #[test]
+    fn a_server_too_busy_to_answer_reads_as_busy_not_failed() {
+        let _run = run_lock();
+        let pmux = fake_pmux("busy-plan", "exec sleep 30");
+        let busy = prepare_failure(&sessions(&pmux).unwrap_err());
+        assert!(busy.contains("The pmux server is busy"), "{busy}");
+        assert!(busy.contains("Nothing was stopped"), "{busy}");
+        assert!(!busy.contains("did not finish"), "{busy}");
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+
+        // A server that answers with an error still shows that error.
+        let pmux = fake_pmux("refused-plan", "echo 'foreign control socket' >&2; exit 1");
+        let refused = prepare_failure(&sessions(&pmux).unwrap_err());
+        assert!(refused.contains("foreign control socket"), "{refused}");
+        assert!(!refused.contains("busy"), "{refused}");
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_update_probe_is_stopped_at_its_deadline() {
+        let _run = run_lock();
+        // The probe starts a transfer of its own, as the update check does,
+        // then hangs. The transfer holds a FIFO open for writing, so the
+        // reader sees its end only once the transfer has stopped.
+        let pmux = fake_pmux(
+            "hung-probe",
+            r#"sleep 30 > "$(dirname "$0")/transfer.fifo" &
+sleep 30"#,
+        );
+        let fifo = pmux.parent().unwrap().join("transfer.fifo");
+        let path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid C path and mode.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let transfer = std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            std::fs::File::open(&fifo)
+                .and_then(|mut file| file.read_to_end(&mut rest))
+                .map(|_| std::time::Instant::now())
+        });
+        let error = format!("{:#}", sessions(&pmux).unwrap_err());
+        let elapsed = started.elapsed();
+        assert!(error.contains("did not finish"), "{error}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(15),
+            "the probe waited for the hung command: {elapsed:?}"
+        );
+        let ended = transfer.join().unwrap().unwrap();
+        assert!(
+            ended.duration_since(started) < std::time::Duration::from_secs(15),
+            "the probe's child outlived the deadline: {:?}",
+            ended.duration_since(started)
+        );
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_failed_command_reports_both_outputs_and_leaves_no_files() {
         let _run = run_lock();
         let pmux = fake_pmux("fails", "echo out; echo err >&2; exit 3");
@@ -2163,6 +2602,188 @@ echo note >&2"#,
         assert!(confirm_needed(ConfirmStyle::Review, false, false));
     }
 
+    #[test]
+    fn the_progress_note_follows_the_restart_command() {
+        let file = PathBuf::from("/tmp/prismattyc-consent.json");
+        let restorable = SavedFile::Restorable;
+        let older = SavedFile::ConsentOnly;
+        let unreadable = SavedFile::Unreadable("No such file or directory".into());
+        // (case, saved, delete_consent, restore_saved, live_only, live
+        // updates on, an argument the command carries, the note's mode)
+        #[rustfmt::skip]
+        let cases = [
+            // Restart without saving ends the sessions even with live
+            // updates on: nothing is handed over or saved.
+            ("without saving", Some(&restorable), true, false, false, true, "--delete-consented-config", Sessions::Discard),
+            ("without saving, older server", Some(&older), true, false, false, true, "--delete-consented-config", Sessions::Discard),
+            // `pmux restart` reads the consented list before it stops or
+            // deletes anything: a file it cannot read stops nothing.
+            ("without saving, unreadable", Some(&unreadable), true, false, false, true, "--delete-consented-config", Sessions::Unread),
+            ("save, unreadable", Some(&unreadable), false, false, false, true, "--consented-config", Sessions::Unread),
+            ("one step, unreadable", Some(&unreadable), false, false, true, true, "--live-only", Sessions::Unread),
+            // A server still down after the preflight starts from its saved
+            // workspace; there is nothing running to hand over.
+            ("down server", None, true, true, false, true, "--restore-workspace", Sessions::FromWorkspace),
+            ("down server, one step", None, true, true, true, true, "--restore-workspace", Sessions::FromWorkspace),
+            // Save and restart: handed over, or saved and restored.
+            ("save", Some(&restorable), false, false, false, true, "--consented-config", Sessions::HandOver),
+            ("save, live updates off", Some(&restorable), false, false, false, false, "--consented-config", Sessions::Stop),
+            // A reviewed Save and restart of a server one protocol generation
+            // behind: its consent file is no backup, and a refused hand-over
+            // leaves the old sessions running.
+            ("save, older server", Some(&older), false, false, false, true, "--consented-config", Sessions::HandOverOnly),
+            ("save, older server, live updates off", Some(&older), false, false, false, false, "--consented-config", Sessions::Kept),
+            // The dialog-less restart runs `--live-only`.
+            ("one step", Some(&restorable), false, false, true, true, "--live-only", Sessions::HandOverOnly),
+        ];
+        for (case, saved, delete_consent, restore_saved, live_only, hands_off, arg, sessions) in
+            cases
+        {
+            let consent = saved.map(|_| file.as_path());
+            let args = restart_daemon_args(consent, delete_consent, restore_saved, live_only);
+            assert!(args.iter().any(|a| a == arg), "{case}: {args:?}");
+            assert_eq!(
+                restart_sessions(saved, delete_consent, restore_saved, live_only, hands_off),
+                sessions,
+                "{case}"
+            );
+        }
+    }
+
+    /// The install opens the meter on its first guess, then corrects the
+    /// note once it has checked the server and read the saved list back.
+    /// The events come from [`prepare_restart`] and reach the meter through
+    /// the dialog's own handler.
+    #[cfg(unix)]
+    #[test]
+    fn the_install_corrects_the_note_once_it_checks_the_server() {
+        let _run = run_lock();
+        // A server with one session. `session-config save` copies `saves`
+        // next to the script to the snapshot (the last argument), or writes
+        // nothing without it.
+        let pmux = fake_pmux(
+            "prepare",
+            r#"dir=$(dirname "$0")
+for last; do :; done
+case " $* " in
+*" restart --plan "*) echo '{"sessions":[[1,"main"]]}' ;;
+*" session-config save "*) if [ -f "$dir/saves" ]; then cp "$dir/saves" "$last"; fi ;;
+*) exit 2 ;;
+esac"#,
+        );
+        let dir = pmux.parent().unwrap().to_path_buf();
+        let plan = Plan {
+            installed: "0.4.0".into(),
+            available: "0.4.0".into(),
+            update_available: false,
+            sessions: vec![(1, "main".into())],
+        };
+        let stopping = "Stopping the running sessions and restarting each component.";
+        // (case, the server is down, what `session-config save` writes,
+        // the note at the restart step)
+        let cases = [
+            (
+                "current",
+                false,
+                Some(r#"{"version":1,"sessions":[]}"#),
+                stopping,
+            ),
+            (
+                "older",
+                false,
+                Some(r#"{"consent_only":true}"#),
+                "This restart cannot hand the sessions over, so it stops nothing and they keep \
+                 running.",
+            ),
+            (
+                "missing",
+                false,
+                None,
+                "The saved session list could not be read back. The restart reads it again before anything stops: if it still cannot, nothing is stopped; if it can, the restart goes ahead as chosen.",
+            ),
+            (
+                "down",
+                true,
+                None,
+                "Starting the pmux server from its saved workspace and restarting each component.",
+            ),
+        ];
+        for (case, down, saves, note) in cases {
+            let _ = std::fs::remove_file(dir.join("saves"));
+            if let Some(body) = saves {
+                std::fs::write(dir.join("saves"), body).unwrap();
+            }
+            let mode = if down {
+                MainRestart::RestoreSaved
+            } else {
+                MainRestart::Snapshot
+            };
+            let mut meter = install_meter(&plan, true, false);
+            // A restart of the installed version opens on the restart step,
+            // with the guess that this generation's server is saved.
+            assert_eq!(meter.note(), stopping, "{case}");
+            let events = std::cell::RefCell::new(Vec::new());
+            let snapshot = dir.join(format!("{case}.json"));
+            prepare_restart(&plan, &pmux, mode, true, false, || Ok(snapshot), &|event| {
+                events.borrow_mut().push(event)
+            })
+            .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            for event in events.into_inner() {
+                meter_event(&mut meter, &event);
+            }
+            meter.apply(&restart_progress("Saving the sessions", 1, 3));
+            assert_eq!(meter.note(), note, "{case}");
+            assert!(!meter.note().contains("saved and come back"), "{case}");
+        }
+
+        // A read error that passes: with **Restart without saving** the
+        // host cannot read the list, but the restart reads it again and,
+        // finding it, still ends the sessions. The note must not say
+        // nothing stops.
+        let _ = std::fs::remove_file(dir.join("saves"));
+        let snapshot = dir.join("passing.json");
+        let mut meter = install_meter(&plan, false, false);
+        let events = std::cell::RefCell::new(Vec::new());
+        let prepared = prepare_restart(
+            &plan,
+            &pmux,
+            MainRestart::Snapshot,
+            false,
+            false,
+            || Ok(snapshot.clone()),
+            &|event| events.borrow_mut().push(event),
+        )
+        .unwrap();
+        for event in events.into_inner() {
+            meter_event(&mut meter, &event);
+        }
+        assert!(
+            matches!(prepared.saved, Some(SavedFile::Unreadable(_))),
+            "{:?}",
+            prepared.saved
+        );
+        // The file turns up before the restart reads it.
+        std::fs::write(&snapshot, r#"{"version":1,"sessions":[]}"#).unwrap();
+        let args = restart_daemon_args(
+            prepared.file.as_deref(),
+            prepared.delete_consent,
+            prepared.restore_saved,
+            false,
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--delete-consented-config"),
+            "{args:?}"
+        );
+        meter.apply(&restart_progress("Stopping the sessions", 1, 3));
+        let note = meter.note();
+        assert!(
+            note.contains("if it can, the restart goes ahead as chosen"),
+            "{note}"
+        );
+        assert!(!note.contains("keep running"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The one-step restart runs `--live-only`. When the new server does not
     /// take the sessions, pmux stops nothing and says so; the app stops there
     /// and asks, with the reason, before anything is stopped another way.
@@ -2181,7 +2802,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
         let mut args = restart_daemon_args(Some(&saved), false, false, true);
         args.extend(["--worker".into(), "--json".into()]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let error = restart_daemon(&pmux, &args, &|_| {}).unwrap_err();
+        let error = restart_daemon(&pmux, &args, "0.4.0", true, &|_| {}).unwrap_err();
         let HandOffDeferred(reason) = error
             .downcast_ref::<HandOffDeferred>()
             .unwrap_or_else(|| panic!("not a deferral: {error:#}"));
@@ -2201,6 +2822,154 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
             assert_eq!(hand_off_deferred(report), None, "{report}");
         }
         std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+    }
+
+    /// A restart that rolled the update back comes through the restart as a
+    /// report, and reads as a rollback of the release it attempted, with the
+    /// restart's own one-line reason. Any other daemon result is none.
+    #[cfg(unix)]
+    #[test]
+    fn a_rolled_back_restart_reads_as_a_rollback_with_its_reason() {
+        let rolled_back = r#"{"status":"restart_results","components":[{"component":"daemon","status":"rolled_back","version":"0.3.9","attempted":"0.4.0","detail":"The update to 0.4.0 did not start (the new pmux server 0.4.0 ended before it was found healthy) and was rolled back. Your sessions kept running on 0.3.9."},{"component":"sessions","status":"kept","kept":["work"],"restored":[],"failed":[]}]}"#;
+        let pmux = fake_pmux("rolled-back", &format!("echo '{rolled_back}'"));
+        let args = ["restart", "--daemon", "--worker", "--json"];
+        let error = restart_daemon(&pmux, &args, "0.4.0", true, &|_| {}).unwrap_err();
+        let found = error
+            .downcast_ref::<UpdateRolledBack>()
+            .unwrap_or_else(|| panic!("not a rollback: {error:#}"));
+        assert_eq!(found.release, "0.4.0");
+        assert!(
+            found.notice.starts_with("The update to 0.4.0 did not start (the new pmux server 0.4.0 ended before it was found healthy) and was rolled back."),
+            "{}",
+            found.notice
+        );
+        // Without a reason or the attempted release it still names both.
+        let bare = update_rolled_back(
+            r#"{"components":[{"component":"daemon","status":"rolled_back"}]}"#,
+            "0.4.1",
+            true,
+        )
+        .expect("a rollback");
+        assert_eq!(bare.release, "0.4.1");
+        assert_eq!(
+            bare.notice,
+            "The update to 0.4.1 did not start and was rolled back."
+        );
+        for report in [
+            r#"{"components":[{"component":"daemon","status":"updated_live","version":"0.4.0"}]}"#,
+            r#"{"components":[{"component":"daemon","status":"restarted"}]}"#,
+            r#"{"components":[{"component":"sessions","status":"rolled_back"}]}"#,
+            "not json",
+        ] {
+            assert!(
+                update_rolled_back(report, "0.4.0", true).is_none(),
+                "{report}"
+            );
+        }
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+    }
+
+    /// The first rollback of a release sets the next idle restart to try it
+    /// once more; a second one does not, and says how to install it anyway.
+    #[test]
+    fn a_rolled_back_release_is_tried_once_more_when_idle_then_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "after-rollback-{}-{}",
+            std::process::id(),
+            prismattyc_mux::host_render_status::unix_ms()
+        ));
+        let record = dir.join("rolled-back-release");
+        let idle = dir.join("restart-when-idle");
+        let rolled_back = UpdateRolledBack {
+            release: "0.4.0".into(),
+            notice: "The update to 0.4.0 did not start (it crashed) and was rolled back.".into(),
+            installs: true,
+        };
+        let plugins = || Ok(vec!["monitor\t1.0.0\t1.1.0".to_string()]);
+
+        let (text, try_again) = after_rollback(&rolled_back, &record, &idle, plugins);
+        assert!(try_again);
+        assert_eq!(
+            text,
+            "The update to 0.4.0 did not start (it crashed) and was rolled back.\nIt is tried once more after the last session ends."
+        );
+        assert_eq!(
+            idle_restart_consent(&idle),
+            Some(IdleConsent {
+                release: Some("0.4.0".into()),
+                plugins: vec!["monitor\t1.0.0\t1.1.0".into()],
+            })
+        );
+        // The idle restart ran and was rolled back again.
+        clear_idle_restart(&idle);
+        let (text, try_again) = after_rollback(&rolled_back, &record, &idle, plugins);
+        assert!(!try_again);
+        assert!(
+            text.ends_with("It was rolled back before, so it is not offered again automatically. Update and restart still installs it."),
+            "{text}"
+        );
+        assert!(!idle_restart_waiting(&idle));
+        assert!(crate::update_reoffer::held(&record, "0.4.0"));
+
+        // A newer release that is rolled back is tried once more, but an
+        // idle restart that cannot be set says so.
+        let newer = UpdateRolledBack {
+            release: "0.4.1".into(),
+            notice: "The update to 0.4.1 did not start and was rolled back.".into(),
+            installs: true,
+        };
+        let (text, try_again) = after_rollback(&newer, &record, &idle, || {
+            anyhow::bail!("the pending official plug-ins were not listed")
+        });
+        assert!(!try_again);
+        assert!(
+            text.ends_with("It could not be set to try again later: the pending official plug-ins were not listed"),
+            "{text}"
+        );
+        assert!(!idle_restart_waiting(&idle));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A restart of the installed release that is rolled back is tried once
+    /// more as a restart: the idle restart's fresh check of a plan with no
+    /// new release must agree with what was saved, or it would be withdrawn
+    /// instead of run.
+    #[test]
+    fn a_rolled_back_restart_without_a_new_release_is_retried_as_a_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "restart-rollback-{}-{}",
+            std::process::id(),
+            prismattyc_mux::host_render_status::unix_ms()
+        ));
+        let record = dir.join("rolled-back-release");
+        let idle = dir.join("restart-when-idle");
+        let rolled_back = UpdateRolledBack {
+            release: "0.4.0".into(),
+            notice: "The update to 0.4.0 did not start (it crashed) and was rolled back.".into(),
+            installs: false,
+        };
+        let plugins = || Ok(Vec::new());
+        let (text, try_again) = after_rollback(&rolled_back, &record, &idle, plugins);
+        assert!(try_again, "{text}");
+        // What `idle_consent_for` gives a plan with nothing newer to install.
+        let fresh = IdleConsent {
+            release: None,
+            plugins: Vec::new(),
+        };
+        let saved = idle_restart_consent(&idle);
+        assert!(
+            idle_restart_matches(saved.as_ref(), Some(&fresh)),
+            "{saved:?}"
+        );
+        clear_idle_restart(&idle);
+        let (text, try_again) = after_rollback(&rolled_back, &record, &idle, plugins);
+        assert!(!try_again);
+        assert!(
+            text.ends_with("It was rolled back before, so it is not tried again automatically. Restart now still tries it."),
+            "{text}"
+        );
+        assert!(!idle_restart_waiting(&idle));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2651,7 +3420,8 @@ echo '{"status":"installed"}'"#,
         );
         let seen = std::cell::RefCell::new(Vec::new());
         let report = |event| seen.borrow_mut().push(event);
-        let (output, steps) = restart_daemon(&pmux, &["restart", "--json"], &report).unwrap();
+        let (output, steps) =
+            restart_daemon(&pmux, &["restart", "--json"], "0.4.0", true, &report).unwrap();
         assert_eq!(output, r#"{"status":"restart_results"}"#);
         assert_eq!(steps, 5);
         assert_eq!(
@@ -2682,7 +3452,8 @@ echo '{"status":"restart_results"}'"#,
         );
         let seen = std::cell::RefCell::new(Vec::new());
         let report = |event| seen.borrow_mut().push(event);
-        let (output, steps) = restart_daemon(&pmux, &["restart", "--json"], &report).unwrap();
+        let (output, steps) =
+            restart_daemon(&pmux, &["restart", "--json"], "0.4.0", true, &report).unwrap();
         assert_eq!(output, r#"{"status":"restart_results"}"#);
         assert_eq!(steps, 1);
         assert_eq!(
@@ -2738,6 +3509,78 @@ echo '{"status":"restart_results"}'"#,
         let plain = restart_daemon_args(None, false, false, false);
         assert!(!plain.iter().any(|arg| arg == "--stop-sessions"));
         assert!(!plain.iter().any(|arg| arg == "--restore-workspace"));
+    }
+
+    /// The restart the update runs after `action` in the preflight dialog,
+    /// against a server that came back while the dialog was open: the
+    /// handler's own decision, then the arguments `prepare_restart` and
+    /// `complete_install` build from it (`delete_consent` is `!save`).
+    #[cfg(unix)]
+    fn restart_after_preflight(action: Action, save: bool, live_only: bool) -> Vec<String> {
+        let flow = Flow::Preflight {
+            plan: Plan {
+                installed: "0.3.89".into(),
+                available: "0.3.90".into(),
+                update_available: true,
+                sessions: vec![(1, "work".into())],
+            },
+            save,
+            views: Vec::new(),
+            live_only,
+        };
+        let next = after_preflight(flow, action).expect("the preflight dialog is open");
+        let saved = PathBuf::from("/tmp/prismattyc-consent.json");
+        let mut args = restart_daemon_args(Some(&saved), !next.save, false, next.live_only);
+        args.extend(["--worker".into(), "--json".into()]);
+        args
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_after_the_preflight_never_stops_a_running_server() {
+        // A server that refuses the hand-over: with --live-only it is left
+        // running and the restart says deferred; without, it is stopped.
+        let deferred = r#"{"status":"restart_results","components":[{"component":"daemon","status":"deferred","live_only":true,"detail":"the new pmux server refused the hand-over"}]}"#;
+        let pmux = fake_pmux(
+            "skip-preflight",
+            &format!(
+                r#"echo "$*" >> "$(dirname "$0")/args"
+case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"restart_results","components":[{{"component":"daemon","status":"restarted"}}]}}';; esac"#
+            ),
+        );
+        let args = restart_after_preflight(Action::SkipAndContinue, true, false);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let error = restart_daemon(&pmux, &args, "0.4.0", true, &|_| {})
+            .expect_err("Skip must never stop the server, so a refused hand-over defers");
+        assert!(
+            error.downcast_ref::<HandOffDeferred>().is_some(),
+            "not a deferral: {error:#}"
+        );
+        let ran = std::fs::read_to_string(pmux.parent().unwrap().join("args")).unwrap();
+        assert!(ran.contains("--live-only"), "{ran}");
+        std::fs::remove_dir_all(pmux.parent().unwrap()).unwrap();
+
+        // Skip after Restart without saving keeps that explicit choice.
+        let discard = restart_after_preflight(Action::SkipAndContinue, false, false);
+        assert!(discard.iter().any(|arg| arg == "--delete-consented-config"));
+        assert!(
+            !discard.iter().any(|arg| arg == "--live-only"),
+            "{discard:?}"
+        );
+        // Start and retry keeps the confirmed update as chosen.
+        let retried = restart_after_preflight(Action::StartAndRetry, true, false);
+        assert!(
+            !retried.iter().any(|arg| arg == "--live-only"),
+            "{retried:?}"
+        );
+        // An update that was already hand-over-only stays so.
+        let one_step = restart_after_preflight(Action::StartAndRetry, true, true);
+        assert!(
+            one_step.iter().any(|arg| arg == "--live-only"),
+            "{one_step:?}"
+        );
+        // Any other flow is no longer the preflight dialog.
+        assert!(after_preflight(Flow::Idle, Action::SkipAndContinue).is_none());
     }
 
     #[test]

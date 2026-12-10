@@ -1648,6 +1648,7 @@ name = "prismattyc-emulator"
 version = "0.3.93"
 dependencies = [
  "anyhow",
+ "base64",
  "flate2",
  "libc",
  "log",

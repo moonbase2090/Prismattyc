@@ -42,6 +42,7 @@ mod icon;
 mod instance;
 mod keybind;
 use keybind::KeyMapExt;
+mod key_trace;
 mod keys;
 mod launch_timing;
 mod link_click;
@@ -5211,6 +5212,7 @@ impl App {
     }
 
     fn paint(host: &mut HostState) -> Result<()> {
+        key_trace::frame_started();
         let size = host.window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -5255,7 +5257,16 @@ impl App {
             host.render_frame.present_succeeded = false;
             return Err(error);
         }
+        let present = host.render_frame.present.unwrap_or_default();
+        let parts = key_trace::Parts {
+            raster_us: host.render_frame.timing.raster_us,
+            present_us: host.render_frame.timing.present_us,
+            write_us: present.write_us,
+            commit_us: present.commit_us,
+            dirty_tiles: present.dirty_tiles,
+        };
         Self::finish_paint(host);
+        key_trace::committed(parts);
         Ok(())
     }
 
@@ -9659,6 +9670,9 @@ impl App {
             |session, session_id| remove_exited_session_from_space(host, session, session_id),
         ));
         let (pty_dirty, more) = host.mux.drain_all_until(deadline);
+        if pty_dirty {
+            key_trace::echoed();
+        }
         let exited_attaches = host.mux.take_exited_attach_sessions();
         for (pane, session_id, session) in &exited_attaches {
             host.mux.clear_attach_session(*pane);

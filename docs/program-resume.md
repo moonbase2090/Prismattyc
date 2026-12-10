@@ -213,8 +213,67 @@ drawing in a pane.
 
 Only trusted programs are resumed without asking, and trust applies to the
 verified program, not to the name a report claims. By default these are
-`nvim`, `vim`, `hx`, `emacs`, `kak`, `micro`, `lazygit` and `tig`: editors and
-Git interfaces that reopen files or a repository.
+`nvim`, `vim`, `hx`, `emacs`, `kak`, `micro`, `lazygit` and `tig`, editors and
+Git interfaces that reopen files or a repository, and the agent CLIs that
+continue a session: `claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`,
+`agy` and `grok`.
+
+A name matches the executable the reporting process is really running, or the
+command's own name when that command resolves to that executable. The second
+case is how agent CLIs are installed: the real file has a versioned name
+(`versions/2.1.336`) behind a link called `claude`.
+
+### Interpreter limit
+
+The match needs the real executable, so a program that is a script does not
+match. A script run through `node`, `python`, `bash` or another interpreter
+reports its interpreter as the running program (`python3.12` and `perl5.34` count as `python` and `perl`): a report naming `claude`
+from such a process is not bound (`reported command does not match the
+running program`), and a link called `claude` that points at an interpreter
+is not trusted by that name. Agent CLIs that ship as scripts (some installs
+of `gemini` and `cursor-agent` are) are therefore resumed only after you list
+the interpreter yourself, which trusts every script it runs; the default does
+not.
+
+### Argument rules
+
+While the default list is in use, some arguments are not replayed. The record
+is kept and shows in `not_resumed` with the reason, and the program is not
+started:
+
+- `nvim`, `vim`: `-c`, `--cmd`, `+command`, `-u`, `-U`, `-s`, `--listen`,
+  `--server`, `--remote-expr`, `--remote-send`. `-S session`, `+12` and file
+  names are fine.
+- `emacs`: `--eval`, `--execute`, `--funcall`, `--load`, `--script`, `-f`, `-l`.
+- `kak`: `-e`, `-E`.
+- `claude`, `codex`, `kiro-cli`, `cursor-agent`, `gemini`, `agy`, `grok`: only
+  a resume of a session is replayed, so a list of what is allowed replaces a
+  list of what is not. These are fine: the resume or continue flag with an
+  optional session id (`claude --resume ID`, `codex resume ID`,
+  `kiro-cli chat --resume`, `gemini --resume`, `agy --continue`), a model
+  (`--model`) and, for `codex`, a working directory (`-C`). The value of a
+  flag is one plain word (letters, digits and `. _ : / @ + ~ -`). Everything
+  else is not replayed: a prompt (positional, `-p`, `--prompt-interactive`,
+  `codex exec`), `--append-system-prompt`, flags that turn off permission
+  prompts (`--dangerously-skip-permissions`, `--yolo`, `-a never`,
+  `-s danger-full-access`), flags that load code or settings (`--settings`,
+  `--mcp-config`, `-c`) and any flag a release adds that is not listed. A
+  value may be attached to a one-letter flag (`-Cdir`) and is held to the same
+  rule. A prompt or option you start an agent with is therefore not replayed
+  after a restart; add the agent to `resume_trusted` if you want that.
+
+A link named for one program that points at another gets the rules of both
+names, so `tig` linked to `nvim` is held to the `nvim` rules.
+
+A pane that was open while an agent updated itself is not resumed: the record
+names the file that ran, and after an update the command finds a newer file,
+which is not the same program as far as the match goes. Start the agent again
+in that pane.
+
+These rules are a guard against a record written by another process in the
+pane, not a sandbox. They apply only to the default list: a list you set in
+`resume_trusted`, or `"*"`, replaces them, and the arguments then reach the
+program unchanged.
 
 Trusting a program trusts the arguments its reports carry. Several of these
 programs run commands given as arguments, such as `nvim -c` or

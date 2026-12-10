@@ -32,7 +32,7 @@ impl StatusFrame {
         self.overflow = true;
     }
 
-    fn finish(&mut self, performer: &mut ScreenPerformer<'_>, bell: bool) {
+    fn finish(&mut self, performer: &mut ScreenPerformer<'_, '_>, bell: bool) {
         let suffix = if bell { 1 } else { 2 };
         if !self.overflow && PREFIX.len() + self.body.len() + suffix <= MAX_FRAME {
             if self.body == b"?" {
@@ -51,7 +51,7 @@ impl StatusFrame {
     pub(super) fn advance(
         &mut self,
         parser: &mut StreamParser,
-        performer: &mut ScreenPerformer<'_>,
+        performer: &mut ScreenPerformer<'_, '_>,
         mut bytes: &[u8],
     ) {
         while !bytes.is_empty() {

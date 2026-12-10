@@ -869,7 +869,7 @@ impl LivePane {
         } else {
             self.log.oldest_seq().unwrap_or(1).saturating_sub(1)
         };
-        self.resume.collect_sample(true);
+        self.resume.settle(self.child_pid);
         let (resume_token, resume_record, resume_times) = self.resume.handoff_parts();
         crate::handoff::PaneHandoff {
             pane_id,
@@ -1017,24 +1017,14 @@ impl LivePane {
 
     /// At most once a second: forget a resume record whose owner has exited.
     fn refresh_resume_owner(&mut self) {
-        if self.resume.record().is_none() && !self.resume.needs_sample() {
-            return;
-        }
         let now = Instant::now();
-        if self
+        let periodic = self
             .resume_checked
-            .is_some_and(|checked| now.duration_since(checked) < Duration::from_secs(1))
-        {
-            return;
+            .is_none_or(|checked| now.duration_since(checked) >= Duration::from_secs(1));
+        if periodic {
+            self.resume_checked = Some(now);
         }
-        self.resume_checked = Some(now);
-        self.resume.collect_sample(false);
-        self.resume.start_sample(self.child_pid);
-        let lookup = crate::program_resume::SystemLookup {
-            root: self.child_pid,
-        };
-        self.resume
-            .refresh(crate::program_resume::unix_now(), &lookup);
+        self.resume.start_sample(self.child_pid, periodic);
     }
 
     fn record(&mut self, event: PaneEvent) {
@@ -1172,7 +1162,9 @@ impl LivePane {
             bytes,
             _reservation: reservation,
         } = chunk;
-        let _ = self.emulator.feed(&bytes);
+        let _ = self.emulator.feed_with_resume_handler(&bytes, &mut |body| {
+            self.resume.queue(&body, crate::program_resume::unix_now())
+        });
         for reply in self.emulator.take_pending_replies() {
             let _ = self.to_child_tx.try_send(reply);
         }
@@ -1187,28 +1179,6 @@ impl LivePane {
             }
         });
         let attention = self.emulator.take_pending_attention();
-        let reports = self.emulator.take_resume_reports();
-        if !reports.is_empty() {
-            let lookup = crate::program_resume::SystemLookup {
-                root: self.child_pid,
-            };
-            let now = crate::program_resume::unix_now();
-            for body in reports {
-                match self.resume.receive(&body, now, &lookup) {
-                    crate::program_resume::Outcome::Rejected(reason) => {
-                        eprintln!("pmuxd: program resume report refused: {reason}");
-                    }
-                    crate::program_resume::Outcome::PaneNotTrusted {
-                        reason,
-                        first: true,
-                    } => {
-                        eprintln!("pmuxd: program resume report refused: {reason}");
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         // Move the one admitted allocation into the ordered output frame.
         self.record(PaneEvent::Output { bytes });
         if let Some(text) = title {
@@ -1229,6 +1199,7 @@ impl LivePane {
     /// The bool is set when the per-pane cap was hit and more bytes may still
     /// be queued.
     fn drain(&mut self, pane_id: u64) -> (Option<CellExitNotice>, usize, Option<String>, bool) {
+        self.resume.collect_sample(false);
         if !self.child_alive() {
             return (None, 0, None, false);
         }
@@ -1326,6 +1297,7 @@ impl LivePane {
         } else {
             None
         };
+        self.resume.start_sample(self.child_pid, false);
         (notice, nbytes, attention, more && !died)
     }
 
@@ -1987,6 +1959,15 @@ impl LiveRuntime {
         Ok(())
     }
 
+    /// Apply the resume reports every pane has taken but not yet checked,
+    /// waiting for their inspections, so a final save keeps the last set or
+    /// clear while its programs still run. Periodic checkpoints never wait.
+    pub(crate) fn settle_resume_reports(&mut self) {
+        for pane in self.panes.values_mut() {
+            pane.resume.settle(pane.child_pid);
+        }
+    }
+
     /// The pane's program resume record, for snapshots and the saved workspace.
     pub(crate) fn resume_record(
         &self,
@@ -2621,6 +2602,15 @@ mod tests {
         panic!("never saw {needle:?} in {:?}", pane.content(pane_id).lines);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_for_resume_record(pane: &mut LivePane, pane_id: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.resume.record().is_none() && Instant::now() < deadline {
+            pane.drain(pane_id);
+            std::thread::yield_now();
+        }
+    }
+
     /// A shell script that signs an OSC 7577 report with `$OSC7577_TOKEN`
     /// (or `key` when set) using the system SHA-256 tool, as a program would.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2639,6 +2629,96 @@ mod tests {
         )
     }
 
+    /// Take pane 1's output until `marker` shows, without a drain: the
+    /// resume reports in it are queued and nothing inspects them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn take_output_until(runtime: &mut LiveRuntime, marker: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !runtime
+            .content(1)
+            .expect("pane")
+            .lines
+            .join("\n")
+            .contains(marker)
+        {
+            let pane = runtime.panes.get_mut(&1).expect("pane");
+            let left = deadline.saturating_duration_since(Instant::now());
+            match pane.from_pty_rx.recv_timeout(left) {
+                Ok(Ok(chunk)) => {
+                    let _ = pane.apply_pty_chunk(chunk);
+                }
+                _ => panic!("no {marker} from the pane"),
+            }
+        }
+    }
+
+    /// The daemon's final save applies the reports a pane has already taken
+    /// though nothing has checked them yet: a replacement that is only
+    /// queued, and a clear whose inspection is still running.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_final_save_applies_resume_reports_still_being_checked() {
+        let clear =
+            "if command -v sha256sum >/dev/null; then h=sha256sum; else h='shasum -a 256'; fi; \
+             msg=\"pid=$$:time=$(date +%s):clear=1\"; \
+             mac=$(printf '%s:%s' \"$msg\" \"$OSC7577_TOKEN\" | $h | cut -c1-64); \
+             printf '\\033]7577;%s:mac=%s\\007' \"$msg\" \"$mac\"; ";
+        let script = format!(
+            "{} printf 'ONE\\n'; read a; {} printf 'TWO\\n'; read b; {clear} printf 'THREE\\n'; exec sleep 30",
+            resume_report_script(&["nvim"], "/tmp", None),
+            resume_report_script(&["vim"], "/tmp", None),
+        );
+        let mut runtime = LiveRuntime::spawn(
+            &[PaneGeometry {
+                pane_id: 1,
+                col: 0,
+                row: 0,
+                cols: 80,
+                rows: 10,
+            }],
+            &HashMap::from([(
+                1u64,
+                SpawnSpec {
+                    program: "/bin/sh".into(),
+                    argv: vec!["-c".into(), script],
+                    cwd: Some(PathBuf::from("/tmp")),
+                    env: BTreeMap::new(),
+                },
+            )]),
+            None,
+        )
+        .expect("spawn");
+        let argv = |runtime: &LiveRuntime| runtime.resume_record(1).map(|record| record.argv);
+
+        // The first report takes the ordinary path: drained, inspected, applied.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while argv(&runtime).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the first report was not applied"
+            );
+            runtime.drain();
+            std::thread::yield_now();
+        }
+        assert_eq!(argv(&runtime).unwrap(), ["nvim"]);
+
+        // A replacement is taken from the output but not yet inspected.
+        runtime.write(1, b"\n".to_vec()).unwrap();
+        take_output_until(&mut runtime, "TWO");
+        assert_eq!(argv(&runtime).unwrap(), ["nvim"]);
+        runtime.settle_resume_reports();
+        assert_eq!(argv(&runtime).unwrap(), ["vim"]);
+
+        // A clear whose inspection has started, as a drain starts it.
+        runtime.write(1, b"\n".to_vec()).unwrap();
+        take_output_until(&mut runtime, "THREE");
+        let pane = runtime.panes.get_mut(&1).unwrap();
+        pane.resume.start_sample(pane.child_pid, false);
+        assert_eq!(argv(&runtime).unwrap(), ["vim"]);
+        runtime.settle_resume_reports();
+        assert!(runtime.resume_record(1).is_none());
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_report_signed_with_the_pane_token_becomes_the_pane_record() {
@@ -2655,6 +2735,7 @@ mod tests {
         };
         let mut pane = spawn_test_pane(3, &spawn, None);
         let text = wait_for_pane_text(&mut pane, 3, "SENT");
+        wait_for_resume_record(&mut pane, 3);
         assert!(!text.contains("7577"), "the report must not paint: {text}");
         let record = pane.resume.record().expect("the signed report is recorded");
         assert_eq!(record.argv, ["nvim", "-S", "a b"]);
@@ -2684,6 +2765,7 @@ mod tests {
         };
         let mut pane = spawn_test_pane(6, &spawn, None);
         wait_for_pane_text(&mut pane, 6, "SENT");
+        wait_for_resume_record(&mut pane, 6);
         let lookup = crate::program_resume::SystemLookup {
             root: pane.child_pid,
         };

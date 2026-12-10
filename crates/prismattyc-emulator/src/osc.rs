@@ -8,6 +8,7 @@ pub(super) const MAX_ATTENTION_BYTES: usize = 512;
 const MAX_TITLE_BYTES: usize = 1024;
 /// Largest whole OSC 7577 report, including introducer and terminator.
 pub const MAX_RESUME_REPORT_BYTES: usize = 2048;
+/// Capacity for callers collecting raw reports without a receiver.
 const MAX_PENDING_RESUME_REPORTS: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -30,7 +31,7 @@ pub(super) trait Perform: vte::Perform {
     fn osc(&mut self, payload: &[u8], terminator: Terminator);
 }
 
-impl Perform for ScreenPerformer<'_> {
+impl Perform for ScreenPerformer<'_, '_> {
     fn osc(&mut self, payload: &[u8], terminator: Terminator) {
         let mut fields = payload.splitn(2, |byte| *byte == b';');
         let number = fields.next().unwrap_or_default();
@@ -57,7 +58,7 @@ impl Perform for ScreenPerformer<'_> {
     }
 }
 
-impl ScreenPerformer<'_> {
+impl ScreenPerformer<'_, '_> {
     fn osc_title(&mut self, body: &[u8]) {
         if let Some(title) = limited_utf8(body, MAX_TITLE_BYTES) {
             if !title.chars().any(|c| c.is_control() && c != '\t') {
@@ -138,11 +139,40 @@ impl ScreenPerformer<'_> {
             return;
         }
         // The mux verifies the exact report bytes, including any semicolons.
-        if self.pending_resume_reports.len() >= MAX_PENDING_RESUME_REPORTS {
-            self.pending_resume_reports.remove(0);
+        let body = body.to_vec();
+        if let Some(handler) = self.resume_handler {
+            handler(body);
+            return;
         }
-        self.pending_resume_reports.push(body.to_vec());
+        let queue = &mut self.pending_resume_reports;
+        if queue.len() == MAX_PENDING_RESUME_REPORTS && looks_like_resume_report(&body) {
+            if let Some(index) = queue
+                .iter()
+                .position(|candidate| !looks_like_resume_report(candidate))
+            {
+                queue.remove(index);
+            }
+        }
+        if queue.len() < MAX_PENDING_RESUME_REPORTS {
+            queue.push(body);
+        }
     }
+}
+
+fn looks_like_resume_report(body: &[u8]) -> bool {
+    const MAC_PREFIX: &[u8] = b":mac=";
+    let Some(offset) = body.len().checked_sub(MAC_PREFIX.len() + 64) else {
+        return false;
+    };
+    let (message, signature) = body.split_at(offset);
+    signature
+        .strip_prefix(MAC_PREFIX)
+        .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        && message.split(|byte| *byte == b':').any(|field| {
+            field
+                .strip_prefix(b"pid=")
+                .is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit))
+        })
 }
 
 fn limited_utf8(bytes: &[u8], limit: usize) -> Option<&str> {

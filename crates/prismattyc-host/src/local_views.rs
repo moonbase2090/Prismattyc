@@ -101,20 +101,18 @@ pub(super) struct ExitedAttach {
     pub(super) session: String,
 }
 
-pub(super) fn drain(
-    host: &mut HostState,
-    deadline: Instant,
-    colors: prismattyc_emulator::ColorQueryPalette,
-) -> (bool, Vec<ExitedAttach>) {
+pub(super) fn drain(host: &mut HostState, deadline: Instant) -> (bool, Vec<ExitedAttach>) {
+    if host.local_views.parked.is_empty() {
+        return (false, Vec::new());
+    }
+    let colors = super::theme::shared_colors(&host.theme).color_query_palette();
     let mut more = false;
     let mut exited = Vec::new();
     let mut owners: Vec<_> = host.local_views.parked.keys().cloned().collect();
     owners.sort();
-    if !owners.is_empty() {
-        let start = host.local_views.drain_cursor % owners.len();
-        owners.rotate_left(start);
-        host.local_views.drain_cursor = (start + 1) % owners.len();
-    }
+    let start = host.local_views.drain_cursor % owners.len();
+    owners.rotate_left(start);
+    host.local_views.drain_cursor = (start + 1) % owners.len();
     let mut keep = HashSet::new();
     for owner in owners {
         let Some(view) = host.local_views.parked.get_mut(&owner) else {

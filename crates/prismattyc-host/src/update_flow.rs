@@ -93,9 +93,10 @@ pub(super) enum Event {
         text: String,
         /// The release is tried once more when the last session ends.
         try_again: bool,
-        /// The sessions were restored from the saved workspace, so the
-        /// windows' panes lost theirs and reattach to the restored ones.
-        restored: bool,
+        /// Set when the sessions were restored from the saved workspace:
+        /// the live sessions `(id, name)`, listed by the worker, that the
+        /// windows' panes reattach to.
+        restored: Option<Vec<(String, String)>>,
     },
     Installed(Result<Box<Resume>, String>),
     Restored(Result<String, String>),
@@ -326,6 +327,11 @@ fn hand_off_deferred(report: &str) -> Option<String> {
                 })
         })
 }
+
+/// How long the worker waits for the restored server to list its sessions
+/// after a rollback. A server still busy then is left; its panes keep the
+/// placeholder, whose Enter reopens them.
+const RESTORED_LIST_LIMIT: Duration = Duration::from_secs(10);
 
 /// The restart rolled the update back: the new release did not start, and
 /// the previous one serves the same sessions.
@@ -886,11 +892,10 @@ pub(super) fn event(app: &mut App, event: Event) {
                 eprintln!("prismattyc-host: update progress: {}", meter.step_line());
             }
             eprintln!("prismattyc-host: {text}");
-            if restored {
+            if let Some(live) = restored {
                 // The app is not relaunched after a rollback, so the saved
                 // tabs are not reopened for it: reattach the panes that lost
                 // their sessions to the restored ones, as Enter on each would.
-                let live = crate::live_sessions();
                 for host in app.windows.values_mut() {
                     crate::reattach_restored_sessions(host, &live);
                 }
@@ -1250,7 +1255,11 @@ fn begin_install(
                 &idle_restart_file(),
                 || pending_plugins(&find_mux_bin()),
             );
-            let restored = rolled_back.restored;
+            // Listed here, off the UI thread, and bounded: the restored
+            // server may still be busy taking the sessions back.
+            let restored = rolled_back
+                .restored
+                .then(|| crate::live_sessions_within(RESTORED_LIST_LIMIT));
             if !cancel.load(Ordering::Relaxed) {
                 report(Event::RolledBack {
                     text,

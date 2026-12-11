@@ -14,7 +14,7 @@ use prismattyc_core::splash::{
     art_frame_width, flare_intensities, ART, ART_MARGIN, ART_MARGIN_LEFT, FLARE_GLYPH,
     FLARE_PEAK_GLYPH, RAY_GLYPH, STREAK_CORE_GLYPH, STREAK_GLYPH,
 };
-use prismattyc_core::{CellRange, Color, Screen, Style, UnderlineStyle};
+use prismattyc_core::{xterm_extended_rgb, CellRange, Color, Screen, Style, UnderlineStyle};
 use prismattyc_emulator::{CursorShape, Emulator, PlacedImage, KITTY_PLACEHOLDER};
 use ttf_parser::GlyphId;
 
@@ -146,21 +146,7 @@ fn palette_rgb(index: u8) -> [u8; 3] {
 }
 
 fn palette_rgb_with_theme(theme: &Theme, index: u8) -> [u8; 3] {
-    match index {
-        0..=15 => theme.ansi[usize::from(index)],
-        16..=231 => {
-            let n = index - 16;
-            let r = n / 36;
-            let g = (n / 6) % 6;
-            let b = n % 6;
-            let level = |c: u8| if c == 0 { 0 } else { 55 + 40 * c };
-            [level(r), level(g), level(b)]
-        }
-        232..=255 => {
-            let v = 8 + 10 * (index - 232);
-            [v, v, v]
-        }
-    }
+    xterm_extended_rgb(index).unwrap_or_else(|| theme.ansi[usize::from(index)])
 }
 
 fn color_rgb_with_theme(theme: &Theme, color: Color, is_fg: bool) -> [u8; 3] {

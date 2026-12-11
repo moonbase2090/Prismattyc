@@ -913,6 +913,63 @@ fn osc_conformance_reaches_live_attach_and_reattach() {
     assert!(second.wait().expect("wait second attach").success());
 }
 
+#[test]
+fn osc_color_query_reaches_the_child_and_its_output_survives_reattach() {
+    let socket = socket_path();
+    let _server = start_server_shell(
+        &socket,
+        r#"exec /bin/bash -c '
+            stty -echo
+            printf "QUERY_READY\n"
+            IFS= read -r trigger
+            stty -icanon min 1 time 0
+            terminator=$(printf "\007")
+            printf "\033]11;?\007"
+            IFS= read -r -d "$terminator" reply
+            printf "OSC_COLOR=%s\n" "${reply##*;}"
+            printf "\033]4"
+            for ((index = 0; index < 256; index++)); do printf ";%d;?" "$index"; done
+            printf "\007"
+            for ((index = 0; index < 256; index++)); do
+                IFS= read -r -d "$terminator" reply
+                [[ "$reply" == *";$index;rgb:"* ]] || exit 1
+            done
+            printf "OSC_PALETTE_LAST=%s\n" "${reply##*;}"
+            exec /bin/cat
+        '"#,
+    );
+    let (pair, mut first, transcript) = spawn_attach_pty(&socket, 24, 80);
+    drop(pair.slave);
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    wait_transcript(&transcript, "QUERY_READY", Duration::from_secs(3));
+    writer.write_all(b"query\r").expect("trigger query");
+    writer.flush().expect("flush query");
+    let expected = "OSC_COLOR=rgb:1212/1212/1414";
+    wait_transcript(&transcript, expected, Duration::from_secs(3));
+    let last_color = "OSC_PALETTE_LAST=rgb:eeee/eeee/eeee";
+    wait_transcript(&transcript, last_color, Duration::from_secs(3));
+    let query = b"\x1b]11;?\x07";
+    assert!(!transcript
+        .lock()
+        .unwrap()
+        .windows(query.len())
+        .any(|bytes| bytes == query));
+    writer.write_all(&[0x1c, b'd']).expect("detach");
+    writer.flush().expect("flush detach");
+    wait_transcript(&transcript, "[detached]", Duration::from_secs(3));
+    assert!(first.wait().expect("wait first attach").success());
+
+    let (pair, mut second, replay) = spawn_attach_pty(&socket, 24, 80);
+    drop(pair.slave);
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    wait_transcript(&replay, expected, Duration::from_secs(3));
+    wait_transcript(&replay, last_color, Duration::from_secs(3));
+    writer.write_all(&[0x1c, b'd']).expect("detach");
+    writer.flush().expect("flush detach");
+    wait_transcript(&replay, "[detached]", Duration::from_secs(3));
+    assert!(second.wait().expect("wait second attach").success());
+}
+
 fn sh_spawn() -> SpawnSpec {
     SpawnSpec {
         program: "/bin/sh".into(),

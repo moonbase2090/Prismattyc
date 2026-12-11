@@ -21572,6 +21572,49 @@ fn reopen_attach(host: &mut HostState, pane: PaneId, id: &str, name: &str) {
     );
 }
 
+/// The panes to reattach after a rollback restored the sessions: each dead
+/// attached pane `(pane, session name, dead)` whose session is live again,
+/// with the restored session's id. A live pane, or one whose session did
+/// not come back, is left as it is.
+fn restored_reattach_targets<P>(
+    panes: impl IntoIterator<Item = (P, String, bool)>,
+    live: &[(String, String)],
+) -> Vec<(P, String, String)> {
+    panes
+        .into_iter()
+        .filter(|(_, _, dead)| *dead)
+        .filter_map(|(pane, name, _)| {
+            let (id, _) = live.iter().find(|(_, live_name)| *live_name == name)?;
+            Some((pane, id.clone(), name))
+        })
+        .collect()
+}
+
+/// After an update rolled back with the sessions restored from the saved
+/// workspace, reattach this window's panes that lost their sessions, as
+/// Enter on each placeholder would. The app is not relaunched after a
+/// rollback, so the saved tabs are not reopened for it.
+fn reattach_restored_sessions(host: &mut HostState, live: &[(String, String)]) {
+    let panes: Vec<(PaneId, String, bool)> = host
+        .attach_pane_sessions
+        .keys()
+        .filter(|pane| !host.mux.is_retained_local_terminal(**pane))
+        .filter_map(|pane| {
+            let name = host.mux.attach_name_of(*pane)?.to_string();
+            let dead = host.mux.is_placeholder(*pane)
+                || host
+                    .mux
+                    .pane(*pane)
+                    .is_some_and(|runtime| !runtime.child_alive);
+            Some((*pane, name, dead))
+        })
+        .collect();
+    for (pane, id, name) in restored_reattach_targets(panes, live) {
+        reopen_attach(host, pane, &id, &name);
+    }
+    host.dirty = true;
+}
+
 fn parse_live_sessions(stdout: &str) -> Vec<(String, String)> {
     stdout
         .lines()
@@ -27967,6 +28010,26 @@ open(sys.argv[1], 'w').write(str(n))
             PlaceholderReopen::Gone {
                 name: "gone".into()
             }
+        );
+    }
+
+    #[test]
+    fn a_restored_rollback_reattaches_only_dead_panes_whose_session_is_back() {
+        let live = vec![("2".into(), "work".into()), ("5".into(), "notes".into())];
+        let panes = vec![
+            (1, "work".to_string(), true),
+            (2, "notes".to_string(), true),
+            // Still attached: left alone.
+            (3, "notes".to_string(), false),
+            // Its session did not come back: left as a placeholder.
+            (4, "gone".to_string(), true),
+        ];
+        assert_eq!(
+            restored_reattach_targets(panes, &live),
+            vec![
+                (1, "2".to_string(), "work".to_string()),
+                (2, "5".to_string(), "notes".to_string()),
+            ]
         );
     }
 

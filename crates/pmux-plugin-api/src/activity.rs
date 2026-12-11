@@ -128,10 +128,31 @@ pub fn poll(
     after: Option<&read::Cursor>,
     limit: u16,
 ) -> Result<domain::ActivityPage, read::Error> {
+    poll_with_status(endpoint, after, limit, false)
+}
+
+/// Poll activity and the separate display-only program-status read for the monitor.
+pub fn poll_with_program_status(
+    endpoint: u64,
+    after: Option<&read::Cursor>,
+    limit: u16,
+) -> Result<domain::ActivityPage, read::Error> {
+    poll_with_status(endpoint, after, limit, true)
+}
+
+fn poll_with_status(
+    endpoint: u64,
+    after: Option<&read::Cursor>,
+    limit: u16,
+    include_program_status: bool,
+) -> Result<domain::ActivityPage, read::Error> {
     let mut result = page(read::poll(endpoint, after, limit)?)?;
     result.sessions = session_snapshot(
         read::sessions(endpoint)?,
-        program_status::sessions(endpoint)?,
+        include_program_status
+            .then(|| program_status::sessions(endpoint))
+            .transpose()?
+            .flatten(),
     )?;
     Ok(result)
 }

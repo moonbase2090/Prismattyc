@@ -596,6 +596,18 @@ mod tests {
                 {"seat":"worker-b","session_id":2,"state":"stuck","last_output_at_ms":null,"harness":"shell","model":null,"quota":null,"project":null}
             ]
         }))?);
+        history_page.sessions.as_mut().unwrap().seats[0].program_statuses =
+            serde_json::from_value(json!([{
+                "pane_id": 42,
+                "program": {
+                    "state": "blocked",
+                    "kind": "auth",
+                    "progress": 25,
+                    "app": null,
+                    "title": "wait",
+                    "msg": null
+                }
+            }]))?;
         let poll = poll_result(history_page.clone(), None);
         let recent = recent_events(
             &retained(|_| Ok(history_page.clone()))?,

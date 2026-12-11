@@ -14670,30 +14670,17 @@ function Read-Exact([int]$Count) {
             Some(8),
             [(
                 pane.get(),
-                sh_c("printf '\\033]7501;state=blocked:kind=auth:progress=25:title=d2FpdA\\007'; sleep 5"),
+                sh_c("printf '\\033]7501;state=blocked:kind=auth:progress=25:title=d2FpdA\\007'; printf 'PROGRAM_STATUS_READY\\n'; sleep 5"),
             )],
             None,
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut report = None;
-        while Instant::now() < deadline {
-            plane.drain_live();
-            report = plane
-                .snapshot()
-                .unwrap()
-                .sessions
-                .into_iter()
-                .flat_map(|session| session.windows)
-                .flat_map(|window| window.panes)
-                .find(|snapshot| snapshot.id == pane.get())
-                .and_then(|snapshot| snapshot.program_status);
-            if report.is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let report = report.expect("OSC report reached the pane status view");
+        wait_live_echo(&mut plane, pane.get(), "PROGRAM_STATUS_READY");
+        plane.drain_for_test();
+        let report = plane.snapshot().unwrap().sessions[0].windows[0].panes[0]
+            .program_status
+            .clone()
+            .expect("OSC report reached the pane status view");
         assert_eq!(report.state, "blocked");
         assert_eq!(report.kind.as_deref(), Some("auth"));
         assert_eq!(report.progress, Some(25));

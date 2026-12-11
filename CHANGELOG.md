@@ -33,6 +33,10 @@
 - After an update is rolled back, `pmux restart` waits for the previous release to answer before it reports. pmux commands sent to a busy server, such as one taking many sessions back, now wait up to 30 seconds instead of failing with "Resource temporarily unavailable".
 - On Linux under Wayland with no X server running, the desktop app no longer stalls at startup or on paste while trying to reach X11 for the clipboard. It uses the Wayland clipboard when the compositor offers one and otherwise goes without a clipboard right away. X11 sessions, Wayland sessions with XWayland, macOS and Windows are unchanged.
 - Each OSC payload is limited to 1 MiB, and the terminal keeps parsing after an oversized or cancelled sequence instead of stalling on it.
+- On Linux under Wayland with a scaled display, the app now tells the compositor only which part of the window changed. It used to give that area in the wrong units, so on a scaled display the compositor could take the whole window again for every typed character.
+- A live update now stays safe when the login service (launchd on macOS, the systemd user unit on Linux) starts the pmux server during the update's trial. That start waits for the trial to end and then stands aside, instead of failing on the held lock, and a server that took the sessions back after a rollback is recorded as their owner, so no second server can start beside it.
+- A mail notice delivered to an agent's pane is now submitted only when the agent's input box is idle. The notice waits while the agent is busy or the box holds a draft, and one Enter submits the notices already in the box instead of typing them again.
+- A pane remembers that a program on its terminal ran under confinement, such as a sandbox, and keeps distrusting the pane's resume reports across a live update; restarting the pane starts fresh. A pane's resume record is shown only to the client that holds the pane's controller lease.
 
 ## [0.3.93] - 2026-12-06
 

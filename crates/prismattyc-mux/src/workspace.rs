@@ -25,6 +25,9 @@ pub(crate) struct SavedPane {
     pub id: u64,
     pub title: String,
     pub title_pinned: bool,
+    /// Script address, unique per session. Older records have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub spawn: SpawnSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
@@ -196,6 +199,7 @@ impl Workspace {
                     cwd,
                     command,
                     title,
+                    label,
                     ..
                 } => {
                     let id = *next;
@@ -206,6 +210,7 @@ impl Workspace {
                         id,
                         title: title.clone().unwrap_or_default(),
                         title_pinned: title.is_some(),
+                        label: label.clone(),
                         spawn: SpawnSpec {
                             program,
                             argv: command_line,
@@ -409,6 +414,7 @@ impl Workspace {
                             id: pane.id,
                             title: pane.title,
                             title_pinned: pane.title_pinned,
+                            label: pane.label,
                             spawn: pane
                                 .spawn
                                 .context("workspace pane has no spawn specification")?,
@@ -677,7 +683,20 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// the checkpoint setting. Used when the system ends the daemon, and when a
 /// live update commits. Returns the number of sessions saved.
 pub fn save_now(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
-    let (mut saved, generation) = snapshot(plane)?;
+    save_snapshot(plane, socket, false)
+}
+
+/// [`save_now`] for the daemon's last save before it stops. Under the same
+/// plane lock as the snapshot, it first applies the program resume reports
+/// the panes have taken but not yet checked, which waits for their
+/// inspections; nothing can take another report in between. Stop the
+/// periodic checkpointer first, so this is the last snapshot written.
+pub fn save_final(plane: &Arc<Mutex<ControlPlane>>, socket: &Path) -> Result<usize> {
+    save_snapshot(plane, socket, true)
+}
+
+fn save_snapshot(plane: &Arc<Mutex<ControlPlane>>, socket: &Path, settle: bool) -> Result<usize> {
+    let (mut saved, generation) = snapshot(plane, settle)?;
     saved.refresh_process_metadata()?;
     saved.view = crate::attach_tabs::load(&crate::attach_tabs::layout_path_from_socket(socket));
     // A newer snapshot already written holds at least this state.
@@ -696,11 +715,15 @@ static WRITTEN: Mutex<std::collections::BTreeMap<PathBuf, u64>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 /// The plane's workspace and its generation. The generation is taken under
-/// the plane lock, so a later generation never holds an older state.
-fn snapshot(plane: &Arc<Mutex<ControlPlane>>) -> Result<(Workspace, u64)> {
-    let plane = plane
+/// the plane lock, so a later generation never holds an older state. With
+/// `settle`, pending resume reports are applied under that same lock first.
+fn snapshot(plane: &Arc<Mutex<ControlPlane>>, settle: bool) -> Result<(Workspace, u64)> {
+    let mut plane = plane
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if settle {
+        plane.settle_resume_reports();
+    }
     let saved = plane.saved_workspace()?;
     let generation = SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     Ok((saved, generation))
@@ -751,6 +774,16 @@ pub fn set_aside(socket: &Path) -> Result<Option<PathBuf>> {
     let kept = current.with_file_name(format!("workspace-set-aside-{stamp}.json"));
     std::fs::rename(&current, &kept)?;
     Ok(Some(kept))
+}
+
+/// Make the workspace file at `saved` the one the next start restores, and
+/// set the current one aside. The bytes are copied as they are, not written
+/// again by this release.
+pub fn put_in_place(socket: &Path, saved: &Path) -> Result<()> {
+    let bytes = std::fs::read(saved)
+        .with_context(|| format!("read the saved workspace {}", saved.display()))?;
+    set_aside(socket).context("set the current workspace aside")?;
+    write_private(&path(socket), &bytes)
 }
 
 /// Set by the supervisor on the daemon it starts. The daemon takes it out of
@@ -845,7 +878,7 @@ impl Checkpointer {
                         if !supervised.checkpoints() && !crate::login::enabled(&socket)? {
                             return Ok(());
                         }
-                        let (mut saved, generation) = snapshot(&plane)?;
+                        let (mut saved, generation) = snapshot(&plane, false)?;
                         saved.refresh_process_metadata()?;
                         saved.view = crate::attach_tabs::load(
                             &crate::attach_tabs::layout_path_from_socket(&socket),
@@ -1040,6 +1073,81 @@ mod tests {
             record.not_resumed.as_deref(),
             Some(crate::program_resume::UNBOUND)
         );
+    }
+
+    fn labeled_workspace(labels: [Option<&str>; 2]) -> Workspace {
+        let pane = |id: u64, label: Option<&str>| {
+            serde_json::json!({
+                "id": id, "title": "", "title_pinned": false, "label": label,
+                "spawn": {"program": "/bin/sh", "argv": [], "cwd": null, "env": {}}
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "next_ids": {"session": 2, "window": 2, "pane": 3},
+            "sessions": [{
+                "id": 1, "name": "work", "agent_id": null, "space_id": null,
+                "windows": [{
+                    "id": 1, "title": "w",
+                    "bounds": {"window_id": 1, "cols": 80, "rows": 24},
+                    "layout": {"kind": "split", "axis": "horizontal", "ratio": 0.5,
+                        "first": {"kind": "leaf", "pane_id": 1},
+                        "second": {"kind": "leaf", "pane_id": 2}},
+                    "sync_input": false,
+                    "panes": [pane(1, labels[0]), pane(2, labels[1])]
+                }]
+            }],
+            "view": null
+        }))
+        .unwrap()
+    }
+
+    fn pane_labels(plane: &ControlPlane) -> Vec<Option<String>> {
+        plane.snapshot().unwrap().sessions[0].windows[0]
+            .panes
+            .iter()
+            .map(|pane| pane.label.clone())
+            .collect()
+    }
+
+    #[test]
+    fn labels_survive_a_live_update_hand_over_and_a_restore() {
+        let socket = std::env::temp_dir().join(format!("lbl-{}.sock", std::process::id()));
+        let saved = labeled_workspace([Some("build"), Some("logs")]);
+        let (plane, _) = saved.restore_plane(&socket).unwrap();
+        assert_eq!(
+            pane_labels(&plane),
+            [Some("build".to_string()), Some("logs".to_string())]
+        );
+        // The live update takes a snapshot, writes it as the workspace record
+        // and the new server restores from that record.
+        let handed = Workspace::for_update(plane.snapshot().unwrap(), None).unwrap();
+        let json = serde_json::to_string(&handed).unwrap();
+        assert!(json.contains("\"label\":\"build\""), "{json}");
+        let again: Workspace = serde_json::from_str(&json).unwrap();
+        let (restored, _) = again.restore_plane(&socket).unwrap();
+        assert_eq!(pane_labels(&restored), pane_labels(&plane));
+
+        let unlabeled = labeled_workspace([None, None]);
+        assert!(!serde_json::to_string(&unlabeled).unwrap().contains("label"));
+        let (plain, _) = unlabeled.restore_plane(&socket).unwrap();
+        assert_eq!(pane_labels(&plain), [None, None]);
+    }
+
+    #[test]
+    fn a_saved_record_with_a_clashing_or_bad_label_is_refused() {
+        let socket = std::env::temp_dir().join(format!("lbl-bad-{}.sock", std::process::id()));
+        for labels in [
+            [Some("Build"), Some("build")],
+            [Some("12"), None],
+            [Some("a:b"), None],
+        ] {
+            let error = labeled_workspace(labels)
+                .restore_plane(&socket)
+                .err()
+                .unwrap_or_else(|| panic!("{labels:?} should be refused"));
+            assert!(error.to_string().contains("label"), "{labels:?}: {error:#}");
+        }
     }
 
     #[test]

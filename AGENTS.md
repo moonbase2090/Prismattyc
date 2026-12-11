@@ -10,13 +10,4 @@ For every PR, use [.cursor/skills/verify-prismattyc/SKILL.md](.cursor/skills/ver
 
 ## Tests
 
-No tautological tests. A test must fail when the behavior it covers breaks. Don't write tests that:
-
-- assert a value against itself, or a constant against the same constant
-- compute the expected value with the code under test or a copy of its logic
-- mock or stub the unit under test, then assert what the mock returns
-- only check that something ran, was called, or didn't panic, with no assertion on the result
-- compare against a snapshot or golden file regenerated from current output without review
-- still pass when the implementation is deleted or replaced with a stub or default
-
-Show that each new test can fail: break the code it covers and watch it go red. cargo-mutants is a manual aid for critical crates, not a merge gate. See docs/mutation-testing.md.
+A test must fail when the behavior it covers breaks. The rejected test patterns and the check for them are in [REVIEW_POLICY.md](REVIEW_POLICY.md) section 6, which is the one place they are listed. See docs/mutation-testing.md for the manual mutation aid on critical crates.

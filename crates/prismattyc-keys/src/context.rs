@@ -2377,7 +2377,7 @@ impl When {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Code, KeyMap, KeyName, KeysValue};
+    use crate::{Action, Code, KeyMap, KeyName, KeySpec, KeysValue};
 
     fn ch(text: &str) -> Logical {
         Logical::Character(text.into())
@@ -2589,12 +2589,10 @@ mod tests {
         assert!(err.contains("match must be"), "{err}");
     }
 
-    /// The key event a chord describes, with facts that satisfy `when`.
-    fn event_for(binding: &Binding) -> (Logical, Physical, Mods, Facts) {
-        let chord = binding.chord;
+    fn chord_event(chord: Chord) -> (Logical, Mods) {
         let logical = match chord.key {
-            crate::KeySpec::Char(c) => Logical::Character(c.to_string()),
-            crate::KeySpec::Named(name) => Logical::Named(name),
+            KeySpec::Char(c) => Logical::Character(c.to_string()),
+            KeySpec::Named(name) => Logical::Named(name),
         };
         let mods = Mods {
             ctrl: chord.ctrl,
@@ -2602,6 +2600,12 @@ mod tests {
             alt: chord.alt,
             super_key: chord.super_key,
         };
+        (logical, mods)
+    }
+
+    /// The key event a chord describes, with facts that satisfy `when`.
+    fn event_for(binding: &Binding) -> (Logical, Physical, Mods, Facts) {
+        let (logical, mods) = chord_event(binding.chord);
         (
             logical,
             Physical::Unidentified,
@@ -2640,6 +2644,84 @@ mod tests {
                             action.name
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_context_action_can_replace_its_default_chords() {
+        for mac in [false, true] {
+            let defaults = KeyMap::from_config_with_platform(None, mac, mac).unwrap();
+            for context in Context::ALL {
+                let replacement = if context == Context::Pointer {
+                    "alt+middle_click"
+                } else {
+                    "ctrl+alt+f24"
+                };
+                let (key, mods) = chord_event(Chord::parse_any(replacement).unwrap());
+                let resolve = |map: &KeyMap, key: &Logical, mods, facts| {
+                    map.context_action(context, key, Physical::Unidentified, mods, facts)
+                };
+                let facts = Facts::default();
+                assert_eq!(resolve(&defaults, &key, mods, facts), None, "{context}");
+                for action in context.actions() {
+                    let name = action.name;
+                    let config = contexts(
+                        context.name(),
+                        name,
+                        ContextValue::One(ChordEntry::Text(replacement.into())),
+                    );
+                    let remapped = KeyMap::from_config_full(None, Some(&config), None, mac, mac)
+                        .unwrap_or_else(|error| panic!("{context}.{name} (macOS: {mac}): {error}"));
+                    assert_eq!(
+                        resolve(&remapped, &key, mods, facts),
+                        Some(name),
+                        "{context}.{name} (macOS: {mac}): {replacement} did not fire"
+                    );
+                    for binding in defaults.contexts().chords(context, name) {
+                        let (key, _, old_mods, facts) = event_for(binding);
+                        assert_ne!(
+                            resolve(&remapped, &key, old_mods, facts),
+                            Some(name),
+                            "{context}.{name} (macOS: {mac}): {} still fires",
+                            binding.chord
+                        );
+                        if context == Context::Pointer && name == "take_mouse" {
+                            assert!(remapped.context_modifiers_hold(context, name, mods, facts));
+                            assert!(
+                                !remapped.context_modifiers_hold(context, name, old_mods, facts)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_global_action_can_replace_its_default_chords() {
+        let replacement = "ctrl+alt+f24";
+        let (key, mods) = chord_event(Chord::parse(replacement).unwrap());
+        let resolve = |map: &KeyMap, key: &Logical, mods| {
+            map.action_for_key(key, Physical::Unidentified, mods)
+        };
+        for mac in [false, true] {
+            let defaults = KeyMap::from_config_with_platform(None, mac, mac).unwrap();
+            assert_eq!(resolve(&defaults, &key, mods), None);
+            for action in Action::all() {
+                let config = BTreeMap::from([(action.name(), KeysValue::One(replacement.into()))]);
+                let remapped = KeyMap::from_config_with_platform(Some(&config), mac, mac)
+                    .unwrap_or_else(|error| panic!("{} (macOS: {mac}): {error}", action.name()));
+                assert_eq!(resolve(&remapped, &key, mods), Some(action));
+                for chord in defaults.chords(action) {
+                    let (key, mods) = chord_event(chord);
+                    assert_ne!(
+                        resolve(&remapped, &key, mods),
+                        Some(action),
+                        "{} (macOS: {mac}): {chord} still fires",
+                        action.name()
+                    );
                 }
             }
         }

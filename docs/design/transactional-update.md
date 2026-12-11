@@ -259,6 +259,10 @@ version. The receipt says which kind of protection applied.
   version they had. A one-line notice: "The update to X did not start
   (<reason>) and was rolled back. Nothing was lost." The receipt status is
   `rolled_back`. `pmux versions` shows the previous release.
+- After a rollback the app shows that notice and tries the same release
+  once more at the next idle restart, after the last session ends. If it is
+  rolled back again, the automatic update check stops offering it; an update
+  the user starts still installs it, and a newer release clears this.
 - A crash of the whole machine during an update: on next login, sessions come
   back from the snapshot on a version that starts, as they do today after a
   restart, never on a release that has already failed twice.
@@ -357,7 +361,8 @@ restore path is separate work and lands independently.
 
 1. **Trial deadline.** 20 s by default, then set from the proof machines'
    slowest adopt. Should it be configurable?
-2. **After a rollback.** Offer the same release again later (recommended:
-   once, at the next idle restart), or hold it until a newer release?
+2. **After a rollback.** Decided: offer the same release once more, at the
+   next idle restart. After a second rollback it is held until the user
+   updates by hand or a newer release appears.
 3. **Notice.** A one-line notice after a rollback (recommended), or also a
    system notification when no window is open?

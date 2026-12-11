@@ -117,6 +117,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSData",
     "NSObject",
+    "NSRunLoop",
     "NSString",
     "NSURL",
 ] }
@@ -134,7 +135,7 @@ features = ["std", "objc2", "CGColorSpace", "CGDataProvider", "CGImage"]
 [target.'cfg(target_os = "macos")'.dependencies.objc2-quartz-core]
 version = "0.3.2"
 default-features = false
-features = ["std", "CALayer", "CATransaction", "objc2-core-foundation"]
+features = ["std", "CABase", "CADisplayLink", "CALayer", "CATransaction", "objc2-core-foundation"]
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1", features = ["process"] }

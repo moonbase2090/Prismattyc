@@ -364,6 +364,11 @@ jobs:
           python3 scripts/check-test-rules_test.py
           python3 scripts/check-test-rules.py
 
+      - name: Check busy-server handling on the update path
+        run: |
+          python3 scripts/check-busy-io_test.py
+          python3 scripts/check-busy-io.py
+
       - name: Check graphite-core dependency pin
         run: |
           set -euo pipefail
@@ -441,8 +446,9 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-24.04
-    # A normal run takes 13-17 minutes; the rest covers one slow install retry.
-    timeout-minutes: 30
+    # A normal run takes 22-29 minutes; the rest covers a slow runner and one
+    # slow install retry.
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -539,8 +545,10 @@ jobs:
     name: Test (ubuntu-26.04 preview)
     runs-on: ubuntu-26.04
     # Not required: proves the suite on 26.04 before the 24.04 pin is lifted.
+    # The job takes 15 to 20 minutes, so 20 cut off its GPU steps; a cancelled
+    # job still marks a pull request unstable.
     continue-on-error: true
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

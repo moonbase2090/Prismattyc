@@ -133,6 +133,24 @@ pub enum Color {
     Rgb { r: u8, g: u8, b: u8 },
 }
 
+/// Resolve the fixed part of the xterm 256-color table.
+/// The first sixteen entries come from the active theme.
+pub fn xterm_extended_rgb(index: u8) -> Option<[u8; 3]> {
+    match index {
+        0..=15 => None,
+        16..=231 => {
+            let offset = index - 16;
+            let level = |channel: u8| if channel == 0 { 0 } else { 55 + channel * 40 };
+            Some([
+                level(offset / 36),
+                level((offset / 6) % 6),
+                level(offset % 6),
+            ])
+        }
+        232..=255 => Some([8 + (index - 232) * 10; 3]),
+    }
+}
+
 /// Underline rendition selected by SGR 4:x.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnderlineStyle {

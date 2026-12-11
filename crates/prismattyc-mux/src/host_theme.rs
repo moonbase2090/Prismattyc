@@ -20,8 +20,22 @@ pub struct ThemeColors {
     pub foreground: [u8; 3],
     /// Default pane background.
     pub background: [u8; 3],
+    /// Caret fill, when the theme specifies one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<[u8; 3]>,
     /// ANSI colors 0 to 15.
     pub ansi: [[u8; 3]; 16],
+}
+
+impl ThemeColors {
+    pub fn color_query_palette(self) -> prismattyc_emulator::ColorQueryPalette {
+        prismattyc_emulator::ColorQueryPalette {
+            ansi: self.ansi,
+            foreground: self.foreground,
+            background: self.background,
+            cursor: self.cursor.unwrap_or(self.foreground),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,6 +86,7 @@ mod tests {
             dark,
             foreground: [0x11, 0x22, 0x33],
             background: [0xfa, 0xfb, 0xfc],
+            cursor: None,
             ansi,
         }
     }

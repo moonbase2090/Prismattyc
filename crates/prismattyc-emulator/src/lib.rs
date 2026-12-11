@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "pty")]
 use anyhow::anyhow;
 use anyhow::Result;
-pub use osc::MAX_RESUME_REPORT_BYTES;
 #[cfg(test)]
 use osc::{validated_attention, MAX_ATTENTION_BYTES};
+pub use osc::{ColorQueryPalette, MAX_RESUME_REPORT_BYTES};
 #[cfg(feature = "pty")]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use prismattyc_core::{Color, Screen, ScreenStateV1, Style, UnderlineStyle};
@@ -32,6 +32,8 @@ use vte::{Params, Perform};
 
 mod graphics;
 mod osc;
+pub mod program_status;
+mod status_frame;
 mod stream_parser;
 #[cfg(test)]
 mod utf8_chunk_tests;
@@ -207,7 +209,11 @@ impl KeyboardModeStack {
 
 /// End a replaced child's mouse/focus/paste protocols without clearing its output.
 /// CAN cancels an unfinished control sequence before the mode reset is parsed.
-pub const RESET_INPUT_REPORTING: &[u8] = b"\x18\x1b[?1000;1002;1003;1004;1006;2004;7700l";
+pub const RESET_INPUT_REPORTING: &[u8] =
+    b"\x18\x1b[?1000;1002;1003;1004;1006;2004;7700l\x1b]22;\x07";
+
+pub use cursor_icon::CursorIcon as PointerShape;
+pub use osc::validated_title as validated_osc_title;
 
 const MAX_STATE_KEYBOARD_STACK: usize = 16;
 
@@ -242,6 +248,12 @@ pub struct EmulatorStateV1 {
     /// snapshots omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_shape: Option<PointerShape>,
     pub cell_width_px: u32,
     pub cell_height_px: u32,
     pub graphics: GraphicsStateV1,
@@ -371,6 +383,8 @@ impl ParserBoundary {
 /// Stateful decoder for the conservative VT subset supported by the MVP.
 pub struct Emulator {
     parser: Parser,
+    status_frame: status_frame::StatusFrame,
+    program_status: program_status::ProgramStatus,
     screen: Screen,
     /// Present only when experimental APC collection is enabled.
     apc: Option<ApcCollector>,
@@ -399,6 +413,7 @@ pub struct Emulator {
     /// Bytes the host must write to the child PTY (DSR/CPR, DA1, …).
     /// Drained via [`Self::take_pending_replies`] after each [`Self::feed`].
     pending_replies: Vec<Vec<u8>>,
+    color_query_palette: ColorQueryPalette,
     /// Last OSC 7 working directory reported by the child (if any).
     cwd: Option<PathBuf>,
     /// The host part of that OSC 7 report (`file://HOST/path`), if any.
@@ -408,7 +423,10 @@ pub struct Emulator {
     /// Latest validated agent-attention message since the last take.
     pending_attention: Option<String>,
     /// Window title from OSC 0/2 since the last [`Self::take_pending_title`].
-    pending_title: Option<String>,
+    pending_title: bool,
+    window_title: Option<String>,
+    icon_title: Option<String>,
+    pointer_shape: Option<PointerShape>,
     /// Complete OSC 7577 program resume report bodies since the last
     /// [`Self::take_resume_reports`]. Unverified; never painted.
     pending_resume_reports: Vec<Vec<u8>>,
@@ -428,6 +446,8 @@ impl Emulator {
     pub fn new(columns: usize, rows: usize, max_scrollback: usize) -> Self {
         Self {
             parser: Parser::new(),
+            status_frame: Default::default(),
+            program_status: Default::default(),
             screen: Screen::new(columns, rows, max_scrollback),
             apc: None,
             bracketed_paste: false,
@@ -441,11 +461,15 @@ impl Emulator {
             modify_other_keys: 0,
             cursor_keys_app: false,
             pending_replies: Vec::new(),
+            color_query_palette: ColorQueryPalette::default(),
             cwd: None,
             cwd_host: None,
             pending_bell: false,
             pending_attention: None,
-            pending_title: None,
+            pending_title: false,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
             pending_resume_reports: Vec::new(),
             graphics: graphics::GraphicsState::new(),
             graphics_apc: prismattyc_protocol::GraphicsApcCollector::new(),
@@ -458,6 +482,8 @@ impl Emulator {
     pub fn new_experimental(columns: usize, rows: usize, max_scrollback: usize) -> Self {
         Self {
             parser: Parser::new(),
+            status_frame: Default::default(),
+            program_status: Default::default(),
             screen: Screen::new(columns, rows, max_scrollback),
             apc: Some(ApcCollector::new()),
             bracketed_paste: false,
@@ -471,11 +497,15 @@ impl Emulator {
             modify_other_keys: 0,
             cursor_keys_app: false,
             pending_replies: Vec::new(),
+            color_query_palette: ColorQueryPalette::default(),
             cwd: None,
             cwd_host: None,
             pending_bell: false,
             pending_attention: None,
-            pending_title: None,
+            pending_title: false,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
             pending_resume_reports: Vec::new(),
             graphics: graphics::GraphicsState::new(),
             graphics_apc: prismattyc_protocol::GraphicsApcCollector::new(),
@@ -495,7 +525,7 @@ impl Emulator {
     /// Export stable emulator state. Call this only between complete parser
     /// sequences; split CSI/OSC/DCS/APC and UTF-8 input is rejected.
     pub fn export_state(&self) -> Result<EmulatorStateV1, StateError> {
-        if !self.parser.is_at_boundary() || self.apc_pending() {
+        if !self.parser.is_at_boundary() || self.apc_pending() || self.status_frame.pending() {
             return Err(StateError::ParserNotAtBoundary);
         }
         let graphics = self
@@ -530,6 +560,9 @@ impl Emulator {
             cursor_keys_app: self.cursor_keys_app,
             cwd: self.cwd.clone(),
             cwd_host: self.cwd_host.clone(),
+            window_title: self.window_title.clone(),
+            icon_title: self.icon_title.clone(),
+            pointer_shape: self.pointer_shape,
             cell_width_px: self.cell_width_px,
             cell_height_px: self.cell_height_px,
             graphics,
@@ -557,6 +590,8 @@ impl Emulator {
             graphics::GraphicsState::import_state(state.graphics).map_err(StateError::Invalid)?;
         Ok(Self {
             parser: Parser::new(),
+            status_frame: Default::default(),
+            program_status: Default::default(),
             screen,
             apc: state.collects_apc.then(ApcCollector::new),
             bracketed_paste: state.bracketed_paste,
@@ -582,11 +617,19 @@ impl Emulator {
             modify_other_keys: state.modify_other_keys,
             cursor_keys_app: state.cursor_keys_app,
             pending_replies: Vec::new(),
+            color_query_palette: ColorQueryPalette::default(),
             cwd: state.cwd,
             cwd_host: state.cwd_host,
             pending_bell: false,
             pending_attention: None,
-            pending_title: None,
+            pending_title: false,
+            window_title: state
+                .window_title
+                .filter(|title| osc::validated_title(title.as_bytes()).is_some()),
+            icon_title: state
+                .icon_title
+                .filter(|title| osc::validated_title(title.as_bytes()).is_some()),
+            pointer_shape: state.pointer_shape,
             pending_resume_reports: Vec::new(),
             graphics,
             graphics_apc: prismattyc_protocol::GraphicsApcCollector::new(),
@@ -715,6 +758,11 @@ impl Emulator {
         &self.screen
     }
 
+    /// Limit allocated scrollback bytes and evict the oldest rows that exceed the limit.
+    pub fn set_scrollback_byte_budget(&mut self, bytes: usize) {
+        self.screen.set_scrollback_byte_budget(bytes);
+    }
+
     /// Consume this frame's grid damage. The host calls this each paint.
     pub fn take_damage(&mut self) -> GridDamage {
         self.screen.take_damage()
@@ -744,6 +792,11 @@ impl Emulator {
         std::mem::take(&mut self.pending_replies)
     }
 
+    /// Set the colors this presenter paints and reports to the child.
+    pub fn set_color_query_palette(&mut self, palette: ColorQueryPalette) {
+        self.color_query_palette = palette;
+    }
+
     /// True if BEL was received since the previous take.
     pub fn take_pending_bell(&mut self) -> bool {
         std::mem::take(&mut self.pending_bell)
@@ -756,7 +809,39 @@ impl Emulator {
 
     /// Take the window title from OSC 0/2, if one arrived since the last take.
     pub fn take_pending_title(&mut self) -> Option<String> {
-        self.pending_title.take()
+        if std::mem::take(&mut self.pending_title) {
+            return self.window_title.clone();
+        }
+        None
+    }
+
+    /// Last window title set by OSC 0 or OSC 2.
+    pub fn window_title(&self) -> Option<&str> {
+        self.window_title.as_deref()
+    }
+
+    /// Last icon label set by OSC 0 or OSC 1.
+    pub fn icon_title(&self) -> Option<&str> {
+        self.icon_title.as_deref()
+    }
+
+    /// Mouse pointer override set by OSC 22.
+    pub fn pointer_shape(&self) -> Option<PointerShape> {
+        self.pointer_shape
+    }
+
+    pub fn program_status(&self) -> &program_status::ProgramStatus {
+        &self.program_status
+    }
+
+    /// A restored pane can replay screen bytes, but starts with fresh status.
+    pub fn forget_program_status(&mut self) {
+        self.program_status = Default::default();
+        self.status_frame.discard_pending();
+    }
+
+    pub fn program_exited(&mut self) {
+        self.program_status.end_command();
     }
 
     /// Take the OSC 7577 program resume report bodies received since the
@@ -774,6 +859,24 @@ impl Emulator {
     /// Side-channel replies (e.g. CPR for `CSI 6 n`) accumulate in
     /// [`Self::pending_replies`] for the host to forward to the child PTY.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<CollectedApc> {
+        self.feed_inner(bytes, None)
+    }
+
+    /// Deliver complete resume reports directly to a receiver that can authenticate
+    /// them before admitting them to its bounded queue.
+    pub fn feed_with_resume_handler(
+        &mut self,
+        bytes: &[u8],
+        handler: &mut dyn FnMut(Vec<u8>),
+    ) -> Vec<CollectedApc> {
+        self.feed_inner(bytes, Some(handler))
+    }
+
+    fn feed_inner(
+        &mut self,
+        bytes: &[u8],
+        mut handler: Option<&mut dyn FnMut(Vec<u8>)>,
+    ) -> Vec<CollectedApc> {
         let cursor_before = self.screen.cursor();
         self.screen.begin_deferred_cursor_damage();
         let graphics_events = self.graphics_apc.push_with_offsets(bytes);
@@ -794,7 +897,7 @@ impl Emulator {
         for event in &graphics_events {
             let alt_before = self.screen.alt_active();
             let clears_before = self.screen.full_clears();
-            self.advance_parser(&bytes[offset..event.end]);
+            self.advance_parser(&bytes[offset..event.end], &mut handler);
             self.clear_graphics_if_screen_changed(alt_before, clears_before);
             if !graphics::GraphicsState::is_query(&event.apc) {
                 self.graphics
@@ -804,7 +907,7 @@ impl Emulator {
         }
         let alt_before = self.screen.alt_active();
         let clears_before = self.screen.full_clears();
-        self.advance_parser(&bytes[offset..]);
+        self.advance_parser(&bytes[offset..], &mut handler);
         self.clear_graphics_if_screen_changed(alt_before, clears_before);
         self.screen.end_deferred_cursor_damage(cursor_before);
         events
@@ -816,9 +919,11 @@ impl Emulator {
         }
     }
 
-    fn advance_parser(&mut self, bytes: &[u8]) {
+    fn advance_parser(&mut self, bytes: &[u8], handler: &mut Option<&mut dyn FnMut(Vec<u8>)>) {
         let Self {
             parser,
+            status_frame,
+            program_status,
             screen,
             bracketed_paste,
             cursor_visible,
@@ -831,18 +936,25 @@ impl Emulator {
             modify_other_keys,
             cursor_keys_app,
             pending_replies,
+            color_query_palette,
             cwd,
             cwd_host,
             pending_bell,
             pending_attention,
             pending_title,
+            window_title,
+            icon_title,
+            pointer_shape,
             pending_resume_reports,
             cell_width_px,
             cell_height_px,
             ..
         } = self;
-        parser.advance(
+        status_frame.advance(
+            parser,
             &mut ScreenPerformer {
+                program_status,
+                resume_handler: handler,
                 screen,
                 bracketed_paste,
                 cursor_visible,
@@ -855,11 +967,15 @@ impl Emulator {
                 modify_other_keys,
                 cursor_keys_app,
                 pending_replies,
+                color_query_palette,
                 cwd,
                 cwd_host,
                 pending_bell,
                 pending_attention,
                 pending_title,
+                window_title,
+                icon_title,
+                pointer_shape,
                 pending_resume_reports,
                 cell_width_px: *cell_width_px,
                 cell_height_px: *cell_height_px,
@@ -890,7 +1006,9 @@ fn validate_keyboard_state(state: &KeyboardModeStateV1) -> Result<(), StateError
     Ok(())
 }
 
-struct ScreenPerformer<'a> {
+struct ScreenPerformer<'a, 'handler> {
+    program_status: &'a mut program_status::ProgramStatus,
+    resume_handler: &'a mut Option<&'handler mut dyn FnMut(Vec<u8>)>,
     screen: &'a mut Screen,
     bracketed_paste: &'a mut bool,
     cursor_visible: &'a mut bool,
@@ -903,17 +1021,21 @@ struct ScreenPerformer<'a> {
     modify_other_keys: &'a mut u8,
     cursor_keys_app: &'a mut bool,
     pending_replies: &'a mut Vec<Vec<u8>>,
+    color_query_palette: &'a ColorQueryPalette,
     cwd: &'a mut Option<PathBuf>,
     cwd_host: &'a mut Option<String>,
     pending_bell: &'a mut bool,
     pending_attention: &'a mut Option<String>,
-    pending_title: &'a mut Option<String>,
+    pending_title: &'a mut bool,
+    window_title: &'a mut Option<String>,
+    icon_title: &'a mut Option<String>,
+    pointer_shape: &'a mut Option<PointerShape>,
     pending_resume_reports: &'a mut Vec<Vec<u8>>,
     cell_width_px: u32,
     cell_height_px: u32,
 }
 
-impl ScreenPerformer<'_> {
+impl ScreenPerformer<'_, '_> {
     fn keyboard_mut(&mut self) -> &mut KeyboardModeStack {
         if self.screen.alt_active() {
             self.keyboard_alt
@@ -923,7 +1045,7 @@ impl ScreenPerformer<'_> {
     }
 }
 
-impl Perform for ScreenPerformer<'_> {
+impl Perform for ScreenPerformer<'_, '_> {
     fn print(&mut self, character: char) {
         self.screen.put_char(character);
     }
@@ -1204,9 +1326,11 @@ impl Perform for ScreenPerformer<'_> {
                     self.screen.leave_alt_screen(AltScreenMode::Mode1049);
                 }
                 self.screen.ris_reset();
+                *self.program_status = Default::default();
                 *self.bracketed_paste = false;
                 // mouse input: RIS clears application mouse modes.
                 self.mouse.clear();
+                *self.pointer_shape = None;
                 *self.focus_report = false;
                 // DECTCEM defaults to visible after RIS. DECSCUSR → steady block.
                 *self.cursor_visible = true;
@@ -3412,7 +3536,7 @@ mod tests {
     }
 
     #[test]
-    fn osc_zero_and_two_set_pending_title() {
+    fn osc_titles_update_the_icon_label_and_window_title_independently() {
         let mut emulator = Emulator::new(12, 1, 0);
         let _ = emulator.feed(b"\x1b]0;hello;world\x07");
         assert_eq!(
@@ -3420,10 +3544,40 @@ mod tests {
             Some("hello;world")
         );
         assert!(emulator.take_pending_title().is_none());
+        assert_eq!(emulator.icon_title(), Some("hello;world"));
         let _ = emulator.feed(b"\x1b]2;tab\x1b\\");
         assert_eq!(emulator.take_pending_title().as_deref(), Some("tab"));
+        assert_eq!(emulator.icon_title(), Some("hello;world"));
+        let _ = emulator.feed(b"\x1b]1;new;icon\x9c");
+        assert!(emulator.take_pending_title().is_none());
+        assert_eq!(emulator.icon_title(), Some("new;icon"));
+        let _ = emulator.feed(b"\x1b]1;\xff\x07");
+        assert_eq!(emulator.icon_title(), Some("new;icon"));
         let _ = emulator.feed(b"\x1b]0;\x07");
         assert_eq!(emulator.take_pending_title().as_deref(), Some(""));
+        assert_eq!(emulator.icon_title(), Some(""));
+    }
+
+    #[test]
+    fn osc_pointer_shape_survives_a_snapshot_and_resets_independently_of_mouse_mode() {
+        let mut emulator = Emulator::new(12, 1, 0);
+        emulator.feed(b"\x1b[?1000h\x1b]22;hand2\x1b");
+        assert_eq!(emulator.pointer_shape(), None);
+        emulator.feed(b"\\\x1b]0;editor\x07\x1b]1;toolbar\x07");
+        let state = emulator.export_state().unwrap();
+        let snapshot = serde_json::to_vec(&state).unwrap();
+        let mut client =
+            Emulator::import_state(serde_json::from_slice(&snapshot).unwrap()).unwrap();
+        assert_eq!(client.window_title(), Some("editor"));
+        assert_eq!(client.icon_title(), Some("toolbar"));
+        assert_eq!(client.pointer_shape(), Some(PointerShape::Pointer));
+        client.feed(b"\x1b]22;\x07");
+        assert_eq!(client.pointer_shape(), None);
+        assert_eq!(client.mouse_tracking(), MouseTracking::Click);
+        client.feed(b"\x1b]22;crosshair\x9c");
+        assert_eq!(client.pointer_shape(), Some(PointerShape::Crosshair));
+        client.feed(b"\x1bc");
+        assert_eq!(client.pointer_shape(), None);
     }
 
     #[test]
@@ -5022,15 +5176,62 @@ mod tests {
     }
 
     #[test]
-    fn osc7577_keeps_only_the_newest_reports_between_takes() {
+    fn osc7577_chunking_preserves_complete_reports_and_both_size_boundaries() {
+        let mut seed = 7577u32;
+        let widths: [usize; 48] = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 16) % 97 + 1) as usize
+        });
+        for terminator in [&b"\x07"[..], &b"\x1b\\"[..]] {
+            for length in [2048, 2049] {
+                let body = vec![b'x'; length - 7 - terminator.len()];
+                let packet = [&b"\x1b]7577;"[..], body.as_slice(), terminator].concat();
+                for pattern in [&[1usize][..], &widths[..], &[2048, 1][..], &[2049][..]] {
+                    let mut em = Emulator::new(10, 2, 0);
+                    let mut offset = 0;
+                    for &width in pattern.iter().cycle() {
+                        let end = (offset + width).min(packet.len());
+                        em.feed(&packet[offset..end]);
+                        offset = end;
+                        if end == packet.len() {
+                            break;
+                        }
+                    }
+                    let reports = em.take_resume_reports();
+                    if length == 2048 {
+                        assert_eq!(reports.as_slice(), std::slice::from_ref(&body));
+                    } else {
+                        assert!(reports.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn osc7577_keeps_the_first_raw_reports_between_takes() {
         let mut emulator = Emulator::new(40, 2, 10);
         for index in 0..12 {
             emulator.feed(format!("\x1b]7577;n={index}\x07").as_bytes());
         }
         let taken = emulator.take_resume_reports();
         assert_eq!(taken.len(), 8);
-        assert_eq!(taken[0], b"n=4");
-        assert_eq!(taken[7], b"n=11");
+        assert_eq!(taken[0], b"n=0");
+        assert_eq!(taken[7], b"n=7");
+    }
+
+    #[test]
+    fn osc7577_junk_cannot_crowd_out_a_well_formed_signed_report() {
+        let mut emulator = Emulator::new(40, 2, 10);
+        for _ in 0..100 {
+            emulator.feed(b"\x1b]7577;junk\x07");
+        }
+        let valid = b"pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93";
+        emulator.feed(&[b"\x1b]7577;".as_slice(), valid, b"\x07"].concat());
+
+        let reports = emulator.take_resume_reports();
+        assert_eq!(reports.len(), 8);
+        assert_eq!(reports.last().map(Vec::as_slice), Some(valid.as_slice()));
     }
 
     #[test]

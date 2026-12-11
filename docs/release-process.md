@@ -37,8 +37,9 @@ and a signed universal macOS app distributed as a DMG and a zip.
 2. Merge the release source into `main` and complete the release gates in
    [the testing policy](testing-policy.md).
    Before tagging, pass the [loaded Update and Restart check](release-smoke.md#macos-loaded-update-and-restart)
-   on a clean Tart macOS guest using the release candidate binaries. Attach the
-   result to the release pull request.
+   on a clean macOS guest using the release candidate binaries: the CLI
+   hand-over and the app-driven Update and Restart, both with 60 full sessions.
+   Attach both results to the release pull request.
    Before creating the core tag, run
    `python3 scripts/release/prepare-plugin-bundle.py` and require a verified
    official bundle. For the first catalog, follow the owner publication and

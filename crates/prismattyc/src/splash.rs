@@ -12,8 +12,8 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use prismattyc_core::splash::{
-    art_frame, day_of_year, in_hold, tip_index, Topic, ART, ART_MARGIN_LEFT, FRAME_MS,
-    HOLD_FRAME_MS, LINK, REPO_URL, TAGLINE, TIPS, WHATS_NEW,
+    art_frame, day_of_year, frame_slot, slot_start_us, tip_index, Topic, ART, ART_MARGIN_LEFT,
+    LINK, REPO_URL, TAGLINE, TIPS, WHATS_NEW,
 };
 
 /// What the interactive loop decided.
@@ -138,14 +138,11 @@ fn art_repaint(main_page_lines: usize, elapsed_ms: u64) -> String {
     )
 }
 
-/// Frame period: full rate while something moves, slower during a hold
-/// where only the flare twinkles.
-fn frame_period(elapsed_ms: u64) -> Duration {
-    Duration::from_millis(if in_hold(elapsed_ms) {
-        HOLD_FRAME_MS
-    } else {
-        FRAME_MS
-    })
+/// How long to wait for a key before the frame in `slot` is due, given the
+/// microseconds since the splash appeared. Deadlines are absolute slots, so
+/// the time a repaint takes comes out of the wait instead of adding to it.
+fn wait_for_slot(slot: u64, elapsed_us: u64) -> Duration {
+    Duration::from_micros(slot_start_us(slot).saturating_sub(elapsed_us))
 }
 
 /// The animation repaints by moving the cursor up to the art; that only
@@ -367,16 +364,19 @@ fn drive(
 ) -> Result<Outcome> {
     let tip = tip_index(day_of_year());
     let started = Instant::now();
-    let elapsed_ms = || started.elapsed().as_millis() as u64;
+    let elapsed_us = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let elapsed_ms = || elapsed_us().saturating_add(500) / 1000;
     let result = (|| -> Result<Outcome> {
         let page = render_main(version, tip, color, elapsed_ms());
         let lines = page_lines(&page);
         write_page(stdout, &page)?;
         let animate = color && page_fits_terminal(lines);
+        // The slot of the next frame; a repaint that runs late skips the slots
+        // it missed rather than shifting the ones after.
+        let mut next_slot = frame_slot(elapsed_us()) + 1;
         loop {
-            let now = elapsed_ms();
             let wait = if animate {
-                frame_period(now)
+                wait_for_slot(next_slot, elapsed_us())
             } else {
                 Duration::from_secs(60)
             };
@@ -384,6 +384,7 @@ fn drive(
                 if animate {
                     write!(stdout, "{}", art_repaint(lines, elapsed_ms()))?;
                     stdout.flush()?;
+                    next_slot = frame_slot(elapsed_us()) + 1;
                 }
                 continue;
             };
@@ -417,6 +418,7 @@ fn drive(
                         break;
                     }
                     write_page(stdout, &render_main(version, tip, color, elapsed_ms()))?;
+                    next_slot = frame_slot(elapsed_us()) + 1;
                 }
                 None => {}
             }
@@ -435,6 +437,16 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn waits_run_to_the_absolute_slot_deadline() {
+        // 5 ms into slot 0, the frame for slot 1 is due 11.667 ms later.
+        assert_eq!(wait_for_slot(1, 5_000), Duration::from_micros(11_667));
+        // A repaint that overran the slot leaves nothing to wait.
+        assert_eq!(wait_for_slot(1, 40_000), Duration::ZERO);
+        // The wait never depends on how long earlier frames took.
+        assert_eq!(wait_for_slot(10, 0), Duration::from_micros(166_670));
     }
 
     #[test]

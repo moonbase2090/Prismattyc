@@ -2224,6 +2224,14 @@ pub(crate) fn snapshot_to_ansi(styled: &PaneStyled) -> Vec<u8> {
     } else {
         "\x1b[?25l"
     });
+    for (number, value) in [(1, &content.icon_title), (2, &content.window_title)] {
+        let title = value.as_deref().unwrap_or_default();
+        if prismattyc_emulator::validated_osc_title(title.as_bytes()).is_some() {
+            let _ = write!(out, "\x1b]{number};{title}\x07");
+        }
+    }
+    let pointer = content.pointer_shape.map_or("", |shape| shape.name());
+    let _ = write!(out, "\x1b]22;{pointer}\x07");
     out.into_bytes()
 }
 
@@ -2737,6 +2745,7 @@ mod tests {
                         id: pane_id,
                         title: title.into(),
                         title_pinned,
+                        label: None,
                         controller_id: None,
                         geometry: PaneGeometry {
                             pane_id,
@@ -4588,6 +4597,9 @@ mod tests {
                 child_pid: None,
                 lines,
                 cursor_shape: None,
+                window_title: None,
+                icon_title: None,
+                pointer_shape: None,
             },
             runs: Vec::new(),
             view_offset: None,

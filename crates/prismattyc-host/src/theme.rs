@@ -341,6 +341,7 @@ pub fn shared_colors(theme: &Theme) -> prismattyc_mux::host_theme::ThemeColors {
         dark: theme.variant == ThemeVariant::Dark,
         foreground: theme.default_fg,
         background: theme.default_bg,
+        cursor: theme.cursor_bg,
         ansi: theme.ansi,
     }
 }

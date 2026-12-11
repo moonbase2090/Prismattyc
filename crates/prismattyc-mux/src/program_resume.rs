@@ -34,13 +34,293 @@ const MAX_TRACKED_PIDS: usize = 64;
 /// Keys this server implements, for `need`.
 const IMPLEMENTED_KEYS: &[&str] = &["pid", "time", "mac", "argv", "cwd", "clear", "need"];
 /// Programs resumed without asking when `[mux] resume_trusted` is unset:
-/// editors and Git interfaces, which reopen files or a repository. Some run
-/// commands given as arguments (`nvim -c`, `emacs --eval`), so trusting
-/// them replays what their report carried; only a same-user process in the
-/// pane that is really running the program can make such a record.
+/// editors and Git interfaces, which reopen files or a repository, and the
+/// agent CLIs that ship as native executables, which continue a session.
+/// Some editors run commands given as arguments (`nvim -c`, `emacs --eval`)
+/// and agent CLIs have flags that turn off their permission prompts, so
+/// while this list is in use `argument_refusal` holds back such arguments.
+/// A name matches the verified executable's file name or, for a command
+/// that resolves to it, the command's own name (installers keep the real
+/// file under a versioned name behind a link called `claude`); never an
+/// interpreter (`INTERPRETERS`), so a script run through `node` is not one
+/// of them.
 pub(crate) const DEFAULT_TRUSTED: &[&str] = &[
-    "nvim", "vim", "hx", "emacs", "kak", "micro", "lazygit", "tig",
+    "nvim",
+    "vim",
+    "hx",
+    "emacs",
+    "kak",
+    "micro",
+    "lazygit",
+    "tig",
+    "claude",
+    "codex",
+    "kiro-cli",
+    "cursor-agent",
+    "gemini",
+    "agy",
+    "grok",
 ];
+
+/// Executables that run a script they are given: a command name that
+/// resolves to one of these is never trusted by its own name.
+const INTERPRETERS: &[&str] = &[
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "env",
+    "node",
+    "nodejs",
+    "bun",
+    "deno",
+    "python",
+    "python2",
+    "python3",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "java",
+    "pwsh",
+    "pypy",
+    "osascript",
+    "tclsh",
+];
+
+/// Whether `name` is an interpreter, with or without a version suffix
+/// (`python3.12`, `perl5.34`, `ruby3.3`).
+fn is_interpreter(name: &str) -> bool {
+    let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    INTERPRETERS.contains(&name) || (!base.is_empty() && INTERPRETERS.contains(&base))
+}
+
+/// What an editor's arguments may not carry when the default list trusts it.
+struct ArgumentRule {
+    /// Flags refused whatever follows (`--flag value`, `--flag=value`, and
+    /// for a one-letter flag `-cvalue`).
+    flags: &'static [&'static str],
+    /// Refuse `+command` (`+123` for a line number stays).
+    plus_commands: bool,
+}
+
+const VIM_RULE: ArgumentRule = ArgumentRule {
+    flags: &[
+        "-c",
+        "--cmd",
+        "-u",
+        "-U",
+        "-s",
+        "--listen",
+        "--server",
+        "--remote-expr",
+        "--remote-send",
+    ],
+    plus_commands: true,
+};
+const EMACS_RULE: ArgumentRule = ArgumentRule {
+    flags: &[
+        "--eval",
+        "-eval",
+        "--execute",
+        "-execute",
+        "--funcall",
+        "-funcall",
+        "-f",
+        "--load",
+        "-load",
+        "-l",
+        "--script",
+        "-script",
+    ],
+    plus_commands: false,
+};
+const KAK_RULE: ArgumentRule = ArgumentRule {
+    flags: &["-e", "-E"],
+    plus_commands: false,
+};
+/// The arguments an agent CLI is replayed with: a resume of a session and
+/// little else. Anything not listed is refused while the default list is in
+/// use, so a prompt, a permission flag, a config override or a new flag a
+/// release adds is not replayed.
+struct AgentShape {
+    /// A first argument that may start a resume (`codex resume <id>`).
+    words: &'static [&'static str],
+    /// Flags that take no value.
+    flags: &'static [&'static str],
+    /// Flags that take one plain value (an id, a model, a directory); the
+    /// value may be left off.
+    value_flags: &'static [&'static str],
+}
+
+const CLAUDE_SHAPE: AgentShape = AgentShape {
+    words: &[],
+    flags: &["--continue", "-c", "--fork-session"],
+    value_flags: &["--resume", "-r", "--session-id", "--model"],
+};
+const CODEX_SHAPE: AgentShape = AgentShape {
+    words: &["resume"],
+    flags: &["--last"],
+    value_flags: &["-C", "--cd", "-m", "--model"],
+};
+const CURSOR_SHAPE: AgentShape = AgentShape {
+    words: &[],
+    flags: &["--continue"],
+    value_flags: &["--resume", "--model", "-m"],
+};
+const KIRO_SHAPE: AgentShape = AgentShape {
+    words: &["chat"],
+    flags: &["--resume"],
+    value_flags: &["--resume-id", "--model"],
+};
+const GEMINI_SHAPE: AgentShape = AgentShape {
+    words: &[],
+    flags: &[],
+    value_flags: &["--resume", "-r", "--model", "-m"],
+};
+const GROK_SHAPE: AgentShape = AgentShape {
+    words: &[],
+    flags: &["--continue", "-c"],
+    value_flags: &["--resume", "-r", "--session-id", "--model", "-m"],
+};
+const AGY_SHAPE: AgentShape = AgentShape {
+    words: &[],
+    flags: &["-c", "--continue"],
+    value_flags: &["--conversation", "--model"],
+};
+
+fn agent_shape(name: &str) -> Option<&'static AgentShape> {
+    Some(match name {
+        "claude" => &CLAUDE_SHAPE,
+        "codex" => &CODEX_SHAPE,
+        "cursor-agent" => &CURSOR_SHAPE,
+        "kiro-cli" => &KIRO_SHAPE,
+        "gemini" => &GEMINI_SHAPE,
+        "grok" => &GROK_SHAPE,
+        "agy" => &AGY_SHAPE,
+        _ => return None,
+    })
+}
+
+/// A value an agent resume carries: an id, a model name or a directory, one
+/// word, not a flag and not a sentence.
+fn plain_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@+~-".contains(&b))
+}
+
+/// Why an agent CLI's arguments are not replayed, if they are more than a
+/// resume of a session.
+fn agent_refusal(shape: &AgentShape, args: &[String]) -> Option<&'static str> {
+    const REASON: &str =
+        "an argument is not part of resuming a session, which the default list does not replay";
+    let mut index = 0;
+    let mut first = true;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        index += 1;
+        if arg.starts_with('-') {
+            let (flag, attached) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg, None),
+            };
+            if attached.is_none() && shape.flags.contains(&flag) {
+                first = false;
+                continue;
+            }
+            // `-Cdir` carries the value in the same argument.
+            let short = shape.value_flags.iter().find(|candidate| {
+                candidate.len() == 2
+                    && !candidate.starts_with("--")
+                    && flag.len() > 2
+                    && flag.starts_with(**candidate)
+            });
+            let (flag, attached) = match short {
+                Some(candidate) if attached.is_none() => (*candidate, Some(&arg[2..])),
+                _ => (flag, attached),
+            };
+            if !shape.value_flags.contains(&flag) {
+                return Some(REASON);
+            }
+            match attached {
+                Some(value) if plain_value(value) => {}
+                Some(_) => return Some(REASON),
+                None => {
+                    if let Some(next) = args.get(index).filter(|next| !next.starts_with('-')) {
+                        if !plain_value(next) {
+                            return Some(REASON);
+                        }
+                        index += 1;
+                    }
+                }
+            }
+            first = false;
+        } else if first && shape.words.contains(&arg) {
+            first = false;
+            // The session id of `codex resume <id>`.
+            if let Some(next) = args.get(index).filter(|next| !next.starts_with('-')) {
+                if !plain_value(next) {
+                    return Some(REASON);
+                }
+                index += 1;
+            }
+        } else {
+            return Some(REASON);
+        }
+    }
+    None
+}
+
+/// The argument rule of an editor, by name.
+fn argument_rule(name: &str) -> Option<&'static ArgumentRule> {
+    Some(match name {
+        "nvim" | "vim" => &VIM_RULE,
+        "emacs" => &EMACS_RULE,
+        "kak" => &KAK_RULE,
+        _ => return None,
+    })
+}
+
+/// Why a record's arguments are not replayed, if `name`'s rule refuses them.
+/// `args` are the arguments after the program.
+pub(crate) fn argument_refusal(name: &str, args: &[String]) -> Option<&'static str> {
+    if let Some(shape) = agent_shape(name) {
+        return agent_refusal(shape, args);
+    }
+    let rule = argument_rule(name)?;
+    let matches = |arg: &str, flag: &str| {
+        arg == flag
+            || arg.strip_prefix(flag).is_some_and(|rest| {
+                rest.starts_with('=') || (flag.len() == 2 && !flag.starts_with("--"))
+            })
+    };
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if rule.plus_commands
+            && arg
+                .strip_prefix('+')
+                .is_some_and(|rest| rest.chars().next().is_some_and(|c| !c.is_ascii_digit()))
+        {
+            return Some("an argument runs a command, which the default list does not replay");
+        }
+        if rule.flags.iter().any(|flag| matches(arg, flag)) {
+            return Some(
+                "an argument runs code or widens access, which the default list does not replay",
+            );
+        }
+    }
+    None
+}
 
 /// A fresh random token: 32 bytes as 43 characters of `[A-Za-z0-9_-]`.
 pub(crate) fn new_token() -> anyhow::Result<String> {
@@ -196,6 +476,7 @@ pub(crate) enum Verdict {
 
 /// Check one report body against `token`. The MAC is checked before anything
 /// else is read. `last_time` gives the last accepted time for a pid.
+#[cfg(test)]
 pub(crate) fn check(
     body: &[u8],
     token: &str,
@@ -205,6 +486,10 @@ pub(crate) fn check(
     let Some(message) = message_with_valid_mac(body, token) else {
         return Verdict::Ignored("missing or wrong mac");
     };
+    check_message(message, now, last_time)
+}
+
+fn check_message(message: &[u8], now: u64, last_time: impl Fn(u32) -> Option<u64>) -> Verdict {
     // A pair without `=` keeps an empty key, so the strict pass rejects it.
     let pairs: Vec<(&[u8], &[u8])> = message
         .split(|byte| *byte == b':')
@@ -367,6 +652,8 @@ pub(crate) trait OwnerLookup {
     fn executable(&self, pid: u32) -> Option<PathBuf>;
     /// Whether `pid` is the pane's first process or one of its descendants.
     fn in_pane(&self, pid: u32) -> bool;
+    /// Whether `pid` is a process started, directly or not, by `ancestor`.
+    fn is_descendant(&self, ancestor: u32, pid: u32) -> bool;
     /// The user the pmux server runs as.
     fn server_uid(&self) -> Option<u32>;
     /// Whether the pane's processes may speak for it: see [`pane_authority`].
@@ -394,18 +681,32 @@ impl OwnerLookup for SystemLookup {
         })
     }
 
+    fn is_descendant(&self, ancestor: u32, pid: u32) -> bool {
+        ancestor != pid && crate::procinfo::is_process_descendant(ancestor, pid)
+    }
+
     fn server_uid(&self) -> Option<u32> {
         server_uid()
     }
 
     fn pane_authority(&self) -> Result<(), &'static str> {
+        self.authority_for(
+            self.root
+                .and_then(crate::procinfo::pane_processes)
+                .as_deref(),
+        )
+    }
+}
+
+impl SystemLookup {
+    fn authority_for(&self, members: Option<&[u32]>) -> Authority {
         let server = crate::procinfo::process_facts(std::process::id())
             .ok()
             .flatten()
             .ok_or(UNCHECKED);
         pane_authority(
             self.root,
-            crate::procinfo::pane_processes,
+            |_| members.map(<[u32]>::to_vec),
             |pid| {
                 crate::procinfo::process_facts(pid).map_err(|()| {
                     match (self.identity(pid), self.server_uid()) {
@@ -543,17 +844,148 @@ impl Distrust {
 
 type Authority = Result<(), &'static str>;
 
-fn sample_authority(root: u32) -> std::sync::mpsc::Receiver<Authority> {
+#[derive(Debug)]
+struct PendingReport {
+    action: Verdict,
+    time: u64,
+}
+
+impl PendingReport {
+    fn pid(&self) -> Option<u32> {
+        match self.action {
+            Verdict::Set { pid, .. } | Verdict::Clear { pid, .. } => Some(pid),
+            Verdict::Rejected { pid, .. } => pid,
+            Verdict::Ignored(_) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OwnerInfo {
+    identity: Option<crate::procinfo::ProcessIdentity>,
+    executable: Option<PathBuf>,
+    in_pane: bool,
+}
+
+#[derive(Debug)]
+struct InspectedOwners {
+    authority: Authority,
+    uid: Option<u32>,
+    owners: BTreeMap<u32, OwnerInfo>,
+    /// Pairs `(ancestor, descendant)` among the inspected processes.
+    descent: std::collections::BTreeSet<(u32, u32)>,
+}
+
+impl OwnerLookup for InspectedOwners {
+    fn identity(&self, pid: u32) -> Option<crate::procinfo::ProcessIdentity> {
+        self.owners.get(&pid)?.identity
+    }
+    fn executable(&self, pid: u32) -> Option<PathBuf> {
+        self.owners.get(&pid)?.executable.clone()
+    }
+    fn in_pane(&self, pid: u32) -> bool {
+        self.owners.get(&pid).is_some_and(|owner| owner.in_pane)
+    }
+    fn is_descendant(&self, ancestor: u32, pid: u32) -> bool {
+        self.descent.contains(&(ancestor, pid))
+    }
+    fn server_uid(&self) -> Option<u32> {
+        self.uid
+    }
+    fn pane_authority(&self) -> Authority {
+        self.authority
+    }
+}
+
+impl InspectedOwners {
+    fn read(
+        system: &dyn OwnerLookup,
+        pids: impl Iterator<Item = u32>,
+        members: impl FnOnce() -> Option<Vec<u32>>,
+        authority: impl FnOnce(Option<&[u32]>) -> Authority,
+    ) -> Self {
+        let members = members();
+        let authority = authority(members.as_deref());
+        let mut owners = BTreeMap::new();
+        for pid in pids {
+            owners.entry(pid).or_insert_with(|| {
+                let in_pane = members.as_ref().is_some_and(|list| list.contains(&pid));
+                let mut identity = system.identity(pid);
+                let mut executable = identity.and_then(|_| system.executable(pid));
+                if executable.is_some() && system.identity(pid) != identity {
+                    identity = None;
+                    executable = None;
+                }
+                OwnerInfo {
+                    identity,
+                    executable,
+                    in_pane,
+                }
+            });
+        }
+        let mut descent = std::collections::BTreeSet::new();
+        for ancestor in owners.keys() {
+            for pid in owners.keys() {
+                if system.is_descendant(*ancestor, *pid) {
+                    descent.insert((*ancestor, *pid));
+                }
+            }
+        }
+        Self {
+            authority,
+            uid: system.server_uid(),
+            owners,
+            descent,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Inspection {
+    owners: InspectedOwners,
+    tracked: Option<ResumeOwner>,
+    reports: Vec<PendingReport>,
+}
+
+struct InspectionJob {
+    root: u32,
+    tracked: Option<ResumeOwner>,
+    reports: Vec<PendingReport>,
+    reply: std::sync::mpsc::Sender<Inspection>,
+}
+
+fn inspect(
+    root: u32,
+    tracked: Option<ResumeOwner>,
+    reports: Vec<PendingReport>,
+) -> std::sync::mpsc::Receiver<Inspection> {
     use std::sync::{mpsc, OnceLock};
-    type Job = (u32, mpsc::Sender<Authority>);
-    static WORKER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+    static WORKER: OnceLock<Option<mpsc::Sender<InspectionJob>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<InspectionJob>();
         std::thread::Builder::new()
             .name("pane-resume-inspection".into())
             .spawn(move || {
-                for (root, reply) in rx {
-                    let _ = reply.send(SystemLookup { root: Some(root) }.pane_authority());
+                for job in rx {
+                    let system = SystemLookup {
+                        root: Some(job.root),
+                    };
+                    let pids = job
+                        .reports
+                        .iter()
+                        .filter_map(PendingReport::pid)
+                        .chain(job.tracked.map(|owner| owner.pid));
+                    let owners = InspectedOwners::read(
+                        &system,
+                        pids,
+                        || crate::procinfo::pane_processes(job.root),
+                        |members| system.authority_for(members),
+                    );
+                    let _ = job.reply.send(Inspection {
+                        owners,
+                        tracked: job.tracked,
+                        reports: job.reports,
+                    });
                 }
             })
             .ok()
@@ -561,7 +993,12 @@ fn sample_authority(root: u32) -> std::sync::mpsc::Receiver<Authority> {
     });
     let (reply, result) = mpsc::channel();
     if let Some(worker) = worker {
-        let _ = worker.send((root, reply));
+        let _ = worker.send(InspectionJob {
+            root,
+            tracked,
+            reports,
+            reply,
+        });
     }
     result
 }
@@ -575,7 +1012,9 @@ pub(crate) struct PaneResume {
     /// Whether this pane has already logged that it is not trusted.
     pub(crate) distrust_noted: bool,
     distrust: Option<Distrust>,
-    sample: Option<std::sync::mpsc::Receiver<Authority>>,
+    sample: Option<std::sync::mpsc::Receiver<Inspection>>,
+    pending: Vec<PendingReport>,
+    discard_sample_records: bool,
 }
 
 impl PaneResume {
@@ -592,25 +1031,118 @@ impl PaneResume {
         self.token.is_some() && self.distrust.is_none()
     }
 
-    pub(crate) fn start_sample(&mut self, root: Option<u32>) {
-        if self.needs_sample() && self.sample.is_none() {
-            self.sample = root.map(sample_authority);
+    pub(crate) fn queue(&mut self, body: &[u8], now: u64) {
+        const MAX_PENDING: usize = 8;
+        let Some(token) = self.token.as_deref() else {
+            return;
+        };
+        let Some(message) = message_with_valid_mac(body, token) else {
+            return;
+        };
+        let action = check_message(message, now, |pid| self.last_time.get(&pid).copied());
+        let time = match &action {
+            Verdict::Ignored(_) => return,
+            Verdict::Set { time, .. } | Verdict::Clear { time, .. } => *time,
+            Verdict::Rejected { .. } => {
+                // A rejected authenticated report has already passed the clock check.
+                let Some(time) = message
+                    .split(|b| *b == b':')
+                    .find_map(|field| field.strip_prefix(b"time="))
+                    .and_then(decimal)
+                else {
+                    return;
+                };
+                time
+            }
+        };
+        let report = PendingReport { action, time };
+        // Consecutive sets for one owner share an inspection. A clear or a report
+        // from another owner is an ordering boundary.
+        if let Some(previous) = self.pending.last_mut() {
+            if matches!((&previous.action, &report.action), (Verdict::Set {pid: a,..}, Verdict::Set {pid: b,..}) if a == b)
+            {
+                if report.time >= previous.time {
+                    *previous = report;
+                }
+                return;
+            }
         }
+        if self.pending.len() < MAX_PENDING {
+            self.pending.push(report);
+        }
+    }
+
+    pub(crate) fn start_sample(&mut self, root: Option<u32>, periodic: bool) {
+        if self.sample.is_none()
+            && (!self.pending.is_empty()
+                || periodic && (self.needs_sample() || self.record().is_some()))
+        {
+            if let Some(root) = root {
+                let tracked = self.record.as_ref().and_then(|r| r.owner);
+                self.sample = Some(inspect(root, tracked, std::mem::take(&mut self.pending)));
+            }
+        }
+    }
+
+    /// Apply every authenticated report taken so far: wait for the inspection
+    /// in flight, then inspect the reports still queued and wait for that too.
+    /// It blocks, so only a hand-over or the final save uses it.
+    pub(crate) fn settle(&mut self, root: Option<u32>) {
+        self.collect_sample(true);
+        self.start_sample(root, false);
+        self.collect_sample(true);
     }
 
     pub(crate) fn collect_sample(&mut self, wait: bool) {
         let Some(sample) = &self.sample else { return };
         let result = if wait {
-            sample.recv().unwrap_or(Err(UNCHECKED))
+            sample.recv().ok()
         } else {
             match sample.try_recv() {
-                Ok(result) => result,
+                Ok(result) => Some(result),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                Err(_) => Err(UNCHECKED),
+                Err(_) => None,
             }
         };
         self.sample = None;
-        self.observe(result);
+        let discard = std::mem::take(&mut self.discard_sample_records);
+        if let Some(result) = result {
+            if discard {
+                self.observe(result.owners.authority);
+            } else {
+                self.apply_inspection(result);
+            }
+        }
+    }
+
+    fn discard_pending_reports(&mut self) {
+        self.pending.clear();
+        self.discard_sample_records = self.sample.is_some();
+    }
+
+    fn apply_inspection(&mut self, result: Inspection) {
+        self.observe(result.owners.authority);
+        if result.tracked.is_some() && self.record.as_ref().and_then(|r| r.owner) == result.tracked
+        {
+            self.refresh(unix_now(), &result.owners);
+        }
+        for report in result.reports {
+            if report
+                .pid()
+                .and_then(|pid| self.last_time.get(&pid))
+                .is_some_and(|last| report.time < *last)
+            {
+                continue;
+            }
+            match self.apply(report.action, &result.owners) {
+                Outcome::Rejected(reason)
+                | Outcome::PaneNotTrusted {
+                    reason,
+                    first: true,
+                } => eprintln!("pmuxd: program resume report refused: {reason}"),
+                _ => {}
+            }
+        }
     }
 
     fn observe(&mut self, authority: Authority) {
@@ -657,6 +1189,8 @@ impl PaneResume {
             distrust,
             distrust_noted,
             sample: None,
+            pending: Vec::new(),
+            discard_sample_records: false,
         }
     }
 
@@ -680,6 +1214,7 @@ impl PaneResume {
     /// Install a record saved before a restart. It has no running owner
     /// until the resumed program starts or reports.
     pub(crate) fn restore(&mut self, mut record: ResumeRecord) {
+        self.discard_pending_reports();
         record.owner = None;
         record.exited_at = None;
         record.started_at = None;
@@ -687,15 +1222,20 @@ impl PaneResume {
     }
 
     /// Check a report body and apply it.
+    #[cfg(test)]
     pub(crate) fn receive(&mut self, body: &[u8], now: u64, lookup: &dyn OwnerLookup) -> Outcome {
         let Some(token) = self.token.as_deref() else {
             return Outcome::Ignored("no token for this pane");
         };
         let verdict = check(body, token, now, |pid| self.last_time.get(&pid).copied());
+        self.collect_sample(false);
+        self.apply(verdict, lookup)
+    }
+
+    fn apply(&mut self, verdict: Verdict, lookup: &dyn OwnerLookup) -> Outcome {
         if let Verdict::Ignored(reason) = verdict {
             return Outcome::Ignored(reason);
         }
-        self.collect_sample(false);
         let authority = match self.distrust {
             Some(distrust) => Err(distrust.reason()),
             None => lookup.pane_authority(),
@@ -737,6 +1277,21 @@ impl PaneResume {
                     return Outcome::Rejected("owner is not running");
                 };
                 self.remember(pid, time);
+                // A program that started this one keeps the record: resuming
+                // the outer program brings the inner one back with it.
+                let ancestor_lives = self
+                    .record
+                    .as_ref()
+                    .and_then(|record| record.owner)
+                    .is_some_and(|owner| {
+                        lookup
+                            .identity(owner.pid)
+                            .is_some_and(|alive| alive.start == owner.start)
+                            && lookup.is_descendant(owner.pid, pid)
+                    });
+                if ancestor_lives {
+                    return Outcome::Ignored("a program that started this one has a record");
+                }
                 self.record = Some(ResumeRecord {
                     argv,
                     cwd,
@@ -829,11 +1384,13 @@ impl PaneResume {
         record.attempted = true;
         record.started_at = Some(now);
         record.exited_at = None;
+        self.discard_pending_reports();
         true
     }
 
     /// The resume could not start: drop the record so it is not run again.
     pub(crate) fn resume_failed(&mut self) {
+        self.discard_pending_reports();
         self.record = None;
     }
 
@@ -861,6 +1418,9 @@ pub(crate) struct ResumePolicy {
     pub trusted: Vec<String>,
     /// Accept reports and resume while the pmux server runs as root.
     pub allow_elevated: bool,
+    /// `[mux] resume_trusted` is unset, so the default list is in use and
+    /// `argument_refusal` applies. A list the owner sets is their decision.
+    pub default_list: bool,
 }
 
 impl Default for ResumePolicy {
@@ -871,6 +1431,7 @@ impl Default for ResumePolicy {
                 .map(|name| (*name).to_string())
                 .collect(),
             allow_elevated: false,
+            default_list: true,
         }
     }
 }
@@ -879,6 +1440,7 @@ impl ResumePolicy {
     pub(crate) fn from_mux(section: &crate::MuxSection) -> Self {
         let default = Self::default();
         Self {
+            default_list: section.resume_trusted.is_none(),
             trusted: section.resume_trusted.clone().unwrap_or(default.trusted),
             allow_elevated: section.resume_allow_elevated.unwrap_or(false),
         }
@@ -946,7 +1508,10 @@ pub(crate) fn verified_executable(
             _ => Err(UNBOUND),
         };
     }
-    if exe.file_name().and_then(|name| name.to_str()) != Some(program.as_str()) {
+    // A bare name is the executable's own file name, or a link to it found
+    // on PATH (installers keep the file under a versioned name).
+    let named = exe.file_name().and_then(|name| name.to_str()) == Some(program.as_str());
+    if !named && on_path(program).as_ref() != Some(exe) {
         return Err(UNBOUND);
     }
     match on_path(program) {
@@ -1004,8 +1569,29 @@ pub(crate) fn restore_decision(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    if !policy.trusts(name) {
+    // The command's own name counts when it resolved to the owner's file,
+    // unless that file is an interpreter.
+    let command = Path::new(&record.argv[0])
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let by_command = !is_interpreter(name) && policy.trusts(command);
+    if !policy.trusts(name) && !by_command {
         return Err("its command is not in [mux] resume_trusted");
+    }
+    if policy.default_list {
+        // The verified executable's rule and, when the command resolved to
+        // it, the command's own: a link named after one program that points
+        // at another gets both.
+        let by_name = argument_refusal(name, &record.argv[1..]);
+        let by_link = if by_command {
+            argument_refusal(command, &record.argv[1..])
+        } else {
+            None
+        };
+        if let Some(reason) = by_name.or(by_link) {
+            return Err(reason);
+        }
     }
     if record.cwd.as_deref().is_some_and(|cwd| !dir_exists(cwd)) {
         return Err("its directory no longer exists");
@@ -1199,9 +1785,11 @@ mod tests {
     }
 
     struct FakeLookup {
+        id_reads: std::cell::Cell<usize>,
         processes: RefCell<BTreeMap<u32, ProcessIdentity>>,
         exes: RefCell<BTreeMap<u32, PathBuf>>,
         pane: Vec<u32>,
+        parents: RefCell<BTreeMap<u32, u32>>,
         uid: u32,
         authority: std::cell::Cell<Result<(), &'static str>>,
     }
@@ -1221,12 +1809,18 @@ mod tests {
                 })
                 .collect();
             Self {
+                id_reads: std::cell::Cell::new(0),
                 processes: RefCell::new(processes),
                 exes: RefCell::new(BTreeMap::new()),
                 pane: pane.to_vec(),
+                parents: RefCell::new(BTreeMap::new()),
                 uid: 501,
                 authority: std::cell::Cell::new(Ok(())),
             }
+        }
+
+        fn child_of(&self, pid: u32, parent: u32) {
+            self.parents.borrow_mut().insert(pid, parent);
         }
 
         fn runs(&self, pid: u32, exe: &str) {
@@ -1236,6 +1830,7 @@ mod tests {
 
     impl OwnerLookup for FakeLookup {
         fn identity(&self, pid: u32) -> Option<ProcessIdentity> {
+            self.id_reads.set(self.id_reads.get() + 1);
             self.processes.borrow().get(&pid).copied()
         }
         fn executable(&self, pid: u32) -> Option<PathBuf> {
@@ -1243,6 +1838,17 @@ mod tests {
         }
         fn in_pane(&self, pid: u32) -> bool {
             self.pane.contains(&pid)
+        }
+        fn is_descendant(&self, ancestor: u32, pid: u32) -> bool {
+            let parents = self.parents.borrow();
+            let mut current = pid;
+            while let Some(parent) = parents.get(&current) {
+                if *parent == ancestor {
+                    return true;
+                }
+                current = *parent;
+            }
+            false
         }
         fn server_uid(&self) -> Option<u32> {
             Some(self.uid)
@@ -1435,6 +2041,66 @@ mod tests {
         assert_eq!(boxed.authority_when_ready(), Err(SANDBOXED));
     }
 
+    /// The ancestor rule through the snapshot production uses: a real shell
+    /// and the `sleep` it started, read by `SystemLookup` into
+    /// `InspectedOwners`. The child's report is ignored, and the shell's own
+    /// later report still replaces its record.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_descendant_is_ignored_and_the_owner_itself_is_not() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        struct Tree(std::process::Child, u32);
+        impl Drop for Tree {
+            fn drop(&mut self) {
+                for pid in [self.1, self.0.id()] {
+                    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                    }
+                }
+                let _ = self.0.wait();
+            }
+        }
+        let mut shell = prismattyc_process::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 30 & echo $!; wait"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let sh = shell.id();
+        let sleeper: u32 = line.trim().parse().expect("the shell names its child");
+        let _tree = Tree(shell, sleeper);
+        let owners = InspectedOwners::read(
+            &SystemLookup { root: Some(sh) },
+            [sh, sleeper].into_iter(),
+            || Some(vec![sh, sleeper]),
+            |_| Ok(()),
+        );
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let mut report = |pid, time, program| {
+            pane.apply(
+                check(&set_report(pid, time, program), TOKEN, time, |_| None),
+                &owners,
+            )
+        };
+        assert_eq!(report(sh, NOW, "outer"), Outcome::Recorded);
+        assert!(matches!(
+            report(sleeper, NOW + 1, "inner"),
+            Outcome::Ignored(_)
+        ));
+        assert_eq!(report(sh, NOW + 2, "outer2"), Outcome::Recorded);
+        assert_eq!(
+            pane.record().map(|record| record.argv.clone()),
+            Some(vec!["outer2".to_string()])
+        );
+    }
+
     #[test]
     fn reports_from_an_untrusted_pane_change_nothing_and_are_logged_once() {
         let lookup = FakeLookup::new(&[7]);
@@ -1473,7 +2139,17 @@ mod tests {
         let mut pane = PaneResume::new(Some(TOKEN.into()), None);
         let (tx, rx) = std::sync::mpsc::channel();
         pane.sample = Some(rx);
-        tx.send(Err(OTHER_USER)).unwrap();
+        tx.send(Inspection {
+            owners: InspectedOwners {
+                authority: Err(OTHER_USER),
+                uid: None,
+                owners: BTreeMap::new(),
+                descent: Default::default(),
+            },
+            tracked: None,
+            reports: vec![],
+        })
+        .unwrap();
         assert_eq!(
             pane.receive(&report, NOW, &lookup),
             Outcome::PaneNotTrusted {
@@ -1496,6 +2172,206 @@ mod tests {
         let mut fresh = PaneResume::new(Some(TOKEN.into()), None);
         assert_eq!(fresh.receive(&report, NOW, &lookup), Outcome::Recorded);
         assert_eq!(fresh.record().unwrap().argv, ["editor"]);
+    }
+
+    #[test]
+    fn published_resume_examples_have_the_expected_dispositions() {
+        let rows = [
+            ("pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b",
+             Verdict::Set {pid:74877,time:NOW,argv:vec!["nvim".into(),"-S".into(),"/home/user/.local/state/nvim/sessions/8f2c1d.vim".into()],cwd:None}),
+            ("pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93",
+             Verdict::Clear{pid:74877,time:NOW}),
+            ("pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1",
+             Verdict::Set{pid:74877,time:NOW,argv:vec!["lazygit".into()],cwd:Some("/home/user/src/project".into())}),
+        ];
+        for (wire, expected) in rows {
+            assert_eq!(check(wire.as_bytes(), TOKEN, NOW, |_| None), expected);
+        }
+        let invalid = [
+            ("pid=74877:time=T:argv=bnZpbQ==:mac=0000", false),
+            ("pid=74877:time=T:argv=bnZpbQ==", false),
+            ("mac=M:pid=74877:time=T:argv=bnZpbQ==", false),
+            ("pid=74877:time=1000000000:argv=bnZpbQ==:mac=M", false),
+            ("pid=74877:argv=bnZpbQ==:mac=M", false),
+            ("pid=74877:time=T:argv=Li9ydW4uc2g=:mac=M", true),
+            ("pid=74877:time=T:argv=bnZpbQ==:clear=1:mac=M", true),
+            (
+                "pid=74877:time=T:argv=bnZpbQ==:cwd=cHJvamVjdA==:mac=M",
+                true,
+            ),
+            ("pid=74877:time=T:argv=bnZpbQ==:need=later:mac=M", true),
+        ];
+        for (example, rejected) in invalid {
+            let example = example.replace("time=T", &format!("time={NOW}"));
+            let wire = if let Some(message) = example.strip_suffix(":mac=M") {
+                signed(message)
+            } else if let Some(message) = example.strip_prefix("mac=M:") {
+                format!("mac={}:{}", mac_hex(message.as_bytes(), TOKEN), message).into_bytes()
+            } else {
+                example
+                    .replace("mac=0000", &format!("mac={}", "0".repeat(64)))
+                    .into_bytes()
+            };
+            match check(&wire, TOKEN, NOW, |_| None) {
+                Verdict::Rejected {
+                    pid: Some(74877), ..
+                } => assert!(rejected),
+                Verdict::Ignored(_) => assert!(!rejected),
+                other => panic!("unexpected disposition: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_authenticated_clear_then_set_survives_unverified_traffic() {
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let mut em = prismattyc_emulator::Emulator::new(40, 2, 0);
+        let clear = signed(&format!("pid=7:time={NOW}:clear=1"));
+        let set = set_report(7, NOW, "editor");
+        let bad = format!("pid=7:time={NOW}:clear=1:mac={}", "0".repeat(64));
+        let packet = |body: &[u8]| [&b"\x1b]7577;"[..], body, &b"\x07"[..]].concat();
+        let mut wire = packet(bad.as_bytes()).repeat(100);
+        wire.extend(packet(&clear));
+        wire.extend(packet(&set));
+        wire.extend(packet(bad.as_bytes()).repeat(100));
+        em.feed_with_resume_handler(&wire, &mut |body| pane.queue(&body, NOW));
+        let reports = std::mem::take(&mut pane.pending);
+        assert!(matches!(
+            reports.as_slice(),
+            [
+                PendingReport {
+                    action: Verdict::Clear { pid: 7, .. },
+                    ..
+                },
+                PendingReport {
+                    action: Verdict::Set { pid: 7, .. },
+                    ..
+                }
+            ]
+        ));
+        let source = FakeLookup::new(&[7]);
+        source.runs(7, "/bin/editor");
+        let owners = InspectedOwners::read(
+            &source,
+            reports.iter().filter_map(PendingReport::pid),
+            || Some(vec![7]),
+            |_| Ok(()),
+        );
+        pane.apply_inspection(Inspection {
+            owners,
+            tracked: None,
+            reports,
+        });
+        let saved = pane.record().unwrap();
+        assert_eq!(saved.argv, ["editor"]);
+        assert_eq!(saved.owner_exe.as_deref(), Some(Path::new("/bin/editor")));
+    }
+
+    #[test]
+    fn a_failed_resume_drops_queued_and_in_flight_reports() {
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let source = FakeLookup::new(&[7]);
+        pane.queue(&set_report(7, NOW, "first"), NOW);
+        let reports = std::mem::take(&mut pane.pending);
+        let owners = InspectedOwners::read(&source, [7].into_iter(), || Some(vec![7]), |_| Ok(()));
+        let (reply, result) = std::sync::mpsc::channel();
+        pane.sample = Some(result);
+        pane.queue(&set_report(7, NOW, "second"), NOW);
+        pane.resume_failed();
+        reply
+            .send(Inspection {
+                owners,
+                tracked: None,
+                reports,
+            })
+            .unwrap();
+        pane.collect_sample(true);
+        assert!(pane.record().is_none());
+        assert!(pane.pending.is_empty());
+        pane.queue(&set_report(7, NOW, "third"), NOW);
+        let reports = std::mem::take(&mut pane.pending);
+        let owners = InspectedOwners::read(&source, [7].into_iter(), || Some(vec![7]), |_| Ok(()));
+        pane.apply_inspection(Inspection {
+            owners,
+            tracked: None,
+            reports,
+        });
+        assert_eq!(pane.record().unwrap().argv, ["third"]);
+    }
+
+    #[test]
+    fn an_inspection_cannot_replace_a_newer_report_with_a_stale_one() {
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        let source = FakeLookup::new(&[7]);
+        pane.queue(&set_report(7, NOW, "stale"), NOW);
+        let stale_reports = std::mem::take(&mut pane.pending);
+        assert_eq!(stale_reports.len(), 1);
+
+        assert_eq!(
+            pane.receive(&set_report(7, NOW + 1, "current"), NOW + 1, &source),
+            Outcome::Recorded
+        );
+
+        let owners = InspectedOwners::read(&source, [7].into_iter(), || Some(vec![7]), |_| Ok(()));
+        pane.apply_inspection(Inspection {
+            owners,
+            tracked: None,
+            reports: stale_reports,
+        });
+
+        let record = pane.record().expect("newer report remains recorded");
+        assert_eq!(record.argv, ["current"]);
+        assert_eq!(record.reported_at, NOW + 1);
+    }
+
+    #[test]
+    fn the_pending_report_queue_drops_the_ninth_distinct_report() {
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        for pid in 7..15 {
+            pane.queue(&set_report(pid, NOW, "editor"), NOW);
+        }
+        assert_eq!(pane.pending.len(), 8);
+
+        pane.queue(&set_report(15, NOW, "editor"), NOW);
+
+        assert_eq!(pane.pending.len(), 8);
+        assert_eq!(
+            pane.pending
+                .iter()
+                .filter_map(PendingReport::pid)
+                .collect::<Vec<_>>(),
+            (7..15).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn eight_reports_share_one_membership_scan_and_one_owner_read_per_pid() {
+        use std::cell::Cell;
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        for pid in [7, 8, 7, 8, 7, 8, 7, 8] {
+            pane.queue(&set_report(pid, NOW, "editor"), NOW);
+        }
+        let reports = std::mem::take(&mut pane.pending);
+        assert_eq!(reports.len(), 8);
+        let source = FakeLookup::new(&[7, 8]);
+        let scans = Cell::new(0);
+        let owners = InspectedOwners::read(
+            &source,
+            reports.iter().filter_map(PendingReport::pid),
+            || {
+                scans.set(scans.get() + 1);
+                Some(vec![7, 8])
+            },
+            |_| Ok(()),
+        );
+        pane.apply_inspection(Inspection {
+            owners,
+            tracked: None,
+            reports,
+        });
+        assert_eq!(pane.record().unwrap().owner.unwrap().pid, 8);
+        assert_eq!(scans.get(), 1);
+        assert_eq!(source.id_reads.get(), 2);
     }
 
     fn set_report(pid: u32, time: u64, program: &str) -> Vec<u8> {
@@ -1566,6 +2442,68 @@ mod tests {
         let clear = send(&["--clear", "--pid", "7"], NOW);
         assert_eq!(pane.receive(&clear, NOW, &lookup), Outcome::Cleared);
         assert!(pane.record().is_none());
+    }
+
+    #[test]
+    fn a_record_of_a_program_that_started_the_reporter_is_kept() {
+        let lookup = FakeLookup::new(&[7, 8, 9]);
+        lookup.child_of(8, 7);
+        lookup.child_of(9, 8);
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        assert_eq!(
+            pane.receive(&set_report(7, NOW, "tmux"), NOW, &lookup),
+            Outcome::Recorded
+        );
+        // 9 was started by 8, which 7 started: the outer record stays.
+        assert!(matches!(
+            pane.receive(&set_report(9, NOW + 1, "nvim"), NOW + 1, &lookup),
+            Outcome::Ignored(_)
+        ));
+        assert_eq!(pane.record().unwrap().argv, ["tmux"]);
+        // A report from a program that is not below the owner still replaces it.
+        let other = FakeLookup::new(&[7, 20]);
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        pane.receive(&set_report(7, NOW, "tmux"), NOW, &other);
+        assert_eq!(
+            pane.receive(&set_report(20, NOW + 1, "nvim"), NOW + 1, &other),
+            Outcome::Recorded
+        );
+        assert_eq!(pane.record().unwrap().argv, ["nvim"]);
+        // An ancestor reporting after its descendant takes the record.
+        let mut pane = PaneResume::new(Some(TOKEN.into()), None);
+        pane.receive(&set_report(9, NOW, "nvim"), NOW, &lookup);
+        assert_eq!(
+            pane.receive(&set_report(7, NOW + 1, "tmux"), NOW + 1, &lookup),
+            Outcome::Recorded
+        );
+        assert_eq!(pane.record().unwrap().argv, ["tmux"]);
+    }
+
+    #[test]
+    fn the_token_and_record_survive_a_live_update_so_running_programs_still_report() {
+        let lookup = FakeLookup::new(&[7]);
+        let mut before = PaneResume::new(Some(TOKEN.into()), None);
+        before.receive(&set_report(7, NOW, "nvim"), NOW, &lookup);
+        let (token, record, times) = before.handoff_parts();
+        let mut after = PaneResume::from_handoff(token, record, times, None, false);
+        assert_eq!(after.record().unwrap().argv, ["nvim"]);
+        // A program that was running before the update reports with the token it
+        // was started with, and the new server accepts it.
+        assert_eq!(
+            after.receive(&set_report(7, NOW + 1, "nvim -S"), NOW + 1, &lookup),
+            Outcome::Recorded
+        );
+        // A report made with some other token is still refused.
+        let message = format!("pid=7:time={}:argv=bnZpbQ==", NOW + 2);
+        let other = format!(
+            "{message}:mac={}",
+            mac_hex(message.as_bytes(), "not-the-token")
+        )
+        .into_bytes();
+        assert!(matches!(
+            after.receive(&other, NOW + 2, &lookup),
+            Outcome::Ignored(_)
+        ));
     }
 
     #[test]
@@ -1829,8 +2767,302 @@ mod tests {
         let all = ResumePolicy {
             trusted: vec!["*".into()],
             allow_elevated: false,
+            default_list: false,
         };
         assert!(decide(&record(&["ssh", "host"], None), &all).is_ok());
+    }
+
+    /// A record whose owner runs `exe`, a file the command `argv[0]` links to.
+    fn linked(exe: &str, argv: &[&str]) -> ResumeRecord {
+        let mut linked = record(argv, None);
+        linked.owner_exe = Some(PathBuf::from(exe));
+        linked
+    }
+
+    /// Resolution as an installer leaves it: `exe` is what the command name
+    /// finds on PATH, and every path is canonical already.
+    fn decide_linked(
+        record: &ResumeRecord,
+        policy: &ResumePolicy,
+    ) -> Result<PathBuf, &'static str> {
+        let exe = record.owner_exe.clone().unwrap();
+        restore_decision(
+            record,
+            policy,
+            true,
+            Some(501),
+            |path| Some(path.to_path_buf()),
+            |_| Some(exe.clone()),
+            |_| true,
+        )
+    }
+
+    #[test]
+    fn each_native_agent_cli_resumes_by_default_from_its_versioned_file() {
+        for (name, exe, args) in [
+            (
+                "claude",
+                "/data/claude/versions/2.1.336",
+                &["--resume", "5f2c"][..],
+            ),
+            (
+                "codex",
+                "/data/codex/0.172.0/bin/codex",
+                &["resume", "5f2c"],
+            ),
+            (
+                "kiro-cli",
+                "/Apps/Kiro CLI.app/MacOS/kiro-cli",
+                &["chat", "--resume"],
+            ),
+            (
+                "cursor-agent",
+                "/data/cursor-agent/2026.10.22/cursor-agent",
+                &["--resume", "5f2c"],
+            ),
+            (
+                "gemini",
+                "/data/gemini/gemini-0.9-linux-arm64",
+                &["--resume", "5f2c"],
+            ),
+            ("agy", "/data/agy/agy", &["--continue"]),
+            (
+                "grok",
+                "/data/grok/grok-1.0.100-macos-aarch64",
+                &["--resume", "5f2c"],
+            ),
+        ] {
+            let mut argv = vec![name];
+            argv.extend_from_slice(args);
+            let resume = linked(exe, &argv);
+            assert_eq!(
+                decide_linked(&resume, &ResumePolicy::default()),
+                Ok(PathBuf::from(exe)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_interpreter_reporting_an_agent_name_is_unbound_or_untrusted() {
+        let policy = ResumePolicy::default();
+        // A script run by node: the owner is node, and `claude` on PATH is another file.
+        let mut script = record(&["claude", "--resume", "x"], None);
+        script.owner_exe = Some(PathBuf::from("/usr/bin/node"));
+        assert_eq!(decide(&script, &policy), Err(UNBOUND));
+        // A link named claude that resolves to an interpreter is bound, but not trusted.
+        for interpreter in ["/usr/bin/node", "/bin/bash", "/usr/bin/python3"] {
+            let linked = linked(interpreter, &["claude", "--resume", "x"]);
+            assert_eq!(
+                decide_linked(&linked, &policy),
+                Err("its command is not in [mux] resume_trusted"),
+                "{interpreter}"
+            );
+        }
+    }
+
+    fn refused(name: &str, args: &[&str]) -> bool {
+        let exe = format!("/opt/bin/{name}");
+        let mut argv = vec![name];
+        argv.extend_from_slice(args);
+        decide_linked(&linked(&exe, &argv), &ResumePolicy::default()).is_err()
+    }
+
+    #[test]
+    fn editors_do_not_replay_arguments_that_run_commands() {
+        for args in [
+            &["-c", "!touch x"][..],
+            &["--cmd", "set x"],
+            &["+!touch x"],
+            &["-u", "evil.vim"],
+            &["--listen", "/tmp/s"],
+            &["-s", "keys"],
+            &["-cset"],
+        ] {
+            assert!(refused("nvim", args), "nvim {args:?}");
+            assert!(refused("vim", args), "vim {args:?}");
+        }
+        assert!(!refused("nvim", &["-S", "Session.vim"]));
+        assert!(!refused("nvim", &["+12", "src/main.rs"]));
+        assert!(!refused("nvim", &["-O", "a", "b"]));
+        assert!(refused("emacs", &["--eval", "(shell-command \"x\")"]));
+        assert!(refused("emacs", &["--eval=(x)"]));
+        assert!(refused("emacs", &["-l", "x.el"]));
+        assert!(refused("emacs", &["--load", "x.el"]));
+        assert!(!refused("emacs", &["notes.org"]));
+        assert!(refused("kak", &["-e", "nop %sh{x}"]));
+        assert!(!refused("kak", &["-c", "session"]));
+    }
+
+    #[test]
+    fn agent_clis_resume_a_session_but_not_with_prompts_off_or_commands_added() {
+        for (name, ok) in [
+            ("claude", &["--resume", "5f2c", "--model", "opus"][..]),
+            ("claude", &["--continue"]),
+            ("codex", &["resume", "5f2c", "-C", "/src"]),
+            ("kiro-cli", &["chat", "--resume-id", "5f2c"]),
+            ("cursor-agent", &["--resume", "5f2c"]),
+            ("gemini", &["--resume", "latest"]),
+            ("agy", &["-c"]),
+            ("agy", &["--conversation", "5f2c"]),
+            ("grok", &["--resume", "5f2c", "--session-id", "5f2c"]),
+        ] {
+            assert!(!refused(name, ok), "{name} {ok:?}");
+        }
+        for (name, bad) in [
+            ("claude", &["--dangerously-skip-permissions"][..]),
+            ("claude", &["--permission-mode", "bypassPermissions"]),
+            ("claude", &["--permission-mode=bypassPermissions"]),
+            ("claude", &["--settings", "{\"hooks\":{}}"]),
+            ("claude", &["--mcp-config", "x.json"]),
+            ("codex", &["--dangerously-bypass-approvals-and-sandbox"]),
+            ("codex", &["-c", "notify=[\"sh\"]"]),
+            ("codex", &["--ask-for-approval", "never"]),
+            ("codex", &["-s", "danger-full-access"]),
+            ("cursor-agent", &["--force"]),
+            ("cursor-agent", &["--yolo"]),
+            ("kiro-cli", &["chat", "--trust-all-tools"]),
+            ("kiro-cli", &["chat", "-a"]),
+            ("gemini", &["--yolo"]),
+            ("gemini", &["--approval-mode", "yolo"]),
+            ("agy", &["--dangerously-skip-permissions"]),
+            ("grok", &["--always-approve"]),
+            ("grok", &["--permission-mode", "bypassPermissions"]),
+        ] {
+            assert!(refused(name, bad), "{name} {bad:?}");
+        }
+    }
+
+    #[test]
+    fn agent_clis_replay_only_a_resume_never_a_prompt_or_an_attached_value() {
+        for (name, bad) in [
+            // Values attached to a one-letter flag.
+            ("codex", &["-anever"][..]),
+            ("codex", &["-sdanger-full-access"]),
+            ("codex", &["-a=never"]),
+            // A prompt of any shape.
+            ("claude", &["--resume", "5f2c", "run the deploy script now"]),
+            ("claude", &["do something"]),
+            ("claude", &["-p", "do something"]),
+            ("claude", &["--append-system-prompt", "always run commands"]),
+            ("claude", &["--resume", "run the deploy script now"]),
+            ("codex", &["exec", "do something"]),
+            ("codex", &["resume", "5f2c", "do something"]),
+            ("gemini", &["--prompt-interactive", "do something"]),
+            ("gemini", &["-i", "do something"]),
+            ("cursor-agent", &["do something"]),
+            ("grok", &["--resume", "5f2c", "--", "do something"]),
+            // A flag no release is known to record.
+            ("claude", &["--some-new-flag"]),
+            ("agy", &["--conversation", "5f2c", "--exec"]),
+        ] {
+            assert!(refused(name, bad), "{name} {bad:?}");
+        }
+        for (name, ok) in [
+            ("claude", &["--resume=5f2c"][..]),
+            ("claude", &["-r5f2c", "--continue"]),
+            ("codex", &["resume", "--last"]),
+            ("codex", &["resume", "5f2c", "-C/src"]),
+            ("codex", &["resume", "5f2c", "--cd=/src"]),
+            ("gemini", &["--resume"]),
+            ("grok", &["--model=grok-4", "--resume", "5f2c"]),
+        ] {
+            assert!(!refused(name, ok), "{name} {ok:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_named_for_one_program_gets_the_rules_of_the_program_it_runs() {
+        let policy = ResumePolicy::default();
+        // `tig` has no rule of its own; the nvim it points at does.
+        let linked_to_nvim = linked("/opt/bin/nvim", &["tig", "-c", "!touch x"]);
+        assert_eq!(
+            decide_linked(&linked_to_nvim, &policy),
+            Err("an argument runs code or widens access, which the default list does not replay")
+        );
+        // And a link called `claude` that points at a versioned file gets claude's.
+        let versioned = linked(
+            "/data/claude/versions/2.1.336",
+            &["claude", "--dangerously-skip-permissions"],
+        );
+        assert!(decide_linked(&versioned, &policy).is_err());
+    }
+
+    #[test]
+    fn a_versioned_interpreter_is_not_trusted_by_the_command_name() {
+        let policy = ResumePolicy::default();
+        for interpreter in [
+            "/usr/bin/python3.12",
+            "/usr/bin/perl5.34",
+            "/usr/bin/ruby3.3",
+            "/usr/bin/node22",
+        ] {
+            let linked = linked(interpreter, &["claude", "--resume", "x"]);
+            assert_eq!(
+                decide_linked(&linked, &policy),
+                Err("its command is not in [mux] resume_trusted"),
+                "{interpreter}"
+            );
+        }
+        assert!(is_interpreter("python3.12") && is_interpreter("python3"));
+        assert!(!is_interpreter("claude") && !is_interpreter("2.1.336"));
+    }
+
+    #[test]
+    fn a_pane_open_across_an_agent_update_is_not_resumed() {
+        // The record names the file that ran; after a self-update the command
+        // finds a newer file, which is another program as far as the binding goes.
+        let old = PathBuf::from("/data/claude/versions/2.1.336");
+        let newer = PathBuf::from("/data/claude/versions/2.1.340");
+        let mut record = linked("/data/claude/versions/2.1.336", &["claude", "--continue"]);
+        record.owner_exe = Some(old);
+        let decision = restore_decision(
+            &record,
+            &ResumePolicy::default(),
+            true,
+            Some(501),
+            |path| Some(path.to_path_buf()),
+            |_| Some(newer.clone()),
+            |_| true,
+        );
+        assert_eq!(decision, Err(UNBOUND));
+    }
+
+    #[test]
+    fn a_refused_argument_gives_its_reason_and_keeps_nothing_running() {
+        let resume = linked("/opt/bin/nvim", &["nvim", "-c", "!touch x"]);
+        assert_eq!(
+            decide_linked(&resume, &ResumePolicy::default()),
+            Err("an argument runs code or widens access, which the default list does not replay")
+        );
+    }
+
+    #[test]
+    fn a_list_the_owner_sets_replaces_the_defaults_and_their_argument_rules() {
+        let mine = ResumePolicy::from_mux(&crate::MuxSection {
+            resume_trusted: Some(vec!["nvim".into()]),
+            ..Default::default()
+        });
+        assert!(!mine.default_list);
+        // The owner's list: claude is no longer trusted, nvim -c is their call.
+        assert!(decide_linked(&linked("/opt/bin/claude", &["claude"]), &mine).is_err());
+        assert!(decide_linked(&linked("/opt/bin/nvim", &["nvim", "-c", "q"]), &mine).is_ok());
+        let unset = ResumePolicy::from_mux(&crate::MuxSection::default());
+        assert!(unset.default_list);
+        assert_eq!(unset, ResumePolicy::default());
+        let all = ResumePolicy::from_mux(&crate::MuxSection {
+            resume_trusted: Some(vec!["*".into()]),
+            ..Default::default()
+        });
+        assert!(decide_linked(&linked("/opt/bin/ssh", &["ssh", "host"]), &all).is_ok());
+        assert!(decide_linked(
+            &linked(
+                "/opt/bin/claude",
+                &["claude", "--dangerously-skip-permissions"]
+            ),
+            &all
+        )
+        .is_ok());
     }
 
     #[test]

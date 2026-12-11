@@ -42,12 +42,16 @@ mod icon;
 mod instance;
 mod keybind;
 use keybind::KeyMapExt;
+mod frame_pacer;
+mod key_trace;
 mod keys;
 mod launch_timing;
 mod link_click;
 mod local_views;
 #[cfg(target_os = "macos")]
 mod mac_present;
+#[cfg(target_os = "macos")]
+mod macos_key_visible;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 #[cfg(target_os = "macos")]
@@ -107,6 +111,7 @@ mod update_check;
 mod update_flow;
 mod update_meter;
 mod update_notes;
+mod update_reoffer;
 mod warmup;
 // cargo-mutants 27.1 does not recognize nested cfg(all(test, ...)).
 // Keep cfg(test) separate so mutation targets exclude the test fixture.
@@ -1226,6 +1231,9 @@ struct HostState {
     frame_pace: present_pace::FramePace,
     /// The next redraw is the pacing callback for a commit that already happened.
     arm_pace_callback: bool,
+    /// Caps macOS paints to the display's refresh interval.
+    frame_pacer: frame_pacer::FramePacer,
+    last_refresh_query: Option<Instant>,
     /// Clean pixels from before the modal scrim, so a partial update can be
     /// scrimmed again without darkening the rest of the frame.
     pre_scrim: Vec<u32>,
@@ -4541,7 +4549,20 @@ impl App {
                     host.window.request_redraw();
                 }
             } else if should_request_redraw(host.dirty, redrawing == Some(id)) {
-                host.window.request_redraw();
+                // Damage inside the last frame's refresh interval waits for
+                // it. The wake time joins the loop's deadlines, so nothing
+                // spins on redraw requests that would only be deferred.
+                let deferred = if cfg!(target_os = "macos") {
+                    pace_deferral(host, Instant::now())
+                } else {
+                    None
+                };
+                match deferred {
+                    Some(due) => {
+                        next_deadline = Some(next_deadline.map_or(due, |known| known.min(due)));
+                    }
+                    None => host.window.request_redraw(),
+                }
             }
             if should_close_exited_host(
                 host.mux.all_children_exited(),
@@ -4897,6 +4918,8 @@ impl App {
                 last_painted_selection: HashMap::new(),
                 frame_pace: present_pace::FramePace::default(),
                 arm_pace_callback: false,
+                frame_pacer: frame_pacer::FramePacer::default(),
+                last_refresh_query: None,
                 pre_scrim: Vec::new(),
                 last_layout_snapshot: None,
                 last_chrome_snapshot: None,
@@ -5210,6 +5233,7 @@ impl App {
     }
 
     fn paint(host: &mut HostState) -> Result<()> {
+        key_trace::frame_started();
         let size = host.window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -5254,7 +5278,22 @@ impl App {
             host.render_frame.present_succeeded = false;
             return Err(error);
         }
+        let present = host.render_frame.present.unwrap_or_default();
+        let parts = key_trace::Parts {
+            raster_us: host.render_frame.timing.raster_us,
+            present_us: host.render_frame.timing.present_us,
+            write_us: present.write_us,
+            commit_us: present.commit_us,
+            dirty_tiles: present.dirty_tiles,
+            changed_tiles: present.changed_tiles.unwrap_or(present.dirty_tiles),
+        };
         Self::finish_paint(host);
+        #[cfg(target_os = "macos")]
+        if key_trace::committed(parts) {
+            macos_key_visible::arm(&host.window);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = key_trace::committed(parts);
         Ok(())
     }
 
@@ -5331,6 +5370,34 @@ impl App {
             }
         }
     }
+}
+
+/// When this host must wait before painting damage that arrived at `now`.
+/// The refresh rate is re-read about once a second so a window moved to
+/// another display follows it.
+fn pace_deferral(host: &mut HostState, now: Instant) -> Option<Instant> {
+    let stale = host
+        .last_refresh_query
+        .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+    if stale {
+        host.last_refresh_query = Some(now);
+        let millihertz = host
+            .window
+            .current_monitor()
+            .and_then(|monitor| monitor.refresh_rate_millihertz());
+        host.frame_pacer.set_refresh(millihertz);
+    }
+    host.frame_pacer.defer_until(now)
+}
+
+/// Make sure the loop wakes by `at`, keeping any earlier wake it already has.
+fn wake_no_later_than(event_loop: &ActiveEventLoop, at: Instant) {
+    let flow = match event_loop.control_flow() {
+        ControlFlow::Poll => ControlFlow::Poll,
+        ControlFlow::WaitUntil(existing) => ControlFlow::WaitUntil(existing.min(at)),
+        ControlFlow::Wait => ControlFlow::WaitUntil(at),
+    };
+    event_loop.set_control_flow(flow);
 }
 
 fn gpu_timing_enabled() -> bool {
@@ -9657,7 +9724,12 @@ impl App {
             std::mem::take(&mut host.pending_exited_cleanups),
             |session, session_id| remove_exited_session_from_space(host, session, session_id),
         ));
+        host.mux
+            .set_color_query_palette(theme::shared_colors(&host.theme).color_query_palette());
         let (pty_dirty, more) = host.mux.drain_all_until(deadline);
+        if pty_dirty {
+            key_trace::echoed();
+        }
         let exited_attaches = host.mux.take_exited_attach_sessions();
         for (pane, session_id, session) in &exited_attaches {
             host.mux.clear_attach_session(*pane);
@@ -14111,21 +14183,24 @@ fn cursor_for_hover(
     }
 }
 
-fn sync_hyperlink_hover(host: &mut HostState, eligible: bool) -> bool {
+fn sync_terminal_hover(host: &mut HostState, eligible: bool) -> (bool, Option<CursorIcon>) {
     if !eligible || pointer_hover_blocked(host) || host.left_button_down {
-        return host.hyperlink_hover.clear();
+        return (host.hyperlink_hover.clear(), None);
     }
     let hit = host
         .pointer_px
         .and_then(|(x, y)| cell_at_position(PhysicalPosition::new(x, y), &host.font, &host.mux));
     let Some((pane, row, col)) = hit else {
-        return host.hyperlink_hover.clear();
+        return (host.hyperlink_hover.clear(), None);
     };
     let Some(runtime) = host.mux.pane(pane) else {
-        return host.hyperlink_hover.clear();
+        return (host.hyperlink_hover.clear(), None);
     };
-    host.hyperlink_hover
-        .update(pane, runtime.content(), row, col)
+    (
+        host.hyperlink_hover
+            .update(pane, runtime.content(), row, col),
+        runtime.emulator.pointer_shape(),
+    )
 }
 
 /// Name under a collapsed-strip icon, or the collapse control's label.
@@ -14224,7 +14299,8 @@ fn sync_chrome_hover(host: &mut HostState) -> bool {
             .as_ref()
             .is_some_and(|drag| drag.active);
     let divider_axis = divider_axis_for_cursor(host);
-    let preview_changed = sync_hyperlink_hover(host, next.is_none() && divider_axis.is_none());
+    let (preview_changed, pane_pointer) =
+        sync_terminal_hover(host, next.is_none() && divider_axis.is_none());
     let hyperlink = host.hyperlink_hover.url().is_some();
     let cursor = cursor_for_hover(
         next,
@@ -14234,6 +14310,11 @@ fn sync_chrome_hover(host: &mut HostState) -> bool {
         divider_axis,
         hyperlink,
     );
+    let cursor = if cursor == CursorIcon::Default {
+        pane_pointer.unwrap_or(cursor)
+    } else {
+        cursor
+    };
     let float_cursor = float_resize_cursor(host);
     let grip = host.sidebar_drag.is_some() || sidebar_resize::grip_hot(host);
     host.window.set_cursor(if let Some(icon) = float_cursor {
@@ -23214,7 +23295,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) if check.update_available => {
+                        // A release rolled back twice is offered only when
+                        // the user checks.
+                        let held = automatic
+                            && update_reoffer::held(&update_reoffer::file(), &check.available);
                         if (!automatic || self.automatic_update_checks)
+                            && !held
                             && macos_menu::prompt_update(&check.available, &check.release_notes)
                         {
                             update_flow::action(self, update_flow::Action::StartOneConfirm);
@@ -23238,9 +23324,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) => {
+                        // A release rolled back twice is not announced.
+                        let held = check.update_available
+                            && update_reoffer::held(&update_reoffer::file(), &check.available);
                         if let Some(notice) = self
                             .update_announced
-                            .notice(&check, self.automatic_update_checks)
+                            .notice(&check, self.automatic_update_checks && !held)
                         {
                             for host in self.windows.values_mut() {
                                 update_notice_toast(host, &notice);
@@ -25851,7 +25940,7 @@ mod tests {
             page: splash::Page::Main,
             tip: 3,
             shown_at: Instant::now(),
-            last_tick_ms: 40,
+            last_slot: 40,
             animated: true,
             resume: true,
         };
@@ -25920,7 +26009,7 @@ mod tests {
         let shown = splash.unwrap();
         assert_eq!(shown.page, splash::Page::Topic(Topic::Docs));
         assert_eq!(shown.tip, 3);
-        assert_eq!(shown.last_tick_ms, 40);
+        assert_eq!(shown.last_slot, 40);
         assert!(shown.animated);
         assert!(shown.resume);
 
@@ -29083,14 +29172,14 @@ session mail (id 15)
     fn a_late_first_paint_then_overrun_still_keeps_the_intro_moving() {
         // Deterministic race of the intermittent choppiness: window setup
         // takes 400 ms, so the first paint lands mid-intro; that paint then
-        // overruns the 33 ms deadline armed in pump(). A fast launch, where
+        // overruns the 17 ms deadline armed in pump(). A fast launch, where
         // the first paint beats the first tick, must still WaitUntil the
         // future frame and not spin.
         let t0 = Instant::now()
             .checked_sub(Duration::from_secs(10))
             .expect("epoch");
         let first_paint = t0 + Duration::from_millis(400);
-        let first_due = t0 + Duration::from_millis(33);
+        let first_due = t0 + Duration::from_millis(17);
         assert!(
             first_due < first_paint,
             "late first paint misses the first tick"
@@ -29116,7 +29205,7 @@ session mail (id 15)
             "later intro frames must present the whole window"
         );
 
-        let after_tick = t0 + Duration::from_millis(433);
+        let after_tick = t0 + Duration::from_millis(417);
         let after_paint = t0 + Duration::from_millis(450);
         assert!(
             splash_overran_frame_deadline(Some(after_tick), after_paint),

@@ -209,7 +209,11 @@ impl KeyboardModeStack {
 
 /// End a replaced child's mouse/focus/paste protocols without clearing its output.
 /// CAN cancels an unfinished control sequence before the mode reset is parsed.
-pub const RESET_INPUT_REPORTING: &[u8] = b"\x18\x1b[?1000;1002;1003;1004;1006;2004;7700l";
+pub const RESET_INPUT_REPORTING: &[u8] =
+    b"\x18\x1b[?1000;1002;1003;1004;1006;2004;7700l\x1b]22;\x07";
+
+pub use cursor_icon::CursorIcon as PointerShape;
+pub use osc::validated_title as validated_osc_title;
 
 const MAX_STATE_KEYBOARD_STACK: usize = 16;
 
@@ -244,6 +248,12 @@ pub struct EmulatorStateV1 {
     /// snapshots omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_shape: Option<PointerShape>,
     pub cell_width_px: u32,
     pub cell_height_px: u32,
     pub graphics: GraphicsStateV1,
@@ -412,7 +422,10 @@ pub struct Emulator {
     /// Latest validated agent-attention message since the last take.
     pending_attention: Option<String>,
     /// Window title from OSC 0/2 since the last [`Self::take_pending_title`].
-    pending_title: Option<String>,
+    pending_title: bool,
+    window_title: Option<String>,
+    icon_title: Option<String>,
+    pointer_shape: Option<PointerShape>,
     /// Complete OSC 7577 program resume report bodies since the last
     /// [`Self::take_resume_reports`]. Unverified; never painted.
     pending_resume_reports: Vec<Vec<u8>>,
@@ -451,7 +464,10 @@ impl Emulator {
             cwd_host: None,
             pending_bell: false,
             pending_attention: None,
-            pending_title: None,
+            pending_title: false,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
             pending_resume_reports: Vec::new(),
             graphics: graphics::GraphicsState::new(),
             graphics_apc: prismattyc_protocol::GraphicsApcCollector::new(),
@@ -483,7 +499,10 @@ impl Emulator {
             cwd_host: None,
             pending_bell: false,
             pending_attention: None,
-            pending_title: None,
+            pending_title: false,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
             pending_resume_reports: Vec::new(),
             graphics: graphics::GraphicsState::new(),
             graphics_apc: prismattyc_protocol::GraphicsApcCollector::new(),
@@ -538,6 +557,9 @@ impl Emulator {
             cursor_keys_app: self.cursor_keys_app,
             cwd: self.cwd.clone(),
             cwd_host: self.cwd_host.clone(),
+            window_title: self.window_title.clone(),
+            icon_title: self.icon_title.clone(),
+            pointer_shape: self.pointer_shape,
             cell_width_px: self.cell_width_px,
             cell_height_px: self.cell_height_px,
             graphics,
@@ -596,7 +618,14 @@ impl Emulator {
             cwd_host: state.cwd_host,
             pending_bell: false,
             pending_attention: None,
-            pending_title: None,
+            pending_title: false,
+            window_title: state
+                .window_title
+                .filter(|title| osc::validated_title(title.as_bytes()).is_some()),
+            icon_title: state
+                .icon_title
+                .filter(|title| osc::validated_title(title.as_bytes()).is_some()),
+            pointer_shape: state.pointer_shape,
             pending_resume_reports: Vec::new(),
             graphics,
             graphics_apc: prismattyc_protocol::GraphicsApcCollector::new(),
@@ -771,7 +800,25 @@ impl Emulator {
 
     /// Take the window title from OSC 0/2, if one arrived since the last take.
     pub fn take_pending_title(&mut self) -> Option<String> {
-        self.pending_title.take()
+        if std::mem::take(&mut self.pending_title) {
+            return self.window_title.clone();
+        }
+        None
+    }
+
+    /// Last window title set by OSC 0 or OSC 2.
+    pub fn window_title(&self) -> Option<&str> {
+        self.window_title.as_deref()
+    }
+
+    /// Last icon label set by OSC 0 or OSC 1.
+    pub fn icon_title(&self) -> Option<&str> {
+        self.icon_title.as_deref()
+    }
+
+    /// Mouse pointer override set by OSC 22.
+    pub fn pointer_shape(&self) -> Option<PointerShape> {
+        self.pointer_shape
     }
 
     pub fn program_status(&self) -> &program_status::ProgramStatus {
@@ -885,6 +932,9 @@ impl Emulator {
             pending_bell,
             pending_attention,
             pending_title,
+            window_title,
+            icon_title,
+            pointer_shape,
             pending_resume_reports,
             cell_width_px,
             cell_height_px,
@@ -912,6 +962,9 @@ impl Emulator {
                 pending_bell,
                 pending_attention,
                 pending_title,
+                window_title,
+                icon_title,
+                pointer_shape,
                 pending_resume_reports,
                 cell_width_px: *cell_width_px,
                 cell_height_px: *cell_height_px,
@@ -961,7 +1014,10 @@ struct ScreenPerformer<'a, 'handler> {
     cwd_host: &'a mut Option<String>,
     pending_bell: &'a mut bool,
     pending_attention: &'a mut Option<String>,
-    pending_title: &'a mut Option<String>,
+    pending_title: &'a mut bool,
+    window_title: &'a mut Option<String>,
+    icon_title: &'a mut Option<String>,
+    pointer_shape: &'a mut Option<PointerShape>,
     pending_resume_reports: &'a mut Vec<Vec<u8>>,
     cell_width_px: u32,
     cell_height_px: u32,
@@ -1262,6 +1318,7 @@ impl Perform for ScreenPerformer<'_, '_> {
                 *self.bracketed_paste = false;
                 // mouse input: RIS clears application mouse modes.
                 self.mouse.clear();
+                *self.pointer_shape = None;
                 *self.focus_report = false;
                 // DECTCEM defaults to visible after RIS. DECSCUSR → steady block.
                 *self.cursor_visible = true;
@@ -3467,7 +3524,7 @@ mod tests {
     }
 
     #[test]
-    fn osc_zero_and_two_set_pending_title() {
+    fn osc_titles_update_the_icon_label_and_window_title_independently() {
         let mut emulator = Emulator::new(12, 1, 0);
         let _ = emulator.feed(b"\x1b]0;hello;world\x07");
         assert_eq!(
@@ -3475,10 +3532,40 @@ mod tests {
             Some("hello;world")
         );
         assert!(emulator.take_pending_title().is_none());
+        assert_eq!(emulator.icon_title(), Some("hello;world"));
         let _ = emulator.feed(b"\x1b]2;tab\x1b\\");
         assert_eq!(emulator.take_pending_title().as_deref(), Some("tab"));
+        assert_eq!(emulator.icon_title(), Some("hello;world"));
+        let _ = emulator.feed(b"\x1b]1;new;icon\x9c");
+        assert!(emulator.take_pending_title().is_none());
+        assert_eq!(emulator.icon_title(), Some("new;icon"));
+        let _ = emulator.feed(b"\x1b]1;\xff\x07");
+        assert_eq!(emulator.icon_title(), Some("new;icon"));
         let _ = emulator.feed(b"\x1b]0;\x07");
         assert_eq!(emulator.take_pending_title().as_deref(), Some(""));
+        assert_eq!(emulator.icon_title(), Some(""));
+    }
+
+    #[test]
+    fn osc_pointer_shape_survives_a_snapshot_and_resets_independently_of_mouse_mode() {
+        let mut emulator = Emulator::new(12, 1, 0);
+        emulator.feed(b"\x1b[?1000h\x1b]22;hand2\x1b");
+        assert_eq!(emulator.pointer_shape(), None);
+        emulator.feed(b"\\\x1b]0;editor\x07\x1b]1;toolbar\x07");
+        let state = emulator.export_state().unwrap();
+        let snapshot = serde_json::to_vec(&state).unwrap();
+        let mut client =
+            Emulator::import_state(serde_json::from_slice(&snapshot).unwrap()).unwrap();
+        assert_eq!(client.window_title(), Some("editor"));
+        assert_eq!(client.icon_title(), Some("toolbar"));
+        assert_eq!(client.pointer_shape(), Some(PointerShape::Pointer));
+        client.feed(b"\x1b]22;\x07");
+        assert_eq!(client.pointer_shape(), None);
+        assert_eq!(client.mouse_tracking(), MouseTracking::Click);
+        client.feed(b"\x1b]22;crosshair\x9c");
+        assert_eq!(client.pointer_shape(), Some(PointerShape::Crosshair));
+        client.feed(b"\x1bc");
+        assert_eq!(client.pointer_shape(), None);
     }
 
     #[test]

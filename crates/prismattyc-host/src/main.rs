@@ -21577,9 +21577,10 @@ fn reopen_attach(host: &mut HostState, pane: PaneId, id: &str, name: &str) {
 /// again, with the live session's id and current name. The binding is a
 /// session id (the restore keeps ids), matched as one, so a pane whose
 /// session was renamed goes back to it. A pane bound by name instead (its
-/// binding is its recorded name) follows the name. A pane bound to an id
-/// that did not come back is left a placeholder, even when another session
-/// is named like that id: names may be numbers. A live pane is left alone.
+/// binding is its recorded name) follows the name, unless the binding could
+/// be a session id (a number): which it was is not recorded, so a pane bound
+/// to an id that did not come back is left a placeholder, even when another
+/// session is named like that id. A live pane is left alone.
 fn restored_reattach_targets<P>(
     panes: impl IntoIterator<Item = (P, String, Option<String>, bool)>,
     live: &[(String, String)],
@@ -21588,7 +21589,8 @@ fn restored_reattach_targets<P>(
         .into_iter()
         .filter(|(_, _, _, dead)| *dead)
         .filter_map(|(pane, binding, recorded, _)| {
-            let by_name = recorded.as_deref() == Some(binding.as_str());
+            let by_name =
+                recorded.as_deref() == Some(binding.as_str()) && binding.parse::<u64>().is_err();
             let (id, name) = live
                 .iter()
                 .find(|(live_id, _)| *live_id == binding)
@@ -28096,6 +28098,8 @@ open(sys.argv[1], 'w').write(str(n))
         let panes = vec![
             (1, "3".to_string(), Some("work".to_string()), true),
             (2, "3".to_string(), None, true),
+            // Its session was named like its id: the binding could be either.
+            (3, "3".to_string(), Some("3".to_string()), true),
         ];
         assert!(restored_reattach_targets(panes, &live).is_empty());
     }

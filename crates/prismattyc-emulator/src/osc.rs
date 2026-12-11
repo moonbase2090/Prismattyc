@@ -63,7 +63,8 @@ impl ScreenPerformer<'_, '_> {
     fn osc_title(&mut self, number: &[u8], body: &[u8]) {
         if let Some(title) = validated_title(body) {
             if number != b"1" {
-                *self.pending_title = Some(title.to_owned());
+                *self.window_title = Some(title.to_owned());
+                *self.pending_title = true;
             }
             if number != b"2" {
                 *self.icon_title = Some(title.to_owned());
@@ -209,7 +210,8 @@ fn limited_utf8(bytes: &[u8], limit: usize) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-pub(super) fn validated_title(bytes: &[u8]) -> Option<&str> {
+/// Validate a title before placing it in an OSC string.
+pub fn validated_title(bytes: &[u8]) -> Option<&str> {
     let title = limited_utf8(bytes, MAX_TITLE_BYTES)?;
     (!title.chars().any(|c| c.is_control() && c != '\t')).then_some(title)
 }

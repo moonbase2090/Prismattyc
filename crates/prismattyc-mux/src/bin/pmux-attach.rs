@@ -2097,7 +2097,7 @@ fn paint_placed(
     }
     if prev.is_none_or(|prior| prior.content.icon_title != next.content.icon_title) {
         let icon = next.content.icon_title.as_deref().unwrap_or_default();
-        if icon.len() <= 1024 && !icon.chars().any(|ch| ch.is_control() && ch != '\t') {
+        if prismattyc_emulator::validated_osc_title(icon.as_bytes()).is_some() {
             let _ = write!(out, "\x1b]1;{icon}\x07");
         }
     }
@@ -2637,10 +2637,18 @@ fn compose_paint_with_terminal_cols(
     // Re-emit on first paint, on a mail change, and while a label is set
     // (a status or title can change without a mail event; the OSC is a few
     // bytes on a local PTY).
-    if prev.is_none() || prev_mail != Some(mail_depth) || chrome.pane_status.is_some() {
+    if prev.is_none_or(|prior| prior.content.window_title != next.content.window_title)
+        || prev_mail != Some(mail_depth)
+        || chrome.pane_status.is_some()
+    {
+        let title = next
+            .content
+            .window_title
+            .as_deref()
+            .and_then(|title| prismattyc_emulator::validated_osc_title(title.as_bytes()));
         bytes.extend_from_slice(&mail_title_osc(
             session_name,
-            chrome.pane_status,
+            chrome.pane_status.or(title),
             mail_depth,
         ));
     }
@@ -6286,6 +6294,7 @@ mod tests {
             child_pid: None,
             lines,
             cursor_shape: None,
+            window_title: None,
             icon_title: None,
             pointer_shape: None,
         })
@@ -6353,6 +6362,7 @@ mod tests {
             child_pid: None,
             lines: vec![line.clone()],
             cursor_shape: None,
+            window_title: None,
             icon_title: None,
             pointer_shape: None,
         });
@@ -6399,6 +6409,7 @@ mod tests {
             child_pid: None,
             lines,
             cursor_shape: None,
+            window_title: None,
             icon_title: None,
             pointer_shape: None,
         })
@@ -9119,6 +9130,7 @@ mod tests {
             child_pid: None,
             lines: vec![line],
             cursor_shape: None,
+            window_title: None,
             icon_title: None,
             pointer_shape: None,
         });
@@ -9157,6 +9169,7 @@ mod tests {
             child_pid: None,
             lines: vec!["abcd".into()],
             cursor_shape: Some(CursorShapeWire::Bar),
+            window_title: None,
             icon_title: None,
             pointer_shape: None,
         });
@@ -9184,6 +9197,7 @@ mod tests {
                 child_pid: None,
                 lines: vec![line.clone(); rows],
                 cursor_shape: None,
+                window_title: None,
                 icon_title: None,
                 pointer_shape: None,
             },
@@ -9569,6 +9583,7 @@ mod tests {
             child_pid: None,
             lines,
             cursor_shape: None,
+            window_title: None,
             icon_title: None,
             pointer_shape: None,
         });
@@ -10480,6 +10495,7 @@ mod tests {
             child_pid: None,
             lines: vec![".".into()],
             cursor_shape: None,
+            window_title: None,
             icon_title: None,
             pointer_shape: None,
         });

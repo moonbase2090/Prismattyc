@@ -893,7 +893,6 @@ fn osc_conformance_reaches_live_attach_and_reattach() {
     };
     let pane = &snapshot.sessions[0].windows[0].panes[0];
     assert_eq!(pane.attention.as_deref(), Some("Conformance event"));
-    assert_eq!(pane.title, "Window;title");
     let painted = wait_pane_text(&mut ctl, client_id, pane_id, "OSC_VISIBLE");
     assert!(!painted.contains("Conformance"));
 

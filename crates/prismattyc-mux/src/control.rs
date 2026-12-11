@@ -2180,6 +2180,12 @@ pub struct PaneContent {
     /// Child DECSCUSR shape. `None` on old snapshots — attach must not emit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_shape: Option<CursorShapeWire>,
+    /// Child icon label from OSC 0 or OSC 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_title: Option<String>,
+    /// Child mouse pointer override from OSC 22.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_shape: Option<prismattyc_emulator::PointerShape>,
 }
 
 /// Wire DECSCUSR shape. Ghostty/xterm: block, underline, bar.

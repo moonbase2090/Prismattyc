@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use prismattyc_core::MAX_HYPERLINK_URI_BYTES;
 
-use super::{parse_osc7_location, ScreenPerformer};
+use super::{parse_osc7_location, PointerShape, ScreenPerformer};
 
 pub(super) const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_ATTENTION_BYTES: usize = 512;
@@ -38,7 +38,8 @@ impl Perform for ScreenPerformer<'_, '_> {
         let body_field = fields.next();
         let body = body_field.unwrap_or_default();
         match number {
-            b"0" | b"2" => self.osc_title(body),
+            b"0" | b"1" | b"2" => self.osc_title(number, body),
+            b"22" => self.osc_pointer(body),
             b"7" => self.osc7(body),
             // A shell prompt starts: whatever command was running has ended.
             b"133" if body.split(|byte| *byte == b';').next() == Some(b"A") => {
@@ -59,12 +60,38 @@ impl Perform for ScreenPerformer<'_, '_> {
 }
 
 impl ScreenPerformer<'_, '_> {
-    fn osc_title(&mut self, body: &[u8]) {
-        if let Some(title) = limited_utf8(body, MAX_TITLE_BYTES) {
-            if !title.chars().any(|c| c.is_control() && c != '\t') {
+    fn osc_title(&mut self, number: &[u8], body: &[u8]) {
+        if let Some(title) = validated_title(body) {
+            if number != b"1" {
                 *self.pending_title = Some(title.to_owned());
             }
+            if number != b"2" {
+                *self.icon_title = Some(title.to_owned());
+            }
         }
+    }
+
+    fn osc_pointer(&mut self, body: &[u8]) {
+        let Some(name) = limited_utf8(body, 32) else {
+            return;
+        };
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+        {
+            return;
+        }
+        *self.pointer_shape = match name {
+            "arrow" | "left_ptr" | "top_left_arrow" => Some(PointerShape::Default),
+            "hand1" | "hand2" => Some(PointerShape::Pointer),
+            "cross" | "tcross" => Some(PointerShape::Crosshair),
+            "xterm" => Some(PointerShape::Text),
+            "watch" => Some(PointerShape::Wait),
+            "fleur" => Some(PointerShape::Move),
+            "sb_h_double_arrow" => Some(PointerShape::EwResize),
+            "sb_v_double_arrow" => Some(PointerShape::NsResize),
+            _ => name.parse().ok(),
+        };
     }
 
     fn osc7(&mut self, body: &[u8]) {
@@ -180,6 +207,11 @@ fn limited_utf8(bytes: &[u8], limit: usize) -> Option<&str> {
         return None;
     }
     std::str::from_utf8(bytes).ok()
+}
+
+pub(super) fn validated_title(bytes: &[u8]) -> Option<&str> {
+    let title = limited_utf8(bytes, MAX_TITLE_BYTES)?;
+    (!title.chars().any(|c| c.is_control() && c != '\t')).then_some(title)
 }
 
 pub(super) fn validated_attention(bytes: &[u8]) -> Option<String> {

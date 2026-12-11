@@ -4589,6 +4589,8 @@ mod tests {
                 child_pid: None,
                 lines,
                 cursor_shape: None,
+                icon_title: None,
+                pointer_shape: None,
             },
             runs: Vec::new(),
             view_offset: None,

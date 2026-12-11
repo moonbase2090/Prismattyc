@@ -1327,6 +1327,8 @@ impl LivePane {
             child_pid: self.session.process_id(),
             lines,
             cursor_shape: Some(CursorShapeWire::from_emulator(self.emulator.cursor_shape())),
+            icon_title: self.emulator.icon_title().map(str::to_owned),
+            pointer_shape: self.emulator.pointer_shape(),
         }
     }
 
@@ -1381,6 +1383,8 @@ impl LivePane {
                 child_pid: self.session.process_id(),
                 lines,
                 cursor_shape: Some(CursorShapeWire::from_emulator(self.emulator.cursor_shape())),
+                icon_title: self.emulator.icon_title().map(str::to_owned),
+                pointer_shape: self.emulator.pointer_shape(),
             },
             runs,
             view_offset: Some(offset),
@@ -1444,6 +1448,8 @@ impl SpawnFailure {
             child_pid: None,
             lines,
             cursor_shape: None,
+            icon_title: None,
+            pointer_shape: None,
         }
     }
 }

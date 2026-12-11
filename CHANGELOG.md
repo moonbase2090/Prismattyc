@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- `pmux ls` names attach process IDs as `controller pid`, `viewer pids`, and `nested pids`, so a single ID is not read as a count.
 - After a live update, a running program's screen is now exactly as it was. The new pmux server used to lay its last saved checkpoint over every pane it took over, so the next command typed after an update appeared on the line under the prompt, output written just before the update could be replaced by the older checkpoint, and a long history gained a blank line.
 - When the app cannot get an answer from a pmux server that is busy, for example while it hands its sessions to a new version, Update and Restart now says the server is busy, that nothing was stopped, and to check again in a minute, instead of showing the raw error.
 - When an update's new pmux server stops twice before it is found healthy, for example because the machine stopped during the update, the next start goes back to the previous release and restores the sessions saved before the update. With no previous release to go back to, it starts once more from that workspace and ends the update instead of retrying it.

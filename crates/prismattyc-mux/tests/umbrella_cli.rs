@@ -555,7 +555,7 @@ fn doctor_and_kick_viewer_leave_session() {
         stdout(&umbrella(&socket, &["doctor", "work"]))
     );
     let listing = stdout(&umbrella(&socket, &["ls"]));
-    assert!(listing.contains(&format!("viewers {pid}")), "{listing}");
+    assert!(listing.contains(&format!("viewer pids {pid}")), "{listing}");
 
     let kick = umbrella(&socket, &["kick", "work"]);
     assert!(kick.status.success(), "{}", stderr(&kick));
@@ -570,7 +570,7 @@ fn doctor_and_kick_viewer_leave_session() {
 
     let after = stdout(&umbrella(&socket, &["ls"]));
     assert!(after.contains("session work"), "{after}");
-    assert!(!after.contains(&format!("viewers {pid}")), "{after}");
+    assert!(!after.contains(&format!("viewer pids {pid}")), "{after}");
 
     let again = umbrella(&socket, &["kick", "work"]);
     assert!(again.status.success(), "{}", stderr(&again));

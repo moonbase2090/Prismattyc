@@ -2924,6 +2924,17 @@ fn send_keys_refuses_live_controller_unless_force() {
         Some(holder_id),
         "refuse must not steal the lease"
     );
+    let listing = stdout(&umbrella(&socket, &["ls"]));
+    assert!(
+        listing.contains(&format!("controller client {holder_id}")),
+        "{listing}"
+    );
+    assert!(!listing.contains("controller pid"), "{listing}");
+    let doctor = stdout(&umbrella(&socket, &["doctor", "pt126-held"]));
+    assert!(
+        doctor.contains(&format!("controller client {holder_id}")),
+        "{doctor}"
+    );
 
     let forced = umbrella(
         &socket,

@@ -4395,7 +4395,7 @@ fn print_tree(
                         _ => ("unreadable".to_string(), None),
                     };
                 let lease = match pane.controller_id {
-                    Some(id) => format!(", controller pid {id}"),
+                    Some(id) => format!(", controller client {id}"),
                     None => String::new(),
                 };
                 let mut viewers = Vec::new();
@@ -4558,8 +4558,8 @@ fn cmd_doctor(paths: &Paths, key: Option<String>) -> Result<()> {
             for pane in &window.panes {
                 let child = pane_child_pid(&mut client, client_id, pane.id);
                 let lease = match pane.controller_id {
-                    Some(id) => format!("controller {id}"),
-                    None => "controller none".to_string(),
+                    Some(id) => format!("controller client {id}"),
+                    None => "controller client none".to_string(),
                 };
                 let child_s = match child {
                     Some(pid) => format!("child {pid}"),

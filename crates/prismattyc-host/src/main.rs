@@ -23284,13 +23284,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) if check.update_available => {
-                        // A release rolled back twice is offered only when
-                        // the user checks.
-                        let held = automatic
-                            && update_reoffer::held(&update_reoffer::file(), &check.available);
-                        if (!automatic || self.automatic_update_checks)
-                            && !held
-                            && macos_menu::prompt_update(&check.available, &check.release_notes)
+                        if update_reoffer::offered(
+                            &update_reoffer::file(),
+                            &check,
+                            automatic,
+                            self.automatic_update_checks,
+                        ) && macos_menu::prompt_update(&check.available, &check.release_notes)
                         {
                             update_flow::action(self, update_flow::Action::StartOneConfirm);
                         }
@@ -23313,13 +23312,14 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) => {
-                        // A release rolled back twice is not announced.
-                        let held = check.update_available
-                            && update_reoffer::held(&update_reoffer::file(), &check.available);
-                        if let Some(notice) = self
-                            .update_announced
-                            .notice(&check, self.automatic_update_checks && !held)
-                        {
+                        // Every check here is automatic.
+                        let offered = update_reoffer::offered(
+                            &update_reoffer::file(),
+                            &check,
+                            true,
+                            self.automatic_update_checks,
+                        );
+                        if let Some(notice) = self.update_announced.notice(&check, offered) {
                             for host in self.windows.values_mut() {
                                 update_notice_toast(host, &notice);
                             }

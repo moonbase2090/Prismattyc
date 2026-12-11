@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "pty")]
 use anyhow::anyhow;
 use anyhow::Result;
-pub use osc::MAX_RESUME_REPORT_BYTES;
 #[cfg(test)]
 use osc::{validated_attention, MAX_ATTENTION_BYTES};
+pub use osc::{ColorQueryPalette, MAX_RESUME_REPORT_BYTES};
 #[cfg(feature = "pty")]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use prismattyc_core::{Color, Screen, ScreenStateV1, Style, UnderlineStyle};
@@ -403,6 +403,7 @@ pub struct Emulator {
     /// Bytes the host must write to the child PTY (DSR/CPR, DA1, …).
     /// Drained via [`Self::take_pending_replies`] after each [`Self::feed`].
     pending_replies: Vec<Vec<u8>>,
+    color_query_palette: ColorQueryPalette,
     /// Last OSC 7 working directory reported by the child (if any).
     cwd: Option<PathBuf>,
     /// The host part of that OSC 7 report (`file://HOST/path`), if any.
@@ -447,6 +448,7 @@ impl Emulator {
             modify_other_keys: 0,
             cursor_keys_app: false,
             pending_replies: Vec::new(),
+            color_query_palette: ColorQueryPalette::default(),
             cwd: None,
             cwd_host: None,
             pending_bell: false,
@@ -479,6 +481,7 @@ impl Emulator {
             modify_other_keys: 0,
             cursor_keys_app: false,
             pending_replies: Vec::new(),
+            color_query_palette: ColorQueryPalette::default(),
             cwd: None,
             cwd_host: None,
             pending_bell: false,
@@ -592,6 +595,7 @@ impl Emulator {
             modify_other_keys: state.modify_other_keys,
             cursor_keys_app: state.cursor_keys_app,
             pending_replies: Vec::new(),
+            color_query_palette: ColorQueryPalette::default(),
             cwd: state.cwd,
             cwd_host: state.cwd_host,
             pending_bell: false,
@@ -759,6 +763,11 @@ impl Emulator {
         std::mem::take(&mut self.pending_replies)
     }
 
+    /// Set the colors this presenter paints and reports to the child.
+    pub fn set_color_query_palette(&mut self, palette: ColorQueryPalette) {
+        self.color_query_palette = palette;
+    }
+
     /// True if BEL was received since the previous take.
     pub fn take_pending_bell(&mut self) -> bool {
         std::mem::take(&mut self.pending_bell)
@@ -880,6 +889,7 @@ impl Emulator {
             modify_other_keys,
             cursor_keys_app,
             pending_replies,
+            color_query_palette,
             cwd,
             cwd_host,
             pending_bell,
@@ -907,6 +917,7 @@ impl Emulator {
                 modify_other_keys,
                 cursor_keys_app,
                 pending_replies,
+                color_query_palette,
                 cwd,
                 cwd_host,
                 pending_bell,
@@ -957,6 +968,7 @@ struct ScreenPerformer<'a, 'handler> {
     modify_other_keys: &'a mut u8,
     cursor_keys_app: &'a mut bool,
     pending_replies: &'a mut Vec<Vec<u8>>,
+    color_query_palette: &'a ColorQueryPalette,
     cwd: &'a mut Option<PathBuf>,
     cwd_host: &'a mut Option<String>,
     pending_bell: &'a mut bool,

@@ -9706,7 +9706,8 @@ impl App {
         // cursors rotate across turns, so inactive views keep making progress.
         let before_parked = Instant::now();
         let parked_deadline = before_parked + deadline.saturating_duration_since(before_parked) / 2;
-        let (parked_more, parked_exited) = local_views::drain(host, parked_deadline);
+        let colors = theme::shared_colors(&host.theme).color_query_palette();
+        let (parked_more, parked_exited) = local_views::drain(host, parked_deadline, colors);
         let mut retry_cleanups = Vec::new();
         for event in parked_exited {
             host.observed_space_sessions.remove(&event.session_id);
@@ -9724,6 +9725,7 @@ impl App {
             std::mem::take(&mut host.pending_exited_cleanups),
             |session, session_id| remove_exited_session_from_space(host, session, session_id),
         ));
+        host.mux.set_color_query_palette(colors);
         let (pty_dirty, more) = host.mux.drain_all_until(deadline);
         if pty_dirty {
             key_trace::echoed();

@@ -924,6 +924,14 @@ context menu. Select **Rename session** for an attached session or
 **Rename title** for a local shell. Right-click a tab with multiple panes
 to rename the tab. Press Enter to save the name or Escape to cancel.
 
+## Terminal color queries
+
+Applications can query indexed colors with OSC 4 and the default text,
+background, and cursor colors with OSC 10, 11, and 12. Each query uses
+`?` and receives an `rgb:rrrr/gggg/bbbb` reply in its own pane. A daemon
+with a registered desktop host uses that host's palette. A daemon
+without a registered host uses the default Prismattyc palette.
+
 ## Pane labels and addresses
 
 A label is a short name a script can use in place of a pane id. Set it with

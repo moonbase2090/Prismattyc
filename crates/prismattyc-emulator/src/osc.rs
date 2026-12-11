@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use prismattyc_core::MAX_HYPERLINK_URI_BYTES;
+use prismattyc_core::{xterm_extended_rgb, MAX_HYPERLINK_URI_BYTES};
 
 use super::{parse_osc7_location, ScreenPerformer};
 
@@ -11,6 +11,43 @@ pub const MAX_RESUME_REPORT_BYTES: usize = 2048;
 /// Capacity for callers collecting raw reports without a receiver.
 const MAX_PENDING_RESUME_REPORTS: usize = 8;
 
+/// Palette supplied by the presenter for read-only color queries.
+#[derive(Clone, Copy)]
+pub struct ColorQueryPalette {
+    pub ansi: [[u8; 3]; 16],
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+    pub cursor: [u8; 3],
+}
+
+impl Default for ColorQueryPalette {
+    fn default() -> Self {
+        Self {
+            ansi: [
+                [0, 0, 0],
+                [205, 0, 0],
+                [0, 205, 0],
+                [205, 205, 0],
+                [0, 0, 238],
+                [205, 0, 205],
+                [0, 205, 205],
+                [229, 229, 229],
+                [127, 127, 127],
+                [255, 0, 0],
+                [0, 255, 0],
+                [255, 255, 0],
+                [92, 92, 255],
+                [255, 0, 255],
+                [0, 255, 255],
+                [255, 255, 255],
+            ],
+            foreground: [208; 3],
+            background: [18, 18, 20],
+            cursor: [208; 3],
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Terminator {
     Bell,
@@ -20,9 +57,14 @@ pub(super) enum Terminator {
 
 impl Terminator {
     fn len(self) -> usize {
+        self.bytes().len()
+    }
+
+    fn bytes(self) -> &'static [u8] {
         match self {
-            Self::Bell | Self::C1St => 1,
-            Self::EscapeSt => 2,
+            Self::Bell => b"\x07",
+            Self::EscapeSt => b"\x1b\\",
+            Self::C1St => b"\x9c",
         }
     }
 }
@@ -39,6 +81,10 @@ impl Perform for ScreenPerformer<'_, '_> {
         let body = body_field.unwrap_or_default();
         match number {
             b"0" | b"2" => self.osc_title(body),
+            b"4" => self.osc_indexed_color_queries(body, terminator),
+            b"10" => self.osc_default_color_queries(0, body, terminator),
+            b"11" => self.osc_default_color_queries(1, body, terminator),
+            b"12" => self.osc_default_color_queries(2, body, terminator),
             b"7" => self.osc7(body),
             // A shell prompt starts: whatever command was running has ended.
             b"133" if body.split(|byte| *byte == b';').next() == Some(b"A") => {
@@ -59,6 +105,59 @@ impl Perform for ScreenPerformer<'_, '_> {
 }
 
 impl ScreenPerformer<'_, '_> {
+    fn osc_indexed_color_queries(&mut self, body: &[u8], terminator: Terminator) {
+        let palette = self.color_query_palette;
+        let mut fields = body.split(|byte| *byte == b';');
+        let colors =
+            std::iter::from_fn(|| fields.next().zip(fields.next())).filter_map(|(index, spec)| {
+                if spec != b"?" || !index.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                let index: u8 = std::str::from_utf8(index).ok()?.parse().ok()?;
+                let rgb =
+                    xterm_extended_rgb(index).unwrap_or_else(|| palette.ansi[usize::from(index)]);
+                Some((4, Some(index), rgb))
+            });
+        self.reply_osc_colors(colors, terminator);
+    }
+
+    fn osc_default_color_queries(&mut self, start: usize, body: &[u8], terminator: Terminator) {
+        let palette = self.color_query_palette;
+        let colors = [palette.foreground, palette.background, palette.cursor];
+        let queries = colors
+            .into_iter()
+            .enumerate()
+            .skip(start)
+            .zip(body.split(|b| *b == b';'))
+            .filter_map(|((offset, rgb), spec)| (spec == b"?").then_some((10 + offset, None, rgb)));
+        self.reply_osc_colors(queries, terminator);
+    }
+
+    fn reply_osc_colors(
+        &mut self,
+        queries: impl Iterator<Item = (usize, Option<u8>, [u8; 3])>,
+        terminator: Terminator,
+    ) {
+        use std::io::Write as _;
+        const MAX_REPLIES: usize = 256;
+        if self.pending_replies.len() >= MAX_REPLIES {
+            return;
+        }
+        // A complete palette fits in one slot of the bounded PTY write queue.
+        let mut reply = Vec::new();
+        for (number, index, [r, g, b]) in queries.take(MAX_REPLIES) {
+            let _ = write!(reply, "\x1b]{number};");
+            if let Some(index) = index {
+                let _ = write!(reply, "{index};");
+            }
+            let _ = write!(reply, "rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
+            reply.extend_from_slice(terminator.bytes());
+        }
+        if !reply.is_empty() {
+            self.pending_replies.push(reply);
+        }
+    }
+
     fn osc_title(&mut self, body: &[u8]) {
         if let Some(title) = limited_utf8(body, MAX_TITLE_BYTES) {
             if !title.chars().any(|c| c.is_control() && c != '\t') {

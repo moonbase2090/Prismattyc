@@ -11,8 +11,8 @@ use std::{sync::atomic::AtomicU64, sync::Arc};
 
 use anyhow::{Context, Result};
 use prismattyc_emulator::{
-    pty_size_with_cell_pixels, Emulator, EmulatorStateV1, PtySession, StateError,
-    NOMINAL_CELL_H_PX, NOMINAL_CELL_W_PX,
+    pty_size_with_cell_pixels, ColorQueryPalette, Emulator, EmulatorStateV1, PtySession,
+    StateError, NOMINAL_CELL_H_PX, NOMINAL_CELL_W_PX,
 };
 
 use crate::control::{
@@ -1506,9 +1506,14 @@ pub(crate) struct LiveRuntime {
     mux_socket: Option<PathBuf>,
     watch: std::sync::Arc<PaneLogWatch>,
     pending_size_owner: Option<crate::remote_size::SizeOwner>,
+    color_query_palette: ColorQueryPalette,
 }
 
 impl LiveRuntime {
+    pub(crate) fn set_color_query_palette(&mut self, palette: ColorQueryPalette) {
+        self.color_query_palette = palette;
+    }
+
     pub(crate) fn set_pending_size_owner(&mut self, owner: Option<crate::remote_size::SizeOwner>) {
         self.pending_size_owner = owner;
     }
@@ -1577,6 +1582,7 @@ impl LiveRuntime {
             mux_socket,
             watch,
             pending_size_owner: None,
+            color_query_palette: ColorQueryPalette::default(),
         })
     }
 
@@ -1859,6 +1865,7 @@ impl LiveRuntime {
             mux_socket,
             watch,
             pending_size_owner: None,
+            color_query_palette: ColorQueryPalette::default(),
         };
         let mut failed = Vec::new();
         for record in panes {
@@ -1889,6 +1896,7 @@ impl LiveRuntime {
             mux_socket,
             watch,
             pending_size_owner: None,
+            color_query_palette: ColorQueryPalette::default(),
         };
         let mut failed = Vec::new();
         for (record, master) in panes {
@@ -2135,6 +2143,9 @@ impl LiveRuntime {
         let mut activity = Vec::new();
         let mut more = false;
         for (&pane_id, runtime) in self.panes.iter_mut() {
+            runtime
+                .emulator
+                .set_color_query_palette(self.color_query_palette);
             let before_revision = runtime.revision;
             let before_alive = runtime.child_alive();
             let (notice, nbytes, attention, pane_more) = runtime.drain(pane_id);
@@ -3182,6 +3193,7 @@ mod tests {
             mux_socket: None,
             watch: PaneLogWatch::new(),
             pending_size_owner: None,
+            color_query_palette: ColorQueryPalette::default(),
         };
         let keys = [(1, "session".into(), 0)];
         let mark = runtime.persist_mark(&keys);
@@ -3224,6 +3236,7 @@ mod tests {
             mux_socket: None,
             watch: PaneLogWatch::new(),
             pending_size_owner: None,
+            color_query_palette: ColorQueryPalette::default(),
         };
         let keys = [(1, "session".into(), 0)];
         let (initial, captured) = runtime.capture_persist(&keys, &HashMap::new());
@@ -3376,6 +3389,7 @@ mod tests {
                 mux_socket: None,
                 watch: PaneLogWatch::new(),
                 pending_size_owner: None,
+                color_query_palette: ColorQueryPalette::default(),
             };
             let keys = [(1, "work".into(), 0)];
             let mut saved = runtime.export_persist(&keys, &EmulatorStateCodec);
@@ -3423,6 +3437,7 @@ mod tests {
             mux_socket: None,
             watch: PaneLogWatch::new(),
             pending_size_owner: None,
+            color_query_palette: ColorQueryPalette::default(),
         };
         let keys = [(1, "work".into(), 0)];
         let saved = runtime.export_persist(&keys, &EmulatorStateCodec);

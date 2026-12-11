@@ -7,7 +7,7 @@
 //! The `wasm_bindgen` surface is in [`wasm`] (wasm32 only).
 
 use prismattyc_core::{xterm_extended_rgb, CellRange, Color, Style, UnderlineStyle};
-use prismattyc_emulator::{CursorShape, Emulator, EmulatorStateV1};
+use prismattyc_emulator::{ColorQueryPalette, CursorShape, Emulator, EmulatorStateV1};
 use prismattyc_keys::{encode, Mods};
 
 #[cfg(target_arch = "wasm32")]
@@ -90,6 +90,19 @@ impl Palette {
 
     fn indexed(&self, n: u8) -> u32 {
         xterm_extended_rgb(n).map_or_else(|| self.ansi[usize::from(n)], |[r, g, b]| rgba(r, g, b))
+    }
+
+    fn query_colors(&self) -> ColorQueryPalette {
+        let rgb = |color: u32| {
+            let [r, g, b, _] = color.to_be_bytes();
+            [r, g, b]
+        };
+        ColorQueryPalette {
+            ansi: self.ansi.map(rgb),
+            foreground: rgb(self.foreground),
+            background: rgb(self.background),
+            cursor: rgb(self.foreground),
+        }
     }
 
     /// Foreground, background and underline colors of a style, inverse applied.
@@ -182,9 +195,12 @@ impl PageTerminal {
     pub fn new(columns: usize, rows: usize, scrollback: usize) -> Self {
         #[cfg(target_arch = "wasm32")]
         reserve_history_memory(columns.max(1), rows.max(1), scrollback);
+        let palette = Palette::default();
+        let mut emulator = Emulator::new(columns.max(1), rows.max(1), scrollback);
+        emulator.set_color_query_palette(palette.query_colors());
         Self {
-            emulator: Emulator::new(columns.max(1), rows.max(1), scrollback),
-            palette: Palette::default(),
+            emulator,
+            palette,
             view_offset: 0,
             selection: None,
             saved_primary: None,
@@ -201,8 +217,9 @@ impl PageTerminal {
         check_snapshot_size(json.len())?;
         let state: EmulatorStateV1 =
             serde_json::from_slice(json).map_err(|error| format!("snapshot: {error}"))?;
-        let emulator =
+        let mut emulator =
             Emulator::import_state(state).map_err(|error| format!("snapshot: {error}"))?;
+        emulator.set_color_query_palette(self.palette.query_colors());
         self.emulator = emulator;
         self.view_offset = 0;
         self.selection = None;
@@ -374,6 +391,8 @@ impl PageTerminal {
 
     /// Every visible row is redrawn in the new colours.
     pub fn set_palette(&mut self, palette: Palette) {
+        self.emulator
+            .set_color_query_palette(palette.query_colors());
         self.palette = palette;
         self.all_dirty = true;
     }

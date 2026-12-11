@@ -121,6 +121,25 @@ fn a_palette_change_redraws_rows_already_drawn() {
 }
 
 #[test]
+fn osc_color_queries_use_the_browser_palette_without_changing_it() {
+    let mut terminal = PageTerminal::new(4, 1, 0);
+    let mut palette = Palette {
+        foreground: 0x123456ff,
+        background: 0x789abcff,
+        ..Palette::default()
+    };
+    palette.ansi[2] = 0x010203ff;
+    terminal.set_palette(palette);
+    terminal.feed(b"\x1b]10;?;?;?\x1b");
+    assert!(terminal.take_replies().is_empty());
+    terminal.feed(b"\\\x1b]4;2;?;196;?;2;#ffffff;256;?\x07\x1b]4;2;?\x9c");
+    assert_eq!(
+        terminal.take_replies(),
+        b"\x1b]10;rgb:1212/3434/5656\x1b\\\x1b]11;rgb:7878/9a9a/bcbc\x1b\\\x1b]12;rgb:1212/3434/5656\x1b\\\x1b]4;2;rgb:0101/0202/0303\x07\x1b]4;196;rgb:ffff/0000/0000\x07\x1b]4;2;rgb:0101/0202/0303\x9c"
+    );
+}
+
+#[test]
 fn cursor_follows_output_and_visibility_and_shape_modes() {
     let mut terminal = PageTerminal::new(10, 3, 0);
     terminal.feed(b"ab\r\nc");

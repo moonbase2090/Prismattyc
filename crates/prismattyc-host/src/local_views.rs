@@ -101,7 +101,11 @@ pub(super) struct ExitedAttach {
     pub(super) session: String,
 }
 
-pub(super) fn drain(host: &mut HostState, deadline: Instant) -> (bool, Vec<ExitedAttach>) {
+pub(super) fn drain(
+    host: &mut HostState,
+    deadline: Instant,
+    colors: prismattyc_emulator::ColorQueryPalette,
+) -> (bool, Vec<ExitedAttach>) {
     let mut more = false;
     let mut exited = Vec::new();
     let mut owners: Vec<_> = host.local_views.parked.keys().cloned().collect();
@@ -117,6 +121,7 @@ pub(super) fn drain(host: &mut HostState, deadline: Instant) -> (bool, Vec<Exite
             continue;
         };
         if Instant::now() < deadline {
+            view.mux.set_color_query_palette(colors);
             more |= view.mux.drain_all_until(deadline).1;
         } else {
             more = true;

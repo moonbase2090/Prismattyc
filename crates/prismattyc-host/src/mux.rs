@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use portable_pty::PtySize;
 use prismattyc_core::{Cursor, GridDamage, Selection};
-use prismattyc_emulator::{CursorShape, Emulator, PlacedImage, PtySession};
+use prismattyc_emulator::{ColorQueryPalette, CursorShape, Emulator, PlacedImage, PtySession};
 use prismattyc_mux::{
     apply_arrangement, even_horizontal_row, even_two_row_grid, even_vertical_column,
     layout_to_rects, rects_with_float, Arrangement, Axis, CellRect, ClientView, Domain, PaneId,
@@ -3025,6 +3025,7 @@ pub(crate) struct MuxRuntime {
     /// Last pane visited by a budgeted drain; each turn starts after it.
     drain_cursor: Option<u64>,
     hidden_drain_cursor: Option<u64>,
+    color_query_palette: ColorQueryPalette,
     /// Panes that emitted attention since the last [`Self::take_pending_attentions`].
     pending_attentions: Vec<(PaneId, String)>,
     /// Log-backed writer-death toasts since the last [`Self::take_pending_toasts`].
@@ -3170,6 +3171,7 @@ impl MuxRuntime {
             pending_bells: Vec::new(),
             drain_cursor: None,
             hidden_drain_cursor: None,
+            color_query_palette: ColorQueryPalette::default(),
             pending_attentions: Vec::new(),
             pending_toasts: Vec::new(),
             exited_attach_sessions: Vec::new(),
@@ -5210,6 +5212,10 @@ impl MuxRuntime {
         self.drain_all_with_deadline(Some(deadline))
     }
 
+    pub(crate) fn set_color_query_palette(&mut self, palette: ColorQueryPalette) {
+        self.color_query_palette = palette;
+    }
+
     pub(crate) fn native_deadline(&self) -> Option<Instant> {
         #[cfg(native_transport)]
         return self
@@ -5317,6 +5323,9 @@ impl MuxRuntime {
                 }
                 if let Some(runtime) = self.panes.get_mut(&pane) {
                     // Inactive tabs keep draining so unseen badges accumulate.
+                    runtime
+                        .emulator
+                        .set_color_query_palette(self.color_query_palette);
                     let (pane_dirty, content_changed, pane_more) =
                         runtime.drain_until(tier_deadline);
                     if tier_deadline.is_some() {

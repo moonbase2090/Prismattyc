@@ -2651,6 +2651,11 @@ fn compose_paint_with_terminal_cols(
                 let _ = write!(bytes, "\x1b[{row};1H\x1b[K\x1b[0m{line}\x1b[?25l");
             }
         }
+        if status_rows > 0 && prev.is_none() {
+            // The full repaint blanked the status line; scrolled back, redraw
+            // it too. The caret stays hidden for scroll mode.
+            append_live_chrome(&mut bytes, next.content.cols, chrome);
+        }
     } else if status.is_some()
         || !chrome.chips().is_empty()
         || chrome.viewport_hint.is_some()
@@ -10802,6 +10807,30 @@ mod tests {
             "toast at the right end of the status line: {rows:?}"
         );
         assert!(rows[0].starts_with("space default"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_full_repaint_while_scrolled_back_keeps_the_status_line() {
+        let mut next = frame(1, &["LINE-ONE", "LINE-TWO", "$"]);
+        next.content.cols = 40;
+        let identity = "space default · session demo (1/3)";
+        let chrome = AttachChrome {
+            identity: Some(identity),
+            ..Default::default()
+        };
+        let scroll = ScrollState {
+            active: true,
+            supported: true,
+            max: Some(20),
+            offset: 5,
+            rows: 3,
+            cols: 40,
+            ..Default::default()
+        };
+        let bytes = compose_paint(None, &next, &scroll, 0, None, Some("demo"), None, chrome);
+        let rows = screen_rows(&bytes, 40, 4);
+        assert_eq!(rows[0], identity, "{rows:?}");
+        assert_eq!(rows[1], "LINE-ONE");
     }
 
     #[test]

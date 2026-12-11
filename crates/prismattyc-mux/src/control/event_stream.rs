@@ -136,6 +136,7 @@ impl EventHistoryEntry {
                 | LeaseChanged { pane_id, .. }
                 | OutputActivity { pane_id, .. }
                 | PaneStatusChanged { pane_id, .. }
+                | ProgramStatusChanged { pane_id }
                 | PaneRenamed { pane_id, .. }
                 | PaneLabelChanged { pane_id, .. },
             ) => {
@@ -361,6 +362,9 @@ impl EventHistoryEntry {
             }
             Legacy(PaneStatusChanged { pane_id, .. }) => {
                 ("pane_status_changed", json!({"pane_id": pane_id}))
+            }
+            Legacy(ProgramStatusChanged { pane_id }) => {
+                ("program_status_changed", json!({"pane_id": pane_id}))
             }
             Legacy(PaneRenamed { pane_id, .. }) => ("pane_renamed", json!({"pane_id": pane_id})),
             // The label text is user-provided, so only the pane id is exported.

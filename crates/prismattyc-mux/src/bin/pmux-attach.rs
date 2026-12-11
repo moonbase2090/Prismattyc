@@ -2812,12 +2812,11 @@ fn drain_events(
     attention: &mut Option<String>,
     sync_input: &mut bool,
     pane_status: &mut Option<String>,
-    last_program_status_refresh: &mut Instant,
     lease_held: &mut bool,
     controller: &mut bool,
 ) -> Result<bool> {
     let mut changed = false;
-    let mut title_changed = false;
+    let mut display_changed = false;
     loop {
         match client.request(|request_id| ControlRequest::Events {
             version: PROTOCOL_VERSION,
@@ -2864,7 +2863,15 @@ fn drain_events(
                         // Status-or-title lives in one slot; a fresh
                         // snapshot resolves which one shows.
                         if *changed_pane == pane_id {
-                            title_changed = true;
+                            display_changed = true;
+                        }
+                    }
+                    if let Event::ProgramStatusChanged {
+                        pane_id: changed_pane,
+                    } = &envelope.event
+                    {
+                        if *changed_pane == pane_id {
+                            display_changed = true;
                         }
                     }
                     if let Event::LeaseChanged {
@@ -2917,7 +2924,7 @@ fn drain_events(
             Ok(_) | Err(_) => break,
         }
     }
-    if title_changed || last_program_status_refresh.elapsed() >= Duration::from_secs(1) {
+    if display_changed {
         if let Ok(ControlResponseData::Snapshot { snapshot }) =
             client.request(|request_id| ControlRequest::Snapshot {
                 version: PROTOCOL_VERSION,
@@ -2929,7 +2936,6 @@ fn drain_events(
                 *pane_status = next_status;
                 changed = true;
             }
-            *last_program_status_refresh = Instant::now();
         }
     }
     Ok(changed)
@@ -4019,7 +4025,6 @@ fn run_interactive(
     let mut event_seq = opts.event_seq;
     let mut sync_input = opts.sync_input;
     let mut pane_status = opts.pane_status;
-    let mut last_program_status_refresh = Instant::now();
     let read_only = opts.read_only;
     let mut lease_held = opts.lease_held;
     let mut session_name = opts.session_name;
@@ -4140,7 +4145,6 @@ fn run_interactive(
             &mut attention,
             &mut sync_input,
             &mut pane_status,
-            &mut last_program_status_refresh,
             &mut lease_held,
             &mut controller,
         )?;
@@ -4420,7 +4424,6 @@ fn run_interactive(
             &mut attention,
             &mut sync_input,
             &mut pane_status,
-            &mut last_program_status_refresh,
             &mut lease_held,
             &mut controller,
         )?;

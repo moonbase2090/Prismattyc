@@ -2619,6 +2619,10 @@ pub enum Event {
         pane_id: u64,
         status: Option<String>,
     },
+    /// The display-only program status for a pane changed.
+    ProgramStatusChanged {
+        pane_id: u64,
+    },
     /// A pane title changed; empty means cleared.
     PaneRenamed {
         pane_id: u64,
@@ -3480,6 +3484,10 @@ impl ControlPlane {
                 sink.try_emit(notice);
             }
         }
+        let active_panes = activity
+            .iter()
+            .map(|tick| tick.pane_id)
+            .collect::<HashSet<_>>();
         for tick in activity {
             if let Some(exit) = tick.child_exit {
                 self.record_event(HistoryEvent::ChildExited {
@@ -3496,24 +3504,11 @@ impl ControlPlane {
             }
             self.emit_output_activity(tick.pane_id, tick.revision, tick.child_alive, tick.nbytes);
         }
-        self.sync_program_status_cache();
+        self.sync_program_status_cache(active_panes);
         more
     }
 
-    fn sync_program_status_cache(&mut self) {
-        let pane_ids = self
-            .domain
-            .sessions()
-            .flat_map(|session| session.windows.iter())
-            .filter_map(|window| self.domain.window(*window))
-            .flat_map(|window| window.layout.panes())
-            .map(|pane| pane.get())
-            .collect::<HashSet<_>>();
-        self.program_status_cache
-            .retain(|pane_id, _| pane_ids.contains(pane_id));
-        self.program_status_last_update
-            .retain(|pane_id, _| pane_ids.contains(pane_id));
-
+    fn sync_program_status_cache(&mut self, pane_ids: HashSet<u64>) {
         let now = Instant::now();
         for pane_id in pane_ids {
             let current = self
@@ -3539,6 +3534,7 @@ impl ControlPlane {
                 }
             }
             self.program_status_last_update.insert(pane_id, now);
+            let _ = self.emit(Event::ProgramStatusChanged { pane_id });
         }
     }
 
@@ -5656,6 +5652,8 @@ impl ControlPlane {
                 }
                 self.spawn.remove(&pane_raw);
                 self.forget_pane_mail(pane_raw);
+                self.program_status_cache.remove(&pane_raw);
+                self.program_status_last_update.remove(&pane_raw);
                 let sequence = self.emit(Event::PaneClosed {
                     window_id: window_raw,
                     pane_id: pane_raw,
@@ -14684,6 +14682,17 @@ function Read-Exact([int]$Count) {
         assert_eq!(report.state, "blocked");
         assert_eq!(report.kind.as_deref(), Some("auth"));
         assert_eq!(report.progress, Some(25));
+        let updates = plane.stream_batch(
+            &mut 0,
+            &EventFilter {
+                pane_id: Some(pane.get()),
+                ..EventFilter::default()
+            },
+            None,
+        );
+        assert!(updates
+            .iter()
+            .any(|event| event["kind"] == "program_status_changed"));
 
         let inspection = plane.inspection_rows(Some(pane.get()), None, None).unwrap();
         assert_eq!(inspection[0].program_status.as_ref(), Some(&report));

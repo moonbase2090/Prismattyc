@@ -8488,6 +8488,7 @@ impl ControlServer {
         let maintenance_thread = if has_live_runtime {
             let maintenance_stop = Arc::clone(&stop);
             let maintenance_plane = Arc::clone(&plane);
+            let theme_socket = path.clone();
             match thread::Builder::new()
                 .name("prism-server-runtime".into())
                 .spawn(move || {
@@ -8501,6 +8502,7 @@ impl ControlServer {
                         guard.pane_log_watch()
                     };
                     let mut last_periodic = Instant::now();
+                    let mut next_theme_poll = last_periodic;
                     while !maintenance_stop.load(Ordering::Acquire) {
                         let waited = last_periodic.elapsed();
                         let timeout = if waited >= PERIODIC {
@@ -8512,12 +8514,25 @@ impl ControlServer {
                         if maintenance_stop.load(Ordering::Acquire) {
                             break;
                         }
+                        let now = Instant::now();
+                        // Read the host palette outside the lock used by PTY drains.
+                        let mut palette = (now >= next_theme_poll).then(|| {
+                            next_theme_poll = now + Duration::from_secs(1);
+                            crate::host_theme::read(&theme_socket)
+                                .map(crate::host_theme::ThemeColors::color_query_palette)
+                                .unwrap_or_default()
+                        });
                         let mut more = true;
                         while more && !maintenance_stop.load(Ordering::Acquire) {
                             let ring = {
                                 let mut guard = maintenance_plane
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if let Some((live, palette)) =
+                                    guard.live.as_mut().zip(palette.take())
+                                {
+                                    live.set_color_query_palette(palette);
+                                }
                                 more = guard.drain_live();
                                 if last_periodic.elapsed() >= PERIODIC {
                                     guard.maybe_persist_pane_logs();

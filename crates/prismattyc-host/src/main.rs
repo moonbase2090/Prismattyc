@@ -9724,6 +9724,8 @@ impl App {
             std::mem::take(&mut host.pending_exited_cleanups),
             |session, session_id| remove_exited_session_from_space(host, session, session_id),
         ));
+        host.mux
+            .set_color_query_palette(theme::shared_colors(&host.theme).color_query_palette());
         let (pty_dirty, more) = host.mux.drain_all_until(deadline);
         if pty_dirty {
             key_trace::echoed();

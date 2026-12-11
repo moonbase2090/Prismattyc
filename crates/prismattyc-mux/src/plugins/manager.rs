@@ -1141,6 +1141,10 @@ fn context(
                     || grants
                         .iter()
                         .any(|grant| grant.starts_with("activity.read:")))
+                && (*name != "pmux:program-status/read"
+                    || grants
+                        .iter()
+                        .any(|grant| grant.starts_with("activity.read:")))
                 && (*name != "pmux:activity/manage" || grants.contains("activity.manage:local"));
             capabilities.push(lifecycle::Capability {
                 name: (*name).into(),
@@ -2121,6 +2125,43 @@ mod tests {
             .join(format!("pmux-plugin-journal-{}", nonce().unwrap()));
         private_directory(&root).unwrap();
         root.join("daemon.sock")
+    }
+
+    #[test]
+    fn program_status_read_uses_the_activity_read_grant() {
+        let mut requires = BTreeMap::new();
+        requires.insert("pmux:program-status/read".into(), "^1.0.0".into());
+        let manifest = Manifest {
+            manifest_version: 2,
+            id: "org.moonbase.test".into(),
+            version: "1.0.0".into(),
+            plugin_api: "^2.0.0".into(),
+            component: "view.wasm".into(),
+            requires,
+            optional: BTreeMap::new(),
+            assets: Vec::new(),
+            notices: Vec::new(),
+            contributions: vec![Contribution::View {
+                id: "main".into(),
+                title: "Test".into(),
+            }],
+            keys: Vec::new(),
+        };
+        let available = |grants: &[&str]| {
+            context(
+                &manifest,
+                &grants.iter().map(|grant| (*grant).to_owned()).collect(),
+                lifecycle::Role::ToolService,
+            )
+            .unwrap()
+            .capabilities
+            .into_iter()
+            .find(|capability| capability.name == "pmux:program-status/read")
+            .unwrap()
+            .available
+        };
+        assert!(available(&["activity.read:local"]));
+        assert!(!available(&[]));
     }
 
     /// Each test's durable state directory, beside its private socket.

@@ -10974,6 +10974,7 @@ mod tests {
                         child_pid: None,
                         mail: None,
                         status: None,
+                        program_status: None,
                         attention: None,
                         mail_inject: None,
                         ledger: PaneInputLedger {
@@ -12731,6 +12732,7 @@ mod tests {
                 child_pid: None,
                 mail: None,
                 status: None,
+                program_status: None,
                 attention: None,
                 mail_inject: None,
                 ledger: empty_ledger(),

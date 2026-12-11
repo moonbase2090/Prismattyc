@@ -1871,10 +1871,16 @@ fn draw_seat_row(
     if let Some(kind) = cols.kind {
         // The report the state comes from, never the daemon's snapshot or its
         // runtime events: the column cannot contradict the row's mark.
-        let text = seat.last_report().map_or_else(
+        let mut text = seat.last_report().map_or_else(
             || "no events".to_owned(),
             |record| model::label(&record.event.kind),
         );
+        if let Some(status) = seat.program_statuses.first() {
+            text.push_str(&format!(
+                " · pane {} {}",
+                status.pane_id, status.program.state
+            ));
+        }
         paint.text(
             kind,
             y,
@@ -2264,6 +2270,29 @@ fn draw_details(
         fact_x = paint.text(value_x, y, limit, value, fg(color)) + 3;
     }
     y += 2;
+    for status in &seat.program_statuses {
+        if y >= bottom {
+            return;
+        }
+        let session_id = seat
+            .session_id()
+            .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+        let line = format!(
+            "Session {session_id} / pane {} · {}",
+            status.pane_id,
+            program_status_text(&status.program)
+        );
+        let color = match status.program.state.as_str() {
+            "blocked" => palette.waiting,
+            "error" => palette.failed,
+            _ => palette.muted,
+        };
+        paint.text(area.x + 2, y, limit, &line, fg(color));
+        y += 1;
+    }
+    if !seat.program_statuses.is_empty() {
+        y += 1;
+    }
     if y >= bottom {
         return;
     }
@@ -2382,6 +2411,36 @@ fn draw_details(
         }
     }
     ui.detail_hits = (y, hits);
+}
+
+fn program_status_text(status: &prismattyc_core::activity::ProgramStatusView) -> String {
+    let attention = status.state == "blocked"
+        && matches!(
+            status.kind.as_deref(),
+            Some("permission" | "question" | "auth")
+        );
+    let mut text = format!(
+        "program {}{}",
+        if attention { "! " } else { "" },
+        status.state
+    );
+    if let Some(kind) = status.kind.as_deref() {
+        text.push_str(" [");
+        text.push_str(kind);
+        text.push(']');
+    }
+    if let Some(progress) = status.progress {
+        text.push_str(&format!(" {progress}%"));
+    }
+    if let Some(title) = status.title.as_deref() {
+        text.push_str(" · ");
+        text.push_str(title);
+    }
+    if let Some(msg) = status.msg.as_deref() {
+        text.push_str(" — ");
+        text.push_str(msg);
+    }
+    text
 }
 
 fn draw_task_heading(
@@ -3344,6 +3403,7 @@ mod tests {
                 model: None,
                 quota: None,
                 project: None,
+                program_statuses: Vec::new(),
             }],
         });
         monitor.hosts[0].apply(page, 0);
@@ -3568,6 +3628,7 @@ mod tests {
                 model: None,
                 quota: None,
                 project: None,
+                program_statuses: Vec::new(),
             }],
         });
         monitor.hosts[0].apply(stale_refresh, 250);
@@ -4260,6 +4321,7 @@ mod tests {
                 model: None,
                 quota: None,
                 project: None,
+                program_statuses: Vec::new(),
             }],
         });
         monitor.hosts[0].apply(page, 0);

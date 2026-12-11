@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use prismattyc_core::activity::{
-    ActivityKind, ActivityPage, ActivityRecord, ActivitySessions, ActivitySource,
+    ActivityKind, ActivityPage, ActivityProgramStatus, ActivityRecord, ActivitySessions,
+    ActivitySource,
 };
 use prismattyc_core::AgentId;
 
@@ -182,6 +183,8 @@ pub struct Seat {
     pub changed_at: Option<u64>,
     /// Who the seat is, for the details header.
     pub info: SeatInfo,
+    /// Display-only program reports by pane; never used to classify this seat.
+    pub program_statuses: Vec<ActivityProgramStatus>,
     pub presence: Presence,
     /// Latest pane output the source reported, on the source's clock.
     pub output_at_ms: Option<u64>,
@@ -201,6 +204,7 @@ impl Seat {
             state_since_ms: at_ms,
             changed_at: None,
             info: SeatInfo::default(),
+            program_statuses: Vec::new(),
             presence: Presence::Reported,
             output_at_ms: None,
             discovery: None,
@@ -454,6 +458,7 @@ impl Host {
                 .entry(session.seat)
                 .or_insert_with(|| Seat::new(now_ms));
             seat.info = info;
+            seat.program_statuses = session.program_statuses.clone();
             let replaced = seat
                 .discovery
                 .as_ref()
@@ -1016,6 +1021,7 @@ pub(crate) mod tests {
                     model: None,
                     quota: None,
                     project: None,
+                    program_statuses: Vec::new(),
                 })
                 .collect(),
         }
@@ -1045,6 +1051,30 @@ pub(crate) mod tests {
         page.sessions = Some(discovered(&["seat-a"], 2_000));
         host.apply(page, 10);
         assert_eq!(seat(&host, "seat-a").info, SeatInfo::default());
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_program_report_is_displayed_without_changing_seat_state() -> Result<()> {
+        let mut host = Host::new("local");
+        let mut page = page_in("e0", vec![], None)?;
+        let mut sessions = discovered(&["quiet"], 1_000);
+        sessions.seats[0].program_statuses =
+            vec![prismattyc_core::activity::ActivityProgramStatus {
+                pane_id: 42,
+                program: prismattyc_core::activity::ProgramStatusView {
+                    state: "blocked".into(),
+                    kind: Some("auth".into()),
+                    progress: None,
+                    app: None,
+                    title: Some("waiting for a password".into()),
+                    msg: None,
+                },
+            }];
+        page.sessions = Some(sessions);
+        host.apply(page, 0);
+        assert_eq!(seat(&host, "quiet").state, SeatState::Idle);
+        assert_eq!(seat(&host, "quiet").program_statuses[0].pane_id, 42);
         Ok(())
     }
 

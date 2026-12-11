@@ -11,6 +11,7 @@ use pmux_plugin_api::host::pmux::{
     keys::bindings,
     plugin::host,
     plugin::lifecycle,
+    program_status::read as program_status,
     theme::colors,
     view::frame,
 };
@@ -453,6 +454,14 @@ impl read::Host for HostState {
     }
 }
 
+impl program_status::Host for HostState {
+    fn sessions(&mut self, endpoint: u64) -> Result<Option<program_status::Snapshot>, read::Error> {
+        Ok(convert_program_statuses(
+            self.activity_page(endpoint, None, 1)?.sessions,
+        ))
+    }
+}
+
 impl arrivals::Host for HostState {
     fn wait(
         &mut self,
@@ -816,6 +825,35 @@ fn convert_sessions(sessions: Option<domain::ActivitySessions>) -> Option<read::
                 model: session.model,
                 quota: session.quota,
                 project: session.project,
+            })
+            .collect(),
+    })
+}
+
+fn convert_program_statuses(
+    sessions: Option<domain::ActivitySessions>,
+) -> Option<program_status::Snapshot> {
+    sessions.map(|snapshot| program_status::Snapshot {
+        observed_at_ms: snapshot.observed_at_ms,
+        sessions: snapshot
+            .seats
+            .into_iter()
+            .map(|session| program_status::SessionStatus {
+                seat: session.seat.to_string(),
+                session_id: session.session_id,
+                statuses: session
+                    .program_statuses
+                    .into_iter()
+                    .map(|status| program_status::Status {
+                        pane_id: status.pane_id,
+                        state: status.program.state,
+                        kind: status.program.kind,
+                        progress: status.program.progress,
+                        app: status.program.app,
+                        title: status.program.title,
+                        msg: status.program.msg,
+                    })
+                    .collect(),
             })
             .collect(),
     })

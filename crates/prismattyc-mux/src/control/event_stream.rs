@@ -28,6 +28,8 @@ pub struct PaneInspection {
     pub title: String,
     pub title_pinned: bool,
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<prismattyc_core::activity::ProgramStatusView>,
     pub controller_id: Option<u64>,
     pub child_alive: bool,
     pub spawn_pid: Option<u32>,
@@ -445,7 +447,7 @@ impl ControlPlane {
         frames
     }
 
-    fn inspection_rows(
+    pub(super) fn inspection_rows(
         &self,
         pane: Option<u64>,
         session: Option<u64>,
@@ -496,6 +498,7 @@ impl ControlPlane {
                         title: p.title.clone(),
                         title_pinned: p.title_pinned,
                         status: self.pane_status.get(&pid.get()).cloned(),
+                        program_status: self.program_status_cache.get(&pid.get()).cloned(),
                         controller_id: p.controller.map(|id| id.get()),
                         child_alive: self.live.as_ref().is_some_and(|l| l.is_alive(pid.get())),
                         spawn_pid: spawn_pid.or_else(|| last_exit.as_ref().and_then(|e| e.pid)),

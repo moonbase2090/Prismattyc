@@ -2,6 +2,7 @@
 //! Explicit conversion preserves the existing activity JSON contract in guests.
 
 use crate::guest::pmux::activity::{arrivals, read};
+use crate::guest::pmux::program_status::read as program_status;
 use prismattyc_core::activity as domain;
 
 pub fn page(page: read::Page) -> Result<domain::ActivityPage, read::Error> {
@@ -128,7 +129,10 @@ pub fn poll(
     limit: u16,
 ) -> Result<domain::ActivityPage, read::Error> {
     let mut result = page(read::poll(endpoint, after, limit)?)?;
-    result.sessions = session_snapshot(read::sessions(endpoint)?)?;
+    result.sessions = session_snapshot(
+        read::sessions(endpoint)?,
+        program_status::sessions(endpoint)?,
+    )?;
     Ok(result)
 }
 
@@ -204,6 +208,7 @@ pub fn wait(
 
 fn session_snapshot(
     snapshot: Option<read::SessionSnapshot>,
+    program_status: Option<program_status::Snapshot>,
 ) -> Result<Option<domain::ActivitySessions>, read::Error> {
     snapshot
         .map(|snapshot| {
@@ -214,7 +219,7 @@ fn session_snapshot(
                     .into_iter()
                     .map(|session| {
                         Ok(domain::ActivitySession {
-                            seat: prismattyc_core::AgentId::new(session.seat)
+                            seat: prismattyc_core::AgentId::new(session.seat.clone())
                                 .map_err(|_| read::Error::InvalidRequest)?,
                             session_id: session.session_id,
                             state: match session.state {
@@ -235,6 +240,41 @@ fn session_snapshot(
                             model: session.model,
                             quota: session.quota,
                             project: session.project,
+                            program_statuses: program_status
+                                .as_ref()
+                                .and_then(|snapshot| {
+                                    snapshot.sessions.iter().find(|status| {
+                                        status.seat == session.seat
+                                            && status.session_id == session.session_id
+                                    })
+                                })
+                                .map(|session| {
+                                    session
+                                        .statuses
+                                        .iter()
+                                        .map(|status| domain::ActivityProgramStatus {
+                                            pane_id: status.pane_id,
+                                            program: domain::ProgramStatusView {
+                                                state: status.state.clone(),
+                                                kind: status.kind.clone(),
+                                                progress: status.progress,
+                                                app: status
+                                                    .app
+                                                    .as_deref()
+                                                    .and_then(domain::safe_program_status_text),
+                                                title: status
+                                                    .title
+                                                    .as_deref()
+                                                    .and_then(domain::safe_program_status_text),
+                                                msg: status
+                                                    .msg
+                                                    .as_deref()
+                                                    .and_then(domain::safe_program_status_text),
+                                            },
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                         })
                     })
                     .collect::<Result<_, read::Error>>()?,

@@ -2040,6 +2040,13 @@ impl LiveRuntime {
         self.panes.get(&pane).is_some_and(LivePane::child_alive)
     }
 
+    pub(crate) fn program_status(
+        &self,
+        pane_id: u64,
+    ) -> Option<&prismattyc_emulator::program_status::ProgramRecord> {
+        self.panes.get(&pane_id)?.emulator.program_status().get("")
+    }
+
     pub(crate) fn exit_info(&self, pane: u64) -> Option<&PaneExit> {
         self.panes.get(&pane)?.last_exit.as_ref()
     }

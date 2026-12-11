@@ -1,6 +1,6 @@
 manifest_version = 2
 id = "org.moonbase.activity-monitor"
-version = "1.6.2"
+version = "1.6.3"
 plugin_api = "^2.0.0"
 component = "monitor.wasm"
 notices = [
@@ -14,6 +14,7 @@ notices = [
 
 [requires]
 "pmux:activity/read" = "^1.0.0"
+"pmux:program-status/read" = "^1.0.0"
 "pmux:activity/manage" = "^1.3.0"
 "pmux:view/frame" = "^2.0.0"
 "pmux:theme/colors" = "^1.0.0"

@@ -173,6 +173,7 @@ mod tests {
             model: Some("model-x".into()),
             quota: Some("80% left".into()),
             project: Some("demo".into()),
+            program_statuses: Vec::new(),
         };
         let page = ActivityPage {
             epoch: "a0".into(),

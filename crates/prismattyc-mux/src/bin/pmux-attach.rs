@@ -857,11 +857,53 @@ fn pane_guest_status(snapshot: &Snapshot, pane_id: u64) -> Option<String> {
             .and_then(|pane| {
                 // The chrome slot shows the guest status; a pane title
                 // fills it when no status is set.
-                pane.status
+                let guest = pane
+                    .status
                     .clone()
-                    .or_else(|| Some(pane.title.clone()).filter(|title| !title.is_empty()))
+                    .or_else(|| Some(pane.title.clone()).filter(|title| !title.is_empty()));
+                match (guest, pane.program_status.as_ref()) {
+                    (Some(guest), Some(program)) => Some(format!(
+                        "{guest} · {}",
+                        program_status_label(pane_id, program)
+                    )),
+                    (None, Some(program)) => Some(program_status_label(pane_id, program)),
+                    (guest, None) => guest,
+                }
             })
     })
+}
+
+fn program_status_label(
+    pane_id: u64,
+    program: &prismattyc_core::activity::ProgramStatusView,
+) -> String {
+    let attention = program.state == "blocked"
+        && matches!(
+            program.kind.as_deref(),
+            Some("permission" | "question" | "auth")
+        );
+    let mut label = format!(
+        "pane {pane_id} program: {}{}",
+        if attention { "! " } else { "" },
+        program.state
+    );
+    if let Some(kind) = program.kind.as_deref() {
+        label.push_str(" [");
+        label.push_str(kind);
+        label.push(']');
+    }
+    if let Some(progress) = program.progress {
+        label.push_str(&format!(" {progress}%"));
+    }
+    if let Some(title) = program.title.as_deref() {
+        label.push_str(" · ");
+        label.push_str(title);
+    }
+    if let Some(msg) = program.msg.as_deref() {
+        label.push_str(" — ");
+        label.push_str(msg);
+    }
+    label
 }
 
 fn pane_sync_input(snapshot: &Snapshot, pane_id: u64) -> Option<bool> {
@@ -2770,6 +2812,7 @@ fn drain_events(
     attention: &mut Option<String>,
     sync_input: &mut bool,
     pane_status: &mut Option<String>,
+    last_program_status_refresh: &mut Instant,
     lease_held: &mut bool,
     controller: &mut bool,
 ) -> Result<bool> {
@@ -2874,7 +2917,7 @@ fn drain_events(
             Ok(_) | Err(_) => break,
         }
     }
-    if title_changed {
+    if title_changed || last_program_status_refresh.elapsed() >= Duration::from_secs(1) {
         if let Ok(ControlResponseData::Snapshot { snapshot }) =
             client.request(|request_id| ControlRequest::Snapshot {
                 version: PROTOCOL_VERSION,
@@ -2886,6 +2929,7 @@ fn drain_events(
                 *pane_status = next_status;
                 changed = true;
             }
+            *last_program_status_refresh = Instant::now();
         }
     }
     Ok(changed)
@@ -3975,6 +4019,7 @@ fn run_interactive(
     let mut event_seq = opts.event_seq;
     let mut sync_input = opts.sync_input;
     let mut pane_status = opts.pane_status;
+    let mut last_program_status_refresh = Instant::now();
     let read_only = opts.read_only;
     let mut lease_held = opts.lease_held;
     let mut session_name = opts.session_name;
@@ -4095,6 +4140,7 @@ fn run_interactive(
             &mut attention,
             &mut sync_input,
             &mut pane_status,
+            &mut last_program_status_refresh,
             &mut lease_held,
             &mut controller,
         )?;
@@ -4374,6 +4420,7 @@ fn run_interactive(
             &mut attention,
             &mut sync_input,
             &mut pane_status,
+            &mut last_program_status_refresh,
             &mut lease_held,
             &mut controller,
         )?;
@@ -5898,16 +5945,16 @@ mod tests {
         flush_pending_write, handle_idle_escape, handle_input, host_nested_scrollbar_thumb,
         host_route_session_after_resolve, idle_forward_escape, keep_request_ok, mail_letter_cells,
         mail_letter_overlay_bytes, may_send_resize, maybe_idle_release_lease, normalize_winsize,
-        paint_bytes, pane_session_id, parse_focus_border_rgb, refresh_space_identity,
-        request_err_line, resize_needs_send, resolve_space_label, route_attach_key,
-        route_leave_scroll, run_drain_probe, scroll_copy_suffix, should_host_route_cli,
-        space_attach_identity, space_stamp_due, spaces_dir_stamp, status_line_rows,
-        target_session_name, try_host_route_after_resolve, viewport_hint, wheel_wants_child_view,
-        AttachChrome, AttachKey, Cli, Client, CopyPoint, CopySearch, CopySearchDir,
-        InjectedWinsize, InputCtx, InputLoop, InputRoute, InputView, LocalWinsize, LogPaintWake,
-        NavKey, PaintFrame, ScrollState, SessionSwitch, DEFAULT_TOAST_FOCUS_RGB, DETACH_PREFIX,
-        LEASE_IDLE, MAIL_CELL_COLS, MAIL_LETTER_RGB, REQUEST_ERRS, SPACE_STAMP_INTERVAL,
-        WHEEL_LINES,
+        paint_bytes, pane_guest_status, pane_session_id, parse_focus_border_rgb,
+        refresh_space_identity, request_err_line, resize_needs_send, resolve_space_label,
+        route_attach_key, route_leave_scroll, run_drain_probe, scroll_copy_suffix,
+        should_host_route_cli, space_attach_identity, space_stamp_due, spaces_dir_stamp,
+        status_line_rows, target_session_name, try_host_route_after_resolve, viewport_hint,
+        wheel_wants_child_view, AttachChrome, AttachKey, Cli, Client, CopyPoint, CopySearch,
+        CopySearchDir, InjectedWinsize, InputCtx, InputLoop, InputRoute, InputView, LocalWinsize,
+        LogPaintWake, NavKey, PaintFrame, ScrollState, SessionSwitch, DEFAULT_TOAST_FOCUS_RGB,
+        DETACH_PREFIX, LEASE_IDLE, MAIL_CELL_COLS, MAIL_LETTER_RGB, REQUEST_ERRS,
+        SPACE_STAMP_INTERVAL, WHEEL_LINES,
     };
     use prismattyc_mux::should_host_route_seat;
     use std::{
@@ -6088,6 +6135,7 @@ mod tests {
                         child_pid: None,
                         mail: None,
                         status: None,
+                        program_status: None,
                         attention: None,
                         mail_inject: None,
                         ledger: empty_ledger(),
@@ -6115,6 +6163,24 @@ mod tests {
         assert_eq!(pane_session_id(&snapshot, 99), None);
         assert_eq!(pane_session_id(&snapshot, 0), None);
         assert_eq!(pane_session_id(&snapshot, 1), None);
+    }
+
+    #[test]
+    fn program_status_is_a_pane_labeled_display_hint() {
+        let mut snapshot = pane_snapshot(7, "astra-pc", 99, 42);
+        snapshot.sessions[0].windows[0].panes[0].program_status =
+            Some(prismattyc_core::activity::ProgramStatusView {
+                state: "blocked".into(),
+                kind: Some("auth".into()),
+                progress: Some(25),
+                app: Some("builder".into()),
+                title: Some("waiting".into()),
+                msg: Some("enter password".into()),
+            });
+        let status = pane_guest_status(&snapshot, 42).unwrap();
+        assert!(status.contains("pane 42 program: ! blocked [auth] 25%"));
+        assert!(status.contains("enter password"));
+        assert!(!status.contains("PaneAttention"));
     }
 
     #[test]

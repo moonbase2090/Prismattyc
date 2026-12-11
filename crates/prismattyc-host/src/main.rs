@@ -14181,21 +14181,24 @@ fn cursor_for_hover(
     }
 }
 
-fn sync_hyperlink_hover(host: &mut HostState, eligible: bool) -> bool {
+fn sync_terminal_hover(host: &mut HostState, eligible: bool) -> (bool, Option<CursorIcon>) {
     if !eligible || pointer_hover_blocked(host) || host.left_button_down {
-        return host.hyperlink_hover.clear();
+        return (host.hyperlink_hover.clear(), None);
     }
     let hit = host
         .pointer_px
         .and_then(|(x, y)| cell_at_position(PhysicalPosition::new(x, y), &host.font, &host.mux));
     let Some((pane, row, col)) = hit else {
-        return host.hyperlink_hover.clear();
+        return (host.hyperlink_hover.clear(), None);
     };
     let Some(runtime) = host.mux.pane(pane) else {
-        return host.hyperlink_hover.clear();
+        return (host.hyperlink_hover.clear(), None);
     };
-    host.hyperlink_hover
-        .update(pane, runtime.content(), row, col)
+    (
+        host.hyperlink_hover
+            .update(pane, runtime.content(), row, col),
+        runtime.emulator.pointer_shape(),
+    )
 }
 
 /// Name under a collapsed-strip icon, or the collapse control's label.
@@ -14294,7 +14297,8 @@ fn sync_chrome_hover(host: &mut HostState) -> bool {
             .as_ref()
             .is_some_and(|drag| drag.active);
     let divider_axis = divider_axis_for_cursor(host);
-    let preview_changed = sync_hyperlink_hover(host, next.is_none() && divider_axis.is_none());
+    let (preview_changed, pane_pointer) =
+        sync_terminal_hover(host, next.is_none() && divider_axis.is_none());
     let hyperlink = host.hyperlink_hover.url().is_some();
     let cursor = cursor_for_hover(
         next,
@@ -14304,6 +14308,11 @@ fn sync_chrome_hover(host: &mut HostState) -> bool {
         divider_axis,
         hyperlink,
     );
+    let cursor = if cursor == CursorIcon::Default {
+        pane_pointer.unwrap_or(cursor)
+    } else {
+        cursor
+    };
     let float_cursor = float_resize_cursor(host);
     let grip = host.sidebar_drag.is_some() || sidebar_resize::grip_hot(host);
     host.window.set_cursor(if let Some(icon) = float_cursor {

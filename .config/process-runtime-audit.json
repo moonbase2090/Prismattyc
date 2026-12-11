@@ -724,7 +724,7 @@
     {"name":"zune-jpeg","version":"0.5.15","source":"registry+https://github.com/rust-lang/crates.io-index","features":["default","neon","std","x86"]}
   ],
   "aarch64-unknown-linux-gnu": [
-    {"name":"ab_glyph","version":"0.2.32","source":"registry+https://github.com/rust-lang/crates.io-index","features":["default","gvar-alloc","std","variable-fonts"]},
+    {"name":"ab_glyph","version":"0.2.33","source":"registry+https://github.com/rust-lang/crates.io-index","features":["default","gvar-alloc","std","variable-fonts"]},
     {"name":"ab_glyph_rasterizer","version":"0.1.10","source":"registry+https://github.com/rust-lang/crates.io-index","features":["default","std"]},
     {"name":"accesskit","version":"0.24.1","source":"registry+https://github.com/rust-lang/crates.io-index","features":[]},
     {"name":"accesskit_atspi_common","version":"0.18.1","source":"registry+https://github.com/rust-lang/crates.io-index","features":[]},
@@ -1153,7 +1153,7 @@
     {"name":"zvariant_utils","version":"4.2.0","source":"registry+https://github.com/rust-lang/crates.io-index","features":["default"]}
   ],
   "x86_64-unknown-linux-gnu": [
-    {"name":"ab_glyph","version":"0.2.32","source":"registry+https://github.com/rust-lang/crates.io-index","features":["default","gvar-alloc","std","variable-fonts"]},
+    {"name":"ab_glyph","version":"0.2.33","source":"registry+https://github.com/rust-lang/crates.io-index","features":["default","gvar-alloc","std","variable-fonts"]},
     {"name":"ab_glyph_rasterizer","version":"0.1.10","source":"registry+https://github.com/rust-lang/crates.io-index","features":["default","std"]},
     {"name":"accesskit","version":"0.24.1","source":"registry+https://github.com/rust-lang/crates.io-index","features":[]},
     {"name":"accesskit_atspi_common","version":"0.18.1","source":"registry+https://github.com/rust-lang/crates.io-index","features":[]},

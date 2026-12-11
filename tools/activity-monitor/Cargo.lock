@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "pmux-plugin-api"
-version = "0.3.93"
+version = "0.3.94"
 dependencies = [
  "schemars",
  "serde",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "pmux-plugin-runtime"
-version = "0.3.93"
+version = "0.3.94"
 dependencies = [
  "anyhow",
  "pmux-plugin-api",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-core"
-version = "0.3.93"
+version = "0.3.94"
 dependencies = [
  "prismattyc-process",
  "serde",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-emulator"
-version = "0.3.93"
+version = "0.3.94"
 dependencies = [
  "anyhow",
  "base64",
@@ -1674,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-keys"
-version = "0.3.93"
+version = "0.3.94"
 dependencies = [
  "schemars",
  "serde",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-mux"
-version = "0.3.93"
+version = "0.3.94"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1725,18 +1725,18 @@ dependencies = [
 
 [[package]]
 name = "prismattyc-process"
-version = "0.3.93"
+version = "0.3.94"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "prismattyc-protocol"
-version = "0.3.93"
+version = "0.3.94"
 
 [[package]]
 name = "prismattyc-winres"
-version = "0.3.93"
+version = "0.3.94"
 dependencies = [
  "winresource",
 ]

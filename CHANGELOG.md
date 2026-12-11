@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.94] - 2026-12-11
+
 ### Added
 
 - OSC 7577 program resume follows revision 0.6: a record reported as another user is discarded on restore, a program that started the reporter keeps the pane's record over the reporter's, and the docs name the revision, say why Windows is not supported, keep the pane token across a live update on purpose, and fix the wrapper (sha256sum fallback) and the PATH description. `docs/program-resume.md` has the details.
@@ -10,6 +12,7 @@
 - Panes can have a label that scripts address them by. `pmux label PANE NAME` and `pmux new --label NAME` set it, `pmux label PANE --clear` removes it, and `pmux ls` and the new `pmux ls --json` show it. A label is 1 to 32 of `A-Z a-z 0-9 . _ -`, not all digits, unique within its session ignoring case, and independent of the pane title. Every PANE argument (including `pmux wait` and `pmux pane inspect`; `pmux pane-write` stays numeric on purpose) now also accepts `SESSION:LABEL` or a bare label, read in the caller's own session first; an ambiguous bare word lists the qualified candidates. Labels persist in space and layout files and through a live update. `layout apply` and `space open` refuse a saved label that clashes with a pane of the session before they create anything.
 - `pmux wait PANE [PANE...] [--any|--all] [--timeout DUR] [--json]` waits for the programs in the given panes to exit and returns their status: the exit code, 128 plus the signal number for a program killed by a signal, 124 on timeout, and 1 when the pane is closed or the server stops first. A PANE may be a pane ID, `SESSION:LABEL` or a label. A wait carries on through a live update of the server.
 - Full Settings now shows persistent horizontal section tabs for all 14 sections (plus the current `N / 14` position in the header) so you can jump directly to any section in one click, and a live search bar at the top that filters setting labels, TOML keys, and keybinding actions across all 14 sections.
+- `pmux events --json` streams local mux events and can replay from a sequence number, with filters by kind, session or pane. `pmux pane inspect ID --json` and `pmux pane list --json` report each pane's process, working directory and last exit status.
 
 ### Changed
 
@@ -18,6 +21,8 @@
 - On macOS, `Cmd+,` and **Prismattyc → Settings…** now open Full Settings instead of spawning an external editor on `config.toml`. **Open config.toml in editor** is available inside Full Settings and via `open_config` in the command palette's **Settings** tab.
 - When an update is rolled back because the new release did not start, the app now says why and tries the same release once more after the last session ends, instead of reporting a version mismatch. If that release is rolled back again, the automatic update check stops offering it; **Update and restart** still installs it, and a newer release is offered as usual.
 - In Full Settings, `settings_panel` now lives under **Advanced** instead of row 1 of **Appearance** so pressing Enter on the first Appearance setting cannot disable Full Settings, and `macos_present` is now a Cycle choice (`tiles` or `iosurface`) instead of free-form text.
+- The launch splash now animates at about 60 fps with steady pacing in both the window and the terminal splash. Frames are due on fixed slots from when the splash appeared, so a late wake no longer shifts later frames.
+- On macOS the window republishes only the tiles whose pixels changed and holds a burst of frames to one per display refresh interval, which cuts the cost of drawing a typed character.
 
 ### Fixed
 
@@ -27,6 +32,11 @@
 - A live update without a standby that loses its new server now goes back to the previous release and restores the sessions, or says that protection was limited when there was no release to go back to.
 - After an update is rolled back, `pmux restart` waits for the previous release to answer before it reports. pmux commands sent to a busy server, such as one taking many sessions back, now wait up to 30 seconds instead of failing with "Resource temporarily unavailable".
 - On Linux under Wayland with no X server running, the desktop app no longer stalls at startup or on paste while trying to reach X11 for the clipboard. It uses the Wayland clipboard when the compositor offers one and otherwise goes without a clipboard right away. X11 sessions, Wayland sessions with XWayland, macOS and Windows are unchanged.
+- Each OSC payload is limited to 1 MiB, and the terminal keeps parsing after an oversized or cancelled sequence instead of stalling on it.
+- On Linux under Wayland with a scaled display, the app now tells the compositor only which part of the window changed. It used to give that area in the wrong units, so on a scaled display the compositor could take the whole window again for every typed character.
+- A live update now stays safe when the login service (launchd on macOS, the systemd user unit on Linux) starts the pmux server during the update's trial. That start waits for the trial to end and then stands aside, instead of failing on the held lock, and a server that took the sessions back after a rollback is recorded as their owner, so no second server can start beside it.
+- A mail notice delivered to an agent's pane is now submitted only when the agent's input box is idle. The notice waits while the agent is busy or the box holds a draft, and one Enter submits the notices already in the box instead of typing them again.
+- A pane remembers that a program on its terminal ran under confinement, such as a sandbox, and keeps distrusting the pane's resume reports across a live update; restarting the pane starts fresh. A pane's resume record is shown only to the client that holds the pane's controller lease.
 
 ## [0.3.93] - 2026-12-06
 

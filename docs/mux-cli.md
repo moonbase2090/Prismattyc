@@ -891,6 +891,15 @@ asks. A daemon that has not published a count prints `fds: unavailable`.
 
 ## Pane titles
 
+OSC 0 sets both the window title and the icon label. OSC 1 sets just the
+icon label and OSC 2 sets just the window title. Attach clients send the
+icon label to the outer terminal independently of the window title.
+
+OSC 22 selects a mouse pointer shape over the pane grid. Use a name such
+as `crosshair`, `pointer`, or the xterm alias `hand2`. An empty or
+unrecognized name restores the usual pointer. The window chrome and
+hyperlinks keep their own pointer behavior.
+
 `pmux rename-pane PANE|SESSION [TITLE...]` sets a pane title.
 Words join with a space; no `TITLE` clears it. A non-empty rename pins
 the title on the server. An empty rename clears the pin. While

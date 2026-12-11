@@ -2125,6 +2125,7 @@ impl PaneRuntime {
 
     fn drain_until(&mut self, deadline: Option<Instant>) -> (bool, bool, bool) {
         self.drain_grants();
+        let pointer_before = self.emulator.pointer_shape();
         // Observe the backing first (EOF, child exit) so a finished connect
         // is judged against what the pane is doing now. A swap asks for
         // another pass to read the new replica's first frames.
@@ -2135,7 +2136,7 @@ impl PaneRuntime {
         let native_changed = false;
         let swapped = self.poll_connect();
         (
-            dirty || swapped || native_changed,
+            dirty || swapped || native_changed || pointer_before != self.emulator.pointer_shape(),
             content_changed || swapped || native_changed,
             more || swapped,
         )

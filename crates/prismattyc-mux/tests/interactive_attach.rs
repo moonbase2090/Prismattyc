@@ -871,10 +871,13 @@ fn osc_conformance_reaches_live_attach_and_reattach() {
 
     write_osc_fixture(
         &mut writer,
-        b"\x1b]99;i=1;Conformance event\x9cOSC_VISIBLE\n",
+        b"\x1b]0;Combined\x07\x1b]1;Icon;label\x9c\x1b]2;Window;title\x1b\\\x1b]22;hand2\x07\x1b]99;i=1;Conformance event\x9cOSC_VISIBLE\n",
     );
     let attention = "\x1b]9;Conformance event\x07";
-    for marker in [attention, "OSC_VISIBLE"] {
+    let icon = "\x1b]1;Icon;label\x07";
+    let title = "\x1b]2;Window;title\x07";
+    let pointer = "\x1b]22;pointer\x07";
+    for marker in [attention, icon, title, pointer, "OSC_VISIBLE"] {
         wait_transcript(&transcript, marker, Duration::from_secs(3));
     }
 
@@ -901,7 +904,7 @@ fn osc_conformance_reaches_live_attach_and_reattach() {
     let (pair, mut second, replay) = spawn_attach_pty(&socket, 24, 80);
     drop(pair.slave);
     let mut writer = pair.master.take_writer().expect("pty writer");
-    for marker in [attention, "OSC_VISIBLE"] {
+    for marker in [attention, icon, title, pointer, "OSC_VISIBLE"] {
         wait_transcript(&replay, marker, Duration::from_secs(3));
     }
     writer.write_all(&[0x1c, b'd']).expect("detach");

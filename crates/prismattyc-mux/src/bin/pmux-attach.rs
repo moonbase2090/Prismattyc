@@ -1478,7 +1478,7 @@ impl RawTerminal {
         let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.original);
         let mut out = io::stdout();
         let _ = out.write_all(
-            b"\x1b[?7700l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[?7h\x1b[?1049l",
+            b"\x1b[?7700l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[?7h\x1b]22;\x07\x1b[?1049l",
         );
         let _ = out.flush();
         #[cfg(windows)]
@@ -2091,6 +2091,16 @@ fn paint_placed(
         }
     }
     append_caret(&mut out, next, origin);
+    if prev.is_none_or(|prior| prior.content.pointer_shape != next.content.pointer_shape) {
+        let shape = next.content.pointer_shape.map_or("", |shape| shape.name());
+        let _ = write!(out, "\x1b]22;{shape}\x07");
+    }
+    if prev.is_none_or(|prior| prior.content.icon_title != next.content.icon_title) {
+        let icon = next.content.icon_title.as_deref().unwrap_or_default();
+        if prismattyc_emulator::validated_osc_title(icon.as_bytes()).is_some() {
+            let _ = write!(out, "\x1b]1;{icon}\x07");
+        }
+    }
     out
 }
 
@@ -2627,10 +2637,18 @@ fn compose_paint_with_terminal_cols(
     // Re-emit on first paint, on a mail change, and while a label is set
     // (a status or title can change without a mail event; the OSC is a few
     // bytes on a local PTY).
-    if prev.is_none() || prev_mail != Some(mail_depth) || chrome.pane_status.is_some() {
+    if prev.is_none_or(|prior| prior.content.window_title != next.content.window_title)
+        || prev_mail != Some(mail_depth)
+        || chrome.pane_status.is_some()
+    {
+        let title = next
+            .content
+            .window_title
+            .as_deref()
+            .and_then(|title| prismattyc_emulator::validated_osc_title(title.as_bytes()));
         bytes.extend_from_slice(&mail_title_osc(
             session_name,
-            chrome.pane_status,
+            chrome.pane_status.or(title),
             mail_depth,
         ));
     }
@@ -6276,6 +6294,9 @@ mod tests {
             child_pid: None,
             lines,
             cursor_shape: None,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
         })
     }
 
@@ -6341,6 +6362,9 @@ mod tests {
             child_pid: None,
             lines: vec![line.clone()],
             cursor_shape: None,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
         });
         next.runs = vec![vec![
             StyleRun {
@@ -6385,6 +6409,9 @@ mod tests {
             child_pid: None,
             lines,
             cursor_shape: None,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
         })
     }
 
@@ -9103,6 +9130,9 @@ mod tests {
             child_pid: None,
             lines: vec![line],
             cursor_shape: None,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
         });
         let out = String::from_utf8(paint_bytes(None, &next, None)).unwrap();
         assert!(
@@ -9139,6 +9169,9 @@ mod tests {
             child_pid: None,
             lines: vec!["abcd".into()],
             cursor_shape: Some(CursorShapeWire::Bar),
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
         });
         let out = String::from_utf8(paint_bytes(None, &next, None)).unwrap();
         assert!(
@@ -9164,6 +9197,9 @@ mod tests {
                 child_pid: None,
                 lines: vec![line.clone(); rows],
                 cursor_shape: None,
+                window_title: None,
+                icon_title: None,
+                pointer_shape: None,
             },
             runs: vec![
                 vec![StyleRun {
@@ -9547,6 +9583,9 @@ mod tests {
             child_pid: None,
             lines,
             cursor_shape: None,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
         });
         let out = String::from_utf8(compose_paint(
             None,
@@ -10456,6 +10495,9 @@ mod tests {
             child_pid: None,
             lines: vec![".".into()],
             cursor_shape: None,
+            window_title: None,
+            icon_title: None,
+            pointer_shape: None,
         });
         let scroll = ScrollState::default();
         let out = String::from_utf8(compose_paint(

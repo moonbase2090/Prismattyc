@@ -21573,25 +21573,30 @@ fn reopen_attach(host: &mut HostState, pane: PaneId, id: &str, name: &str) {
 }
 
 /// The panes to reattach after a rollback restored the sessions: each dead
-/// attached pane `(pane, binding, dead)` whose session is live again, with
-/// the live session's id and current name. The binding is what the pane was
-/// attached to: a session id (the restore keeps ids), or a session name when
-/// it was opened by name. An id is matched first, so a pane bound to a
-/// session that was renamed goes back to that session, never to another
-/// that took its old name. A live pane, or one whose session did not come
-/// back, is left as it is.
+/// attached pane `(pane, binding, recorded name, dead)` whose session is live
+/// again, with the live session's id and current name. The binding is a
+/// session id (the restore keeps ids), matched as one, so a pane whose
+/// session was renamed goes back to it. A pane bound by name instead (its
+/// binding is its recorded name) follows the name. A pane bound to an id
+/// that did not come back is left a placeholder, even when another session
+/// is named like that id: names may be numbers. A live pane is left alone.
 fn restored_reattach_targets<P>(
-    panes: impl IntoIterator<Item = (P, String, bool)>,
+    panes: impl IntoIterator<Item = (P, String, Option<String>, bool)>,
     live: &[(String, String)],
 ) -> Vec<(P, String, String)> {
     panes
         .into_iter()
-        .filter(|(_, _, dead)| *dead)
-        .filter_map(|(pane, binding, _)| {
+        .filter(|(_, _, _, dead)| *dead)
+        .filter_map(|(pane, binding, recorded, _)| {
+            let by_name = recorded.as_deref() == Some(binding.as_str());
             let (id, name) = live
                 .iter()
                 .find(|(live_id, _)| *live_id == binding)
-                .or_else(|| live.iter().find(|(_, live_name)| *live_name == binding))?;
+                .or_else(|| {
+                    by_name
+                        .then(|| live.iter().find(|(_, live_name)| *live_name == binding))
+                        .flatten()
+                })?;
             Some((pane, id.clone(), name.clone()))
         })
         .collect()
@@ -21602,7 +21607,7 @@ fn restored_reattach_targets<P>(
 /// Enter on each placeholder would. The app is not relaunched after a
 /// rollback, so the saved tabs are not reopened for it.
 fn reattach_restored_sessions(host: &mut HostState, live: &[(String, String)]) {
-    let panes: Vec<(PaneId, String, bool)> = host
+    let panes: Vec<(PaneId, String, Option<String>, bool)> = host
         .attach_pane_sessions
         .iter()
         .filter(|(pane, _)| !host.mux.is_retained_local_terminal(**pane))
@@ -21612,7 +21617,8 @@ fn reattach_restored_sessions(host: &mut HostState, live: &[(String, String)]) {
                     .mux
                     .pane(*pane)
                     .is_some_and(|runtime| !runtime.child_alive);
-            (*pane, id.clone(), dead)
+            let recorded = host.mux.attach_name_of(*pane).map(str::to_string);
+            (*pane, id.clone(), recorded, dead)
         })
         .collect();
     for (pane, id, name) in restored_reattach_targets(panes, live) {
@@ -28045,13 +28051,14 @@ open(sys.argv[1], 'w').write(str(n))
     #[test]
     fn a_restored_rollback_reattaches_only_dead_panes_whose_session_is_back() {
         let live = vec![("2".into(), "work".into()), ("5".into(), "notes".into())];
+        let named = |name: &str| Some(name.to_string());
         let panes = vec![
-            (1, "2".to_string(), true),
-            (2, "5".to_string(), true),
+            (1, "2".to_string(), named("work"), true),
+            (2, "5".to_string(), named("notes"), true),
             // Still attached: left alone.
-            (3, "5".to_string(), false),
+            (3, "5".to_string(), named("notes"), false),
             // Its session did not come back: left as a placeholder.
-            (4, "7".to_string(), true),
+            (4, "7".to_string(), named("gone"), true),
         ];
         assert_eq!(
             restored_reattach_targets(panes, &live),
@@ -28067,17 +28074,30 @@ open(sys.argv[1], 'w').write(str(n))
     #[test]
     fn a_restored_rollback_follows_the_session_id_not_a_reused_name() {
         let live = vec![("2".into(), "renamed".into()), ("9".into(), "work".into())];
+        let pane = |binding: &str, recorded: &str| {
+            vec![(1, binding.to_string(), Some(recorded.to_string()), true)]
+        };
         assert_eq!(
-            restored_reattach_targets(vec![(1, "2".to_string(), true)], &live),
+            restored_reattach_targets(pane("2", "work"), &live),
             vec![(1, "2".to_string(), "renamed".to_string())]
         );
-        // A pane whose session is gone is not given the name's new owner.
-        assert!(restored_reattach_targets(vec![(1, "3".to_string(), true)], &live).is_empty());
         // A pane opened by name follows the name, as it was opened.
         assert_eq!(
-            restored_reattach_targets(vec![(1, "work".to_string(), true)], &live),
+            restored_reattach_targets(pane("work", "work"), &live),
             vec![(1, "9".to_string(), "work".to_string())]
         );
+    }
+
+    /// Session 3 did not come back, and session 9 is named "3". The pane
+    /// bound to session 3 stays a placeholder rather than open session 9.
+    #[test]
+    fn a_restored_rollback_leaves_a_missing_id_unmatched_by_a_numeric_name() {
+        let live = vec![("9".into(), "3".into())];
+        let panes = vec![
+            (1, "3".to_string(), Some("work".to_string()), true),
+            (2, "3".to_string(), None, true),
+        ];
+        assert!(restored_reattach_targets(panes, &live).is_empty());
     }
 
     #[test]

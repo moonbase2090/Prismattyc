@@ -30,14 +30,53 @@ jobs:
     with:
       mode: pinned
 
+  # Picks where the macOS jobs run. Our own Mac, in a fresh single-use VM,
+  # only when all of these hold: the repository variable MAC_CI_RUNNER is
+  # "tart", the Mac poller wrote MAC_CI_HEARTBEAT in the last 6 minutes, and
+  # the change comes from a branch of this repository. Otherwise the
+  # GitHub-hosted macOS runner. So a Mac that is off, asleep or whose poller
+  # stopped falls back by itself, and the poller sets MAC_CI_RUNNER to
+  # "hosted" while it moves jobs that waited too long behind a busy Mac.
+  route-macos:
+    name: Route macOS jobs
+    if: github.actor != 'nektos/act'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      target: ${{ steps.pick.outputs.target }}
+    steps:
+      - id: pick
+        env:
+          MODE: ${{ vars.MAC_CI_RUNNER }}
+          HEARTBEAT: ${{ vars.MAC_CI_HEARTBEAT }}
+          SAME_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          target=hosted
+          now=$(date +%s)
+          if [ "$MODE" = "tart" ] && [ "$SAME_REPO" = "true" ]; then
+            case "$HEARTBEAT" in
+              ''|*[!0-9]*) echo "no heartbeat from the Mac" ;;
+              *)
+                age=$((now - HEARTBEAT))
+                echo "Mac heartbeat is ${age}s old"
+                if [ "$age" -le 360 ]; then target=mac; fi
+                ;;
+            esac
+          fi
+          echo "macOS jobs run on: $target"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+
   plugin-runtime:
     name: Contained plug-ins (${{ matrix.os }})
-    needs: plugin-artifacts
+    needs: [plugin-artifacts, route-macos]
+    # A failed or skipped routing job must not skip the tests (an empty output
+    # means hosted), but the plug-in build still has to have succeeded.
+    if: ${{ !cancelled() && needs.plugin-artifacts.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-26' && needs.route-macos.outputs.target == 'mac' && fromJSON('["self-hosted","moonbase-mac-tart"]') || matrix.os }}
     timeout-minutes: 150
     steps:
       - name: Check out source
@@ -239,7 +278,10 @@ jobs:
   # workflow_dispatch needs publish secrets and is not available to the app token.
   apple-sdk:
     name: Apple SDK (macos-26)
-    runs-on: macos-26
+    needs: route-macos
+    # A failed or skipped routing job must not skip the check; an empty output means hosted.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.route-macos.outputs.target == 'mac' && fromJSON('["self-hosted","moonbase-mac-tart"]') || 'macos-26' }}
     timeout-minutes: 10
     steps:
       - name: Check out repository

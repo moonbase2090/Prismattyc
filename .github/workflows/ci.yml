@@ -4,7 +4,10 @@ name: CI
 # Jobs that need the local-actions-runner image still run only under
 # Local Actions (act + Docker), which passes --actor nektos/act.
 on:
+  # A branch with a pull request is tested by the pull_request run; a push run
+  # for the same commit only repeats it. Pushes are tested on main.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

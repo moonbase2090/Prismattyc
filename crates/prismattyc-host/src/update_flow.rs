@@ -93,6 +93,10 @@ pub(super) enum Event {
         text: String,
         /// The release is tried once more when the last session ends.
         try_again: bool,
+        /// Set when the sessions were restored from the saved workspace:
+        /// the live sessions `(id, name)`, listed by the worker, that the
+        /// windows' panes reattach to.
+        restored: Option<Vec<(String, String)>>,
     },
     Installed(Result<Box<Resume>, String>),
     Restored(Result<String, String>),
@@ -324,6 +328,11 @@ fn hand_off_deferred(report: &str) -> Option<String> {
         })
 }
 
+/// How long the worker waits for the restored server to list its sessions
+/// after a rollback. A server still busy then is left; its panes keep the
+/// placeholder, whose Enter reopens them.
+const RESTORED_LIST_LIMIT: Duration = Duration::from_secs(10);
+
 /// The restart rolled the update back: the new release did not start, and
 /// the previous one serves the same sessions.
 #[derive(Debug)]
@@ -336,6 +345,10 @@ struct UpdateRolledBack {
     /// the installed release has no release to offer again, only the
     /// restart itself.
     installs: bool,
+    /// The new server was lost with no standby, so the previous release
+    /// restored the sessions from the saved workspace instead of keeping
+    /// them running.
+    restored: bool,
 }
 
 impl std::fmt::Display for UpdateRolledBack {
@@ -368,6 +381,7 @@ fn update_rolled_back(report: &str, release: &str, installs: bool) -> Option<Upd
                     format!("The update to {release} did not start and was rolled back.")
                 }),
             installs,
+            restored: component["sessions"] == "restored",
         })
 }
 
@@ -868,12 +882,24 @@ pub(super) fn event(app: &mut App, event: Event) {
             app.hand_off_refused = Some(reason);
             action(app, Action::StartOneConfirm);
         }
-        Event::RolledBack { text, try_again } => {
+        Event::RolledBack {
+            text,
+            try_again,
+            restored,
+        } => {
             if let Flow::Installing(meter, stop) = std::mem::take(&mut app.full_update) {
                 stop.store(true, Ordering::Relaxed);
                 eprintln!("prismattyc-host: update progress: {}", meter.step_line());
             }
             eprintln!("prismattyc-host: {text}");
+            if let Some(live) = restored {
+                // The app is not relaunched after a rollback, so the saved
+                // tabs are not reopened for it: reattach the panes that lost
+                // their sessions to the restored ones, as Enter on each would.
+                for host in app.windows.values_mut() {
+                    crate::reattach_restored_sessions(host, &live);
+                }
+            }
             restart_modal::close(app);
             show(app, &text, &[]);
             if try_again {
@@ -1229,8 +1255,17 @@ fn begin_install(
                 &idle_restart_file(),
                 || pending_plugins(&find_mux_bin()),
             );
+            // Listed here, off the UI thread, and bounded: the restored
+            // server may still be busy taking the sessions back.
+            let restored = rolled_back
+                .restored
+                .then(|| crate::live_sessions_within(RESTORED_LIST_LIMIT));
             if !cancel.load(Ordering::Relaxed) {
-                report(Event::RolledBack { text, try_again });
+                report(Event::RolledBack {
+                    text,
+                    try_again,
+                    restored,
+                });
             }
             return;
         }
@@ -2843,6 +2878,16 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
             "{}",
             found.notice
         );
+        // The sessions kept running there; a lost new server with no
+        // standby restores them instead, and the windows reattach.
+        assert!(!found.restored);
+        let restored = update_rolled_back(
+            r#"{"components":[{"component":"daemon","status":"rolled_back","version":"0.3.9","attempted":"0.4.0","sessions":"restored","detail":"The update to 0.4.0 did not start (the new pmux server did not answer in 20s) and was rolled back. Your sessions were restored on 0.3.9 from the saved workspace; their programs were started again."}]}"#,
+            "0.4.0",
+            true,
+        )
+        .expect("a rollback");
+        assert!(restored.restored);
         // Without a reason or the attempted release it still names both.
         let bare = update_rolled_back(
             r#"{"components":[{"component":"daemon","status":"rolled_back"}]}"#,
@@ -2884,6 +2929,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
             release: "0.4.0".into(),
             notice: "The update to 0.4.0 did not start (it crashed) and was rolled back.".into(),
             installs: true,
+            restored: false,
         };
         let plugins = || Ok(vec!["monitor\t1.0.0\t1.1.0".to_string()]);
 
@@ -2917,6 +2963,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
             release: "0.4.1".into(),
             notice: "The update to 0.4.1 did not start and was rolled back.".into(),
             installs: true,
+            restored: false,
         };
         let (text, try_again) = after_rollback(&newer, &record, &idle, || {
             anyhow::bail!("the pending official plug-ins were not listed")
@@ -2947,6 +2994,7 @@ case " $* " in *" --live-only "*) echo '{deferred}';; *) echo '{{"status":"resta
             release: "0.4.0".into(),
             notice: "The update to 0.4.0 did not start (it crashed) and was rolled back.".into(),
             installs: false,
+            restored: false,
         };
         let plugins = || Ok(Vec::new());
         let (text, try_again) = after_rollback(&rolled_back, &record, &idle, plugins);

@@ -2248,6 +2248,37 @@ impl AttachChrome<'_> {
 
 /// Live-mode attach chrome. Right-aligns guest status and inverse chips
 /// (`[ro]`, `[held]`, `[sync]`) on row 1.
+/// The pane status (cut to fit) and the columns it and the chips take at the
+/// right end of the status line.
+fn live_chrome_right(cols: u32, chrome: AttachChrome<'_>) -> (String, usize) {
+    let status = chrome
+        .pane_status
+        .filter(|text| !text.is_empty())
+        .unwrap_or("");
+    let chips = chrome.chips();
+    if status.is_empty() && chips.is_empty() {
+        return (String::new(), 0);
+    }
+    let chip_cols: usize = chips.iter().map(|chip| chip.len()).sum::<usize>()
+        + chips.len().saturating_sub(1)
+        + if !status.is_empty() && !chips.is_empty() {
+            1
+        } else {
+            0
+        };
+    let budget = (cols as usize).saturating_sub(chip_cols);
+    let status_shown = truncate_cols(status, budget);
+    let overlay_cols = status_shown.chars().count()
+        + chips.iter().map(|chip| chip.len()).sum::<usize>()
+        + chips.len().saturating_sub(1)
+        + if !status_shown.is_empty() && !chips.is_empty() {
+            1
+        } else {
+            0
+        };
+    (status_shown, overlay_cols)
+}
+
 fn append_live_chrome(out: &mut Vec<u8>, cols: u32, chrome: AttachChrome<'_>) {
     if let Some(hint) = chrome.viewport_hint.filter(|text| !text.is_empty()) {
         out.extend_from_slice(b"\x1b[?25l");
@@ -2268,31 +2299,11 @@ fn append_live_chrome(out: &mut Vec<u8>, cols: u32, chrome: AttachChrome<'_>) {
         let shown = truncate_cols(identity, budget);
         let _ = write!(out, "\x1b[1;{start_col}H\x1b[0m{gap}{shown}\x1b[K");
     }
-    let status = chrome
-        .pane_status
-        .filter(|text| !text.is_empty())
-        .unwrap_or("");
-    let chips = chrome.chips();
-    if status.is_empty() && chips.is_empty() {
+    let (status_shown, overlay_cols) = live_chrome_right(cols, chrome);
+    if overlay_cols == 0 {
         return;
     }
-    let chip_cols: usize = chips.iter().map(|chip| chip.len()).sum::<usize>()
-        + chips.len().saturating_sub(1)
-        + if !status.is_empty() && !chips.is_empty() {
-            1
-        } else {
-            0
-        };
-    let budget = (cols as usize).saturating_sub(chip_cols);
-    let status_shown = truncate_cols(status, budget);
-    let overlay_cols = status_shown.chars().count()
-        + chips.iter().map(|chip| chip.len()).sum::<usize>()
-        + chips.len().saturating_sub(1)
-        + if !status_shown.is_empty() && !chips.is_empty() {
-            1
-        } else {
-            0
-        };
+    let chips = chrome.chips();
     let col = cols.saturating_sub(overlay_cols as u32).max(1);
     out.extend_from_slice(b"\x1b[?25l");
     let _ = write!(out, "\x1b[1;{col}H\x1b[0m{status_shown}");
@@ -2464,12 +2475,16 @@ fn append_mail_overlay(out: &mut Vec<u8>, next: &PaintFrame, mail_depth: u32, or
 }
 
 /// Host-owned attach toast. Paints on alt too: app viewport overlays do not.
+/// With a status line (`on_status_line`) the toast sits at that line's right
+/// end, so it never hides the pane's first row. Without one it covers the
+/// right end of grid row 0 until it lingers out.
 fn append_attach_toast(
     out: &mut Vec<u8>,
     next: &PaintFrame,
     toast: Option<&PaneOverlay>,
     terminal_cols: u32,
     origin: u32,
+    on_status_line: bool,
 ) {
     let Some(overlay) = toast else {
         return;
@@ -2487,10 +2502,15 @@ fn append_attach_toast(
             cell_i = cell_i.saturating_add(usize::from(overlay.cols));
             continue;
         }
-        let row = (absolute as u32).saturating_add(origin.saturating_sub(1));
-        if row.saturating_sub(origin.saturating_sub(1)) >= next.content.rows {
+        if absolute as u32 >= next.content.rows {
             break;
         }
+        let top = if on_status_line {
+            0
+        } else {
+            origin.saturating_sub(1)
+        };
+        let row = (absolute as u32).saturating_add(top);
         for col_offset in 0..overlay.cols {
             let ch = cells.get(cell_i).copied().unwrap_or(' ');
             cell_i = cell_i.saturating_add(1);
@@ -2630,15 +2650,23 @@ fn compose_paint_with_terminal_cols(
     terminal_cols: u32,
     chrome: AttachChrome<'_>,
 ) -> Vec<u8> {
-    let origin = content_origin(status_line_rows(chrome));
+    let status_rows = status_line_rows(chrome);
+    let origin = content_origin(status_rows);
     let mut bytes = paint_placed(prev, next, scroll.pending_clipboard.as_deref(), origin);
+    if status_rows > 0 && prev.is_none() {
+        // A full repaint redraws the status line from a blank row, so an
+        // expired toast or a shorter status leaves nothing behind.
+        bytes.extend_from_slice(b"\x1b[1;1H\x1b[2K");
+    }
     if scroll.copy_mode {
         bytes.extend_from_slice(b"\x1b[?25l");
     }
     append_copy_search(&mut bytes, next, scroll, origin);
     append_copy_selection(&mut bytes, next, scroll, origin);
     append_mail_overlay(&mut bytes, next, mail_depth, origin);
-    append_attach_toast(&mut bytes, next, toast, terminal_cols, origin);
+    if status_rows == 0 {
+        append_attach_toast(&mut bytes, next, toast, terminal_cols, origin, false);
+    }
     let chip = chrome.chip_suffix();
     let status = chrome.pane_status.filter(|text| !text.is_empty());
     let cols = next.content.cols as usize;
@@ -2665,6 +2693,11 @@ fn compose_paint_with_terminal_cols(
                 let _ = write!(bytes, "\x1b[{row};1H\x1b[K\x1b[0m{line}\x1b[?25l");
             }
         }
+        if status_rows > 0 && prev.is_none() {
+            // The full repaint blanked the status line; scrolled back, redraw
+            // it too. The caret stays hidden for scroll mode.
+            append_live_chrome(&mut bytes, next.content.cols, chrome);
+        }
     } else if status.is_some()
         || !chrome.chips().is_empty()
         || chrome.viewport_hint.is_some()
@@ -2674,6 +2707,26 @@ fn compose_paint_with_terminal_cols(
         // Do not CSI-K a guest row; restore the caret on the grid.
         append_live_chrome(&mut bytes, next.content.cols, chrome);
         append_caret(&mut bytes, next, origin);
+    }
+    if status_rows > 0 {
+        // After the status line, which clears its row to the end, and left
+        // of its pane status and chips so they stay readable.
+        let (_, right) = live_chrome_right(next.content.cols, chrome);
+        // The chips end at the frame's right edge, not the terminal's.
+        let room = if right == 0 {
+            terminal_cols
+        } else {
+            next.content.cols.saturating_sub(right as u32 + 1)
+        };
+        let placed = toast.map(|overlay| attach_toast_overlay(&overlay.text, room));
+        append_attach_toast(
+            &mut bytes,
+            next,
+            placed.as_ref(),
+            terminal_cols,
+            origin,
+            true,
+        );
     }
     append_copy_cursor(&mut bytes, next, scroll, origin);
     // Re-emit on first paint, on a mail change, and while a label is set
@@ -10721,14 +10774,14 @@ mod tests {
 
         let wide = attach_toast_overlay(&text, 100);
         let mut wide_bytes = Vec::new();
-        append_attach_toast(&mut wide_bytes, &frame, Some(&wide), 100, 1);
+        append_attach_toast(&mut wide_bytes, &frame, Some(&wide), 100, 1, false);
         let wide_output = String::from_utf8_lossy(&wide_bytes);
         assert!(wide_output.contains("\x1b[1;69H"), "{wide_output:?}");
         assert!(wide_output.contains("\x1b[1;100H"), "{wide_output:?}");
 
         let narrow = attach_toast_overlay(&text, 20);
         let mut narrow_bytes = Vec::new();
-        append_attach_toast(&mut narrow_bytes, &frame, Some(&narrow), 20, 1);
+        append_attach_toast(&mut narrow_bytes, &frame, Some(&narrow), 20, 1, false);
         let narrow_output = String::from_utf8_lossy(&narrow_bytes);
         assert!(narrow_output.contains("\x1b[1;1H"), "{narrow_output:?}");
         assert!(!narrow_output.contains("\x1b[1;21H"), "{narrow_output:?}");
@@ -10774,6 +10827,125 @@ mod tests {
             row.contains("session work is attached"),
             "toast missing from alt row: {row:?}"
         );
+    }
+
+    fn screen_rows(bytes: &[u8], cols: u32, rows: u32) -> Vec<String> {
+        let mut emu = Emulator::new(cols as usize, rows as usize, 0);
+        emu.feed(bytes);
+        (0..rows as usize)
+            .map(|row| {
+                emu.screen()
+                    .row(row)
+                    .unwrap()
+                    .iter()
+                    .map(|cell| cell.character)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn attach_toast_sits_on_the_status_line_and_keeps_the_first_pane_row_whole() {
+        // 40x4 terminal: one status row, a 40x3 grid whose first row is full.
+        let first = "LINE-ONE ".repeat(5)[..40].to_string();
+        let mut next = frame(1, &[first.as_str(), "LINE-TWO", "$"]);
+        next.content.cols = 40;
+        let identity = "space default · session demo (1/3)";
+        let chrome = AttachChrome {
+            identity: Some(identity),
+            ..Default::default()
+        };
+        let toast = attach_toast_overlay(&attach_toast_text(Some("demo")), 40);
+        let bytes = compose_paint(
+            None,
+            &next,
+            &ScrollState::default(),
+            0,
+            None,
+            Some("demo"),
+            Some(&toast),
+            chrome,
+        );
+        let rows = screen_rows(&bytes, 40, 4);
+        assert_eq!(rows[1], first, "the toast covered the pane's first row");
+        assert_eq!(rows[2], "LINE-TWO");
+        assert!(
+            rows[0].ends_with("session demo is attached"),
+            "toast at the right end of the status line: {rows:?}"
+        );
+        assert!(rows[0].starts_with("space default"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_full_repaint_while_scrolled_back_keeps_the_status_line() {
+        let mut next = frame(1, &["LINE-ONE", "LINE-TWO", "$"]);
+        next.content.cols = 40;
+        let identity = "space default · session demo (1/3)";
+        let chrome = AttachChrome {
+            identity: Some(identity),
+            ..Default::default()
+        };
+        let scroll = ScrollState {
+            active: true,
+            supported: true,
+            max: Some(20),
+            offset: 5,
+            rows: 3,
+            cols: 40,
+            ..Default::default()
+        };
+        let bytes = compose_paint(None, &next, &scroll, 0, None, Some("demo"), None, chrome);
+        let rows = screen_rows(&bytes, 40, 4);
+        assert_eq!(rows[0], identity, "{rows:?}");
+        assert_eq!(rows[1], "LINE-ONE");
+    }
+
+    #[test]
+    fn an_expired_toast_leaves_nothing_on_a_status_line_without_identity() {
+        let mut next = frame(1, &["LINE-ONE", "LINE-TWO", "$"]);
+        next.content.cols = 40;
+        let chrome = AttachChrome {
+            pane_status: Some("build"),
+            ..Default::default()
+        };
+        let toast = attach_toast_overlay(&attach_toast_text(Some("demo")), 40);
+        let mut bytes = compose_paint(
+            None,
+            &next,
+            &ScrollState::default(),
+            0,
+            None,
+            Some("demo"),
+            Some(&toast),
+            chrome,
+        );
+        let during = screen_rows(&bytes, 40, 4);
+        assert!(
+            during[0].ends_with("session demo is attached build"),
+            "toast left of the pane status, which stays readable: {during:?}"
+        );
+        // Expiry forces a full repaint (no previous frame) without the toast.
+        // That repaint re-enters the alternate screen, which xterm does not
+        // clear when it is already on it, so leave that out here.
+        let repaint = compose_paint(
+            None,
+            &next,
+            &ScrollState::default(),
+            0,
+            None,
+            Some("demo"),
+            None,
+            chrome,
+        );
+        let repaint = String::from_utf8(repaint)
+            .unwrap()
+            .replace("\x1b[?1049h", "");
+        bytes.extend_from_slice(repaint.as_bytes());
+        let rows = screen_rows(&bytes, 40, 4);
+        assert_eq!(rows[0].trim_start(), "build", "{rows:?}");
+        assert_eq!(rows[1], "LINE-ONE");
     }
 
     #[test]

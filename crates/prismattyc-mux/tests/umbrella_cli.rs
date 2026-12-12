@@ -555,7 +555,7 @@ fn doctor_and_kick_viewer_leave_session() {
         stdout(&umbrella(&socket, &["doctor", "work"]))
     );
     let listing = stdout(&umbrella(&socket, &["ls"]));
-    assert!(listing.contains(&format!("viewers {pid}")), "{listing}");
+    assert!(listing.contains(&format!("viewer pids {pid}")), "{listing}");
 
     let kick = umbrella(&socket, &["kick", "work"]);
     assert!(kick.status.success(), "{}", stderr(&kick));
@@ -570,7 +570,7 @@ fn doctor_and_kick_viewer_leave_session() {
 
     let after = stdout(&umbrella(&socket, &["ls"]));
     assert!(after.contains("session work"), "{after}");
-    assert!(!after.contains(&format!("viewers {pid}")), "{after}");
+    assert!(!after.contains(&format!("viewer pids {pid}")), "{after}");
 
     let again = umbrella(&socket, &["kick", "work"]);
     assert!(again.status.success(), "{}", stderr(&again));
@@ -2923,6 +2923,17 @@ fn send_keys_refuses_live_controller_unless_force() {
         session_window(&snap, "pt126-held").panes[0].controller_id,
         Some(holder_id),
         "refuse must not steal the lease"
+    );
+    let listing = stdout(&umbrella(&socket, &["ls"]));
+    assert!(
+        listing.contains(&format!("controller client {holder_id}")),
+        "{listing}"
+    );
+    assert!(!listing.contains("controller pid"), "{listing}");
+    let doctor = stdout(&umbrella(&socket, &["doctor", "pt126-held"]));
+    assert!(
+        doctor.contains(&format!("controller client {holder_id}")),
+        "{doctor}"
     );
 
     let forced = umbrella(

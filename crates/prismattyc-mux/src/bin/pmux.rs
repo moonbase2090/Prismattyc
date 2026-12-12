@@ -4396,7 +4396,7 @@ fn print_tree(
                         _ => ("unreadable".to_string(), None),
                     };
                 let lease = match pane.controller_id {
-                    Some(id) => format!(", controller {id}"),
+                    Some(id) => format!(", controller client {id}"),
                     None => String::new(),
                 };
                 let mut viewers = Vec::new();
@@ -4428,7 +4428,7 @@ fn print_tree(
                 let attach_tag = match (viewers.is_empty(), nested.is_empty()) {
                     (true, true) => String::new(),
                     (false, true) => format!(
-                        ", viewers {}",
+                        ", viewer pids {}",
                         viewers
                             .iter()
                             .map(u32::to_string)
@@ -4436,7 +4436,7 @@ fn print_tree(
                             .join(",")
                     ),
                     (true, false) => format!(
-                        ", nested {}",
+                        ", nested pids {}",
                         nested
                             .iter()
                             .map(u32::to_string)
@@ -4444,7 +4444,7 @@ fn print_tree(
                             .join(",")
                     ),
                     (false, false) => format!(
-                        ", viewers {}, nested {}",
+                        ", viewer pids {}, nested pids {}",
                         viewers
                             .iter()
                             .map(u32::to_string)
@@ -4559,8 +4559,8 @@ fn cmd_doctor(paths: &Paths, key: Option<String>) -> Result<()> {
             for pane in &window.panes {
                 let child = pane_child_pid(&mut client, client_id, pane.id);
                 let lease = match pane.controller_id {
-                    Some(id) => format!("controller {id}"),
-                    None => "controller none".to_string(),
+                    Some(id) => format!("controller client {id}"),
+                    None => "controller client none".to_string(),
                 };
                 let child_s = match child {
                     Some(pid) => format!("child {pid}"),

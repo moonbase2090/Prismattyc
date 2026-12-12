@@ -267,8 +267,7 @@ pub struct ActivitySession {
     #[serde(default)]
     pub project: Option<String>,
     /// Display-only root program reports, kept separate from seat activity state.
-    /// They travel through a separate read interface, not the activity JSON contract.
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     pub program_statuses: Vec<ActivityProgramStatus>,
 }
 

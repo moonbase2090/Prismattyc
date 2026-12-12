@@ -312,10 +312,10 @@ allow_mixed_case_session_names = true
 # activity_webhook_secret_file = "~/.config/prismattyc/activity-webhook.key"
 # Collect activity metadata live, without a restart. Enable monitor and query access separately in Settings > Plug-ins. true|false; default true.
 experimental_activity = true
+# Show untrusted OSC 7501 program status in pane chrome and the activity monitor; never used for automation. true|false; default true.
+program_status_display = true
 # Activity monitor cell graph style. Kitty pixels remain independent. braille|block|ascii; default braille.
 activity_graph_style = "braille"
-# Show untrusted OSC 7501 program reports in pane status and the activity monitor. Display only; never used for automation. true|false; default true.
-program_status_display = true
 # Commands a program may ask the pmux server to resume after a restart (OSC 7577), by file name; "*" trusts all. list of names; default common editors, Git interfaces and native agent CLIs.
 # resume_trusted = ["nvim", "lazygit"]
 # Take program resume reports and resume programs while the pmux server runs as root. true|false; default false.

@@ -289,11 +289,23 @@ pub fn format_cursor(cursor: &ActivityCursor) -> String {
 /// continue. A `reset` means continuity was lost and cached state is stale.
 pub fn poll_result(page: ActivityPage, seat: Option<&AgentId>) -> Value {
     let next = format_cursor(&page.cursor);
+    let page = filtered_page(page, seat);
+    let mut page = json!(page);
+    if let Some(seats) = page
+        .pointer_mut("/sessions/seats")
+        .and_then(Value::as_array_mut)
+    {
+        for seat in seats {
+            if let Some(session) = seat.as_object_mut() {
+                session.remove("program_statuses");
+            }
+        }
+    }
     json!({
         "schema_version": QUERY_SCHEMA_VERSION,
         "seat_filter": seat,
         "next_cursor": next,
-        "page": filtered_page(page, seat)
+        "page": page
     })
 }
 
@@ -622,6 +634,7 @@ mod tests {
             schema_errors("recent-output.json", &recent).is_empty(),
             "{recent}"
         );
+        assert!(poll["page"]["sessions"]["seats"][0]["program_statuses"].is_null());
         let mut rejected = poll.clone();
         rejected["page"]["records"][0]["event"]["prompt"] = json!("hidden");
         let errors = schema_errors("poll-output.json", &rejected);

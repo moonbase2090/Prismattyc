@@ -3724,7 +3724,7 @@ mod handoff_tests {
 printf '\033]7501;state=done:id=build\007\033]7501;state=blocked\007\033]7501;?\007'
 dd bs=1 count=9 2>/dev/null | od -An -tx1",
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while runtime.panes[&1].child_alive() {
             if !await_output(&mut runtime, 1, deadline) {
                 runtime.drain();

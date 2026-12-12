@@ -28,6 +28,8 @@ pub struct PaneInspection {
     pub title: String,
     pub title_pinned: bool,
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<prismattyc_core::activity::ProgramStatusView>,
     pub controller_id: Option<u64>,
     pub child_alive: bool,
     pub spawn_pid: Option<u32>,
@@ -134,6 +136,7 @@ impl EventHistoryEntry {
                 | LeaseChanged { pane_id, .. }
                 | OutputActivity { pane_id, .. }
                 | PaneStatusChanged { pane_id, .. }
+                | ProgramStatusChanged { pane_id }
                 | PaneRenamed { pane_id, .. }
                 | PaneLabelChanged { pane_id, .. },
             ) => {
@@ -360,6 +363,9 @@ impl EventHistoryEntry {
             Legacy(PaneStatusChanged { pane_id, .. }) => {
                 ("pane_status_changed", json!({"pane_id": pane_id}))
             }
+            Legacy(ProgramStatusChanged { pane_id }) => {
+                ("program_status_changed", json!({"pane_id": pane_id}))
+            }
             Legacy(PaneRenamed { pane_id, .. }) => ("pane_renamed", json!({"pane_id": pane_id})),
             // The label text is user-provided, so only the pane id is exported.
             Legacy(PaneLabelChanged { pane_id, .. }) => {
@@ -445,7 +451,7 @@ impl ControlPlane {
         frames
     }
 
-    fn inspection_rows(
+    pub(super) fn inspection_rows(
         &self,
         pane: Option<u64>,
         session: Option<u64>,
@@ -496,6 +502,7 @@ impl ControlPlane {
                         title: p.title.clone(),
                         title_pinned: p.title_pinned,
                         status: self.pane_status.get(&pid.get()).cloned(),
+                        program_status: self.program_status_cache.get(&pid.get()).cloned(),
                         controller_id: p.controller.map(|id| id.get()),
                         child_alive: self.live.as_ref().is_some_and(|l| l.is_alive(pid.get())),
                         spawn_pid: spawn_pid.or_else(|| last_exit.as_ref().and_then(|e| e.pid)),

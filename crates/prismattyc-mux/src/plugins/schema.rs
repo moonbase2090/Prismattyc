@@ -173,6 +173,7 @@ mod tests {
             model: Some("model-x".into()),
             quota: Some("80% left".into()),
             project: Some("demo".into()),
+            program_statuses: Vec::new(),
         };
         let page = ActivityPage {
             epoch: "a0".into(),
@@ -222,12 +223,26 @@ mod tests {
                 ],
             }),
         };
+        let legacy_page = || {
+            let mut page = json!(page);
+            if let Some(seats) = page
+                .pointer_mut("/sessions/seats")
+                .and_then(Value::as_array_mut)
+            {
+                for seat in seats {
+                    if let Some(session) = seat.as_object_mut() {
+                        session.remove("program_statuses");
+                    }
+                }
+            }
+            page
+        };
         for seat_filter in [json!("worker-a"), Value::Null] {
             let bound = json!({
                 "schema_version": 1,
                 "seat_filter": seat_filter,
                 "next_cursor": "a0:1",
-                "page": page,
+                "page": legacy_page(),
             });
             schemas
                 .output("poll", &bound.to_string())
@@ -240,7 +255,7 @@ mod tests {
             "schema_version": 1,
             "seat_filter": "worker-a",
             "next_cursor": "a0:1",
-            "page": page,
+            "page": legacy_page(),
         });
         rejected["page"]["sessions"]["seats"][0]["surprise"] = json!("x");
         let mismatch = format!(

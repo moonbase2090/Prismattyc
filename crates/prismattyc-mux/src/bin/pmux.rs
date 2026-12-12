@@ -2196,6 +2196,7 @@ fn control_event_kind(event: &Event) -> &'static str {
         Event::WindowSwitched { .. } => "WindowSwitched",
         Event::WindowRenamed { .. } => "WindowRenamed",
         Event::PaneStatusChanged { .. } => "PaneStatusChanged",
+        Event::ProgramStatusChanged { .. } => "ProgramStatusChanged",
         Event::PaneRenamed { .. } => "PaneRenamed",
         Event::PaneLabelChanged { .. } => "PaneLabelChanged",
         Event::SyncInputChanged { .. } => "SyncInputChanged",
@@ -10617,6 +10618,12 @@ mod tests {
                 None,
             ),
             (
+                Event::ProgramStatusChanged { pane_id: 1 },
+                "ProgramStatusChanged",
+                None,
+                None,
+            ),
+            (
                 Event::PaneRenamed {
                     pane_id: 1,
                     title: "t".into(),
@@ -10654,7 +10661,7 @@ mod tests {
         let cases = sample_control_events();
         assert_eq!(
             cases.len(),
-            22,
+            23,
             "add a row when Event grows; do not split control_event_kind"
         );
         for (event, kind, _to_window, _session) in &cases {
@@ -10974,6 +10981,7 @@ mod tests {
                         child_pid: None,
                         mail: None,
                         status: None,
+                        program_status: None,
                         attention: None,
                         mail_inject: None,
                         ledger: PaneInputLedger {
@@ -12731,6 +12739,7 @@ mod tests {
                 child_pid: None,
                 mail: None,
                 status: None,
+                program_status: None,
                 attention: None,
                 mail_inject: None,
                 ledger: empty_ledger(),

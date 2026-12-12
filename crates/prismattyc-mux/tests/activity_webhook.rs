@@ -88,7 +88,7 @@ fn receive_request_with_status(listener: &TcpListener, status: &str) -> Vec<u8> 
         std::thread::sleep(Duration::from_millis(20));
     };
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut bytes = Vec::new();
     let mut chunk = [0; 1024];

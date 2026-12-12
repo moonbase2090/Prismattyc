@@ -312,6 +312,8 @@ allow_mixed_case_session_names = true
 # activity_webhook_secret_file = "~/.config/prismattyc/activity-webhook.key"
 # Collect activity metadata live, without a restart. Enable monitor and query access separately in Settings > Plug-ins. true|false; default true.
 experimental_activity = true
+# Show untrusted OSC 7501 program status in pane chrome and the activity monitor; never used for automation. true|false; default true.
+program_status_display = true
 # Activity monitor cell graph style. Kitty pixels remain independent. braille|block|ascii; default braille.
 activity_graph_style = "braille"
 # Commands a program may ask the pmux server to resume after a restart (OSC 7577), by file name; "*" trusts all. list of names; default common editors, Git interfaces and native agent CLIs.
@@ -1620,6 +1622,7 @@ instance = "default"                 # $XDG_RUNTIME_DIR/prismattyc/pmux.sock
 # space_open_runs_commands = "agents"  # agents|all|none; `pmux space open --no-run` skips
 # remote_size = "latest"               # latest|host; TTY attach fits, detach restores host
 # allow_mixed_case_session_names = false  # default true; false limits labels to mailbox-address format
+# program_status_display = false           # default true; display OSC 7501 reports only (program-status.md)
 # experimental_activity = false          # default true; false turns the activity feed off live, no restart
 # shell = "pwsh.exe"                    # unset: COMSPEC or cmd.exe on Windows
 # resume_trusted = ["nvim", "lazygit"]  # commands a program may ask to resume; "*" trusts all (program-resume.md)
@@ -1627,6 +1630,11 @@ instance = "default"                 # $XDG_RUNTIME_DIR/prismattyc/pmux.sock
 # live_update = true                    # default true: Save and restart hands running sessions to the new pmux server
 # pty_holder = true                     # Windows, default true: each pane's console runs in a pane holder process
 ```
+
+`program_status_display` defaults to `true` and hot-reloads. It controls the
+display of untrusted OSC 7501 program reports in pane status and the activity
+monitor; it does not affect seat state or automation. See
+[Program status reports](program-status.md).
 
 Cmd+Q (quit) and Cmd+N (new window) are available by default.
 `macos_shortcuts = true` adds Cmd+T (new tab), Cmd+W (close tab), Cmd+C/V/A

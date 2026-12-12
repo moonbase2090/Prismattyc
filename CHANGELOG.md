@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- OSC 7501 status reports now appear in pane status and the activity monitor by default. Set `[mux] program_status_display = false` to hide them. These reports are untrusted display hints and never affect automation or activity monitor seat state; see `docs/program-status.md`.
+
 ### Fixed
 
 - After an update is rolled back with the sessions restored from the saved workspace, the open window's tabs now reattach to the restored sessions. They used to show the session as exited until Enter was pressed in each one.

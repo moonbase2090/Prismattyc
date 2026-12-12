@@ -173,9 +173,13 @@ fn apply(plane: &Arc<Mutex<ControlPlane>>, config: &Path, flag: bool) -> Result<
             .map_or_else(String::new, |error| format!("{error:#}"));
         return Err(Pending::Failed(why));
     };
+    let program_status_display = file.as_ref().ok().map(MuxSection::program_status_display);
     let mut plane = plane
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(enabled) = program_status_display {
+        plane.set_program_status_display(enabled);
+    }
     if on == plane.activity_enabled() {
         return Ok(());
     }
@@ -222,6 +226,24 @@ mod tests {
             Some(true),
             "a key left out is the default, on"
         );
+    }
+
+    #[test]
+    fn program_status_display_hot_reloads_without_changing_sessions() {
+        let tmp = Scratch::new("program-status");
+        let plane = plane();
+        let before = plane.lock().unwrap().snapshot().unwrap();
+        tmp.write("[mux]\nprogram_status_display = false\n");
+        apply(&plane, &tmp.config(), false).unwrap();
+        assert!(!plane.lock().unwrap().program_status_display());
+        let after_off = plane.lock().unwrap().snapshot().unwrap();
+        assert_eq!(after_off.sessions, before.sessions);
+
+        tmp.write("[mux]\nprogram_status_display = true\n");
+        apply(&plane, &tmp.config(), false).unwrap();
+        assert!(plane.lock().unwrap().program_status_display());
+        let after_on = plane.lock().unwrap().snapshot().unwrap();
+        assert_eq!(after_on.sessions, before.sessions);
     }
 
     #[test]

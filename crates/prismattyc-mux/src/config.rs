@@ -45,6 +45,9 @@ pub struct MuxSection {
     /// pmuxd watches the config and starts or stops the feed live, without a
     /// restart.
     pub experimental_activity: Option<bool>,
+    /// Display OSC 7501 program reports in pane status and the activity monitor.
+    /// Default true; reports never drive automation.
+    pub program_status_display: Option<bool>,
     /// Activity monitor cell graphs. Defaults to braille; pixels are independent.
     pub activity_graph_style: Option<pmux_plugin_api::monitor::GraphStyle>,
     /// Optional outbound activity notification endpoint.
@@ -84,6 +87,11 @@ impl MuxSection {
     /// `pmuxd --experimental-activity` keeps it on whatever the key says.
     pub fn experimental_activity(&self) -> bool {
         self.experimental_activity.unwrap_or(true)
+    }
+
+    /// Program reports are shown unless the key is `false`.
+    pub fn program_status_display(&self) -> bool {
+        self.program_status_display.unwrap_or(true)
     }
 
     /// Mixed-case session labels are allowed unless the key is `false`.
@@ -382,6 +390,12 @@ pub const MUX_KEYS: &[MuxKeySpec] = &[
     MuxKeySpec {
         name: "experimental_activity",
         doc: "Collect activity metadata live, without a restart. Enable monitor and query access separately in Settings > Plug-ins",
+        range: "true|false; default true",
+        kind: MuxKeyKind::Bool(true),
+    },
+    MuxKeySpec {
+        name: "program_status_display",
+        doc: "Show untrusted OSC 7501 program status in pane chrome and the activity monitor; never used for automation",
         range: "true|false; default true",
         kind: MuxKeyKind::Bool(true),
     },
@@ -755,6 +769,24 @@ fn first_name(candidates: [Option<String>; 3]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_status_display_defaults_on_and_can_be_disabled() {
+        let path = Path::new("config.toml");
+        assert!(parse_mux_section("[mux]\n", path)
+            .unwrap()
+            .program_status_display());
+        assert!(
+            !parse_mux_section("[mux]\nprogram_status_display = false\n", path)
+                .unwrap()
+                .program_status_display()
+        );
+        assert!(
+            parse_mux_section("[mux]\nprogram_status_display = true\n", path)
+                .unwrap()
+                .program_status_display()
+        );
+    }
 
     #[test]
     fn activity_graph_style_is_typed_and_omission_keeps_braille() {
@@ -1141,6 +1173,7 @@ mod tests {
                 remote_size: None,
                 allow_mixed_case_session_names: None,
                 experimental_activity: None,
+                program_status_display: None,
                 activity_graph_style: None,
                 activity_webhook_url: None,
                 activity_webhook_secret_file: None,
@@ -1181,6 +1214,7 @@ mod tests {
                 remote_size: None,
                 allow_mixed_case_session_names: None,
                 experimental_activity: None,
+                program_status_display: None,
                 activity_graph_style: None,
                 activity_webhook_url: None,
                 activity_webhook_secret_file: None,
@@ -1209,6 +1243,7 @@ mod tests {
                 remote_size: None,
                 allow_mixed_case_session_names: None,
                 experimental_activity: None,
+                program_status_display: None,
                 activity_graph_style: None,
                 activity_webhook_url: None,
                 activity_webhook_secret_file: None,
@@ -1237,6 +1272,7 @@ mod tests {
                 remote_size: None,
                 allow_mixed_case_session_names: None,
                 experimental_activity: None,
+                program_status_display: None,
                 activity_graph_style: None,
                 activity_webhook_url: None,
                 activity_webhook_secret_file: None,
@@ -1264,6 +1300,7 @@ mod tests {
                 remote_size: None,
                 allow_mixed_case_session_names: None,
                 experimental_activity: None,
+                program_status_display: None,
                 activity_graph_style: None,
                 activity_webhook_url: None,
                 activity_webhook_secret_file: None,

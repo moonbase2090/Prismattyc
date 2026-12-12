@@ -174,6 +174,7 @@ impl ActivityProvider for Fleet {
                         model: None,
                         quota: None,
                         project: None,
+                        program_statuses: Vec::new(),
                     })
                     .collect(),
             }),

@@ -917,6 +917,7 @@ fn mux_rows_take_their_defaults_from_the_shared_mux_table() {
             .default
     };
     assert_eq!(default("mux.experimental_activity"), Some(true.into()));
+    assert_eq!(default("mux.program_status_display"), Some(true.into()));
     assert_eq!(default("mux.activity_graph_style"), Some("braille".into()));
     assert_eq!(default("mux.attach_on_new"), Some(true.into()));
     assert_eq!(

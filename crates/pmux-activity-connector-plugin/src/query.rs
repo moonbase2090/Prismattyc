@@ -289,11 +289,23 @@ pub fn format_cursor(cursor: &ActivityCursor) -> String {
 /// continue. A `reset` means continuity was lost and cached state is stale.
 pub fn poll_result(page: ActivityPage, seat: Option<&AgentId>) -> Value {
     let next = format_cursor(&page.cursor);
+    let page = filtered_page(page, seat);
+    let mut page = json!(page);
+    if let Some(seats) = page
+        .pointer_mut("/sessions/seats")
+        .and_then(Value::as_array_mut)
+    {
+        for seat in seats {
+            if let Some(session) = seat.as_object_mut() {
+                session.remove("program_statuses");
+            }
+        }
+    }
     json!({
         "schema_version": QUERY_SCHEMA_VERSION,
         "seat_filter": seat,
         "next_cursor": next,
-        "page": filtered_page(page, seat)
+        "page": page
     })
 }
 
@@ -596,6 +608,18 @@ mod tests {
                 {"seat":"worker-b","session_id":2,"state":"stuck","last_output_at_ms":null,"harness":"shell","model":null,"quota":null,"project":null}
             ]
         }))?);
+        history_page.sessions.as_mut().unwrap().seats[0].program_statuses =
+            serde_json::from_value(json!([{
+                "pane_id": 42,
+                "program": {
+                    "state": "blocked",
+                    "kind": "auth",
+                    "progress": 25,
+                    "app": null,
+                    "title": "wait",
+                    "msg": null
+                }
+            }]))?;
         let poll = poll_result(history_page.clone(), None);
         let recent = recent_events(
             &retained(|_| Ok(history_page.clone()))?,
@@ -610,6 +634,7 @@ mod tests {
             schema_errors("recent-output.json", &recent).is_empty(),
             "{recent}"
         );
+        assert!(poll["page"]["sessions"]["seats"][0]["program_statuses"].is_null());
         let mut rejected = poll.clone();
         rejected["page"]["records"][0]["event"]["prompt"] = json!("hidden");
         let errors = schema_errors("poll-output.json", &rejected);

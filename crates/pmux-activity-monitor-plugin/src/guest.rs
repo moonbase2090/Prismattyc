@@ -161,7 +161,7 @@ impl View {
                     epoch: epoch.clone(),
                     sequence: host.sequence,
                 });
-                match activity::poll(handle, cursor.as_ref(), 256) {
+                match activity::poll_with_program_status(handle, cursor.as_ref(), 256) {
                     Ok(page) => {
                         let more = page.has_more;
                         host.apply(page, clock.monotonic_ms);

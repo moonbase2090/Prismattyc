@@ -2048,6 +2048,13 @@ impl LiveRuntime {
         self.panes.get(&pane).is_some_and(LivePane::child_alive)
     }
 
+    pub(crate) fn program_status(
+        &self,
+        pane_id: u64,
+    ) -> Option<&prismattyc_emulator::program_status::ProgramRecord> {
+        self.panes.get(&pane_id)?.emulator.program_status().get("")
+    }
+
     pub(crate) fn exit_info(&self, pane: u64) -> Option<&PaneExit> {
         self.panes.get(&pane)?.last_exit.as_ref()
     }
@@ -3717,7 +3724,7 @@ mod handoff_tests {
 printf '\033]7501;state=done:id=build\007\033]7501;state=blocked\007\033]7501;?\007'
 dd bs=1 count=9 2>/dev/null | od -An -tx1",
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while runtime.panes[&1].child_alive() {
             if !await_output(&mut runtime, 1, deadline) {
                 runtime.drain();

@@ -501,6 +501,11 @@ fn main() -> Result<()> {
         .and_then(|file| resolve_remote_size(None, file).ok())
         .unwrap_or_default();
     plane.set_remote_size(remote_size);
+    plane.set_program_status_display(
+        mux_file
+            .as_ref()
+            .is_none_or(prismattyc_mux::MuxSection::program_status_display),
+    );
     // The mailbox already persists independently of the daemon workspace.
     let mail_db = prismattyc_mux::mailbox::default_mail_db_path();
     let store = prismattyc_mux::mailbox::Store::open(&mail_db)

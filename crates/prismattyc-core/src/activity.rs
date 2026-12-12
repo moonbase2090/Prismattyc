@@ -266,6 +266,58 @@ pub struct ActivitySession {
     pub quota: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
+    /// Display-only root program reports, kept separate from seat activity state.
+    #[serde(default)]
+    pub program_statuses: Vec<ActivityProgramStatus>,
+}
+
+/// A pane's untrusted program report, already made safe for plain-text display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityProgramStatus {
+    pub pane_id: u64,
+    pub program: ProgramStatusView,
+}
+
+/// The root program report fields that may be shown to a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusView {
+    pub state: String,
+    pub kind: Option<String>,
+    pub progress: Option<u8>,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub msg: Option<String>,
+}
+
+/// Removes terminal controls and invisible formatting before untrusted status
+/// text is drawn outside the pane grid.
+pub fn safe_program_status_text(text: &str) -> Option<String> {
+    let safe = text
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    *ch,
+                    '\u{00ad}'
+                        | '\u{034f}'
+                        | '\u{061c}'
+                        | '\u{115f}'..='\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{3164}'
+                        | '\u{feff}'
+                        | '\u{ffa0}'
+                        | '\u{fff9}'..='\u{fffb}'
+                        | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}'
+                        | '\u{e0000}'..='\u{e007f}'
+                )
+        })
+        .collect::<String>();
+    (!safe.is_empty()).then_some(safe)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

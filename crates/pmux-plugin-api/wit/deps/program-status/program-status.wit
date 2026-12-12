@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT
+
+package pmux:program-status@1.0.0;
+
+interface read {
+    use pmux:activity/read@1.3.0.{error};
+    /// Untrusted, display-only program report. Never use as an automation input.
+    record status {
+        pane-id: u64,
+        state: string,
+        kind: option<string>,
+        progress: option<u8>,
+        app: option<string>,
+        title: option<string>,
+        msg: option<string>,
+    }
+    record session-status {
+        seat: string,
+        session-id: u64,
+        statuses: list<status>,
+    }
+    record snapshot {
+        observed-at-ms: u64,
+        sessions: list<session-status>,
+    }
+    sessions: func(endpoint: u64) -> result<option<snapshot>, error>;
+}

@@ -384,6 +384,7 @@ pub const PANE_IDLE_TRIGGER_MS: u64 = 60_000;
 const ACTIVITY_STUCK_AFTER_MS: u64 = 5 * 60 * 1000;
 const MAIL_INJECT_EPOCH_WAIT_MS: u64 = 250;
 const MAIL_INJECT_EPOCH_SLICE_MS: u64 = 10;
+const PROGRAM_STATUS_EVENT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How long one read of seat panes' processes serves activity reads.
 const ACTIVITY_PROCESS_TTL: Duration = Duration::from_secs(2);
@@ -428,6 +429,78 @@ fn activity_session_state(
         ActivitySessionState::Working
     } else {
         ActivitySessionState::Waiting
+    }
+}
+
+fn program_status_view(
+    record: &prismattyc_emulator::program_status::ProgramRecord,
+) -> prismattyc_core::activity::ProgramStatusView {
+    use prismattyc_emulator::program_status::{BlockKind, ProgramState};
+    prismattyc_core::activity::ProgramStatusView {
+        state: match record.state {
+            ProgramState::Idle => "idle",
+            ProgramState::Working => "working",
+            ProgramState::Done => "done",
+            ProgramState::Blocked => "blocked",
+            ProgramState::Error => "error",
+        }
+        .into(),
+        kind: record.kind.map(|kind| {
+            match kind {
+                BlockKind::Permission => "permission",
+                BlockKind::Question => "question",
+                BlockKind::Auth => "auth",
+            }
+            .into()
+        }),
+        progress: record.progress,
+        app: record
+            .app
+            .as_deref()
+            .and_then(prismattyc_core::activity::safe_program_status_text),
+        title: record
+            .title
+            .as_deref()
+            .and_then(prismattyc_core::activity::safe_program_status_text),
+        msg: record
+            .msg
+            .as_deref()
+            .and_then(prismattyc_core::activity::safe_program_status_text),
+    }
+}
+
+fn program_status_update_allowed(last_update: Option<Instant>, now: Instant) -> bool {
+    last_update.is_none_or(|last| now.duration_since(last) >= PROGRAM_STATUS_EVENT_INTERVAL)
+}
+
+#[cfg(test)]
+mod program_status_text_tests {
+    use super::program_status_update_allowed;
+    use prismattyc_core::activity::safe_program_status_text;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn display_text_removes_controls_and_bidi_overrides() {
+        assert_eq!(
+            safe_program_status_text("build\u{202e} complete\u{1b}[31m"),
+            Some("build complete[31m".into())
+        );
+        assert_eq!(safe_program_status_text("\u{200b}\n\t"), None);
+    }
+
+    #[test]
+    fn one_thousand_changes_per_second_are_coalesced_to_four() {
+        let start = Instant::now();
+        let mut last_update = None;
+        let mut updates = 0;
+        for millis in 0..1000 {
+            let now = start + Duration::from_millis(millis);
+            if program_status_update_allowed(last_update, now) {
+                updates += 1;
+                last_update = Some(now);
+            }
+        }
+        assert_eq!(updates, 4);
     }
 }
 
@@ -2122,6 +2195,9 @@ pub struct PaneSnapshot {
     pub mail: Option<MailAttentionState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// Untrusted display-only root program status. Never an automation input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<prismattyc_core::activity::ProgramStatusView>,
     /// Latest generic agent-attention message for this pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<String>,
@@ -2543,6 +2619,10 @@ pub enum Event {
         pane_id: u64,
         status: Option<String>,
     },
+    /// The display-only program status for a pane changed.
+    ProgramStatusChanged {
+        pane_id: u64,
+    },
     /// A pane title changed; empty means cleared.
     PaneRenamed {
         pane_id: u64,
@@ -2641,6 +2721,14 @@ pub struct ControlPlane {
     team_attention: HashMap<u64, crate::team_attention::AttentionRequest>,
     /// Guest-set status text keyed by pane.
     pane_status: HashMap<u64, String>,
+    /// Whether untrusted program reports are exposed to display consumers.
+    program_status_display: bool,
+    /// Rate-limited root reports exposed to display-only consumers.
+    program_status_cache: HashMap<u64, prismattyc_core::activity::ProgramStatusView>,
+    /// Last cache update time per pane, used to coalesce report bursts.
+    program_status_last_update: HashMap<u64, Instant>,
+    /// Changed panes waiting for their rate-limit window or a later refresh.
+    program_status_deferred: HashSet<u64>,
     /// One-time program resume handoffs typed into restored panes, not yet
     /// claimed, keyed by handoff id.
     resume_handoffs: HashMap<String, (u64, PathBuf)>,
@@ -2802,6 +2890,10 @@ impl ControlPlane {
             attention: HashMap::new(),
             team_attention: HashMap::new(),
             pane_status: HashMap::new(),
+            program_status_display: true,
+            program_status_cache: HashMap::new(),
+            program_status_last_update: HashMap::new(),
+            program_status_deferred: HashSet::new(),
             resume_handoffs: HashMap::new(),
             resume_claimed: HashMap::new(),
             mail_rev: HashMap::new(),
@@ -2953,7 +3045,7 @@ impl ControlPlane {
     }
 
     fn activity_sessions(&self) -> prismattyc_core::activity::ActivitySessions {
-        use prismattyc_core::activity::{ActivitySession, ActivitySessions};
+        use prismattyc_core::activity::{ActivityProgramStatus, ActivitySession, ActivitySessions};
         let observed_at_ms = now_unix_ms();
         let child_pid = |pane: &PaneId| {
             self.live
@@ -3036,6 +3128,22 @@ impl ControlPlane {
                     model,
                     quota: None,
                     project,
+                    program_statuses: if self.program_status_display {
+                        panes
+                            .iter()
+                            .filter_map(|pane| {
+                                self.program_status_cache
+                                    .get(&pane.get())
+                                    .cloned()
+                                    .map(|program| ActivityProgramStatus {
+                                        pane_id: pane.get(),
+                                        program,
+                                    })
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect();
@@ -3048,6 +3156,33 @@ impl ControlPlane {
     /// `[mux] remote_size` policy. Default is [`RemoteSizePolicy::Latest`].
     pub fn set_remote_size(&mut self, policy: RemoteSizePolicy) {
         self.remote_size = policy;
+    }
+
+    /// Show or hide program reports without restarting panes or changing activity state.
+    pub fn set_program_status_display(&mut self, enabled: bool) {
+        if self.program_status_display != enabled {
+            let cached_panes = self
+                .program_status_cache
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            self.program_status_display = enabled;
+            self.program_status_cache.clear();
+            self.program_status_last_update.clear();
+            self.program_status_deferred.clear();
+            if enabled {
+                let (_, live_panes) = self.live_session_and_pane_ids();
+                self.program_status_deferred.extend(live_panes);
+            } else {
+                for pane_id in cached_panes {
+                    let _ = self.emit(Event::ProgramStatusChanged { pane_id });
+                }
+            }
+        }
+    }
+
+    pub fn program_status_display(&self) -> bool {
+        self.program_status_display
     }
 
     /// Build the long-lived Phase 2B server state.
@@ -3366,6 +3501,11 @@ impl ControlPlane {
                 sink.try_emit(notice);
             }
         }
+        let mut active_panes = activity
+            .iter()
+            .map(|tick| tick.pane_id)
+            .collect::<HashSet<_>>();
+        active_panes.extend(std::mem::take(&mut self.program_status_deferred));
         for tick in activity {
             if let Some(exit) = tick.child_exit {
                 self.record_event(HistoryEvent::ChildExited {
@@ -3382,7 +3522,39 @@ impl ControlPlane {
             }
             self.emit_output_activity(tick.pane_id, tick.revision, tick.child_alive, tick.nbytes);
         }
+        self.sync_program_status_cache(active_panes);
         more
+    }
+
+    fn sync_program_status_cache(&mut self, pane_ids: HashSet<u64>) {
+        let now = Instant::now();
+        for pane_id in pane_ids {
+            let current = self
+                .program_status_display
+                .then(|| self.live.as_ref()?.program_status(pane_id))
+                .flatten()
+                .map(program_status_view);
+            if self.program_status_cache.get(&pane_id) == current.as_ref() {
+                continue;
+            }
+            if !program_status_update_allowed(
+                self.program_status_last_update.get(&pane_id).copied(),
+                now,
+            ) {
+                self.program_status_deferred.insert(pane_id);
+                continue;
+            }
+            match current {
+                Some(program) => {
+                    self.program_status_cache.insert(pane_id, program);
+                }
+                None => {
+                    self.program_status_cache.remove(&pane_id);
+                }
+            }
+            self.program_status_last_update.insert(pane_id, now);
+            let _ = self.emit(Event::ProgramStatusChanged { pane_id });
+        }
     }
 
     pub fn sequence(&self) -> u64 {
@@ -4850,6 +5022,7 @@ impl ControlPlane {
                             .and_then(|live| live.child_pid(pane_id.get())),
                         mail: self.mail_attention.get(&pane_id.get()).cloned(),
                         status: self.pane_status.get(&pane_id.get()).cloned(),
+                        program_status: self.program_status_cache.get(&pane_id.get()).cloned(),
                         attention: self.attention.get(&pane_id.get()).cloned(),
                         mail_inject: self.mail_inject_last.get(&pane_id.get()).cloned(),
                         ledger: self.pane_ledger(pane_id.get()),
@@ -5498,6 +5671,9 @@ impl ControlPlane {
                 }
                 self.spawn.remove(&pane_raw);
                 self.forget_pane_mail(pane_raw);
+                self.program_status_cache.remove(&pane_raw);
+                self.program_status_last_update.remove(&pane_raw);
+                self.program_status_deferred.remove(&pane_raw);
                 let sequence = self.emit(Event::PaneClosed {
                     window_id: window_raw,
                     pane_id: pane_raw,
@@ -14493,6 +14669,110 @@ function Read-Exact([int]$Count) {
         // The fixture child is a shell; inject tests model an agent pane.
         plane.set_inject_agent_override(Some(crate::InjectAgent::Claude));
         (plane, window.get(), pane.get())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_status_is_read_only_in_snapshot_and_pane_inspection() {
+        let domain = Domain::bootstrap("program-status").unwrap();
+        let session = domain.sessions().next().unwrap();
+        let window = session.windows[0];
+        let pane = domain.window(window).unwrap().layout.panes()[0];
+        let mut plane = ControlPlane::new_live(
+            domain,
+            [WindowBounds {
+                window_id: window.get(),
+                cols: 80,
+                rows: 24,
+            }],
+            Some(8),
+            [(
+                pane.get(),
+                sh_c("printf '\\033]7501;state=blocked:kind=auth:progress=25:title=d2FpdA\\007'; printf 'PROGRAM_STATUS_READY\\n'; sleep 5"),
+            )],
+            None,
+        )
+        .unwrap();
+        wait_live_echo(&mut plane, pane.get(), "PROGRAM_STATUS_READY");
+        plane.drain_for_test();
+        let report = plane.snapshot().unwrap().sessions[0].windows[0].panes[0]
+            .program_status
+            .clone()
+            .expect("OSC report reached the pane status view");
+        assert_eq!(report.state, "blocked");
+        assert_eq!(report.kind.as_deref(), Some("auth"));
+        assert_eq!(report.progress, Some(25));
+        let updates = plane.stream_batch(
+            &mut 0,
+            &EventFilter {
+                pane_id: Some(pane.get()),
+                ..EventFilter::default()
+            },
+            None,
+        );
+        assert!(updates
+            .iter()
+            .any(|event| event["kind"] == "program_status_changed"));
+
+        let mut stale = report.clone();
+        stale.state = "working".into();
+        plane.program_status_cache.insert(pane.get(), stale.clone());
+        plane
+            .program_status_last_update
+            .insert(pane.get(), Instant::now());
+        plane.sync_program_status_cache(HashSet::from([pane.get()]));
+        assert_eq!(plane.program_status_cache.get(&pane.get()), Some(&stale));
+        assert!(plane.program_status_deferred.contains(&pane.get()));
+        plane
+            .program_status_last_update
+            .insert(pane.get(), Instant::now() - Duration::from_secs(1));
+        plane.drain_for_test();
+        assert_eq!(plane.program_status_cache.get(&pane.get()), Some(&report));
+
+        let inspection = plane.inspection_rows(Some(pane.get()), None, None).unwrap();
+        assert_eq!(inspection[0].program_status.as_ref(), Some(&report));
+        let mut event_cursor = plane.sequence();
+        plane.set_program_status_display(false);
+        assert!(plane.snapshot().unwrap().sessions[0].windows[0].panes[0]
+            .program_status
+            .is_none());
+        assert!(
+            plane.inspection_rows(Some(pane.get()), None, None).unwrap()[0]
+                .program_status
+                .is_none()
+        );
+        let disabled_updates = plane.stream_batch(
+            &mut event_cursor,
+            &EventFilter {
+                pane_id: Some(pane.get()),
+                ..EventFilter::default()
+            },
+            None,
+        );
+        assert!(disabled_updates
+            .iter()
+            .any(|event| event["kind"] == "program_status_changed"));
+
+        event_cursor = plane.sequence();
+        plane.set_program_status_display(true);
+        plane.drain_for_test();
+        assert_eq!(
+            plane.snapshot().unwrap().sessions[0].windows[0].panes[0]
+                .program_status
+                .as_ref(),
+            Some(&report)
+        );
+        let enabled_updates = plane.stream_batch(
+            &mut event_cursor,
+            &EventFilter {
+                pane_id: Some(pane.get()),
+                ..EventFilter::default()
+            },
+            None,
+        );
+        assert!(enabled_updates
+            .iter()
+            .any(|event| event["kind"] == "program_status_changed"));
     }
 
     #[test]

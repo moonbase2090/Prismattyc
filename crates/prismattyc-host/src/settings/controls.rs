@@ -417,6 +417,7 @@ pub(super) fn catalog() -> Vec<Control> {
         row(Section::Mux, "mux.remote_size", choice("mux.remote_size")),
         row(Section::Mux, "mux.shell", Kind::Text),
         row(Section::Mux, "mux.experimental_activity", Kind::Bool),
+        row(Section::Mux, "mux.program_status_display", Kind::Bool),
         row(
             Section::Mux,
             "mux.activity_graph_style",

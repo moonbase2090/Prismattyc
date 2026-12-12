@@ -1231,6 +1231,7 @@ mod tests {
             child_pid: None,
             mail: None,
             status: None,
+            program_status: None,
             attention: None,
             mail_inject: None,
             ledger: ledger(),

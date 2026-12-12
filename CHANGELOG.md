@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- After an update is rolled back with the sessions restored from the saved workspace, the open window's tabs now reattach to the restored sessions. They used to show the session as exited until Enter was pressed in each one.
+
 ## [0.3.94] - 2026-12-11
 
 ### Added

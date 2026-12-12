@@ -21583,6 +21583,63 @@ fn reopen_attach(host: &mut HostState, pane: PaneId, id: &str, name: &str) {
     );
 }
 
+/// The panes to reattach after a rollback restored the sessions: each dead
+/// attached pane `(pane, binding, recorded name, dead)` whose session is live
+/// again, with the live session's id and current name. The binding is a
+/// session id (the restore keeps ids), matched as one, so a pane whose
+/// session was renamed goes back to it. A pane bound by name instead (its
+/// binding is its recorded name) follows the name, unless the binding could
+/// be a session id (a number): which it was is not recorded, so a pane bound
+/// to an id that did not come back is left a placeholder, even when another
+/// session is named like that id. A live pane is left alone.
+fn restored_reattach_targets<P>(
+    panes: impl IntoIterator<Item = (P, String, Option<String>, bool)>,
+    live: &[(String, String)],
+) -> Vec<(P, String, String)> {
+    panes
+        .into_iter()
+        .filter(|(_, _, _, dead)| *dead)
+        .filter_map(|(pane, binding, recorded, _)| {
+            let by_name =
+                recorded.as_deref() == Some(binding.as_str()) && binding.parse::<u64>().is_err();
+            let (id, name) = live
+                .iter()
+                .find(|(live_id, _)| *live_id == binding)
+                .or_else(|| {
+                    by_name
+                        .then(|| live.iter().find(|(_, live_name)| *live_name == binding))
+                        .flatten()
+                })?;
+            Some((pane, id.clone(), name.clone()))
+        })
+        .collect()
+}
+
+/// After an update rolled back with the sessions restored from the saved
+/// workspace, reattach this window's panes that lost their sessions, as
+/// Enter on each placeholder would. The app is not relaunched after a
+/// rollback, so the saved tabs are not reopened for it.
+fn reattach_restored_sessions(host: &mut HostState, live: &[(String, String)]) {
+    let panes: Vec<(PaneId, String, Option<String>, bool)> = host
+        .attach_pane_sessions
+        .iter()
+        .filter(|(pane, _)| !host.mux.is_retained_local_terminal(**pane))
+        .map(|(pane, id)| {
+            let dead = host.mux.is_placeholder(*pane)
+                || host
+                    .mux
+                    .pane(*pane)
+                    .is_some_and(|runtime| !runtime.child_alive);
+            let recorded = host.mux.attach_name_of(*pane).map(str::to_string);
+            (*pane, id.clone(), recorded, dead)
+        })
+        .collect();
+    for (pane, id, name) in restored_reattach_targets(panes, live) {
+        reopen_attach(host, pane, &id, &name);
+    }
+    host.dirty = true;
+}
+
 fn parse_live_sessions(stdout: &str) -> Vec<(String, String)> {
     stdout
         .lines()
@@ -21596,6 +21653,29 @@ fn parse_live_sessions(stdout: &str) -> Vec<(String, String)> {
             Some((id.to_string(), name.to_string()))
         })
         .collect()
+}
+
+/// The live sessions as `(id, name)`, listed within `limit`: a server too
+/// busy to answer in time is given up on, with nothing listed. For work off
+/// the UI thread that must not wait out the client's own retries.
+fn live_sessions_within(limit: Duration) -> Vec<(String, String)> {
+    let Some(socket) = host_mux_socket() else {
+        return Vec::new();
+    };
+    match prismattyc_mux::child_deadline::output(
+        pmux_capture_command()
+            .arg("--socket")
+            .arg(&socket)
+            .arg("ls")
+            .stdin(std::process::Stdio::null()),
+        limit,
+        "pmux ls",
+    ) {
+        Ok(output) if output.status.success() => {
+            parse_live_sessions(&String::from_utf8_lossy(&output.stdout))
+        }
+        Ok(_) | Err(_) => Vec::new(),
+    }
 }
 
 fn live_sessions() -> Vec<(String, String)> {
@@ -23295,13 +23375,12 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) if check.update_available => {
-                        // A release rolled back twice is offered only when
-                        // the user checks.
-                        let held = automatic
-                            && update_reoffer::held(&update_reoffer::file(), &check.available);
-                        if (!automatic || self.automatic_update_checks)
-                            && !held
-                            && macos_menu::prompt_update(&check.available, &check.release_notes)
+                        if update_reoffer::offered(
+                            &update_reoffer::file(),
+                            &check,
+                            automatic,
+                            self.automatic_update_checks,
+                        ) && macos_menu::prompt_update(&check.available, &check.release_notes)
                         {
                             update_flow::action(self, update_flow::Action::StartOneConfirm);
                         }
@@ -23324,13 +23403,14 @@ impl ApplicationHandler<UserAction> for App {
                 self.update_check_inflight = None;
                 match result {
                     Ok(check) => {
-                        // A release rolled back twice is not announced.
-                        let held = check.update_available
-                            && update_reoffer::held(&update_reoffer::file(), &check.available);
-                        if let Some(notice) = self
-                            .update_announced
-                            .notice(&check, self.automatic_update_checks && !held)
-                        {
+                        // Every check here is automatic.
+                        let offered = update_reoffer::offered(
+                            &update_reoffer::file(),
+                            &check,
+                            true,
+                            self.automatic_update_checks,
+                        );
+                        if let Some(notice) = self.update_announced.notice(&check, offered) {
                             for host in self.windows.values_mut() {
                                 update_notice_toast(host, &notice);
                             }
@@ -27979,6 +28059,60 @@ open(sys.argv[1], 'w').write(str(n))
                 name: "gone".into()
             }
         );
+    }
+
+    #[test]
+    fn a_restored_rollback_reattaches_only_dead_panes_whose_session_is_back() {
+        let live = vec![("2".into(), "work".into()), ("5".into(), "notes".into())];
+        let named = |name: &str| Some(name.to_string());
+        let panes = vec![
+            (1, "2".to_string(), named("work"), true),
+            (2, "5".to_string(), named("notes"), true),
+            // Still attached: left alone.
+            (3, "5".to_string(), named("notes"), false),
+            // Its session did not come back: left as a placeholder.
+            (4, "7".to_string(), named("gone"), true),
+        ];
+        assert_eq!(
+            restored_reattach_targets(panes, &live),
+            vec![
+                (1, "2".to_string(), "work".to_string()),
+                (2, "5".to_string(), "notes".to_string()),
+            ]
+        );
+    }
+
+    /// Session 2 was renamed and session 9 took its old name. The pane bound
+    /// to session 2 goes back to session 2 under its new name, never to 9.
+    #[test]
+    fn a_restored_rollback_follows_the_session_id_not_a_reused_name() {
+        let live = vec![("2".into(), "renamed".into()), ("9".into(), "work".into())];
+        let pane = |binding: &str, recorded: &str| {
+            vec![(1, binding.to_string(), Some(recorded.to_string()), true)]
+        };
+        assert_eq!(
+            restored_reattach_targets(pane("2", "work"), &live),
+            vec![(1, "2".to_string(), "renamed".to_string())]
+        );
+        // A pane opened by name follows the name, as it was opened.
+        assert_eq!(
+            restored_reattach_targets(pane("work", "work"), &live),
+            vec![(1, "9".to_string(), "work".to_string())]
+        );
+    }
+
+    /// Session 3 did not come back, and session 9 is named "3". The pane
+    /// bound to session 3 stays a placeholder rather than open session 9.
+    #[test]
+    fn a_restored_rollback_leaves_a_missing_id_unmatched_by_a_numeric_name() {
+        let live = vec![("9".into(), "3".into())];
+        let panes = vec![
+            (1, "3".to_string(), Some("work".to_string()), true),
+            (2, "3".to_string(), None, true),
+            // Its session was named like its id: the binding could be either.
+            (3, "3".to_string(), Some("3".to_string()), true),
+        ];
+        assert!(restored_reattach_targets(panes, &live).is_empty());
     }
 
     #[test]

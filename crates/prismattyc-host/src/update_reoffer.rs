@@ -91,6 +91,19 @@ pub(super) fn held(path: &Path, available: &str) -> bool {
     }
 }
 
+/// Whether a finished update check offers its release: the prompt on macOS,
+/// the toast elsewhere. A check the user started always offers it. An
+/// automatic one offers it only while automatic checks are on and the release
+/// is not held.
+pub(super) fn offered(
+    path: &Path,
+    check: &crate::update_check::ReleaseCheck,
+    automatic: bool,
+    automatic_checks: bool,
+) -> bool {
+    check.update_available && (!automatic || (automatic_checks && !held(path, &check.available)))
+}
+
 /// Forget the record, as after the release finally installed.
 pub(super) fn clear(path: &Path) {
     match std::fs::remove_file(path) {
@@ -143,6 +156,39 @@ mod tests {
             AfterRollback::TryOnceMore
         );
         assert!(!held(&path, "0.4.1"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_an_automatic_check_skips_a_held_release() {
+        let path = record_in("offered");
+        let check = |available: &str| crate::update_check::ReleaseCheck {
+            available: available.to_string(),
+            update_available: true,
+            release_notes: String::new(),
+        };
+        // Nothing rolled back: offered unless automatic checks are off.
+        assert!(offered(&path, &check("0.4.0"), true, true));
+        assert!(!offered(&path, &check("0.4.0"), true, false));
+        assert!(offered(&path, &check("0.4.0"), false, false));
+        // Rolled back once: still offered, so the one retry can happen.
+        note_rollback(&path, "0.4.0").unwrap();
+        assert!(offered(&path, &check("0.4.0"), true, true));
+        // Rolled back twice: the automatic check stays quiet, the user's
+        // own check still offers it.
+        note_rollback(&path, "0.4.0").unwrap();
+        assert!(!offered(&path, &check("0.4.0"), true, true));
+        assert!(offered(&path, &check("0.4.0"), false, true));
+        assert!(offered(&path, &check("0.4.0"), false, false));
+        // No update: nothing is offered, and the record is kept.
+        let current = crate::update_check::ReleaseCheck {
+            update_available: false,
+            ..check("0.3.9")
+        };
+        assert!(!offered(&path, &current, false, true));
+        assert!(path.exists());
+        // A newer release is offered by the automatic check.
+        assert!(offered(&path, &check("0.4.1"), true, true));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

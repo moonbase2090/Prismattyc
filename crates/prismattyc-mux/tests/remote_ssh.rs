@@ -527,7 +527,7 @@ fn stale_ids_after_a_remote_daemon_restart_are_refused() {
     );
 }
 
-/// The `pmux ls` pane line for `pane`, e.g. `pane 2 — 80x24 … viewers 123`.
+/// The `pmux ls` pane line for `pane`, e.g. `pane 2 — 80x24 … viewer pids 123`.
 fn ls_pane_line(f: &Fixture, pane: u64) -> String {
     let prefix = format!("pane {pane} ");
     f.ok(&["ls"])
@@ -573,8 +573,8 @@ fn tty_attach_over_ssh_shows_and_reports_the_selected_session() {
     // `pmux ls` attributes the viewer to the selected session, not the first.
     let work_line = ls_pane_line(&f, work_pane.parse().unwrap());
     let first_line = ls_pane_line(&f, first_pane.parse().unwrap());
-    assert!(work_line.contains("viewers"), "{work_line}");
-    assert!(!first_line.contains("viewers"), "{first_line}");
+    assert!(work_line.contains("viewer pids"), "{work_line}");
+    assert!(!first_line.contains("viewer pids"), "{first_line}");
 
     child.kill().unwrap();
     let _ = child.wait();
@@ -645,7 +645,7 @@ fn space_attach_over_ssh_follows_resizes_and_detaches() {
     });
     // The viewer lands on the active session's pane, not another session.
     wait_for("viewer on the active pane", || {
-        ls_pane_line(&f, pane).contains("viewers")
+        ls_pane_line(&f, pane).contains("viewer pids")
     });
 
     // Input reaches the remote shell: the marker file appears on disk.

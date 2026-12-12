@@ -7268,6 +7268,42 @@ mod tests {
         panic!("output deferred by the expired deadline was not delivered on a later turn");
     }
 
+    /// A local pane answers color queries with the palette the window sets,
+    /// not the built-in default.
+    #[test]
+    #[cfg(unix)]
+    fn local_pane_color_query_uses_the_window_palette() {
+        let script = r#"stty -echo -icanon min 1 time 0
+            terminator=$(printf "\007")
+            printf "\033]11;?\007\033]4;1;?\007"
+            for name in BG ANSI1; do
+                IFS= read -r -d "$terminator" reply
+                printf "%s=%s\n" "$name" "${reply##*;}"
+            done
+            exec sleep 2"#;
+        let args = vec!["-c".to_string(), script.to_string()];
+        let mut runtime = MuxRuntime::spawn("/bin/bash", &args, 80, 24).unwrap();
+        let mut ansi = ColorQueryPalette::default().ansi;
+        ansi[1] = [0x0a, 0x0b, 0x0c];
+        let palette = ColorQueryPalette {
+            ansi,
+            background: [0x21, 0x43, 0x65],
+            ..ColorQueryPalette::default()
+        };
+        runtime.set_color_query_palette(palette);
+        let pane = runtime.focused_id();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut text = String::new();
+        while Instant::now() < deadline {
+            let _ = runtime.drain_all_until(Instant::now() + Duration::from_millis(20));
+            text = visible_text(&runtime.panes[&pane]);
+            if text.contains("BG=rgb:2121/4343/6565") && text.contains("ANSI1=rgb:0a0a/0b0b/0c0c") {
+                return;
+            }
+        }
+        panic!("the pane did not get the window palette: {text:?}");
+    }
+
     #[test]
     #[cfg(unix)]
     fn budgeted_drain_uses_remaining_time_for_more_than_one_chunk_batch() {

@@ -1770,3 +1770,75 @@ fn two_tty_latest_wins_without_resize_storm() {
     let status_b = child_b.wait().expect("wait b");
     assert!(status_b.success(), "attach B exit {status_b:?}");
 }
+
+/// A daemon with a registered desktop host answers color queries with the
+/// host's published theme, not the built-in default palette.
+#[test]
+fn osc_color_query_uses_the_registered_host_palette() {
+    use prismattyc_mux::host_register::{
+        host_pid_path_from_socket, register_host_pid, unregister_host_pid,
+    };
+    use prismattyc_mux::host_theme::{publish, ThemeColors};
+
+    struct HostGuard(PathBuf, u32);
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.with_extension("theme.json"));
+            unregister_host_pid(&self.0, self.1);
+        }
+    }
+
+    let socket = socket_path();
+    let pid_path = host_pid_path_from_socket(&socket);
+    let pid = std::process::id();
+    assert!(register_host_pid(&pid_path, pid).expect("register host"));
+    let _host = HostGuard(pid_path.clone(), pid);
+    let mut ansi = [[0x40; 3]; 16];
+    ansi[1] = [0x0a, 0x0b, 0x0c];
+    publish(
+        &pid_path,
+        pid,
+        &ThemeColors {
+            dark: false,
+            foreground: [0x01, 0x02, 0x03],
+            background: [0x21, 0x43, 0x65],
+            cursor: Some([0x7a, 0x7b, 0x7c]),
+            ansi,
+        },
+    )
+    .expect("publish theme");
+
+    let _server = start_server_shell(
+        &socket,
+        r#"exec /bin/bash -c '
+            stty -echo
+            printf "QUERY_READY\n"
+            IFS= read -r trigger
+            stty -icanon min 1 time 0
+            terminator=$(printf "\007")
+            printf "\033]11;?;?\007\033]4;1;?\007"
+            for name in BG CURSOR ANSI1; do
+                IFS= read -r -d "$terminator" reply
+                printf "%s=%s\n" "$name" "${reply##*;}"
+            done
+            exec /bin/cat
+        '"#,
+    );
+    let (pair, mut attach, transcript) = spawn_attach_pty(&socket, 24, 80);
+    drop(pair.slave);
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    wait_transcript(&transcript, "QUERY_READY", Duration::from_secs(3));
+    writer.write_all(b"query\r").expect("trigger query");
+    writer.flush().expect("flush query");
+    for expected in [
+        "BG=rgb:2121/4343/6565",
+        "CURSOR=rgb:7a7a/7b7b/7c7c",
+        "ANSI1=rgb:0a0a/0b0b/0c0c",
+    ] {
+        wait_transcript(&transcript, expected, Duration::from_secs(3));
+    }
+    writer.write_all(&[0x1c, b'd']).expect("detach");
+    writer.flush().expect("flush detach");
+    wait_transcript(&transcript, "[detached]", Duration::from_secs(3));
+    assert!(attach.wait().expect("wait attach").success());
+}

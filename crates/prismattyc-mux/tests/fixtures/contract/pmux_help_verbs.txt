@@ -1,0 +1,32 @@
+up
+attach
+events
+pane list --json
+pane inspect
+wait
+ls
+whoami
+tab list
+tab name
+session name
+new
+session-config
+dir list
+workspace snapshots
+plugin
+login
+doctor
+render-status
+kick
+clients
+detach
+activity-emit
+activity ticket
+mail
+attention
+status-set
+resume set
+send
+pane-write
+space open
+layout

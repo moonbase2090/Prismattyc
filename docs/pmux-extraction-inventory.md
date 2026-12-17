@@ -66,10 +66,10 @@ All 21 `PRISMATTYC_*` identifiers referenced in `crates/prismattyc-mux/src/`:
 | `PRISMATTYC_PANE_ID` | 23 | mux (`live.rs`), CLI (`whoami`, `mail`), host | shared (legacy pane ID; pair with `PMUX_PANE_ID` in Brief E) | `pmux repo` (dual-export during transition) |
 | `PRISMATTYC_SESSION_ID` | 13 | mux (`live.rs` strips on spawn), CLI | standalone core (legacy scrub) | `pmux repo` |
 | `PRISMATTYC_HOST` | 10 | CLI (`bin/pmux.rs`), attach (`bin/pmux-attach.rs`), host | host-only | Prismattyc / compat check |
-| `PRISMATTYC_REPO` | 8 | CLI (`update.rs`, `release_update.rs`) | host-only | Prismattyc |
+| `PRISMATTYC_REPO` | 8 | CLI (`update.rs:97`, CLI tests in `bin/pmux.rs`) | host-only | Prismattyc |
 | `PRISMATTYC_ATTACH_PTY` | 7 | attach (`bin/pmux-attach.rs`) | standalone core (rename to `PMUX_*` later) | `pmux repo` |
 | `PRISMATTYC_CONFIG` | 5 | mux (`config.rs`), host | shared | `pmux repo` (with `PMUX_CONFIG` fallback in Brief E) |
-| `PRISMATTYC_SPACES_SOCKET` | 5 | mux/CLI (`spaces.rs`, `live.rs`), host | shared | `pmux repo` |
+| `PRISMATTYC_SPACES_SOCKET` | 5 | CLI (`bin/pmux.rs:709`), attach (`bin/pmux-attach.rs:5873`, set & cleared), mux (`default_space.rs:104` cleared, `layout_file.rs:710` read), host | shared | `pmux repo` |
 | `PRISMATTYC_NO_LOGIN_SERVICE` | 3 | mux (`login.rs`) | standalone core | `pmux repo` |
 | `PRISMATTYC_ATTACH_POLL` | 2 | attach (`bin/pmux-attach.rs`) | standalone core | `pmux repo` |
 | `PRISMATTYC_DEFAULT_PLUGINS` | 2 | mux (`plugins/`) | standalone core | `pmux repo` |
@@ -80,9 +80,9 @@ All 21 `PRISMATTYC_*` identifiers referenced in `crates/prismattyc-mux/src/`:
 | `PRISMATTYC_UNSUPERVISED` | 2 | CLI (`bin/pmux.rs:1261,1264`) | standalone core | `pmux repo` |
 | `PRISMATTYC_ATTACH_DRAIN_PROBE` | 1 | attach (`bin/pmux-attach.rs`, test probe) | standalone core | `pmux repo` |
 | `PRISMATTYC_ATTACH_READ_COUNT` | 1 | attach (`bin/pmux-attach.rs`, test probe) | standalone core | `pmux repo` |
-| `PRISMATTYC_DAEMON_IDENTITY` | 1 | mux (`bin/pmuxd.rs` / `handoff.rs`) | standalone core | `pmux repo` |
+| `PRISMATTYC_DAEMON_IDENTITY` | 1 | daemon (`bin/pmuxd.rs:533`) | standalone core | `pmux repo` |
 | `PRISMATTYC_DEFAULT_SPACE` | 1 | mux (`default_space.rs`, tests) | standalone core | `pmux repo` |
-| `PRISMATTYC_PLUGIN_BUNDLE_DIR` | 1 | mux (`plugins/bundle.rs`) | standalone core | `pmux repo` |
+| `PRISMATTYC_PLUGIN_BUNDLE_DIR` | 1 | build-time (`crates/prismattyc-mux/build.rs:6,50`, passed by `update.rs:187`) | standalone core (build-time plugin bundling) | `pmux repo` |
 | `PRISMATTYC_SUPERVISED` | 1 | mux (`workspace.rs:792`, `SUPERVISED_ENV`) | standalone core | `pmux repo` |
 
 ---

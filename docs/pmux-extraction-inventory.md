@@ -73,31 +73,34 @@ All 21 `PRISMATTYC_*` identifiers referenced in `crates/prismattyc-mux/src/`:
 | `PRISMATTYC_NO_LOGIN_SERVICE` | 3 | mux (`login.rs`) | standalone core | `pmux repo` |
 | `PRISMATTYC_ATTACH_POLL` | 2 | attach (`bin/pmux-attach.rs`) | standalone core | `pmux repo` |
 | `PRISMATTYC_DEFAULT_PLUGINS` | 2 | mux (`plugins/`) | standalone core | `pmux repo` |
-| `PRISMATTYC_EXPERIMENTAL_RICH` | 2 | mux (`control.rs`), host | unclear (rich-input experiment shared with host; verify if standalone attach uses it) | `shared crate` / `pmux repo` |
-| `PRISMATTYC_FD_ISOLATED` | 2 | mux (`bin/pmuxd.rs` / `handoff.rs`) | standalone core | `pmux repo` |
+| `PRISMATTYC_EXPERIMENTAL_RICH` | 2 | daemon (`bin/pmuxd.rs:35,54`, also `--experimental-rich`) | unclear (rich-input experiment read by `pmuxd`; verify if standalone attach uses it) | `shared crate` / `pmux repo` |
+| `PRISMATTYC_FD_ISOLATED` | 2 | mux Unix test only (`control.rs:15217,15225`) | standalone core (test-only hook; exclude from runtime contract) | `pmux repo` |
 | `PRISMATTYC_FOCUS_BORDER` | 2 | attach (`bin/pmux-attach.rs`) | standalone core | `pmux repo` |
 | `PRISMATTYC_TEST_MAPPED_READY` | 2 | mux tests / startup sync | standalone core (test hook) | `pmux repo` |
-| `PRISMATTYC_UNSUPERVISED` | 2 | mux (`bin/pmuxd.rs`, `login.rs`) | standalone core | `pmux repo` |
+| `PRISMATTYC_UNSUPERVISED` | 2 | CLI (`bin/pmux.rs:1261,1264`) | standalone core | `pmux repo` |
 | `PRISMATTYC_ATTACH_DRAIN_PROBE` | 1 | attach (`bin/pmux-attach.rs`, test probe) | standalone core | `pmux repo` |
 | `PRISMATTYC_ATTACH_READ_COUNT` | 1 | attach (`bin/pmux-attach.rs`, test probe) | standalone core | `pmux repo` |
 | `PRISMATTYC_DAEMON_IDENTITY` | 1 | mux (`bin/pmuxd.rs` / `handoff.rs`) | standalone core | `pmux repo` |
 | `PRISMATTYC_DEFAULT_SPACE` | 1 | mux (`default_space.rs`, tests) | standalone core | `pmux repo` |
 | `PRISMATTYC_PLUGIN_BUNDLE_DIR` | 1 | mux (`plugins/bundle.rs`) | standalone core | `pmux repo` |
-| `PRISMATTYC_SUPERVISED` | 1 | mux (`bin/pmuxd.rs`, `login.rs`) | standalone core | `pmux repo` |
+| `PRISMATTYC_SUPERVISED` | 1 | mux (`workspace.rs:792`, `SUPERVISED_ENV`) | standalone core | `pmux repo` |
 
 ---
 
-## 5. Workspace & External Crate Dependencies (`crates/prismattyc-mux/Cargo.toml`)
+## 5. Workspace & First-Party External Crate Dependencies (`crates/prismattyc-mux/Cargo.toml`)
 
-| Dependency | Used For | Classification | Proposed Home |
-| --- | --- | --- | --- |
-| `prismattyc-core` | Cell/color wire types (`ColorWire`), `AgentId`, activity types, version helpers | shared | `shared crate` (extract into `pmux-vt` or published versioned crate shared with Prismattyc) |
-| `prismattyc-emulator` | Server-side VT emulator per pane (`live.rs`, `pane_log_persist.rs`, `handoff.rs`) | shared | `shared crate` (same ownership as `prismattyc-core`; single source of truth to prevent drift) |
-| `prismattyc-process` | Child process spawning without leaking handles | shared | `shared crate` or `pmux repo` |
-| `prismattyc-keys` | Plugin key bindings and chords (`plugins/keys.rs`, `keys_config.rs`) | shared (plugins + host) | `shared crate` (or optional plugin feature) |
-| `prismattyc-winres` (build-dep) | Windows binary resource metadata | shared | `pmux repo` (own build metadata after split) |
-| `pmux-plugin-api` / `pmux-plugin-runtime` | WASM component plugin WIT API and Wasmtime runtime | standalone core (optional feature) | `pmux repo` |
-| `lunatui-core`, `lunatui-image`, `lunatui-term` | Plugin view presenter and pixel painting (`plugins/{presenter,paint,input}.rs`) | standalone core (optional plugin UI feature) | External git/versioned dependency in `pmux repo` |
+Scope: this table covers workspace path dependencies (including dev- and build-dependencies) and first-party git dependencies (`lunatui-*`); standard crates.io dependencies (`serde`, `rusqlite`, `ureq`, `wasmtime`, etc.) carry over directly to the standalone manifest.
+
+| Dependency | Current Manifest Kind | Used For | Classification | Proposed Home / Future Feature Split |
+| --- | --- | --- | --- | --- |
+| `prismattyc-core` | required path dep (+ dev-dep) | Cell/color wire types (`ColorWire`), `AgentId`, activity types, version helpers | shared | `shared crate` (pinned git dep or published versioned crate shared with Prismattyc) |
+| `prismattyc-emulator` | required path dep | Server-side VT emulator per pane (`live.rs`, `pane_log_persist.rs`, `handoff.rs`) | shared | `shared crate` (same ownership as `prismattyc-core`; single source of truth to prevent drift) |
+| `prismattyc-process` | required path dep | Child process spawning without leaking handles | shared | `shared crate` or `pmux repo` |
+| `prismattyc-keys` | required path dep | Plugin key bindings and chords (`plugins/keys.rs`, `keys_config.rs`) | shared (plugins + host) | `shared crate` (candidate optional plugin feature later) |
+| `prismattyc-winres` | required path build-dep | Windows binary resource metadata | shared | `pmux repo` (own build metadata after split) |
+| `pmux-plugin-api` / `pmux-plugin-runtime` | required path deps (unconditional today) | WASM component plugin WIT API and Wasmtime runtime | standalone core | `pmux repo` (candidate optional feature later; unconditional in current manifest) |
+| `pmux-plugin-fixture` | required path dev-dep (`tests/plugin_worker.rs:106`) | Component fixture used to verify plugin worker runtime in integration tests | standalone core (dev-dep) | `pmux repo` (must be extracted alongside `pmux-plugin-api` / `pmux-plugin-runtime` so Cargo resolves the manifest) |
+| `lunatui-core`, `lunatui-image`, `lunatui-term` | required workspace git deps (unconditional today) | Plugin view presenter and pixel painting (`plugins/{presenter,paint,input}.rs`) | standalone core | External git/versioned dependency in `pmux repo` (candidate optional plugin UI feature later; unconditional in current manifest) |
 
 ---
 

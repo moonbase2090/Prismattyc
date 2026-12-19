@@ -2396,6 +2396,77 @@ fn attention_osc_bytes(message: &str) -> Option<Vec<u8>> {
     valid_attention_message(message).then(|| format!("\x1b]9;{message}\x07").into_bytes())
 }
 
+/// The OSC 7501 report that tells the outer terminal what the pane's program is doing, so a
+/// terminal that marks its tabs can mark this one. Only the state, the kind of a block and
+/// the progress go out: all three are from fixed sets, so no program text reaches the
+/// outer terminal. No report, or an unknown state, is `clear`.
+fn program_state_report(snapshot: &Snapshot, pane_id: u64) -> String {
+    let program = snapshot
+        .sessions
+        .iter()
+        .flat_map(|session| session.windows.iter())
+        .flat_map(|window| window.panes.iter())
+        .find(|pane| pane.id == pane_id)
+        .and_then(|pane| pane.program_status.as_ref());
+    let Some(program) = program.filter(|program| {
+        matches!(
+            program.state.as_str(),
+            "idle" | "working" | "done" | "blocked" | "error"
+        )
+    }) else {
+        return "state=clear".to_owned();
+    };
+    let mut report = format!("state={}", program.state);
+    if let Some(kind @ ("permission" | "question" | "auth")) = program.kind.as_deref() {
+        report.push_str(":kind=");
+        report.push_str(kind);
+    }
+    if let Some(progress) = program.progress.filter(|progress| *progress <= 100) {
+        report.push_str(&format!(":progress={progress}"));
+    }
+    report
+}
+
+/// The report the outer terminal was last sent, if any.
+static HOST_PROGRAM_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The bytes to send the outer terminal for `report`, or none when it already has it. A
+/// terminal that was never told anything is not told `clear`.
+fn host_program_state_bytes(last: &mut Option<String>, report: String) -> Option<Vec<u8>> {
+    if last.as_deref() == Some(report.as_str()) || (last.is_none() && report == "state=clear") {
+        return None;
+    }
+    let bytes = format!("\x1b]7501;{report}\x07").into_bytes();
+    *last = Some(report);
+    Some(bytes)
+}
+
+fn emit_host_program_state(report: String) -> io::Result<()> {
+    let mut last = HOST_PROGRAM_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(bytes) = host_program_state_bytes(&mut last, report) else {
+        return Ok(());
+    };
+    let mut out = io::stdout();
+    out.write_all(&bytes)?;
+    out.flush()
+}
+
+/// Tell the outer terminal what the program in `pane_id` is doing, when that changed.
+fn forward_program_state(snapshot: &Snapshot, pane_id: u64) -> io::Result<()> {
+    emit_host_program_state(program_state_report(snapshot, pane_id))
+}
+
+/// Takes the report back when the attach ends, so the outer tab is not left working.
+struct HostProgramState;
+
+impl Drop for HostProgramState {
+    fn drop(&mut self) {
+        let _ = emit_host_program_state("state=clear".to_owned());
+    }
+}
+
 fn emit_attention(message: &str) -> io::Result<()> {
     let Some(bytes) = attention_osc_bytes(message) else {
         return Ok(());
@@ -2989,6 +3060,7 @@ fn drain_events(
                 *pane_status = next_status;
                 changed = true;
             }
+            forward_program_state(&snapshot, pane_id)?;
         }
     }
     Ok(changed)
@@ -3045,6 +3117,7 @@ fn resnapshot_state(
                 *pane_status = next_status;
                 changed = true;
             }
+            forward_program_state(&snapshot, pane_id)?;
             let holder = snapshot
                 .sessions
                 .iter()
@@ -3794,6 +3867,7 @@ fn retarget_interactive(
     *mail_depth = pane_mail_depth(&snapshot, new_pane);
     *attention = pane_attention(&snapshot, new_pane);
     *pane_status = pane_guest_status(&snapshot, new_pane);
+    forward_program_state(&snapshot, new_pane)?;
     *lease_held = pane_controller_id(&snapshot, new_pane).is_some_and(|id| id != client_id);
     *sync_input = pane_sync_input(&snapshot, new_pane).unwrap_or(false);
     *event_seq = snapshot.sequence;
@@ -5827,10 +5901,12 @@ fn attach_interactive(
 ) -> Result<(AttachEnd, Option<String>, u64)> {
     let pid = peer_pid(&client.writer);
     let _raw = RawTerminal::enter()?;
+    let _host_program_state = HostProgramState;
     let mut recovery = Recovery::new();
     loop {
         let window_id = pane_window(&snapshot, pane_id)
             .context("selected pane has no window in the snapshot")?;
+        forward_program_state(&snapshot, pane_id)?;
         let options = InteractiveOpts {
             socket: cli.socket.clone(),
             already_controller: wrote,
@@ -5999,18 +6075,19 @@ mod tests {
         cell_px_from_window, clip_frame_to_terminal, compose_paint, content_grid, content_origin,
         copy_cell_selected, copy_search_rank, copy_selection_text, dirty_line_indices, drain_keys,
         flush_pending_write, handle_idle_escape, handle_input, host_nested_scrollbar_thumb,
-        host_route_session_after_resolve, idle_forward_escape, keep_request_ok, mail_letter_cells,
-        mail_letter_overlay_bytes, may_send_resize, maybe_idle_release_lease, normalize_winsize,
-        paint_bytes, pane_guest_status, pane_session_id, parse_focus_border_rgb,
-        refresh_space_identity, request_err_line, resize_needs_send, resolve_space_label,
-        route_attach_key, route_leave_scroll, run_drain_probe, scroll_copy_suffix,
-        should_host_route_cli, space_attach_identity, space_stamp_due, spaces_dir_stamp,
-        status_line_rows, target_session_name, try_host_route_after_resolve, viewport_hint,
-        wheel_wants_child_view, AttachChrome, AttachKey, Cli, Client, CopyPoint, CopySearch,
-        CopySearchDir, InjectedWinsize, InputCtx, InputLoop, InputRoute, InputView, LocalWinsize,
-        LogPaintWake, NavKey, PaintFrame, ScrollState, SessionSwitch, DEFAULT_TOAST_FOCUS_RGB,
-        DETACH_PREFIX, LEASE_IDLE, MAIL_CELL_COLS, MAIL_LETTER_RGB, REQUEST_ERRS,
-        SPACE_STAMP_INTERVAL, WHEEL_LINES,
+        host_program_state_bytes, host_route_session_after_resolve, idle_forward_escape,
+        keep_request_ok, mail_letter_cells, mail_letter_overlay_bytes, may_send_resize,
+        maybe_idle_release_lease, normalize_winsize, paint_bytes, pane_guest_status,
+        pane_session_id, parse_focus_border_rgb, program_state_report, refresh_space_identity,
+        request_err_line, resize_needs_send, resolve_space_label, route_attach_key,
+        route_leave_scroll, run_drain_probe, scroll_copy_suffix, should_host_route_cli,
+        space_attach_identity, space_stamp_due, spaces_dir_stamp, status_line_rows,
+        target_session_name, try_host_route_after_resolve, viewport_hint, wheel_wants_child_view,
+        AttachChrome, AttachKey, Cli, Client, CopyPoint, CopySearch, CopySearchDir,
+        InjectedWinsize, InputCtx, InputLoop, InputRoute, InputView, LocalWinsize, LogPaintWake,
+        NavKey, PaintFrame, ScrollState, SessionSwitch, DEFAULT_TOAST_FOCUS_RGB, DETACH_PREFIX,
+        LEASE_IDLE, MAIL_CELL_COLS, MAIL_LETTER_RGB, REQUEST_ERRS, SPACE_STAMP_INTERVAL,
+        WHEEL_LINES,
     };
     use prismattyc_mux::should_host_route_seat;
     use std::{
@@ -6219,6 +6296,57 @@ mod tests {
         assert_eq!(pane_session_id(&snapshot, 99), None);
         assert_eq!(pane_session_id(&snapshot, 0), None);
         assert_eq!(pane_session_id(&snapshot, 1), None);
+    }
+
+    #[test]
+    fn the_outer_terminal_is_told_the_panes_program_state_once_per_change() {
+        let view = |state: &str, kind: Option<&str>, progress| {
+            prismattyc_core::activity::ProgramStatusView {
+                state: state.into(),
+                kind: kind.map(str::to_owned),
+                progress,
+                app: Some("make".into()),
+                title: Some("\x1b]0;x\x07".into()),
+                msg: Some("text".into()),
+            }
+        };
+        let mut snapshot = pane_snapshot(7, "astra-pc", 99, 42);
+        let pane = 42;
+        // No report: nothing to take back from a terminal that was told nothing.
+        let mut last = None;
+        assert_eq!(program_state_report(&snapshot, pane), "state=clear");
+        assert_eq!(
+            host_program_state_bytes(&mut last, program_state_report(&snapshot, pane)),
+            None
+        );
+        let cases = [
+            (view("working", None, Some(40)), "state=working:progress=40"),
+            (
+                view("blocked", Some("question"), None),
+                "state=blocked:kind=question",
+            ),
+            // Only the fixed words go out: no title, message or unknown kind.
+            (
+                view("error", Some("x:state=idle"), Some(200)),
+                "state=error",
+            ),
+            (view("done", None, None), "state=done"),
+            (view("idle", None, None), "state=idle"),
+            (view("\x07bad", None, None), "state=clear"),
+        ];
+        for (program, want) in cases {
+            snapshot.sessions[0].windows[0].panes[0].program_status = Some(program);
+            let report = program_state_report(&snapshot, pane);
+            assert_eq!(report, want);
+            assert_eq!(
+                host_program_state_bytes(&mut last, report.clone()),
+                Some(format!("\x1b]7501;{want}\x07").into_bytes())
+            );
+            // The same state again is not sent again.
+            assert_eq!(host_program_state_bytes(&mut last, report), None);
+        }
+        // Another pane, or one that is gone, has no report.
+        assert_eq!(program_state_report(&snapshot, pane + 1), "state=clear");
     }
 
     #[test]

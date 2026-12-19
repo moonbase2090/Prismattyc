@@ -33,8 +33,8 @@ A terminal that marks its tabs can use this to show that a pmux tab is working
 or waiting. A terminal that does not know the code ignores it.
 
 Only those three fields go out, each from a fixed set of values, so no text a
-program wrote reaches the outer terminal this way. A report is sent when it
-changes, when the client switches to another pane, and as `state=clear` when
-the pane has no report or the client detaches. While
+program wrote reaches the outer terminal this way. Only a changed report is
+sent: a switch to a pane whose report is the same sends nothing. The report
+is `state=clear` when the pane has none or the client detaches. While
 `program_status_display` is `false` the pane has no report to pass on. The
 update rate is the display's.

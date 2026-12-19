@@ -5,7 +5,7 @@
 ### Added
 
 - OSC 7501 status reports now appear in pane status and the activity monitor by default. Set `[mux] program_status_display = false` to hide them. These reports are untrusted display hints and never affect automation or activity monitor seat state; see `docs/program-status.md`.
-- An attached `pmux` session passes the state its pane's program reports on to the terminal it runs in, as an `OSC 7501` report with the state, the kind of a block and the progress, so a terminal that marks its tabs can mark a pmux tab as working or waiting. No program text is passed on. The report is sent once per change, follows the pane the client shows, is taken back with `state=clear` when the client detaches, and is not sent when `program_status_display` is off.
+- An attached `pmux` session passes the state its pane's program reports on to the terminal it runs in, as an `OSC 7501` report with the state, the kind of a block and the progress, so a terminal that marks its tabs can mark a pmux tab as working or waiting. No program text is passed on. Only a changed report is sent. It follows the pane the client shows, is taken back with `state=clear` when the client detaches, and is not sent when `program_status_display` is off.
 
 ### Fixed
 

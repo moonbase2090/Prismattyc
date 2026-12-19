@@ -16,3 +16,25 @@ Status text is sanitized before display, and report updates are rate limited.
 Reports never drive automation, notifications, mail handling, seat
 classification, or process control. Treat the text as a hint, not as verified
 information about a program.
+
+## The terminal pmux runs in
+
+An attached client passes the root report of the pane it shows on to its own
+terminal, as `OSC 7501 ; state=... ST` with the kind of a block and the
+progress when the program gave them:
+
+```text
+OSC 7501 ; state=working:progress=40 BEL
+OSC 7501 ; state=blocked:kind=question BEL
+OSC 7501 ; state=clear BEL
+```
+
+A terminal that marks its tabs can use this to show that a pmux tab is working
+or waiting. A terminal that does not know the code ignores it.
+
+Only those three fields go out, each from a fixed set of values, so no text a
+program wrote reaches the outer terminal this way. A report is sent when it
+changes, when the client switches to another pane, and as `state=clear` when
+the pane has no report or the client detaches. While
+`program_status_display` is `false` the pane has no report to pass on. The
+update rate is the display's.

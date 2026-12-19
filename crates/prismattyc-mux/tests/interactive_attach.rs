@@ -822,6 +822,41 @@ fn attach_reemits_pane_attention_as_osc9_without_visible_text() {
     assert!(status.success(), "attach exit {status:?}");
 }
 
+/// The outer terminal is told what the pane's program reports with OSC 7501, each change
+/// once and with no program text, and the report is taken back when the attach ends.
+#[test]
+fn a_panes_program_state_reaches_the_outer_terminal() {
+    let socket = socket_path();
+    let _server = start_server_shell(
+        &socket,
+        "printf '\\033]7501;state=working:progress=40:title=c2VjcmV0\\007'; sleep 4; \
+         printf '\\033]7501;state=blocked:kind=question\\007'; exec /bin/cat",
+    );
+
+    let (pair, mut child, transcript) = spawn_attach_pty(&socket, 24, 80);
+    drop(pair.slave);
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    let working = "\x1b]7501;state=working:progress=40\x07";
+    let blocked = "\x1b]7501;state=blocked:kind=question\x07";
+    let clear = "\x1b]7501;state=clear\x07";
+    wait_transcript(&transcript, working, Duration::from_secs(10));
+    wait_transcript(&transcript, blocked, Duration::from_secs(20));
+
+    writer.write_all(&[0x1c, b'd']).expect("detach");
+    let _ = writer.flush();
+    wait_transcript(&transcript, "[detached]", Duration::from_secs(3));
+    let status = child.wait().expect("wait attach");
+    assert!(status.success(), "attach exit {status:?}");
+    wait_transcript(&transcript, clear, Duration::from_secs(3));
+
+    let hay = String::from_utf8_lossy(&transcript.lock().expect("transcript")).into_owned();
+    for report in [working, blocked, clear] {
+        assert_eq!(hay.matches(report).count(), 1, "{report:?} is sent once");
+    }
+    assert_eq!(hay.matches("\x1b]7501;").count(), 3, "and nothing else");
+    assert!(!hay.contains("c2VjcmV0"), "the program's text stays inside");
+}
+
 #[test]
 fn live_pane_attention_reaches_interactive_attach() {
     let socket = socket_path();
